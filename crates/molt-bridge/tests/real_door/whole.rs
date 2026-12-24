@@ -270,6 +270,25 @@ impl Whole {
         self.gets(&b, "Yes, magenta kettles too.", 200).await;
         self.settled(200).await;
         eprintln!("  killed during a send");
+
+        // a message is read while the answer before it cannot be, and is not asked for again
+        self.write(&b, "Which umber tiles are left?");
+        let r = self.asks("Which umber tiles are left?").await;
+        self.between.keep(Some("/result"));
+        self.answer(&r, &b, "The small umber tiles.").await;
+        self.between.kept().await;
+        let stored = self.bridge.log().matches("event=stored").count();
+        let news = "The large umber tiles come on Monday.";
+        self.texts.push(news.into());
+        self.due.entry(b.id).or_default().push(news.into());
+        self.lab.decide("consulate_send", json!({"key": self.key.0, "about": r["id"], "text": news})).await;
+        until("message stored", 300, async || Ok((self.bridge.log().matches("event=stored").count() > stored).then_some(()))).await;
+        assert!(!self.got(&b).iter().any(|t| t.contains("umber")), "the answer comes first");
+        self.again(Some("/v1/messages/")).await;
+        self.gets(&b, news, 200).await;
+        self.between.keep(None);
+        self.settled(200).await;
+        eprintln!("  killed between a message and the answer before it");
     }
 
     /// SIGKILL and a new start. The rule holds before the new one can call.
