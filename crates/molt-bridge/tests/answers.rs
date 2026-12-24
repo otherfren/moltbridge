@@ -496,6 +496,49 @@ async fn an_answer_replaced_after_the_queue_was_read_is_taken_as_it_is_now() {
 }
 
 #[tokio::test]
+async fn a_replacement_has_its_own_place_in_the_queue() {
+    // the replaced one is stored already, or not read yet
+    for stored in [false, true] {
+        let mut b = Bridge::new().await;
+        let r = b.start();
+        let (one, two) = (b.ask(&r, ANNA).await, b.ask(&r, ANNA).await);
+        b.set_state(ANNA, CustomerState::Left);
+        let second = Duration::from_secs(1);
+        let old = |b: &Bridge| b.door.answer_with(&one, Some("old"), None);
+        let id = stored.then(|| old(&b));
+        if let Some(id) = &id {
+            r.until("stored", || b.s().answer(id).expect("read").is_some()).await;
+        }
+        r.stop().await;
+        if !stored {
+            old(&b);
+        }
+        b.door.advance(second);
+        b.door.answer_with(&two, Some("two"), None);
+        b.set_state(ANNA, CustomerState::Active);
+        if stored {
+            b.telegram.stall(ANNA, true);
+            b.set_state(ANNA, CustomerState::Left);
+        }
+        let mut read = b.door.barrier(Route::Queue, Point::After);
+        let r = b.start();
+        read.reached().await;
+        b.door.advance(second);
+        b.door.displace(&one);
+        b.door.answer_with(&one, Some("new"), None);
+        read.open();
+        if stored {
+            r.until("dropped", || b.marks(id.as_ref().expect("id")) == [PartMark::Dropped]).await;
+            b.set_state(ANNA, CustomerState::Active);
+            b.telegram.stall(ANNA, false);
+        }
+        r.until("both", || b.texts(ANNA).len() == 2).await;
+        r.stop().await;
+        assert_eq!(b.texts(ANNA), ["two", "new"], "stored before: {stored}");
+    }
+}
+
+#[tokio::test]
 async fn after_a_restart_an_answer_waits_until_the_door_says_that_it_still_holds() {
     let mut b = Bridge::new().await;
     let r = b.start();
@@ -634,6 +677,29 @@ async fn a_message_listed_without_its_request_is_read_to_find_it() {
     b.quiet(&r).await;
     r.stop().await;
     assert_eq!((read(&b), b.telegram.sent().len()), (before, 1), "each is read once");
+}
+
+#[tokio::test]
+async fn a_message_about_a_request_not_stored_yet_keeps_its_place() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let one = b.ask(&r, ANNA).await;
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "And the other one?");
+    taken.reached().await;
+    let two = b.door.requests()[1].id.clone();
+    b.door.message_with(Some(&two), Some("first"), None);
+    b.door.advance(Duration::from_secs(1));
+    b.door.answer_with(&one, Some("second"), None);
+    b.quiet(&r).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty(), "the message may be for her");
+    taken.open();
+    r.until("both", || b.texts(ANNA).len() == 2).await;
+    assert_eq!(b.texts(ANNA), ["first", "second"]);
+    let events = r.stop().await;
+    assert!(!events.iter().any(|e| matches!(e, Event::Unclaimed { .. })), "{events:?}");
 }
 
 // --- the door ---

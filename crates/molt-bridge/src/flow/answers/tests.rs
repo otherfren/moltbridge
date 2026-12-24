@@ -246,26 +246,28 @@ fn every_entry_has_its_place() {
     let r = request(TelegramId(5));
     let report = request(NOBODY);
     for entry in [answer("a"), message("a", Some("r"))] {
-        let known = |marks: &[PartMark]| place(&entry, Some(&out(5, "a", marks)), Some(&r), None);
-        assert_eq!(place(&entry, None, Some(&r), None), Place::Read);
-        assert_eq!(place(&entry, None, None, None), Place::Unclaimed(Unclaimed::UnknownRequest));
-        assert_eq!(place(&entry, None, Some(&r), Some(&note(Unclaimed::NoText, None))), Place::Nothing, "read once is enough");
+        let known = |marks: &[PartMark]| place(&entry, Some(&out(5, "a", marks)), Some("r"), Some(&r), None);
+        assert_eq!(place(&entry, None, Some("r"), Some(&r), None), Place::Read);
+        assert_eq!(place(&entry, None, Some("r"), None, None), Place::Unclaimed(Unclaimed::UnknownRequest));
+        assert_eq!(place(&entry, None, Some("r"), Some(&r), Some(&note(Unclaimed::NoText, None))), Place::Nothing, "read once is enough");
         // its request id was stored since
-        assert_eq!(place(&entry, None, Some(&r), Some(&note(Unclaimed::UnknownRequest, None))), Place::Read);
-        assert_eq!(place(&entry, None, Some(&report), None), Place::Report);
+        assert_eq!(place(&entry, None, Some("r"), Some(&r), Some(&note(Unclaimed::UnknownRequest, None))), Place::Read);
+        assert_eq!(place(&entry, None, Some("r"), Some(&report), None), Place::Report);
         for marks in [[Pending, Pending], [SENT, Uncertain], [SENT, Failed], [SENT, SENT]] {
             assert_eq!(known(&marks), Place::Nothing, "{marks:?}");
         }
         assert_eq!(known(&[SENT, Dropped]), Place::Read, "it holds again");
         let replaced = |confirmed| OutboxRecord { holds: false, confirmed, ..out(5, "a", &[SENT]) };
         for confirmed in [false, true] {
-            assert_eq!(place(&entry, Some(&replaced(confirmed)), Some(&r), None), Place::Read, "nothing to send, but it holds");
+            assert_eq!(place(&entry, Some(&replaced(confirmed)), Some("r"), Some(&r), None), Place::Read, "nothing to send, but it holds");
         }
         let confirmed = OutboxRecord { confirmed: true, ..out(5, "a", &[SENT]) };
-        assert_eq!(place(&entry, Some(&confirmed), Some(&r), None), Place::Confirm, "the door forgot");
+        assert_eq!(place(&entry, Some(&confirmed), Some("r"), Some(&r), None), Place::Confirm, "the door forgot");
     }
     // the queue need not say what a message is about
-    let terse = |request, note: Option<Note>| place(&message("a", None), None, request, note.as_ref());
+    let terse = |request, note: Option<Note>| {
+        place(&message("a", None), None, note.as_ref().and_then(|n| n.about.as_deref()), request, note.as_ref())
+    };
     assert_eq!(terse(None, None), Place::Read);
     assert_eq!(terse(None, Some(note(Unclaimed::NoRequest, None))), Place::Unclaimed(Unclaimed::NoRequest));
     let unknown = || Some(note(Unclaimed::UnknownRequest, Some("r")));
@@ -333,7 +335,12 @@ impl Desk {
     }
     fn failed(&mut self, call: Call, id: Option<&str>, error: Error) -> Option<Event> {
         let pass = self.gate.enter(1, self.now).expect("free");
-        self.fetch.failed(call, id, error, &pass, self.now)
+        let task = id.map(|id| if call == Call::Confirm { confirm(id) } else { read(id) });
+        self.fetch.failed(call, task.as_ref(), error, &pass, self.now)
+    }
+    fn fetch_failed(&mut self, task: &Task, error: Error) {
+        let pass = self.gate.enter(1, self.now).expect("free");
+        self.fetch.failed(Call::Read, Some(task), error, &pass, self.now);
     }
     fn waits(&mut self, outgoing: &[OutboxRecord]) -> Option<u64> {
         match self.next(outgoing) {
@@ -456,7 +463,7 @@ fn an_entry_that_cannot_be_read_holds_the_later_ones_of_its_customer_for_ten_min
     d.fetch.done(&read("a"));
     assert_eq!(d.next(&[]), Step::Do(read("b")));
     let mut d = failing();
-    assert!(d.fetch.gone("a", d.now) && !d.fetch.gone("a", d.now), "said once");
+    assert!(d.fetch.gone(&read("a"), d.now) && !d.fetch.gone(&read("a"), d.now), "said once");
     assert_eq!(d.next(&[]), Step::Do(read("b")));
     // off the queue
     let mut d = failing();
@@ -495,6 +502,83 @@ fn an_entry_that_cannot_be_read_holds_the_later_ones_of_its_customer_for_ten_min
     assert_eq!(d.waits(&[]), Some(1));
 }
 
+/// Asks for `a` and `b` of one customer and `c` of another until `b` has its turn.
+fn until_b(d: &mut Desk, mut says: impl FnMut(&Step, Instant) -> Option<Error>) -> (Vec<Step>, Duration) {
+    let q = || list(vec![answer("a"), answer("b"), answer("c")]);
+    let tasks = || [(1, "a"), (1, "b"), (2, "c")].map(|(c, id)| Work { task: read(id), of: vec![TelegramId(c)] }).to_vec();
+    let (from, mut steps) = (d.now, Vec::new());
+    loop {
+        assert!(d.now - from < 7200 * SECOND, "never");
+        let step = d.next(&[]);
+        if let Step::Wait(_) = step {
+            d.now += SECOND;
+            continue;
+        }
+        steps.push(step.clone());
+        match (says(&step, d.now), &step) {
+            (_, Step::Do(task)) if *task == read("b") => return (steps, d.now - from),
+            (Some(e), Step::Queue) => drop(d.failed(Call::Queue, None, e)),
+            (Some(e), Step::Do(task)) => drop(d.failed(Call::Read, Some(task.id()), e)),
+            (None, Step::Queue) => drop(d.fetch.listed(&q(), tasks(), &[], d.now)),
+            (None, Step::Do(task)) => d.fetch.done(task),
+            (_, Step::Wait(_)) => {}
+        }
+    }
+}
+
+#[test]
+fn an_entry_that_the_door_refuses_like_a_call_too_many_holds_nobody_for_ever() {
+    let closed = Error::NotSent(net::Error { host: "127.0.0.1".into(), kind: Kind::Connect });
+    for error in [Error::Busy(5 * SECOND), Error::Paused(5 * SECOND), Error::RateLimited(5 * SECOND), Error::NotFound, closed] {
+        let (steps, after) = until_b(&mut desk(), |step, _| (*step == Step::Do(read("a"))).then(|| error.clone()));
+        assert!(steps[..4].contains(&Step::Do(read("c"))), "{error}: {:?}", &steps[..4]);
+        assert!((600..=680).contains(&after.as_secs()), "{error}: {after:?}");
+    }
+    // the door serves nobody: that says nothing about the entry, even one in trouble
+    for own in [false, true] {
+        let mut d = desk();
+        let (mut first, start) = (own, d.now);
+        let (steps, after) = until_b(&mut d, |step, now| match step {
+            Step::Do(task) if *task == read("a") && std::mem::take(&mut first) => Some(Error::BadRequest),
+            Step::Queue if now == start => None,
+            _ if now - start < 3600 * SECOND => Some(Error::Paused(3600 * SECOND)),
+            _ => None,
+        });
+        assert!(after >= 3600 * SECOND);
+        assert!(steps[steps.len() - 3..].contains(&Step::Do(read("a"))), "a goes first: {steps:?}");
+    }
+}
+
+#[test]
+fn replacements_do_not_start_the_hold_again() {
+    let stored = [out(1, "a", &[Pending])];
+    let mut d = desk();
+    let from = d.now;
+    for i in 0.. {
+        let next = Task::Read { request_id: "r-a".into(), id: format!("a{i}") };
+        d.listed(list(vec![answer(&format!("a{i}"))]), vec![next.clone()], &stored);
+        assert_eq!(d.next(&stored), Step::Do(next.clone()), "a new one is read at once");
+        d.fetch_failed(&next, Error::BadRequest);
+        if !d.fetch.standing(&stored, d.now).passed.is_empty() {
+            break;
+        }
+        assert!(i < 9, "never");
+        d.now += 200 * SECOND;
+    }
+    assert_eq!(d.now - from, 600 * SECOND);
+}
+
+#[test]
+fn a_message_that_does_not_tell_whose_it_is_holds_nobody() {
+    let mut d = desk();
+    let message = Task::ReadMessage { id: "m".into() };
+    let tasks = vec![Work { task: message.clone(), of: vec![] }, Work { task: read("a"), of: vec![TelegramId(1)] }];
+    d.fetch.listed(&list(vec![self::message("m", None), answer("a")]), tasks, &[], d.now);
+    assert_eq!(d.next(&[]), Step::Do(message.clone()));
+    d.fetch_failed(&message, Error::BadRequest);
+    assert_eq!(d.next(&[]), Step::Do(read("a")));
+}
+
 #[test]
 fn a_stored_answer_stands_once_the_door_named_it() {
     let dao = OutboxRecord { is_answer: false, ..out(1, "m", &[Pending]) };
@@ -517,7 +601,7 @@ fn a_stored_answer_stands_once_the_door_named_it() {
     let next = Task::Read { request_id: "r-b".into(), id: "b2".into() };
     let mut d = desk();
     d.listed(list(vec![answer("b2")]), vec![next], &stored);
-    d.failed(Call::Read, Some("b2"), Error::BadRequest);
+    d.failed(Call::Read, Some("b"), Error::BadRequest);
     assert!(d.fetch.standing(&stored, d.now).passed.is_empty());
     d.now += 600 * SECOND;
     assert_eq!(d.fetch.standing(&stored, d.now).passed, HashSet::from(["b".to_owned()]));
@@ -550,7 +634,7 @@ fn a_refusal_that_concerns_the_key_holds_the_calls_it_names() {
     };
     let mut d = held(Error::RateLimited(20 * SECOND), Call::Read);
     assert_eq!(d.next(&sent), Step::Do(confirm("x")), "confirmations have their own budget");
-    assert_eq!(d.waits(&[]), Some(20));
+    assert_eq!(d.waits(&[]), Some(21), "a second behind the others");
     let mut d = held(Error::RateLimited(20 * SECOND), Call::Confirm);
     assert_eq!(d.next(&sent), Step::Do(read("a")));
     d.fetch.done(&read("a"));
@@ -558,7 +642,7 @@ fn a_refusal_that_concerns_the_key_holds_the_calls_it_names() {
     for (error, wait) in [(Error::Busy(10 * SECOND), 10), (Error::Paused(3600 * SECOND), 600)] {
         let mut d = held(error, Call::Read);
         assert_eq!(d.waits(&sent), Some(wait));
-        d.now += Duration::from_secs(wait);
+        d.now += Duration::from_secs(wait) + SECOND;
         assert_eq!(d.next(&[]), Step::Do(read("a")), "the task is not lost");
     }
 }

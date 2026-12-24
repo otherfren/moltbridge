@@ -57,9 +57,11 @@ pub(super) enum Place {
     Unclaimed(Unclaimed),
 }
 
+/// `about`: the request it names, or was found to name.
 pub(super) fn place(
     entry: &Entry,
     known: Option<&OutboxRecord>,
+    about: Option<&str>,
     request: Option<&RequestRecord>,
     noted: Option<&Note>,
 ) -> Place {
@@ -71,19 +73,17 @@ pub(super) fn place(
             () => Place::Nothing,
         };
     }
-    let noted = noted.map(|n| (n.why, n.about.is_some()));
-    if matches!(entry, Entry::Message { about: None, .. }) {
-        match noted {
-            Some((Unclaimed::NoRequest, _)) => return Place::Unclaimed(Unclaimed::NoRequest),
-            // read before
-            Some((_, true)) => {}
-            _ => return Place::Read,
-        }
+    let noted = noted.map(|n| n.why);
+    if matches!(entry, Entry::Message { .. }) && about.is_none() {
+        return match noted {
+            Some(Unclaimed::NoRequest) => Place::Unclaimed(Unclaimed::NoRequest),
+            _ => Place::Read,
+        };
     }
     match request {
         None => Place::Unclaimed(Unclaimed::UnknownRequest),
         Some(r) if r.chat_id == NOBODY => Place::Report,
-        Some(_) if noted.is_some_and(|(why, _)| why == Unclaimed::NoText) => Place::Nothing,
+        Some(_) if noted == Some(Unclaimed::NoText) => Place::Nothing,
         Some(_) => Place::Read,
     }
 }
@@ -111,11 +111,21 @@ pub(super) fn holds(id: &str, r: &RequestResult) -> Holds {
 struct Trouble {
     /// In a row.
     failures: u32,
-    since: Instant,
+    /// From here on it holds its customer for `Pace::hold`. `None` while the door serves
+    /// nobody else either.
+    since: Option<Instant>,
+    /// The last failure, and what the door had served by then.
+    last: (Instant, u64),
     /// No further try before.
     until: Instant,
     /// The door no longer has it, so nobody waits for it.
     gone: bool,
+}
+
+impl Trouble {
+    fn new(now: Instant, served: u64) -> Trouble {
+        Trouble { failures: 0, since: None, last: (now, served), until: now, gone: false }
+    }
 }
 
 /// All of it may be forgotten: after a restart the queue is read again.
@@ -132,8 +142,12 @@ pub(super) struct Fetch {
     down: u32,
     /// In the order of the queue.
     tasks: Vec<Work>,
-    /// Per id.
+    /// By [`Task::subject`].
     trouble: HashMap<String, Trouble>,
+    /// Calls that went well.
+    served: u64,
+    /// The request a message is about, where only reading it told.
+    about: HashMap<String, String>,
     queue_failures: u32,
     /// The queue was read in this run.
     seen: bool,
@@ -158,6 +172,8 @@ impl Fetch {
             down: 0,
             tasks: Vec::new(),
             trouble: HashMap::new(),
+            served: 0,
+            about: HashMap::new(),
             queue_failures: 0,
             seen: false,
             looked: false,
@@ -179,7 +195,7 @@ impl Fetch {
         let sent = outgoing.iter().filter(|o| o.to_confirm()).map(|o| Task::Confirm { id: o.id.clone() });
         let listed = self.tasks.iter().map(|w| &w.task).filter(|t| matches!(t, Task::Confirm { .. })).cloned();
         for task in sent.chain(listed) {
-            match self.no_confirm.filter(|t| now < *t).max(self.paused(task.id(), now)) {
+            match self.no_confirm.filter(|t| now < *t).max(self.paused(task.subject(), now)) {
                 Some(until) => later(until),
                 None => return Step::Do(task),
             }
@@ -210,16 +226,16 @@ impl Fetch {
         for Work { task, of } in &self.tasks {
             let reads = matches!(task, Task::Read { .. } | Task::ReadMessage { .. });
             if matches!(task, Task::Check { .. }) || (reads && !of.iter().any(|c| held.contains(c))) {
-                match self.paused(task.id(), now) {
+                match self.paused(task.subject(), now) {
                     Some(until) => later(until),
                     None => return Some(task.clone()),
                 }
             }
-            let trouble = self.trouble.get(task.id());
-            let waited_for = !trouble.is_some_and(|t| t.gone) && !self.is_overdue(task.id(), now);
+            let trouble = self.trouble.get(task.subject());
+            let waited_for = !trouble.is_some_and(|t| t.gone) && !self.is_overdue(task.subject(), now);
             if waited_for && (reads || matches!(task, Task::Unknown { .. })) {
                 held.extend(of);
-                trouble.into_iter().for_each(|t| later(t.since + self.pace.hold));
+                trouble.and_then(|t| t.since).into_iter().for_each(|since| later(since + self.pace.hold));
             }
         }
         None
@@ -230,7 +246,7 @@ impl Fetch {
     }
 
     fn is_overdue(&self, id: &str, now: Instant) -> bool {
-        self.trouble.get(id).is_some_and(|t| now >= t.since + self.pace.hold)
+        self.trouble.get(id).and_then(|t| t.since).is_some_and(|since| now >= since + self.pace.hold)
     }
 
     pub fn standing(&self, outgoing: &[OutboxRecord], now: Instant) -> Standing {
@@ -238,10 +254,9 @@ impl Fetch {
         for o in outgoing.iter().filter(|o| o.has_pending()) {
             // the door has no word for a withdrawn message, only for being there at all
             let good = if o.is_answer { self.holds(&o.id) } else { self.seen };
-            let next = || self.tasks.iter().filter(|w| w.task.request_id() == Some(&o.request_id));
             if good {
                 s.good.insert(o.id.clone());
-            } else if self.is_overdue(&o.id, now) || next().any(|w| self.is_overdue(w.task.id(), now)) {
+            } else if self.is_overdue(&o.request_id, now) {
                 s.passed.insert(o.id.clone());
             }
         }
@@ -273,12 +288,24 @@ impl Fetch {
 
     /// Takes a new list. `tasks`: what its entries need.
     pub fn listed(&mut self, q: &Queue, tasks: Vec<Work>, outgoing: &[OutboxRecord], now: Instant) -> Option<Event> {
-        (self.down, self.queue_failures, self.seen, self.looked) = (0, 0, true, true);
+        (self.queue_failures, self.seen, self.looked) = (0, true, true);
+        self.served();
         self.listed = q.entries.iter().map(|e| entry_id(e).to_owned()).collect();
         let is_out = |id: &str| outgoing.iter().any(|o| o.id == id);
         self.checked.retain(|id| !self.listed.contains(id) && is_out(id));
-        self.trouble.retain(|id, _| self.listed.contains(id) || is_out(id));
+        let concerns = |s: &str| {
+            let listed = |e: &Entry| entry_id(e) == s || matches!(e, Entry::Answer { request_id, .. } if request_id == s);
+            q.entries.iter().any(listed) || outgoing.iter().any(|o| o.id == s || o.request_id == s)
+        };
+        self.trouble.retain(|s, _| concerns(s));
+        self.about.retain(|id, _| self.listed.contains(id));
         self.due = Some(now + q.poll_after.unwrap_or(self.pace.queue).clamp(self.pace.first, WAIT_MAX));
+        // an entry that was not there before is tried at once, whatever its request went through
+        for t in tasks.iter().filter(|w| !self.tasks.contains(w)).map(|w| w.task.subject()) {
+            if let Some(t) = self.trouble.get_mut(t) {
+                (t.until, t.gone) = (now, false);
+            }
+        }
         self.tasks = tasks;
         for o in outgoing.iter().filter(|o| o.is_answer && o.has_pending()) {
             // reading the one that took its place tells as much
@@ -290,19 +317,49 @@ impl Fetch {
         self.awaited.clear();
         for w in self.tasks.iter().filter(|w| matches!(w.task, Task::Unknown { .. })) {
             self.awaited.extend(&w.of);
-            let new = Trouble { failures: 0, since: now, until: now, gone: false };
-            self.trouble.entry(w.task.id().to_owned()).or_insert(new);
+            let t = self.trouble.entry(w.task.id().to_owned()).or_insert(Trouble::new(now, self.served));
+            t.since.get_or_insert(now);
         }
         let news = q.unknown > 0 && q.unknown != self.unreadable;
         self.unreadable = q.unknown;
         news.then_some(Event::Unreadable { entries: q.unknown })
     }
 
+    fn served(&mut self) {
+        self.down = 0;
+        self.served += 1;
+    }
+
     /// The task went well.
     pub fn done(&mut self, task: &Task) {
-        self.down = 0;
+        self.served();
         self.tasks.retain(|w| w.task != *task);
-        self.trouble.remove(task.id());
+        self.trouble.remove(task.subject());
+    }
+
+    /// The result names a newer answer than the queue did. Its place is where the queue
+    /// lists it: behind all that is listed now.
+    pub fn replaced(&mut self, task: &Task, now: Instant) {
+        self.gone(task, now);
+        (self.due, self.looked) = (None, false);
+    }
+
+    /// Reading the message told what it is about, but no such request is stored yet. It
+    /// holds `of`, whose request ids may be on their way.
+    pub fn learned(&mut self, id: &str, about: String, of: Vec<TelegramId>, now: Instant) {
+        self.served();
+        self.about.insert(id.to_owned(), about);
+        self.awaited.extend(&of);
+        let t = self.trouble.entry(id.to_owned()).or_insert(Trouble::new(now, self.served));
+        t.since.get_or_insert(now);
+        let read = Task::ReadMessage { id: id.to_owned() };
+        if let Some(w) = self.tasks.iter_mut().find(|w| w.task == read) {
+            *w = Work { task: Task::Unknown { id: id.to_owned() }, of };
+        }
+    }
+
+    pub fn about(&self, id: &str) -> Option<&str> {
+        self.about.get(id).map(String::as_str)
     }
 
     /// The door gave this answer as the one that holds.
@@ -321,27 +378,38 @@ impl Fetch {
     }
 
     /// The door no longer has it; asked again later. True the first time.
-    pub fn gone(&mut self, id: &str, now: Instant) -> bool {
-        self.down = 0;
-        self.put_off(id, self.pace.first, now);
-        self.trouble.get_mut(id).is_some_and(|t| !std::mem::replace(&mut t.gone, true))
+    pub fn gone(&mut self, task: &Task, now: Instant) -> bool {
+        self.served();
+        self.put_off(task, self.pace.first, false, now);
+        self.trouble.get_mut(task.subject()).is_some_and(|t| {
+            t.since = None;
+            !std::mem::replace(&mut t.gone, true)
+        })
     }
 
-    /// Tries it again after the pause, which this returns.
-    pub fn put_off(&mut self, id: &str, at_least: Duration, now: Instant) -> Duration {
-        let new = Trouble { failures: 0, since: now, until: now, gone: false };
-        let t = self.trouble.entry(id.to_owned()).or_insert(new);
+    /// Tries it again after the pause, which this returns. `wide`: the door may refuse all
+    /// calls like this one. Time in which it served no other does not count for the hold.
+    fn put_off(&mut self, task: &Task, at_least: Duration, wide: bool, now: Instant) -> Duration {
+        let t = self.trouble.entry(task.subject().to_owned()).or_insert(Trouble::new(now, self.served));
+        let (last, served) = std::mem::replace(&mut t.last, (now, self.served));
+        if !wide {
+            t.since.get_or_insert(now);
+        } else if served == self.served {
+            t.since = t.since.map(|since| since + (now - last));
+        } else {
+            t.since.get_or_insert(last);
+        }
         t.failures += 1;
         let pause = self.pace.backoff(t.failures).max(at_least);
         t.until = now + pause;
         pause
     }
 
-    /// `id`: what the call was about, if not the queue. `None`: said before.
+    /// `task`: what the call was about, if not the queue. `None`: said before.
     pub fn failed(
         &mut self,
         call: Call,
-        id: Option<&str>,
+        task: Option<&Task>,
         error: Error,
         pass: &Pass,
         now: Instant,
@@ -355,7 +423,7 @@ impl Fetch {
             Error::RateLimited(t) if call == Call::Confirm => {
                 let pause = told(*t, WAIT_MAX);
                 self.no_confirm = Some(now + pause);
-                pause
+                return Some(Event::DoorFailed { call, error, pause });
             }
             Error::RateLimited(t) => {
                 let pause = told(*t, WAIT_MAX);
@@ -364,7 +432,7 @@ impl Fetch {
             }
             Error::Busy(t) => self.hold(told(*t, WAIT_MAX), pass.gate, now),
             Error::Paused(t) => self.hold(told(*t, PAUSED_MAX), pass.gate, now),
-            // nothing is served here: that says nothing about the entry
+            // nothing is served here
             Error::NotSent(_) | Error::Forbidden | Error::NotFound => {
                 self.down += 1;
                 self.hold(self.pace.backoff(self.down), pass.gate, now)
@@ -374,17 +442,22 @@ impl Fetch {
                     Error::NotSynced(t) | Error::Unknown { retry_after: Some(t), .. } => (*t).min(WAIT_MAX),
                     _ => Duration::ZERO,
                 };
-                match id {
-                    Some(id) => self.put_off(id, at_least, now),
+                let pause = match task {
+                    Some(task) => self.put_off(task, at_least, false, now),
                     None => {
                         self.queue_failures += 1;
                         let pause = self.pace.backoff(self.queue_failures).max(at_least);
                         self.due = Some(now + pause);
                         pause
                     }
-                }
+                };
+                return Some(Event::DoorFailed { call, error, pause });
             }
         };
+        // others go first then: it may be the only one refused
+        if let Some(task) = task {
+            self.put_off(task, pause + self.pace.first, true, now);
+        }
         Some(Event::DoorFailed { call, error, pause })
     }
 
@@ -404,6 +477,11 @@ impl Task {
             | Task::Confirm { id }
             | Task::Unknown { id } => id,
         }
+    }
+
+    /// What a failure is about: the request, whichever answer the queue names next.
+    fn subject(&self) -> &str {
+        self.request_id().unwrap_or(self.id())
     }
 
     fn request_id(&self) -> Option<&str> {

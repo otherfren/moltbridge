@@ -156,7 +156,7 @@ impl Answers {
             }
         };
         pass.accepted(key.generation);
-        let tasks = self.sort(&q, report)?;
+        let tasks = self.sort(&q, fetch, report)?;
         if q.entries.len() + q.unknown < LIST_MAX {
             let listed: HashSet<&str> = q.entries.iter().map(entry_id).collect();
             self.store.keep_notes(|id| listed.contains(id))?;
@@ -165,7 +165,7 @@ impl Answers {
         Ok(())
     }
 
-    fn sort(&self, q: &Queue, report: &impl Fn(Event)) -> Result<Vec<Work>, store::Error> {
+    fn sort(&self, q: &Queue, fetch: &Fetch, report: &impl Fn(Event)) -> Result<Vec<Work>, store::Error> {
         let (notes, submitting) = (self.store.notes()?, self.submitting()?);
         let mut tasks = Vec::new();
         for entry in &q.entries {
@@ -173,7 +173,9 @@ impl Answers {
             let noted = notes.iter().find(|n| n.id == id);
             let request_id = match entry {
                 Entry::Answer { request_id, .. } => Some(request_id.as_str()),
-                Entry::Message { about, .. } => about.as_deref().or(noted.and_then(|n| n.about.as_deref())),
+                Entry::Message { about, .. } => {
+                    about.as_deref().or(noted.and_then(|n| n.about.as_deref())).or(fetch.about(id))
+                }
             };
             let request = match request_id {
                 Some(about) => self.store.request(about)?,
@@ -182,7 +184,7 @@ impl Answers {
             let of: Vec<TelegramId> = request.iter().map(|r| r.chat_id).collect();
             let mut add = |task, of| tasks.push(Work { task, of });
             let id = id.to_owned();
-            match place(entry, self.store.answer(&id)?.as_ref(), request.as_ref(), noted) {
+            match place(entry, self.store.answer(&id)?.as_ref(), request_id, request.as_ref(), noted) {
                 Place::Nothing => {}
                 Place::Confirm => add(Task::Confirm { id }, of),
                 Place::Read => match entry {
@@ -200,7 +202,7 @@ impl Answers {
                 Place::Unclaimed(Unclaimed::UnknownRequest) if !submitting.is_empty() => {
                     add(Task::Unknown { id }, submitting.clone());
                 }
-                Place::Unclaimed(why) => self.unclaimed(id, why, None, report)?,
+                Place::Unclaimed(why) => self.unclaimed(id, why, request_id, report)?,
             }
         }
         Ok(tasks)
@@ -260,17 +262,16 @@ impl Answers {
                         fetch.confirm(task.id());
                     }
                     Done::Gone => {
-                        if fetch.gone(task.id(), Instant::now()) {
+                        if fetch.gone(task, Instant::now()) {
                             report(Event::Gone { id: task.id().to_owned() });
                         }
                     }
-                    Done::NotYet => {
-                        fetch.put_off(task.id(), self.pace.first, Instant::now());
-                    }
+                    Done::Replaced => fetch.replaced(task, Instant::now()),
+                    Done::NotYet { about, of } => fetch.learned(task.id(), about, of, Instant::now()),
                 }
             }
             Err(e) => {
-                let event = fetch.failed(call, Some(task.id()), e, pass, Instant::now());
+                let event = fetch.failed(call, Some(task), e, pass, Instant::now());
                 event.into_iter().for_each(report);
             }
         }
@@ -300,10 +301,11 @@ impl Answers {
             self.unclaimed(m.id, Unclaimed::NoRequest, None, report)?;
             return Ok(Ok(Done::Yes));
         };
+        let of = self.submitting()?;
         match self.store.request(&about)? {
             Some(r) if r.chat_id == NOBODY => return Ok(Ok(Done::OfReport)),
             Some(_) => {}
-            None if !self.submitting()?.is_empty() => return Ok(Ok(Done::NotYet)),
+            None if !of.is_empty() => return Ok(Ok(Done::NotYet { about, of })),
             None => {
                 self.unclaimed(m.id, Unclaimed::UnknownRequest, Some(&about), report)?;
                 return Ok(Ok(Done::Yes));
@@ -336,8 +338,11 @@ impl Answers {
             known(self.store.answer_expired(request_id).map(|_| ()))?;
             return Ok(Ok(Done::Gone));
         }
-        // possibly a newer one than the queue named
         let Some(a) = r.answer else { return Ok(Ok(Done::Gone)) };
+        if a.id != id {
+            known(self.store.answer_replaced(request_id, &a.id))?;
+            return Ok(Ok(Done::Replaced));
+        }
         Ok(Ok(self.keep(a.id, request_id.to_owned(), a.text.as_ref(), true, report)?))
     }
 
@@ -468,8 +473,10 @@ enum Done {
     Holds,
     /// It is about a delivery report of ours.
     OfReport,
-    /// Its request id may be on its way to the store.
-    NotYet,
+    /// Its request id may be on its way to the store, for a message of one of these.
+    NotYet { about: String, of: Vec<TelegramId> },
+    /// The queue will list a newer answer.
+    Replaced,
     Gone,
 }
 
