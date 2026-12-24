@@ -69,10 +69,10 @@ once the door has said what became of it. If it was taken, its request id is sto
 | `rate_limited` | all submits wait for `Retry-After` |
 | `limit_open` | retry when a request ends, else every 60 s |
 | `paused` | hold submits for `Retry-After`, at most 10 minutes; keep reading the queue |
-| `invalid_key` | stop door calls, alert, keep taking updates; one try every 5 minutes |
+| `invalid_key` | stop door calls, alert, keep taking updates; one call alone tries every 5 minutes. A call from before the refusal changes nothing |
 | `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
 | `bad_request` to a repeat | the door says so of an incomplete body too. Maybe taken before: `undecided`, alert. Taken, then 404: same body, with backoff |
-| 404 to a status | repeat the stored body once and look before all else; 404 again is terminal, reported, also after a restart. The request id stays |
+| 404 to a status | repeat the stored body once and look before all else, until that look fails; then in turn; 404 again is terminal, reported, also after a restart. The request id stays |
 | 404 or 403 to a submit | the door serves no REST here: all calls wait, with backoff |
 | anything unknown | same body, with backoff, reported |
 
@@ -82,7 +82,8 @@ uncertain. Of foreign words no error shows more than a code or reason known to t
 Discarded requests never appear in the queue: poll open requests in turn, below
 half the poll budget. Submits and due status polls take turns, and so do status and
 queue polls when both wait. A poll budget of 1 or 2 is refused: no status poll would
-stay below half of it.
+stay below half of it. So is an open limit of 1 (`Limits::check`): a delivery report never
+takes the last open place, so none could ever go.
 
 After a key renewal a body is repeated only with the secret it was first sent with,
 because another one can make a second request. That secret is kept until the message
@@ -91,7 +92,7 @@ is closed. Once the door refuses it:
 | The body | Bridge |
 |---|---|
 | was refused for certain at every try | goes with the newest key |
-| may have been taken | `undecided`, alert: the operator closes it or sends it with the newest key. Later messages of the customer wait |
+| may have been taken | `undecided`, alert: the operator closes it or sends it with the newest key. With the same key it still counts as maybe taken. Later messages of the customer wait |
 | was taken, then 404 | closed as lost, reported |
 
 `busy`, `not_synced` and unknown refusals are not certain. A key with another id is
@@ -104,32 +105,49 @@ that is dropped, counted and reported.
 
 **Answers.** Queue, store, `sending`, send, `sent`, confirm. No `parse_mode`.
 Split at 4096 UTF-16 units: at the last paragraph break that fits, else line break, else
-white space, else between graphemes. The white space at a cut is in no part. Order per
-customer is kept; one message a second each, 30 in all.
+white space, else between graphemes. The white space at a cut is in no part, and neither is a part
+that shows nothing: white space, control characters, Unicode's default-ignorable code
+points, U+2800. One message a second to each customer, 30 in all.
+
+The door's word counts per run: a stored answer goes once the queue or a result showed in
+this run that it still holds, a DAO message once the queue was read. The others go on.
+
+The order of the queue holds per customer. An entry that cannot be read yet, or a stored
+answer that cannot be asked about, holds back only the later ones of its customer. This
+ends when it is read, the door no longer has it, it leaves the queue, or 10 minutes after
+its first failure; it is still tried then. An entry with an unknown request holds those
+customers whose request id is not stored yet, 10 minutes from its first listing at most.
+Only the operator ends the hold of an uncertain part.
 
 | Telegram | Bridge |
 |---|---|
-| failed dial, 429, 401, 409 | not sent: again after the pause |
+| failed dial, 401, 409 | not sent: again after the pause |
+| 429 | not sent: this chat waits as told, all others for a moment, because the reply does not say which limit it was |
 | other 4xx | failed, with all parts not sent yet |
-| 403 | the same, and the customer is marked as gone |
+| 403 | the same, and the customer is marked as gone. If they wrote or returned since the send began: again |
 | no parsed reply after the first byte, 5xx | **uncertain**: never repeated, later parts and answers wait for the operator |
 
-Not sent or uncertain: all sends pause, then one at a time tries.
+Not sent or uncertain: all sends pause, then one at a time tries. Only a send that began
+after the pause ends this.
 
 | Queue entry | Bridge |
 |---|---|
-| only `json`, or blank text | reported once, unconfirmed; the request ends |
-| DAO message without `about`, unknown request | reported once, unconfirmed |
+| only `json`, or a text that shows nothing | reported once, unconfirmed; the request ends |
+| message listed without `about` | read once to find it |
+| message about nothing, unknown request | reported once, unconfirmed |
 | answer to a delivery report | confirmed, goes to nobody |
 | newer answer to a request | drops what is not sent of the older one, follows what is |
 
 A stored answer that leaves the queue unsent is looked up once: it is sent if it still
-holds, also after its text expired at the door. An answer waits for a customer who is
+holds, also after its text expired at the door. A withdrawn answer stays withdrawn when a
+send of it fails late, until the door lists it again. An answer waits for a customer who is
 gone without a time limit.
 
 **Delivery reports.** One per answer, stored in the commit that finds it uncertain or
 failed: `json` with `kind` "delivery", `outcome`, `request` and `answer` (or `message`),
-no text. It goes when no customer can, one at a time, and never takes the last open place.
+no text. One more per request whose answer the door deleted before it was read: `outcome`
+"expired", no `answer`, because the door does not name it. Once the door took the report, a
+failed answer is confirmed, so failures cannot fill the queue. Reports go when no customer can, one at a time, and never take the last open place.
 
 **Deletion.** A request without an answer loses its text and body as it closes; the
 reason stays. Otherwise the texts go in the commit that settles the last answer of a
@@ -144,7 +162,7 @@ closed request; the request map 30 days after the request closed.
 | body stored, reply lost or not sent | same body, same request |
 | request id stored | polls |
 | answer released, not stored | the queue still lists it |
-| answer stored | sends |
+| answer stored | sends once the door says it still holds |
 | `sending` committed | uncertain: reports, also to the DAO |
 | report stored | submits it like a message |
 | `sent` committed, confirm lost | confirms again |
