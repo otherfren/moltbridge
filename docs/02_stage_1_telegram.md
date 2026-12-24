@@ -121,20 +121,39 @@ Every successful reply counts in full, whichever task asked for it:
 | | their order | store, `places` |
 | | what a message is about; a report is answered | with the message; report closed |
 | | another answer to a request than the one verified | memory: the verified one is asked about again |
-| submit, status | request id, received, ended | store, inbox |
-| | answered, or no longer | store, inbox `answered` |
+| submit, status | request id, received, ended, answered or no longer | store, inbox, one commit |
 | result | which answer holds, and its text | store, one commit; the others of the request drop what is not sent. Verified: memory |
 | | nothing holds any more | store: withdrawn; the request is open again unless it ended |
 | | text deleted | a stored answer still holds; otherwise the request ends as expired, reported |
 | | that the request ended without an answer | not kept: the status says it until the submitter stored it |
-| message | text and what it is about | store, one commit; if its request is not stored yet, on the `shelf` |
-| | about nothing, unknown request, or no text | store, notes |
+| message | text and what it is about | store, one commit |
+| | about nothing, or no text | store, notes |
 | | about a report | memory until it is confirmed |
+| result, message | text for a request that is not known here | store, `shelf` |
 | confirm, also 404 | off the queue | store, `confirmed` |
 | send | sent with id, failed, uncertain, customer gone | store, part marks and customer |
 
 The bridge keeps facts only: the last list, what reading showed, tries, pauses, clocks and the
 store. What is to be done is found anew from them before each step, never kept.
+
+**Shelf.** Whatever the queue lists is read, also if its request is not known here: the id may
+still come, from a repeated submit, a decision of the operator, or after a restore. Its text
+then waits on the shelf, whatever the state of any message. It leaves the shelf in two ways:
+
+- its request becomes known: it goes to the outbox in one commit;
+- it is 7 days since it was read: it is deleted and noted as `unclaimed` in one commit, and not
+  read again unless its request becomes known. The note stays while the door lists the
+  entry, which by default is less than 7 days; the log keeps the id.
+
+The shelf holds 100 texts or 4 MiB. While it is full, nothing on it is dropped, an entry that
+names an unknown request is not read, and `status` says so; known requests go on. A message
+listed without `about` is read even then, because it may be for a known one. If it is not, it
+stays at the door and is read again once there is room. Of several answers to one request the
+one the queue listed last counts.
+
+Nothing on the shelf is confirmed, so the door keeps listing it until it expires there. The
+door lists at most 256 entries: more than that many nobody claims would hide newer ones. An
+answer is still found by the status of its request, a message is not.
 
 The queue, all entries to be read and all confirmations stand in one line, and each try
 moves to the end. So nothing is tried twice while something else that is ready has not been
@@ -145,8 +164,8 @@ may delete it. Only the sending keeps an order, that of the queue, per customer.
 is not read yet, or a stored answer that cannot be asked about, holds back only the later ones
 of its customer. An answer sent in part is ended first. The hold ends when it is read, the door no longer has it, it leaves the queue, or the customer's
 clock shows 10 minutes. The clock starts with the first failure in what waits for them,
-whatever failed: a refusal, a 404, a replaced answer, no door, or an unknown request (which
-concerns all customers whose request id is not stored yet), or an answer that only the status
+whatever failed: a refusal, a 404, a replaced answer, no door, or a text on the shelf (which
+concerns all customers with a submit on its way), or an answer that only the status
 told of. It stops only when nothing waits
 for them any more. Past 10 minutes nothing holds back anything of theirs, so after a longer
 outage of the door their messages can arrive in another order.
@@ -174,7 +193,8 @@ after the pause ends this.
 |---|---|
 | only `json`, or a text that shows nothing | reported once, unconfirmed; the request ends |
 | message listed without `about` | read once to find it |
-| message about nothing, unknown request | reported once, unconfirmed |
+| message about nothing | reported once, unconfirmed |
+| unknown request | read, kept on the shelf for 7 days, then reported once; unconfirmed |
 | answer to a delivery report | confirmed, goes to nobody |
 | newer answer to a request | drops what is not sent of the older one, follows what is. If only a result names it, it is stored at once, behind all that is listed |
 
@@ -215,7 +235,10 @@ first marker appear whole and replace nothing (`RENAME_NOREPLACE`, which NFS lac
 marker replaces only itself. Not noticed: a copy with at least as many commits, a marker restored or copied along (a snapshot of the whole machine), and
 commits of the last second before a crash.
 
-`remove` is refused, and changes nothing, while anything about the customer is unfinished.
+`remove` is refused, and changes nothing, while anything about the customer is unfinished. A
+text on the shelf whose request is theirs is moved to the outbox in the same commit and counts
+as an answer not sent. One without a known request holds up no removal. After a removal nothing
+here tells that a request was theirs, so a text for it ends as `unclaimed`.
 `remove --discard` closes what the door never got and fails what was not sent, which the DAO is
 told first. Open requests, undecided messages, uncertain parts and confirmations it does not
 give up.
@@ -239,7 +262,7 @@ DAO being told.
 | body stored, reply lost or not sent | same body, same request |
 | request id stored | polls |
 | answer released, not stored | the queue still lists it |
-| message read, its request id not stored | the text is on the shelf; stored as a message once the id is |
+| text read, its request id not stored | it is on the shelf, and goes out once the id is stored |
 | answer stored | sends once the door says it still holds |
 | `sending` committed | uncertain: reports, also to the DAO |
 | report stored | submits it like a message |

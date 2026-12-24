@@ -155,6 +155,9 @@ All commands run as `sudo -u molt-bridge molt-bridge ...`.
 | `uncertain ANSWER part 1 of 2` | The connection broke during a send. Ask the customer or look at the chat, then `resolve ANSWER 1 sent` or `resolve ANSWER 1 failed`. Later answers to this customer wait until you do |
 | `undecided MESSAGE 1-2` | Nobody knows whether the DAO got this message before the key changed. `decide MESSAGE 1-2 again` sends it, perhaps twice; `decide MESSAGE 1-2 close` gives it up |
 | `untold ANSWER` | A send failed and the DAO could not be told. Tell the members, then `settle ANSWER` |
+| `shelf 3 from the DAO to an unknown request` | Nothing at first: the request may still become known, for example once you decide an `undecided` message. After 7 days they are deleted, and the log says `unclaimed` with the id |
+| `shelf 100 ... Full` | Another program probably uses the same key. Give it its own. Known requests go on |
+| `unclaimed ID unknown request` | Nobody got this text. Tell the members, if it was for one of your customers. Shown only while the DAO still lists it; the log keeps it |
 | `wait ... API key refused` | The key was renewed or revoked: see below |
 
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
@@ -213,9 +216,12 @@ Your privacy policy has to say this in your own words:
 | Where | What | How long |
 |---|---|---|
 | Telegram | All messages, both ways. Bot chats are not end-to-end encrypted | As Telegram decides |
-| Bridge | Names, id, texts, encrypted | Texts until the last answer is settled, the link to the request 30 days more, the customer until `remove` |
+| Bridge | Names, id, texts, encrypted | Texts until the last answer is settled, a text from the DAO to an unknown request 7 days, the link to the request 30 days more, the customer until `remove` |
 | Every member's node | Text, name, username, Telegram id, answers | 3 days after the request ended, unless the DAO chose otherwise |
 | Members and their agents | Whatever they copied, quoted, or gave to an AI service | Nobody can tell |
+
+What the DAO writes about a request of a removed customer is a text to an unknown request: the
+bridge reads it and keeps it for 7 days.
 
 `remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
 copies, their backups or yours. The DAO keeps the ids and hashes of requests and votes for
