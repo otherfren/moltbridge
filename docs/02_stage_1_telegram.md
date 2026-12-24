@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, step 1 (store) built, the rest not. Implements the first part of
+Status: PLAN, decided 2026-12-24, steps 1 (store) and 2 (net) built, the rest not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -101,7 +101,8 @@ Each step: red tests first, review by Codex, findings fixed, green commit.
    or changed record fail; no chat id or text readable in the file.
 2. **Net.** Dial, TLS, one HTTP exchange that reports whether a byte was sent.
    Tests: no direct dial and no local DNS with Tor; no ring, aws-lc or `cc` in
-   the graph.
+   the graph. The door has its own loopback-only route, so no direct one exists
+   while Tor is configured. A reply that ends only by closing counts as uncertain.
 3. **Telegram and intake**, against a fake Bot API with faults. Tests: refetched
    batch, restarted ids, strangers leave nothing.
 4. **Submit**, against a fake door. Tests: every reply above, lost reply gives

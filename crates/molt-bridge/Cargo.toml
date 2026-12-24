@@ -10,16 +10,29 @@ chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["
 getrandom = "0.2"
 hkdf = "0.12.4"
 hmac = "0.12.1"
+http = "1.6"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 redb = "5.0.1"
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["std", "zeroize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
 thiserror = "2"
+tokio = { version = "1.55", features = ["macros", "net", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio-socks = "0.5.3"
+webpki-roots = "1.0.12"
 zeroize = { version = "1.8", features = ["serde", "zeroize_derive"] }
 
 [dev-dependencies]
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+rcgen = { version = "0.14.12", default-features = false }
 tempfile = "3"
+tokio = { version = "1.55", features = ["io-util", "rt"] }
 
 [lints]
 workspace = true
