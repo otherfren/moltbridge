@@ -1,0 +1,144 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::types::{is_id, Accepted, Queue, RequestStatus};
+use crate::net::{self, Client, Kind, Limits, Outcome, Reply, Request};
+use crate::store::Private;
+
+/// Never carries the key, nor anything the door wrote but its error code.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("door: call refused as malformed")]
+    BadRequest,
+    #[error("door: API key refused")]
+    InvalidKey,
+    #[error("door: call refused, not addressed as a local client")]
+    Forbidden,
+    #[error("door: not found")]
+    NotFound,
+    #[error("door: idempotency key used for other content")]
+    Conflict,
+    #[error("door: too large")]
+    TooLarge,
+    #[error("door: too many open requests")]
+    LimitOpen,
+    #[error("door: too many calls, retry after {} s", .0.as_secs())]
+    RateLimited(Duration),
+    #[error("door: not synchronised, retry after {} s", .0.as_secs())]
+    NotSynced(Duration),
+    #[error("door: paused, retry after {} s", .0.as_secs())]
+    Paused(Duration),
+    #[error("door: busy, retry after {} s", .0.as_secs())]
+    Busy(Duration),
+    /// A code this build does not know, or one with another status than its own.
+    #[error("door: refused with {status} {code}")]
+    Unknown { status: u16, code: String, retry_after: Option<Duration> },
+    #[error("door: not sent, {0}")]
+    NotSent(net::Error),
+    #[error("door: maybe sent, {0}")]
+    MaybeSent(Doubt),
+}
+
+/// Why it is not known whether the door acted.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Doubt {
+    #[error("{0}")]
+    Net(net::Error),
+    #[error("unreadable reply with status {0}")]
+    Unreadable(u16),
+}
+
+/// The key comes with each call: a body is repeated with the one it was first sent with.
+#[derive(Debug)]
+pub struct Api {
+    http: Client,
+}
+
+/// Below the 30 s after which the door calls a slow body malformed.
+const LIMITS: Limits =
+    Limits { connect: Duration::from_secs(5), total: Duration::from_secs(20), reply: 1 << 20 };
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+    retry_after_seconds: Option<u64>,
+}
+
+impl Api {
+    pub fn new(http: Client) -> Api {
+        Api { http }
+    }
+
+    /// `body` goes out byte for byte.
+    pub async fn submit(&self, key: &Private, body: &Private) -> Result<Accepted, Error> {
+        let reply = self.call(key, Request::post("/v1/requests", body.expose())).await?;
+        let created = reply.status == 201;
+        let request = RequestStatus::read(&reply.body).filter(|_| created || reply.status == 200);
+        Ok(Accepted { request: request.ok_or(unreadable(&reply))?, created })
+    }
+
+    pub async fn status(&self, key: &Private, request_id: &str) -> Result<RequestStatus, Error> {
+        let reply = self.call(key, Request::get(format!("/v1/requests/{}/status", fit(request_id)?))).await?;
+        let status = RequestStatus::read(&reply.body).filter(|s| reply.status == 200 && s.id == request_id);
+        status.ok_or(unreadable(&reply))
+    }
+
+    pub async fn queue(&self, key: &Private) -> Result<Queue, Error> {
+        let reply = self.call(key, Request::get("/v1/queue")).await?;
+        Queue::read(&reply.body).filter(|_| reply.status == 200).ok_or(unreadable(&reply))
+    }
+
+    /// `id` is an `answer_id` or a message id. Confirming twice does no harm.
+    pub async fn confirm(&self, key: &Private, id: &str) -> Result<(), Error> {
+        let reply = self.call(key, Request::post(format!("/v1/queue/{}/confirm", fit(id)?), "")).await?;
+        (reply.status == 200).then_some(()).ok_or(unreadable(&reply))
+    }
+
+    /// Any reply that is no error.
+    async fn call(&self, key: &Private, request: Request) -> Result<Reply, Error> {
+        match self.http.exchange(&request.bearer(key.expose()), LIMITS).await {
+            // the paths are ours, so it is the key that fits no header
+            Outcome::NotSent(e) if e.kind == Kind::Request => Err(Error::InvalidKey),
+            Outcome::NotSent(e) => Err(Error::NotSent(e)),
+            Outcome::MaybeSent(e) => Err(Error::MaybeSent(Doubt::Net(e))),
+            Outcome::Reply(reply) if reply.status >= 400 => Err(refused(&reply)),
+            Outcome::Reply(reply) => Ok(reply),
+        }
+    }
+}
+
+/// An id that would change the path names nothing at the door.
+fn fit(id: &str) -> Result<&str, Error> {
+    is_id(id).then_some(id).ok_or(Error::NotFound)
+}
+
+fn unreadable(reply: &Reply) -> Error {
+    Error::MaybeSent(Doubt::Unreadable(reply.status))
+}
+
+fn refused(reply: &Reply) -> Error {
+    let Ok(r) = serde_json::from_slice::<Refusal>(&reply.body) else { return unreadable(reply) };
+    let told = r.retry_after_seconds.map(Duration::from_secs).or(reply.retry_after);
+    let after = |default| told.unwrap_or(Duration::from_secs(default));
+    match (reply.status, r.error.as_str()) {
+        (400, "bad_request") => Error::BadRequest,
+        (401, "invalid_key") => Error::InvalidKey,
+        (403, "forbidden") => Error::Forbidden,
+        (404, "not_found") => Error::NotFound,
+        (409, "conflict") => Error::Conflict,
+        (413, "too_large") => Error::TooLarge,
+        (429, "limit_open") => Error::LimitOpen,
+        (429, "rate_limited") => Error::RateLimited(after(60)),
+        (503, "not_synced") => Error::NotSynced(after(60)),
+        (503, "paused") => Error::Paused(after(3600)),
+        (503, "busy") => Error::Busy(after(10)),
+        (status, code) => Error::Unknown { status, code: clean(code), retry_after: told },
+    }
+}
+
+/// Only what has the form of a code: whoever holds the port could echo the call.
+fn clean(code: &str) -> String {
+    let fits = (1..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if fits { code } else { "?" }.to_owned()
+}
