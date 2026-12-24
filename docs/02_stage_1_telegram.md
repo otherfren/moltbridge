@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake) and 4 (submit) built, the rest not. Implements the first part of
+Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake), 4 (submit) and 5 (answers) built, the rest not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -103,14 +103,37 @@ quarter of the hourly budget each, 100 messages or 1 MiB waiting. Anything over
 that is dropped, counted and reported.
 
 **Answers.** Queue, store, `sending`, send, `sent`, confirm. No `parse_mode`.
-Split at 4096 UTF-16 units. A failed dial, 429 or 4xx is "not sent".
-No parsed reply after the first byte, or 5xx, is **uncertain**: report, do not
-repeat, hold later parts. An answer with only `json`, or a DAO message without
-`about`, has no recipient: report it, leave it unconfirmed.
+Split at 4096 UTF-16 units: at the last paragraph break that fits, else line break, else
+white space, else between graphemes. The white space at a cut is in no part. Order per
+customer is kept; one message a second each, 30 in all.
+
+| Telegram | Bridge |
+|---|---|
+| failed dial, 429, 401, 409 | not sent: again after the pause |
+| other 4xx | failed, with all parts not sent yet |
+| 403 | the same, and the customer is marked as gone |
+| no parsed reply after the first byte, 5xx | **uncertain**: never repeated, later parts and answers wait for the operator |
+
+Not sent or uncertain: all sends pause, then one at a time tries.
+
+| Queue entry | Bridge |
+|---|---|
+| only `json`, or blank text | reported once, unconfirmed; the request ends |
+| DAO message without `about`, unknown request | reported once, unconfirmed |
+| answer to a delivery report | confirmed, goes to nobody |
+| newer answer to a request | drops what is not sent of the older one, follows what is |
+
+A stored answer that leaves the queue unsent is looked up once: it is sent if it still
+holds, also after its text expired at the door. An answer waits for a customer who is
+gone without a time limit.
+
+**Delivery reports.** One per answer, stored in the commit that finds it uncertain or
+failed: `json` with `kind` "delivery", `outcome`, `request` and `answer` (or `message`),
+no text. It goes when no customer can, one at a time, and never takes the last open place.
 
 **Deletion.** A request without an answer loses its text and body as it closes; the
-reason stays. Otherwise customer text goes once the request is terminal and its answer
-settled; the request map after 30 days.
+reason stays. Otherwise the texts go in the commit that settles the last answer of a
+closed request; the request map 30 days after the request closed.
 
 ## Crash points
 
@@ -122,7 +145,8 @@ settled; the request map after 30 days.
 | request id stored | polls |
 | answer released, not stored | the queue still lists it |
 | answer stored | sends |
-| `sending` committed | uncertain: reports |
+| `sending` committed | uncertain: reports, also to the DAO |
+| report stored | submits it like a message |
 | `sent` committed, confirm lost | confirms again |
 
 Limits: a bridge down for more than 24 h loses updates at Telegram; down for

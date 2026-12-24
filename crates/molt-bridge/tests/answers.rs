@@ -14,7 +14,7 @@ use molt_bridge::store::{
     create_key_file, Bot, Customer, CustomerState, Ended, InboxState, NewMessage, OutboxRecord, PartMark, Private,
     Profile, Store, TelegramId, Unclaimed,
 };
-use molt_bridge::testing::door::{self, key, FakeDoor, Route};
+use molt_bridge::testing::door::{self, key, FakeDoor, Point, Route};
 use molt_bridge::testing::telegram::{self, FakeTelegram};
 use molt_bridge::{consulate, telegram as tg};
 use serde_json::{json, Value};
@@ -476,7 +476,45 @@ async fn an_answer_that_came_back_is_sent_after_all() {
     assert_eq!(b.texts(ANNA), ["one"]);
 }
 
+#[tokio::test]
+async fn an_answer_replaced_after_the_queue_was_read_is_taken_as_it_is_now() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    r.stop().await;
+    b.door.answer_with(&request, Some("one"), None);
+    let mut read = b.door.barrier(Route::Queue, Point::After);
+    let r = b.start();
+    read.reached().await;
+    b.door.displace(&request);
+    b.door.answer_with(&request, Some("two"), None);
+    read.open();
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["two"]);
+}
+
 // --- entries without a recipient ---
+
+#[tokio::test]
+async fn an_answer_to_an_undecided_message_waits_unconfirmed_until_the_operator_decides() {
+    let mut b = Bridge::new().await;
+    b.door.fault(Route::Submit, door::Fault::After(door::Break::Cut));
+    b.door.fault(Route::Submit, door::Fault::refusal(400, "bad_request", None));
+    b.say(ANNA, "Where is my parcel?");
+    let r = b.start();
+    let first = |b: &Bridge| b.s().inbox().expect("inbox").remove(0);
+    r.until("undecided", || first(&b).state == InboxState::Undecided).await;
+    let id = b.door.answer(&b.door.requests()[0].id);
+    r.event(|e| *e == Event::Unclaimed { id: id.clone(), why: Unclaimed::UnknownRequest }).await;
+    b.quiet(&r).await;
+    assert_eq!((b.calls("/confirm"), b.texts(ANNA).len()), (0, 0));
+    b.s().rekey_body(&first(&b).key, 1).expect("the operator sends it again");
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    r.stop().await;
+    assert_eq!((b.texts(ANNA), b.door.requests().len()), (vec!["Five.".to_owned()], 1));
+}
 
 #[tokio::test]
 async fn what_has_no_recipient_is_said_once_and_left() {
@@ -642,7 +680,14 @@ async fn child() {
     let store = Arc::new(Store::open(&data, &key_file).expect("open"));
     store.abort_at(var("MB_AT").parse().expect("number"), var("MB_AFTER") == "true");
     let r = start(&store, &var("MB_DOOR"), &var("MB_TELEGRAM"), 0);
-    r.until("done", || done(&store)).await;
+    let finished = || {
+        for o in store.outgoing().expect("outgoing").iter().filter(|o| o.uncertain_part().is_some()) {
+            // the scripted doubt: the message did arrive
+            store.resolve_part(&o.id, true).expect("resolve");
+        }
+        done(&store)
+    };
+    r.until("done", finished).await;
     r.stop().await;
 }
 
@@ -650,9 +695,13 @@ async fn child() {
 async fn a_crash_at_any_commit_repeats_nothing() {
     let (text, parts) = three_parts();
     let mut uncertain = 0;
-    for after in [false, true] {
+    // with a doubt, a delivery report is among the commits
+    for (doubt, after) in [(false, false), (false, true), (true, false), (true, true)] {
         for at in 1.. {
             let mut b = Bridge::new().await;
+            if doubt {
+                b.telegram.fault("sendMessage", telegram::Fault::After(telegram::Break::Cut));
+            }
             b.say(ANNA, "Where is my parcel?");
             drop(b.store.take());
             let child = Command::new(std::env::current_exe().expect("exe"))
@@ -685,6 +734,7 @@ async fn a_crash_at_any_commit_repeats_nothing() {
             let store = Arc::new(Store::open(&data, &key_file).expect("open"));
             if status.success() {
                 assert!(at > 10 && done(&store), "it ended before commit {at}");
+                assert_eq!(b.reports().len(), usize::from(doubt));
                 break;
             }
             use std::os::unix::process::ExitStatusExt;
