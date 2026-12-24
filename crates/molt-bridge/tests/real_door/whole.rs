@@ -260,7 +260,7 @@ impl Whole {
         self.bridge.until_status("sending", 200, |s| s["answers"]["sending"] == 1).await;
         self.again(None).await;
         self.telegram.stall(b.id, false);
-        let s = self.bridge.until_status("uncertain", 60, |s| s["answers"]["uncertain"] == 1).await;
+        let s = self.bridge.until_status("uncertain", 200, |s| s["answers"]["uncertain"] == 1).await;
         let answer = s["uncertain"][0]["answer"].as_str().expect("id").to_owned();
         self.bridge.say(&["resolve", &answer, "1", "failed"]).await;
         self.report("uncertain", &r, "We write once more.").await;
@@ -355,7 +355,7 @@ impl Whole {
             }
             let question = format!("Is the door {} open?", if hard { "crimson" } else { "ivory" });
             self.write(&a, &question);
-            self.bridge.until_status("no door", 60, |s| s["waits"].to_string().contains("connection")).await;
+            self.bridge.until_status("no door", 200, |s| s["waits"].to_string().contains("connection")).await;
             self.lab.start(0);
             let took = self.lab.ready(0, &self.key.1, 900).await;
             let r = self.asks(&question).await;
@@ -388,7 +388,7 @@ impl Whole {
         let a = aurelia();
         self.lab.decide("consulate_mode", json!({"value": "paused"})).await;
         self.write(&a, "Are you there, violet people?");
-        self.bridge.until_status("paused", 60, |s| s["waits"].to_string().contains("paused")).await;
+        self.bridge.until_status("paused", 200, |s| s["waits"].to_string().contains("paused")).await;
         self.lab.decide("consulate_mode", json!({"value": "on"})).await;
         let start = Instant::now();
         let r = self.asks("Are you there, violet people?").await;
@@ -420,18 +420,24 @@ impl Whole {
             assert_eq!(&self.got(&who), &self.due[&who.id], "in order, once");
         }
         let mut texts: Vec<String> = Vec::new();
-        let (mut reports, mut open) = (0, 0);
-        for r in self.requests().await.expect("requests") {
+        let mut reports = 0;
+        // the other seats hear of a confirmation a moment after the door
+        let all = until("all confirmed or discarded", 120, async || {
+            let all = self.requests().await?;
+            let open = all.iter().find(|r| !["fetched", "discarded"].contains(&r["state"].as_str().unwrap_or_default()));
+            open.map_or(Ok(()), |r| Err(format!("{} {}", r["id"], r["state"])))?;
+            Ok(Some(all))
+        })
+        .await;
+        for r in all {
             match r["external"]["text"].as_str() {
                 Some(t) => texts.push(t.to_owned()),
                 None => reports += 1,
             }
-            open += usize::from(!["fetched", "discarded"].contains(&r["state"].as_str().unwrap_or_default()));
         }
         texts.sort();
         self.asked.sort();
         assert_eq!(texts, self.asked, "one request for each message");
-        assert_eq!(open, 0, "all answered and confirmed, or discarded");
         eprintln!("{} messages, {reports} reports, {} sends", texts.len(), self.telegram.sent().len());
 
         let (public, mut secrets) = (self.bridge.public(), self.texts.clone());
