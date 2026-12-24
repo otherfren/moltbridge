@@ -8,18 +8,14 @@ pub const PART_MAX: usize = 4096;
 /// Cuts at the last paragraph break that fits, else at the last line break, else at the
 /// last white space, else between two graphemes, and inside one only if it is longer than
 /// a part. The whole run of white space at a cut belongs to no part; apart from that the
-/// parts joined are the text. Text of white space alone gives no part.
+/// parts joined are the text. What shows nothing gives no part.
 pub fn split(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut rest = text;
     while !rest.trim_start().is_empty() {
         let fits = prefix(rest);
-        if fits == rest.len() {
-            parts.push(rest);
-            break;
-        }
-        let (part, next) = cut(rest, fits);
-        if !part.is_empty() {
+        let (part, next) = if fits == rest.len() { (rest, "") } else { cut(rest, fits) };
+        if !blank(part) {
             parts.push(part);
         }
         rest = next;
@@ -57,7 +53,26 @@ fn cut(text: &str, fits: usize) -> (&str, &str) {
     }
     let bounds = text.grapheme_indices(true).map(|(at, _)| at);
     let last = bounds.take_while(|at| *at <= fits).filter(|at| *at > first).last();
-    text.split_at(last.unwrap_or(fits))
+    match last {
+        Some(at) => text.split_at(at),
+        None if first > 0 => ("", &text[first..]),
+        None => text.split_at(fits),
+    }
+}
+
+/// Shows nothing: Telegram refuses such a message.
+pub(crate) fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c.is_control() || is_invisible(c))
+}
+
+/// Unicode's Default_Ignorable_Code_Point, and the empty Braille pattern.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 #[cfg(test)]
@@ -73,12 +88,12 @@ mod tests {
         let parts = split(text);
         let mut at = 0;
         for (i, p) in parts.iter().enumerate() {
-            assert!((1..=PART_MAX).contains(&units(p)) && !p.trim().is_empty(), "part {i} of {} units", units(p));
+            assert!((1..=PART_MAX).contains(&units(p)) && !blank(p), "part {i} of {} units", units(p));
             let start = p.as_ptr() as usize - text.as_ptr() as usize;
-            assert!(text[at..start].trim().is_empty(), "lost before part {i}: {:?}", &text[at..start]);
+            assert!(blank(&text[at..start]), "lost before part {i}: {:?}", &text[at..start]);
             at = start + p.len();
         }
-        assert!(text[at..].trim().is_empty(), "lost at the end");
+        assert!(blank(&text[at..]), "lost at the end");
         parts
     }
 
@@ -150,6 +165,31 @@ mod tests {
             let all = parts(&text);
             assert!(all.len() > 3);
             assert!(all[1..].iter().all(|p| p.starts_with(cluster)), "{cluster:?}");
+        }
+    }
+
+    #[test]
+    fn a_grapheme_after_a_long_indent_is_not_torn() {
+        for cluster in ["e\u{301}", "\u{1f680}", "\u{1f469}\u{200d}\u{1f467}"] {
+            for indent in 4080..=4096 {
+                let text = format!("{}{cluster}", " ".repeat(indent));
+                assert!(parts(&text)[0].ends_with(cluster), "{indent} before {cluster:?}");
+                assert_eq!(parts(&text).len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_visible_is_no_part() {
+        for text in ["\u{200b}", "\u{feff} \u{2060}\n", "\u{2800}\u{3164}", "\u{ad}\u{e0001}", "\u{1}"] {
+            assert_eq!(split(text), Vec::<&str>::new(), "{text:?}");
+        }
+        assert_eq!(split(&"\u{200b}".repeat(9000)), Vec::<&str>::new());
+        let (a, gap) = ("a".repeat(4096), "\u{200b}".repeat(4096));
+        assert_eq!(parts(&format!("{a}\n\n{gap}\n\nb")), [&a, "b"]);
+        // beside something visible it stays
+        for text in ["\u{200b}a", "\u{1f468}\u{200d}\u{1f4bb}", "\u{301}"] {
+            assert_eq!(parts(text), [text]);
         }
     }
 
