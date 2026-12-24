@@ -1073,7 +1073,30 @@ async fn two_setups_do_not_share_a_marker() {
     a.start("two.log").await.stop().await;
     b.start("one.log").await.stop().await;
     let left = fs::read_dir(a.tmp.path()).expect("dir").filter_map(|f| f.ok()?.file_name().into_string().ok());
-    assert_eq!(left.filter(|n| n.starts_with("marker")).count(), 2, "no temporary file stays");
+    let left = left.filter(|n| n.starts_with("marker") && !n.ends_with(".lock"));
+    assert_eq!(left.count(), 2, "no temporary file stays");
+}
+
+#[tokio::test]
+async fn setups_at_the_same_time_do_not_both_claim_a_marker() {
+    let (a, b) = (Bench::new().await, Bench::new().await);
+    let marker = a.path("marker");
+    for x in [&a, &b] {
+        x.also(&format!("marker_file = \"{}\"", marker.display()));
+    }
+    // while another one is between its check and its marker
+    let lock = fs::File::create(a.path("marker.lock")).expect("lock");
+    lock.try_lock().expect("free");
+    let secrets = format!("{TOKEN}\n{}\n", key(0));
+    let out = a.call(&["setup"], &secrets).await;
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("in use") && !a.path("data").exists() && !marker.exists(), "{}", text(&out));
+    drop(lock);
+
+    let (one, two) = tokio::join!(a.call(&["setup"], &secrets), b.call(&["setup"], &secrets));
+    assert_eq!([&one, &two].iter().filter(|o| o.status.success()).count(), 1, "{}{}", text(&one), text(&two));
+    let winner = if one.status.success() { &a } else { &b };
+    winner.start("run.log").await.stop().await;
 }
 
 #[tokio::test]

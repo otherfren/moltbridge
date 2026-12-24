@@ -69,6 +69,7 @@ impl Config {
             ("the config", self.file.clone()),
             ("key_file", self.key_file.clone()),
             ("marker_file", self.marker_file.clone()),
+            ("marker_file's lock file", beside(&self.marker_file, ".lock")),
             ("socket", self.socket.clone()),
             ("socket's lock file", beside(&self.socket, ".lock")),
         ];

@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::config::beside;
+use super::lock::lock;
 use super::{Done, Fail};
 use crate::flow::unless;
 use crate::store::{self, Lineage, Store};
@@ -40,37 +41,50 @@ impl Marker {
         Ok(Marker(path.to_owned()))
     }
 
-    /// For a state without a lineage: a marker that exists is another one's.
-    pub fn check_unclaimed(&self) -> Done<()> {
-        match fs::metadata(&self.0) {
-            Ok(m) if m.len() > 0 => Err(Fail::operator(format!(
-                "marker file: {} belongs to another state. Name another file, or delete it if that state is gone.",
-                self.0.display(),
-            ))),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Fail::io("marker file", e)),
-            _ => Ok(()),
+    /// Hold it from the last check until the first marker is written.
+    pub fn lock(&self) -> Done<File> {
+        lock("marker file", &self.0)
+    }
+
+    /// For a state without a lineage. A marker that exists is another one's, unless an
+    /// interrupted setup of this state wrote it.
+    pub fn check_unclaimed(&self, store: Option<&Store>) -> Done<()> {
+        let Some(text) = self.read()? else { return Ok(()) };
+        let first = store.map(Store::first_lineage).transpose()?.flatten();
+        if first.is_some() && parse(&text) == first {
+            return Ok(());
+        }
+        Err(Fail::operator(format!(
+            "marker file: {} belongs to another state. Name another file, or delete it if that state is gone.",
+            self.0.display(),
+        )))
+    }
+
+    /// `None` if there is nothing.
+    fn read(&self) -> Done<Option<String>> {
+        let mut text = String::new();
+        match File::open(&self.0).and_then(|file| file.take(256).read_to_string(&mut text)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Fail::io("marker file", e)),
+            Ok(_) => Ok(Some(text).filter(|t| !t.is_empty())),
         }
     }
 
     /// Before the first commit after the open.
     pub fn standing(&self, store: &Store) -> Done<Standing> {
         let Some(stored) = store.lineage()? else { return Ok(Standing::New) };
-        let marked = match File::open(&self.0) {
-            Ok(file) => {
-                let mut text = String::new();
-                file.take(256).read_to_string(&mut text).map_err(|e| Fail::io("marker file", e))?;
-                parse(&text)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(Fail::io("marker file", e)),
-        };
+        let marked = self.read()?.as_deref().and_then(parse);
         let current = marked.is_some_and(|m| m.id == stored.id && m.commits <= stored.commits);
         Ok(if current { Standing::Current } else { Standing::Old })
     }
 
-    /// From here on every state from before is old.
+    /// From here on every state from before is old. The first time with the lineage the
+    /// setup has stored.
     pub fn start(&self, store: &Store) -> Done<()> {
-        let new = Lineage::new()?;
+        let new = match store.first_lineage()? {
+            Some(first) => first,
+            None => Lineage::new()?,
+        };
         // after a crash in between the store's is the old one
         self.write(&new).map_err(|e| Fail::io("marker file", e))?;
         Ok(store.start_lineage(&new)?)

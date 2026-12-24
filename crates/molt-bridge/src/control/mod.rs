@@ -4,6 +4,7 @@ mod check;
 mod cli;
 mod commands;
 mod config;
+mod lock;
 mod log;
 mod marker;
 mod run;

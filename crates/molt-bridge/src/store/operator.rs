@@ -15,6 +15,8 @@ use super::seal::{Private, Table, TelegramId};
 use super::{Error, Result};
 
 const LINEAGE: &[u8] = b"lineage";
+/// Of a setup that has not got to its end.
+const FIRST_LINEAGE: &[u8] = b"first_lineage";
 const BOT_NAME: &[u8] = b"bot_name";
 
 /// Tells one state from an older copy of it.
@@ -41,7 +43,16 @@ impl Store {
     }
 
     pub fn start_lineage(&self, lineage: &Lineage) -> Result<()> {
-        self.write(|tx| tx.put(Table::Meta, LINEAGE, lineage))
+        self.write(|tx| {
+            tx.remove(Table::Meta, FIRST_LINEAGE)?;
+            tx.put(Table::Meta, LINEAGE, lineage)
+        })
+    }
+
+    /// The lineage a setup chose and has not started yet. It is known here before anywhere
+    /// else, so a repeated setup finds its own.
+    pub fn first_lineage(&self) -> Result<Option<Lineage>> {
+        self.get(Table::Meta, FIRST_LINEAGE)
     }
 
     /// The bot's user name, for links.
@@ -62,6 +73,10 @@ impl Store {
         self.write(|tx| {
             tx.set_bot(bot)?;
             tx.put(Table::Meta, BOT_NAME, &name)?;
+            let has = |id| tx.get::<Lineage>(Table::Meta, id).map(|l| l.is_some());
+            if !has(LINEAGE)? && !has(FIRST_LINEAGE)? {
+                tx.put(Table::Meta, FIRST_LINEAGE, &Lineage::new()?)?;
+            }
             tx.add_door_key(door_key, current_dead).map(|_| ())
         })
     }

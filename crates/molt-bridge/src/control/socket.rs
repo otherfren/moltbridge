@@ -1,13 +1,12 @@
 //! One request per connection: a JSON object in one line, answered by one line.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::fs::OFlags;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -15,7 +14,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::commands::Request;
-use super::config::{beside, Config};
+use super::config::Config;
+use super::lock::lock;
 use super::{log, Done, Fail};
 use crate::json::object_bytes;
 use crate::store;
@@ -34,7 +34,7 @@ pub(super) struct Socket {
     path: PathBuf,
     /// Device and inode.
     file: Option<(u64, u64)>,
-    /// Held until the socket is gone. The file stays: removed, two could hold one each.
+    /// Held until the socket is gone.
     _lock: File,
 }
 
@@ -56,19 +56,7 @@ impl Socket {
     pub async fn bind(path: &Path) -> Done<Socket> {
         let failed = |e: io::Error| Fail::io(format!("socket {}", path.display()), e);
         let in_use = || Fail::new(format!("socket {}: in use", path.display()));
-        // not truncated, so a wrong path costs no content
-        let flags = OFlags::NONBLOCK | OFlags::NOFOLLOW;
-        let mut lock = OpenOptions::new();
-        lock.read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(flags.bits().cast_signed());
-        let lock = lock.open(beside(path, ".lock")).map_err(failed)?;
-        if !lock.metadata().map_err(failed)?.is_file() {
-            return Err(Fail::operator(format!("socket {}.lock: something else is there", path.display())));
-        }
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(in_use()),
-            Err(TryLockError::Error(e)) => return Err(failed(e)),
-        }
+        let lock = lock("socket", path)?;
         match fs::symlink_metadata(path) {
             Ok(m) if !m.file_type().is_socket() => {
                 return Err(Fail::operator(format!("socket {}: something else is there", path.display())));
