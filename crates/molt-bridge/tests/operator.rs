@@ -512,8 +512,13 @@ async fn customers_are_blocked_and_removed() {
     let answer = b.door.answer(&request);
     b.until_status("held", |s| s["held"]["customer_blocked"] == 1).await;
     assert_eq!(b.sent(), 0);
+    // arrived, but the bridge does not know yet
+    b.telegram.stall_reply(ANNA, true);
     b.good(&["unblock", &anna]).await;
     until("sent", || b.sent() == 1).await;
+    b.bad(&["remove", &anna], 1, "uncertain answer").await;
+    b.telegram.stall_reply(ANNA, false);
+    until("confirmed", || b.door.confirmed().contains(&answer)).await;
     b.until_status("confirmed", |s| s["answers"]["unconfirmed"] == 0).await;
     b.good(&["remove", &anna]).await;
     assert!(!b.good(&["customers"]).await.contains(&anna));
@@ -658,6 +663,8 @@ async fn a_stop_during_a_send_is_bounded_and_leaves_it_uncertain() {
     until("a send at Telegram", || b.telegram.held() == 1).await;
     run.signal(Signal::INT);
     assert_eq!(run.code(Duration::from_secs(28)).await, 0, "{}", run.log());
+    // else the fake may still take it
+    until("hung up", || b.telegram.held() == 0).await;
     b.telegram.stall(ANNA, false);
     let run = b.start("again.log").await;
     let s = b.status().await;
@@ -866,7 +873,7 @@ async fn a_refused_removal_changes_nothing_and_a_discard_says_what_goes() {
     // a third one waits: a customer has two open requests at most
     let open = [b.question().await, b.question().await];
     b.telegram.message(&b.anna(), QUESTION);
-    b.until_status("the third", |s| s["messages"]["new"] == 1).await;
+    b.until_status("the third", |s| s["messages"]["new"] == 1 && s["messages"]["open"] == 2).await;
     b.bad(&["remove", &anna, "--discard"], 1, "open at the DAO").await;
     b.good(&["block", &anna]).await;
     let answers = open.map(|id| b.door.answer(&id));
@@ -902,15 +909,14 @@ async fn a_block_says_what_it_does_not_hold() {
     b.setup().await;
     let run = b.start("run.log").await;
     b.admit().await;
-    for _ in 0..3 {
-        b.door.fault(door::Route::Submit, door::Fault::Before(door::Break::Cut));
-    }
+    let mut held = b.door.barrier(door::Route::Submit, door::Point::Before);
     b.telegram.message(&b.anna(), QUESTION);
-    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    held.reached().await;
     assert!(b.good(&["block", &ANNA.to_string()]).await.contains("on its way"));
     let s = b.status().await;
     assert_eq!(s["blocked_on_the_way"], 1);
     assert!(b.good(&["status"]).await.contains("on its way"));
+    drop(held);
     until("taken", || b.door.requests().len() == 1).await;
     b.until_status("open", |s| s["blocked_on_the_way"] == 0).await;
     run.stop().await;

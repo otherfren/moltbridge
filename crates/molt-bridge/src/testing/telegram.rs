@@ -151,6 +151,7 @@ struct State {
     sent: Vec<Sent>,
     /// Chats whose messages wait before they have any effect.
     stalled: HashSet<i64>,
+    unanswered: HashSet<i64>,
     /// `getMe` with this token waits as well.
     check_stalled: Option<String>,
     /// Calls that wait.
@@ -197,6 +198,7 @@ impl FakeTelegram {
             poller: 0,
             sent: Vec::new(),
             stalled: HashSet::new(),
+            unanswered: HashSet::new(),
             check_stalled: None,
             held: 0,
         };
@@ -280,6 +282,18 @@ impl FakeTelegram {
             s.stalled.insert(chat_id);
         } else {
             s.stalled.remove(&chat_id);
+        }
+        drop(s);
+        self.shared.news.notify_waiters();
+    }
+
+    /// Messages to this chat arrive, but their replies wait until it is lifted.
+    pub fn stall_reply(&self, chat_id: i64, on: bool) {
+        let mut s = self.shared.lock();
+        if on {
+            s.unanswered.insert(chat_id);
+        } else {
+            s.unanswered.remove(&chat_id);
         }
         drop(s);
         self.shared.news.notify_waiters();
@@ -479,7 +493,12 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let done = match method.as_str() {
         "getme" => reply(200, ok(json!({"id": shared.lock().bot, "is_bot": true, "first_name": "Bridge", "username": "bridge_bot"}))),
         "getupdates" => get_updates(&shared, &params, after.is_some()).await,
-        "sendmessage" => send_message(&mut shared.lock(), params),
+        "sendmessage" => {
+            let chat_id = params["chat_id"].as_i64();
+            let done = send_message(&mut shared.lock(), params);
+            shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
+            done
+        }
         _ => error(404, "Not Found: method not found"),
     };
     after.map_or(done, broken)
