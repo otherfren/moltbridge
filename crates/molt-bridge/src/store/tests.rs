@@ -1036,3 +1036,119 @@ fn every_commit_survives_an_aborted_process() {
         check(&p.open());
     }
 }
+
+// --- intake steps ---
+
+const CAP: WaitingCap = WaitingCap { messages: 3, bytes: 100 };
+
+fn from(id: i64, message_id: i64, text: &str) -> IntakeOp {
+    IntakeOp::Message(NewMessage { chat_id: TelegramId(id), ..msg(message_id, text) })
+}
+
+fn state(s: &Store, id: i64) -> Option<CustomerState> {
+    s.customer(TelegramId(id)).expect("read").map(|c| c.state)
+}
+
+#[test]
+fn intake_admits_and_takes_messages_in_one_commit() {
+    let p = Place::new();
+    let s = p.create();
+    let code = s.create_invite(100, 200).expect("invite");
+    let redeem = |id, code: &Private| IntakeOp::Redeem {
+        user_id: TelegramId(id),
+        code: code.clone(),
+        at: 150,
+        profile: profile("Bertram"),
+    };
+    let ops = [from(8, 1, "early"), redeem(8, &code), from(8, 3, "hello"), redeem(9, &code), from(9, 1, "me too")];
+    let r = s.commit_intake(12, &ops, CAP).expect("intake");
+    let want = IntakeResult { added: 1, refused: 2, admitted: vec![TelegramId(8)], dropped: vec![] };
+    assert_eq!(r, want);
+    assert_eq!((state(&s, 8), state(&s, 9)), (Some(CustomerState::Active), None));
+    assert_eq!(s.inbox().expect("inbox")[0].message_id, 3);
+    assert_eq!(s.offset().expect("offset"), Some(12));
+    // the same batch again
+    let r = s.commit_intake(12, &ops[1..], CAP).expect("intake");
+    assert_eq!(r, IntakeResult { refused: 1, ..Default::default() });
+}
+
+#[test]
+fn intake_never_lifts_an_operators_block() {
+    let s = Place::new().create();
+    let id = TelegramId(CHAT);
+    let go = |op: IntakeOp| {
+        s.commit_intake(1, &[op], CAP).expect("intake");
+        state(&s, CHAT).expect("customer")
+    };
+    assert_eq!(go(IntakeOp::Left(id)), CustomerState::Left);
+    assert_eq!(go(IntakeOp::Returned(id)), CustomerState::Active);
+    s.set_customer_state(id, CustomerState::Blocked).expect("block");
+    assert_eq!(go(IntakeOp::Left(id)), CustomerState::Blocked);
+    assert_eq!(go(IntakeOp::Returned(id)), CustomerState::Blocked);
+}
+
+#[test]
+fn intake_refreshes_a_profile_and_leaves_no_trace_of_strangers() {
+    let s = Place::new().create();
+    let who = |id| IntakeOp::Profile { user_id: TelegramId(id), profile: profile("Renamed") };
+    s.commit_intake(1, &[who(CHAT)], CAP).expect("intake");
+    let known = s.customer(TelegramId(CHAT)).expect("read").expect("customer");
+    assert_eq!(known.profile, profile("Renamed"));
+    let rows = |s: &Store| Table::ALL.map(|t| raw_get(s, t).len());
+    let before = rows(&s);
+    let bad = IntakeOp::Redeem {
+        user_id: TelegramId(5),
+        code: Private::new("guess"),
+        at: 1,
+        profile: profile("X"),
+    };
+    let ops = [who(5), IntakeOp::Left(TelegramId(5)), IntakeOp::Returned(TelegramId(5)), bad, from(5, 1, "hi")];
+    assert_eq!(s.commit_intake(1, &ops, CAP).expect("intake"), IntakeResult { refused: 1, ..Default::default() });
+    assert_eq!(rows(&s), before);
+}
+
+#[test]
+fn the_cap_drops_and_counts_for_one_customer_only() {
+    let p = Place::new();
+    let s = p.create();
+    s.add_customer(&customer(8)).expect("customer");
+    let ops = [
+        from(CHAT, 1, "a"),
+        from(CHAT, 2, "b"),
+        from(CHAT, 3, "c"),
+        from(CHAT, 4, "d"),
+        from(8, 1, "other"),
+        from(CHAT, 5, "e"),
+        // known: neither added nor dropped
+        from(CHAT, 3, "c"),
+    ];
+    let r = s.commit_intake(9, &ops, CAP).expect("intake");
+    let two = vec![Dropped { user_id: TelegramId(CHAT), count: 2 }];
+    assert_eq!(r, IntakeResult { added: 4, dropped: two.clone(), ..Default::default() });
+    drop(s);
+    let s = p.open();
+    assert_eq!(s.dropped().expect("dropped"), two);
+    // the door took one: room again, also for the text that was dropped
+    let key = s.inbox().expect("inbox")[0].key.clone();
+    s.store_body(&key, &Private::new("{}"), 1).expect("body");
+    let r = s.commit_intake(9, &[from(CHAT, 4, "d")], CAP).expect("intake");
+    assert_eq!((r.added, r.dropped.len()), (0, 1), "still waiting for the door's reply");
+    s.store_request_id(&key, "r1").expect("request");
+    let r = s.commit_intake(9, &[from(CHAT, 4, "d")], CAP).expect("intake");
+    assert_eq!((r.added, r.dropped.len()), (1, 0));
+    assert_eq!(s.dropped().expect("dropped")[0].count, 3);
+}
+
+#[test]
+fn the_cap_counts_bytes_and_goes_with_the_customer() {
+    let s = Place::new().create();
+    let sixty = "x".repeat(60);
+    let ops = [from(CHAT, 1, &sixty), from(CHAT, 2, &sixty), from(CHAT, 3, &"y".repeat(40))];
+    let r = s.commit_intake(9, &ops, CAP).expect("intake");
+    assert_eq!((r.added, r.dropped), (2, vec![Dropped { user_id: TelegramId(CHAT), count: 1 }]));
+    for m in s.inbox().expect("inbox") {
+        s.close_request(&m.key).expect("close");
+    }
+    s.remove_customer(TelegramId(CHAT)).expect("remove");
+    assert_eq!(s.dropped().expect("dropped"), vec![]);
+}

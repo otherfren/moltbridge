@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -11,9 +12,9 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::records::{
-    BatchResult, Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, Invite,
-    NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed, RequestRecord,
-    Seen, StoredBody, Version,
+    BatchResult, Bot, Customer, CustomerState, DoorKey, Dropped, InboxRecord, InboxState,
+    IntakeOp, IntakeResult, Invite, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile,
+    Redeemed, RequestRecord, Seen, StoredBody, Version, WaitingCap,
 };
 use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
@@ -33,6 +34,7 @@ const SEEN: &[u8] = b"seen";
 /// Batch and offset commit together, so Telegram can repeat at most the last batch,
 /// and `getUpdates` returns at most 100 updates. Twice that is kept.
 pub(super) const SEEN_MAX: usize = 200;
+const DROPPED: &[u8] = b"dropped";
 
 pub(super) fn definition(t: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
     TableDefinition::new(t.name())
@@ -241,6 +243,10 @@ impl Store {
             let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
             seen.retain(|s| s.chat_id != user_id);
             tx.put(Table::Meta, SEEN, &seen)?;
+            if let Some(mut dropped) = tx.get::<Vec<Dropped>>(Table::Meta, DROPPED)? {
+                dropped.retain(|d| d.user_id != user_id);
+                tx.put(Table::Meta, DROPPED, &dropped)?;
+            }
             tx.remove(Table::Customers, &id)
         })
     }
@@ -267,22 +273,7 @@ impl Store {
         user_id: TelegramId,
         profile: &Profile,
     ) -> Result<Redeemed> {
-        let id = user_id.0.to_le_bytes();
-        self.write(|tx| {
-            match tx.get::<Invite>(Table::Invites, code.as_bytes())? {
-                Some(i) if now < i.expires_at => {}
-                _ => return Ok(Redeemed::Invalid),
-            }
-            match tx.get::<Customer>(Table::Customers, &id)?.map(|c| c.state) {
-                Some(CustomerState::Active) => return Ok(Redeemed::AlreadyActive),
-                Some(CustomerState::Blocked) => return Ok(Redeemed::Blocked),
-                Some(CustomerState::Left) | None => {}
-            }
-            tx.remove(Table::Invites, code.as_bytes())?;
-            let c = Customer { user_id, profile: profile.clone(), state: CustomerState::Active };
-            tx.put(Table::Customers, &id, &c)?;
-            Ok(Redeemed::Admitted)
-        })
+        self.write(|tx| tx.redeem(code, now, user_id, profile))
     }
 
     // --- intake ---
@@ -295,43 +286,75 @@ impl Store {
             let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
             let mut result = BatchResult::default();
             for m in messages {
-                let sender = tx.get::<Customer>(Table::Customers, &m.chat_id.0.to_le_bytes())?;
-                if sender.is_none_or(|c| c.state != CustomerState::Active) {
-                    result.refused += 1;
-                    continue;
+                match tx.add_message(bot.id, m, true, &mut seen)? {
+                    Added::New => result.added += 1,
+                    Added::Refused => result.refused += 1,
+                    Added::Known | Added::Full => {}
                 }
-                let key = self.sealer.idempotency_key(bot.id, m);
-                let id = key.as_str().as_bytes();
-                let known = tx.get::<InboxRecord>(Table::Inbox, id)?.is_some();
-                if known || seen.iter().any(|s| s.key == key) {
-                    continue;
-                }
-                seen.push(Seen { chat_id: m.chat_id, key: key.clone() });
-                if !tx.take_version(m)? {
-                    continue;
-                }
-                let record = InboxRecord {
-                    seq: tx.next_seq()?,
-                    key: key.clone(),
-                    chat_id: m.chat_id,
-                    message_id: m.message_id,
-                    date: m.date,
-                    edit_date: m.edit_date,
-                    reply_to: m.reply_to,
-                    text: m.text.clone(),
-                    omitted: m.omitted.clone(),
-                    body: None,
-                    request_id: None,
-                    state: InboxState::New,
-                };
-                tx.put(Table::Inbox, id, &record)?;
-                result.added += 1;
             }
-            seen.drain(..seen.len().saturating_sub(SEEN_MAX));
-            tx.put(Table::Meta, SEEN, &seen)?;
+            tx.put_seen(seen)?;
             tx.put(Table::Meta, OFFSET, &offset)?;
             Ok(result)
         })
+    }
+
+    /// Applies the steps in order and stores the next offset, in one commit. Like
+    /// `commit_batch`, for one `getUpdates` reply at a time.
+    pub fn commit_intake(&self, offset: i64, ops: &[IntakeOp], cap: WaitingCap) -> Result<IntakeResult> {
+        self.write(|tx| {
+            let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
+            let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
+            let mut result = IntakeResult::default();
+            let mut waiting: Option<HashMap<TelegramId, (usize, usize)>> = None;
+            for op in ops {
+                match op {
+                    IntakeOp::Profile { user_id, profile } => {
+                        tx.update_customer(*user_id, |c| c.profile = profile.clone())?;
+                    }
+                    IntakeOp::Left(id) => tx.move_customer(*id, CustomerState::Active, CustomerState::Left)?,
+                    IntakeOp::Returned(id) => tx.move_customer(*id, CustomerState::Left, CustomerState::Active)?,
+                    IntakeOp::Redeem { user_id, code, at, profile } => {
+                        if tx.redeem(code.expose(), *at, *user_id, profile)? == Redeemed::Admitted {
+                            result.admitted.push(*user_id);
+                        }
+                    }
+                    IntakeOp::Message(m) => {
+                        let waiting = match &mut waiting {
+                            Some(w) => w,
+                            None => waiting.insert(tx.waiting()?),
+                        };
+                        let (count, bytes) = waiting.entry(m.chat_id).or_default();
+                        let size = text_len(&m.text);
+                        let fits = *count < cap.messages && *bytes + size <= cap.bytes;
+                        match tx.add_message(bot.id, m, fits, &mut seen)? {
+                            Added::New => {
+                                result.added += 1;
+                                *count += 1;
+                                *bytes += size;
+                            }
+                            Added::Refused => result.refused += 1,
+                            Added::Full => count_dropped(&mut result.dropped, m.chat_id, 1),
+                            Added::Known => {}
+                        }
+                    }
+                }
+            }
+            tx.put_seen(seen)?;
+            if !result.dropped.is_empty() {
+                let mut total: Vec<Dropped> = tx.get(Table::Meta, DROPPED)?.unwrap_or_default();
+                for d in &result.dropped {
+                    count_dropped(&mut total, d.user_id, d.count);
+                }
+                tx.put(Table::Meta, DROPPED, &total)?;
+            }
+            tx.put(Table::Meta, OFFSET, &offset)?;
+            Ok(result)
+        })
+    }
+
+    /// Messages dropped over the cap since the customer was admitted.
+    pub fn dropped(&self) -> Result<Vec<Dropped>> {
+        Ok(self.get(Table::Meta, DROPPED)?.unwrap_or_default())
     }
 
     pub fn offset(&self) -> Result<Option<i64>> {
@@ -533,6 +556,25 @@ impl Store {
     }
 }
 
+enum Added {
+    New,
+    /// A message already stored, or an edit without a new text.
+    Known,
+    Refused,
+    Full,
+}
+
+fn text_len(text: &Option<Private>) -> usize {
+    text.as_ref().map_or(0, |t| t.expose().len())
+}
+
+fn count_dropped(list: &mut Vec<Dropped>, user_id: TelegramId, n: u64) {
+    match list.iter_mut().find(|d| d.user_id == user_id) {
+        Some(d) => d.count += n,
+        None => list.push(Dropped { user_id, count: n }),
+    }
+}
+
 struct Tx<'a> {
     tx: WriteTransaction,
     sealer: &'a Sealer,
@@ -582,18 +624,115 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Records the message's text as its latest. False if it already was.
-    fn take_version(&self, m: &NewMessage) -> Result<bool> {
+    /// See `Store::redeem_invite`.
+    fn redeem(&self, code: &str, now: i64, user_id: TelegramId, profile: &Profile) -> Result<Redeemed> {
+        let id = user_id.0.to_le_bytes();
+        match self.get::<Invite>(Table::Invites, code.as_bytes())? {
+            Some(i) if now < i.expires_at => {}
+            _ => return Ok(Redeemed::Invalid),
+        }
+        match self.get::<Customer>(Table::Customers, &id)?.map(|c| c.state) {
+            Some(CustomerState::Active) => return Ok(Redeemed::AlreadyActive),
+            Some(CustomerState::Blocked) => return Ok(Redeemed::Blocked),
+            Some(CustomerState::Left) | None => {}
+        }
+        self.remove(Table::Invites, code.as_bytes())?;
+        let c = Customer { user_id, profile: profile.clone(), state: CustomerState::Active };
+        self.put(Table::Customers, &id, &c)?;
+        Ok(Redeemed::Admitted)
+    }
+
+    /// Nothing happens for a stranger or without a change.
+    fn update_customer(&self, id: TelegramId, f: impl FnOnce(&mut Customer)) -> Result<()> {
+        let id = id.0.to_le_bytes();
+        let Some(old) = self.get::<Customer>(Table::Customers, &id)? else { return Ok(()) };
+        let mut new = old.clone();
+        f(&mut new);
+        if new != old {
+            self.put(Table::Customers, &id, &new)?;
+        }
+        Ok(())
+    }
+
+    fn move_customer(&self, id: TelegramId, from: CustomerState, to: CustomerState) -> Result<()> {
+        self.update_customer(id, |c| {
+            if c.state == from {
+                c.state = to;
+            }
+        })
+    }
+
+    /// Messages and text bytes per customer that the door has not taken yet.
+    fn waiting(&self) -> Result<HashMap<TelegramId, (usize, usize)>> {
+        let mut out: HashMap<TelegramId, (usize, usize)> = HashMap::new();
+        for m in self.all::<InboxRecord>(Table::Inbox)? {
+            if matches!(m.state, InboxState::New | InboxState::Submitting) {
+                let (count, bytes) = out.entry(m.chat_id).or_default();
+                *count += 1;
+                *bytes += text_len(&m.text);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `room` matters only for a message that would be stored.
+    fn add_message(&self, bot: i64, m: &NewMessage, room: bool, seen: &mut Vec<Seen>) -> Result<Added> {
+        let sender = self.get::<Customer>(Table::Customers, &m.chat_id.0.to_le_bytes())?;
+        if sender.is_none_or(|c| c.state != CustomerState::Active) {
+            return Ok(Added::Refused);
+        }
+        let key = self.sealer.idempotency_key(bot, m);
+        let id = key.as_str().as_bytes();
+        let known = self.get::<InboxRecord>(Table::Inbox, id)?.is_some();
+        if known || seen.iter().any(|s| s.key == key) {
+            return Ok(Added::Known);
+        }
+        let taken = self.take_version(m, room)?;
+        if !matches!(taken, Added::Full) {
+            seen.push(Seen { chat_id: m.chat_id, key: key.clone() });
+        }
+        if !matches!(taken, Added::New) {
+            return Ok(taken);
+        }
+        let record = InboxRecord {
+            seq: self.next_seq()?,
+            key: key.clone(),
+            chat_id: m.chat_id,
+            message_id: m.message_id,
+            date: m.date,
+            edit_date: m.edit_date,
+            reply_to: m.reply_to,
+            text: m.text.clone(),
+            omitted: m.omitted.clone(),
+            body: None,
+            request_id: None,
+            state: InboxState::New,
+        };
+        self.put(Table::Inbox, id, &record)?;
+        Ok(Added::New)
+    }
+
+    fn put_seen(&self, mut seen: Vec<Seen>) -> Result<()> {
+        seen.drain(..seen.len().saturating_sub(SEEN_MAX));
+        self.put(Table::Meta, SEEN, &seen)
+    }
+
+    /// Records the message's text as its latest. `Known` for an edit that changed
+    /// nothing. Without room a new text is not recorded, so it can still come in later.
+    fn take_version(&self, m: &NewMessage, room: bool) -> Result<Added> {
         let id = version_id(m.chat_id, m.message_id);
         let text = m.text.as_ref().map(Private::expose);
         let fingerprint = self.sealer.fingerprint(m.chat_id, m.message_id, text);
         let last: Option<Version> = self.get(Table::Versions, &id)?;
         if last.is_some_and(|v| v.fingerprint == fingerprint) {
-            return Ok(false);
+            return Ok(Added::Known);
+        }
+        if !room {
+            return Ok(Added::Full);
         }
         let v = Version { chat_id: m.chat_id, message_id: m.message_id, fingerprint };
         self.put(Table::Versions, &id, &v)?;
-        Ok(true)
+        Ok(Added::New)
     }
 
     fn next_seq(&self) -> Result<u64> {

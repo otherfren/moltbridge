@@ -9,8 +9,9 @@ mod tests;
 
 pub use db::Store;
 pub use records::{
-    BatchResult, Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, NewAnswer,
-    NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed, RequestRecord, StoredBody,
+    BatchResult, Bot, Customer, CustomerState, DoorKey, Dropped, InboxRecord, InboxState,
+    IntakeOp, IntakeResult, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed,
+    RequestRecord, StoredBody, WaitingCap,
 };
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 

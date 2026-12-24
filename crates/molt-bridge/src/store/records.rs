@@ -67,6 +67,45 @@ pub struct BatchResult {
     pub refused: usize,
 }
 
+/// One step of intake. What does not fit the stored customer changes nothing: a batch
+/// must never fail on its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntakeOp {
+    /// Refreshes the profile of a known customer.
+    Profile { user_id: TelegramId, profile: Profile },
+    /// The customer blocked the bot.
+    Left(TelegramId),
+    /// The customer can be reached again. Does not lift an operator's block.
+    Returned(TelegramId),
+    /// `at` is compared with the expiry, Unix seconds.
+    Redeem { user_id: TelegramId, code: Private, at: i64, profile: Profile },
+    Message(NewMessage),
+}
+
+/// What one customer may have waiting before the door took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitingCap {
+    pub messages: usize,
+    /// Of text.
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IntakeResult {
+    pub added: usize,
+    /// From senders who are not active customers. Nothing of them is stored.
+    pub refused: usize,
+    pub admitted: Vec<TelegramId>,
+    /// Messages over the cap in this batch.
+    pub dropped: Vec<Dropped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dropped {
+    pub user_id: TelegramId,
+    pub count: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redeemed {
     Admitted,
