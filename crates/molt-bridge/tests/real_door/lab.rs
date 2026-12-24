@@ -26,14 +26,10 @@ pub struct Lab {
     pub seats: Vec<Seat>,
 }
 
-/// The paths of the programs, or `None` with a note: these tests need both.
-pub fn programs() -> Option<(PathBuf, PathBuf)> {
-    let get = |name| std::env::var_os(name).map(PathBuf::from);
-    let found = get("MOLTD").zip(get("DEV_RELAY"));
-    if found.is_none() {
-        eprintln!("skipped: MOLTD and DEV_RELAY name no programs");
-    }
-    found
+/// The paths of the programs. Without them a test that needs them fails.
+pub fn programs() -> (PathBuf, PathBuf) {
+    let get = |name| PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} names no program")));
+    (get("MOLTD"), get("DEV_RELAY"))
 }
 
 fn free_port() -> u16 {
@@ -75,7 +71,8 @@ impl Lab {
     pub async fn found(names: &[&'static str], (moltd, dev_relay): (PathBuf, PathBuf)) -> Lab {
         let root = std::env::var_os("REAL_DOOR_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
         let dir = root.join(format!("real-door-{}-{}", std::process::id(), names.concat()));
-        fs::create_dir_all(&dir).expect("lab folder");
+        // removed at the end, so it has to be new
+        fs::create_dir_all(&root).and_then(|()| fs::create_dir(&dir)).expect("lab folder");
         let mut relay = Command::new(dev_relay);
         let mut relay = relay.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("dev_relay");
         let mut said = BufReader::new(relay.stdout.take().expect("stdout"));

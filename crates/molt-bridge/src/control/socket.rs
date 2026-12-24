@@ -62,8 +62,11 @@ impl Socket {
                 return Err(Fail::operator(format!("socket {}: something else is there", path.display())));
             }
             // does not wait: a full queue is an error of its own
-            Ok(_) => match UnixStream::connect(path).await {
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path).map_err(failed)?,
+            Ok(m) => match UnixStream::connect(path).await {
+                // still the one looked at: a plain file refuses a connection as well
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && file(path) == Some((m.dev(), m.ino())) => {
+                    fs::remove_file(path).map_err(failed)?;
+                }
                 Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(failed(e)),
                 _ => return Err(in_use()),
             },

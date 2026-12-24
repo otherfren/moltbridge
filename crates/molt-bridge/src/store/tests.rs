@@ -349,11 +349,36 @@ fn open_never_creates_and_create_never_replaces() {
 }
 
 #[test]
-fn an_interrupted_create_can_be_repeated() {
+fn a_create_leaves_alone_what_others_put_there() {
     let p = Place::new();
     make_dir(&p.data);
-    fs::write(p.data.join(format!("{DB_FILE}.new")), b"half").expect("leftover");
+    let theirs = p.data.join(format!("{DB_FILE}.new"));
+    create_key_file(&theirs).expect("key of another bridge");
+    let key = fs::read(&theirs).expect("key");
+    let db = p.data.join(DB_FILE);
+    // a link to nowhere: not seen before, there when the store gets its name
+    symlink(p.data.join("nowhere"), &db).expect("link");
+    assert!(matches!(Store::create(&p.data, &p.key), Err(Error::Exists)));
+    assert!(fs::symlink_metadata(&db).expect("kept").is_symlink());
+    fs::remove_file(&db).expect("remove");
     p.create();
+    assert_eq!(fs::read(&theirs).expect("kept"), key);
+    assert_eq!(fs::read_dir(&p.data).expect("dir").count(), 3, "store, lock and theirs");
+}
+
+#[test]
+fn a_lock_file_is_empty_and_no_link() {
+    let p = Place::new();
+    drop(p.create());
+    let lock = p.data.join("lock");
+    fs::write(&lock, "theirs").expect("write");
+    assert!(Store::open(&p.data, &p.key).expect_err("refused").is_lasting());
+    assert_eq!(fs::read(&lock).expect("kept"), b"theirs");
+    fs::remove_file(&lock).expect("remove");
+    let elsewhere = p.key.with_extension("elsewhere");
+    symlink(&elsewhere, &lock).expect("link");
+    assert!(Store::open(&p.data, &p.key).is_err());
+    assert!(!elsewhere.exists());
 }
 
 #[test]

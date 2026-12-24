@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, File, TryLockError};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,6 +21,7 @@ use super::records::{
 };
 use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
+use crate::file::{open_lock, put_made};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
@@ -81,17 +82,15 @@ impl Store {
             return Err(Error::Exists);
         }
         // redb refuses a half-written file, so a crash must not leave one under the real name
-        let fresh = data_dir.join(format!("{DB_FILE}.new"));
-        match fs::remove_file(&fresh) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
-        let db = builder().create(&fresh)?;
-        fill(&db, &sealer)?;
-        db.close()?;
-        fs::rename(&fresh, &path)?;
-        sync_dir(data_dir)?;
+        let made = put_made(&path, false, |_, fresh| {
+            let db = builder().create(fresh)?;
+            fill(&db, &sealer)?;
+            Ok(db.close()?)
+        });
+        made.map_err(|e| match e {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Error::Exists,
+            e => e,
+        })?;
         Self::start(sealer, builder().open(path)?, lock)
     }
 
@@ -1048,12 +1047,7 @@ fn builder() -> Builder {
 }
 
 fn lock(data_dir: &Path) -> Result<Lock> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(data_dir.join(LOCK_FILE))?;
+    let file = open_lock(&data_dir.join(LOCK_FILE))?;
     match file.try_lock() {
         Ok(()) => Ok(Lock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::Locked),

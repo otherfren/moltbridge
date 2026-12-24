@@ -62,18 +62,26 @@ async fn the_fake_door_is_alone_and_forgets_like_the_real_one() {
     check("the fake door", SLOW, &c.lines);
 }
 
-async fn real() -> Option<Contract> {
-    let programs = lab::programs()?;
+#[test]
+fn without_the_programs_the_real_door_fails() {
+    let mut c = std::process::Command::new(std::env::current_exe().expect("exe"));
+    let out = c.arg("--ignored").env_remove("MOLTD").env_remove("DEV_RELAY").env_remove("RECORD").output().expect("run");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success() && said.contains(" 0 passed; 3 failed;"), "{said}");
+}
+
+async fn real() -> Contract {
+    let programs = lab::programs();
     let start = std::time::Instant::now();
     let lab = Lab::found(&["anna", "ben"], programs).await;
     eprintln!("founded after {} s", start.elapsed().as_secs());
-    Some(Contract::new(Door::real(lab).await))
+    Contract::new(Door::real(lab).await)
 }
 
 #[tokio::test]
 #[ignore = "needs moltd and dev_relay, six minutes"]
 async fn the_real_door_says_what_was_recorded() {
-    let Some(mut c) = real().await else { return };
+    let mut c = real().await;
     c.all().await;
     check_real("said.txt", FAST, &c.lines);
 }
@@ -81,7 +89,7 @@ async fn the_real_door_says_what_was_recorded() {
 #[tokio::test]
 #[ignore = "needs moltd and dev_relay, eighty minutes"]
 async fn the_real_door_alone_and_after_the_retention() {
-    let Some(mut c) = real().await else { return };
+    let mut c = real().await;
     c.slow().await;
     check_real("said_slow.txt", SLOW, &c.lines);
 }
@@ -89,7 +97,7 @@ async fn the_real_door_alone_and_after_the_retention() {
 #[tokio::test]
 #[ignore = "needs moltd and dev_relay, an hour"]
 async fn a_bridge_lives_with_a_real_dao() {
-    let Some(programs) = lab::programs() else { return };
+    let programs = lab::programs();
     let mut w = whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], programs).await).await;
     let start = std::time::Instant::now();
     let at = |what: &str| eprintln!("[{:>5} s] {what}", start.elapsed().as_secs());
