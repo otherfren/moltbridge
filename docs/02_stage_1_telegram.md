@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake), 4 (submit) and 5 (answers) built, the rest not. Implements the first part of
+Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake), 4 (submit), 5 (answers) and 6 (operator commands) built, 7 not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -27,6 +27,7 @@ other messengers.
 | Telegram | own types for `getMe`, `getUpdates`, `sendMessage` over hyper 1 | teloxide 0.17: ring, no release since 2025-07; frankenstein 0.54: aws-lc (C) |
 | TLS | tokio-rustls, rustls-rustcrypto 0.0.2-alpha, webpki-roots; TLS 1.3, X25519 | Same as MoltRepublic, a pre-release. Handshake with api.telegram.org measured 2026-12-24 |
 | Tor | tokio-socks 0.5, target as host name, fail closed | |
+| Arguments, config | clap 4.6, toml 1.2 (MIT or Apache-2.0, pure Rust) | |
 | State | redb 5, values sealed with XChaCha20-Poly1305, keys as HMAC | fjall: built for more writes; plain files: hand-written transactions |
 
 The key file (0600) must lie outside the data directory. The bot token is part
@@ -153,6 +154,20 @@ failed answer is confirmed, so failures cannot fill the queue. Reports go when n
 reason stays. Otherwise the texts go in the commit that settles the last answer of a
 closed request; the request map 30 days after the request closed.
 
+**Operator.** `setup` checks token and key before it creates anything. Commands go to the
+running bridge over a socket (0600, only its own user and root, 8 KiB, 5 s). A renewed key or
+token is stored only once the door or Telegram has taken it. Only `customers` shows names and
+ids, nothing shows text. A stop waits 20 s for sends on their way, then they are uncertain.
+
+A marker outside the data directory follows the store's count of commits, at most a second
+behind. A state with fewer commits, another lineage or no marker is refused; accepting it
+starts a new lineage, so every state from before stays old. Not noticed: a marker restored or
+copied along (a snapshot of the whole machine), a second copy that runs elsewhere, and commits
+of the last second before a crash.
+
+`remove` closes what the door never got and fails what was not sent, which the DAO is told.
+It waits for open requests, undecided messages and uncertain parts.
+
 ## Crash points
 
 | Crash after | Restart |
@@ -169,7 +184,7 @@ closed request; the request map 30 days after the request closed.
 
 Limits: a bridge down for more than 24 h loses updates at Telegram; down for
 longer than the DAO's retention (default 3 days) it loses the answer. Restoring
-an old state can repeat both, so it starts only on an operator command.
+an old state can repeat both, so it starts only with `run --accept-restored-state`.
 
 ## Steps
 

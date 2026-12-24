@@ -7,9 +7,59 @@ The DAO manages customer access, bot assignments and outgoing messages.
 Start with the [architecture and implementation plan](docs/01_moltbridge.md).
 The plan also describes the required changes in MoltRepublic.
 
-This repository contains the design, the encrypted local store, the network layer and
-the Telegram intake in `crates/molt-bridge`. The binary does nothing yet.
+Stage 1, one Telegram bot for one DAO, is in `crates/molt-bridge`. It has not run against a
+real door or Telegram yet, and customers are connected only once the
+[pre-check](docs/02_stage_1_telegram.md) in MoltRepublic works.
 Before a release: `scripts/check-advisories.sh` (known advisories: `deny.toml`).
 The projects communicate through the versioned Consulate API and release independently.
+
+## Usage
+
+You need a bot token from @BotFather, an API key of the DAO, and the DAO's Consulate door on
+the same machine. Copy [the example config](scripts/molt-bridge.example.toml) to
+`/etc/molt-bridge/config.toml` and adapt it; `--config FILE` names another one.
+
+```sh
+molt-bridge setup            # asks for token and key, checks both, creates key file and store
+molt-bridge run              # until SIGTERM or Ctrl-C
+```
+
+As a service: [`scripts/molt-bridge.service`](scripts/molt-bridge.service), with setup run as
+its user first.
+
+```sh
+sudo useradd --system --shell /usr/sbin/nologin molt-bridge
+sudo install -d -m 700 -o molt-bridge -g molt-bridge /var/lib/molt-bridge /var/lib/molt-bridge-key
+sudo -u molt-bridge molt-bridge setup
+sudo systemctl enable --now molt-bridge
+sudo -u molt-bridge molt-bridge status
+```
+
+| Command, while it runs | |
+|---|---|
+| `status` | counts, waits and why, what needs a decision |
+| `invite --valid 7d` | prints a link that admits one customer |
+| `customers` | names, ids and what waits; the only command that names anyone |
+| `block ID`, `unblock ID` | holds a customer's messages and answers |
+| `remove ID` | deletes a customer; refused while something is unfinished |
+| `resolve ANSWER sent\|failed` | says whether an uncertain part arrived |
+| `decide MESSAGE again\|close` | sends an undecided message again, or closes it |
+| `new-key`, `new-token` | checks a renewed API key or bot token and stores it |
+
+`--json` prints one line for machines. Token and key come from a prompt, from stdin (one line
+each, the token first) or from `--token-file` and `--api-key-file`, never from arguments.
+Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
+
+**Backup.** Back up `data_dir` while the bridge is stopped, and the key file somewhere else.
+Leave `marker_file` out: it notices that a state is old or copied. Such a state can repeat
+messages and requests, so it starts only with `molt-bridge run --accept-restored-state`. A
+marker restored or copied together with the state, as by a snapshot of the machine, goes
+unnoticed; so does a second copy that runs elsewhere with its own marker.
+
+**Key file as a systemd credential.** Add
+`LoadCredential=store.key:/etc/molt-bridge/store.key` (or `LoadCredentialEncrypted=`) to the
+service, and set `key_file = "/run/credentials/molt-bridge.service/store.key"` with
+`marker_file` in a directory the service may write. Only the service can read the key then,
+so `setup` and `--accept-restored-state` have to run inside it as well.
 
 Licensed under [GPL-3.0-or-later](COPYING).

@@ -1,0 +1,668 @@
+//! The real binary against the fakes, as an operator uses it.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use molt_bridge::testing::door::{self, key, FakeDoor};
+use molt_bridge::testing::telegram::{Break, Fault, FakeTelegram, Person, BOT_ID, TOKEN};
+use rustix::process::{kill_process, Pid, Signal};
+use serde_json::{json, Value};
+
+const TOKEN_2: &str = "110201543:BBSecondTokenOfTheSameBotAfterRenewal";
+const ANNA: i64 = 7_314_159_265;
+const FIRST: &str = "Aurelia";
+const LAST: &str = "Quarzstein";
+const USERNAME: &str = "aurelia_q_77";
+const QUESTION: &str = "Where is my turquoise parcel?";
+const ANSWER: &str = "It waits in the vermilion hall.";
+const MANY: usize = 100_000;
+
+struct Bench {
+    tmp: tempfile::TempDir,
+    door: FakeDoor,
+    telegram: FakeTelegram,
+    /// Everything the binary printed, but for `customers`.
+    printed: Vec<u8>,
+}
+
+struct Running {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Running {
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).expect("log")
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.child), signal).expect("signal");
+    }
+
+    async fn code(&mut self, within: Duration) -> i32 {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.code().unwrap_or(-1);
+            }
+            assert!(start.elapsed() < within, "still running:\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn stop(mut self) {
+        self.signal(Signal::TERM);
+        assert_eq!(self.code(Duration::from_secs(5)).await, 0, "{}", self.log());
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+impl Bench {
+    async fn new() -> Bench {
+        let (door, telegram) = (open_door("127.0.0.1:0").await, FakeTelegram::start().await);
+        let b = Bench { tmp: tempfile::tempdir().expect("tempdir"), door, telegram, printed: Vec::new() };
+        b.configure(&b.door.origin(), &b.telegram.origin(), "off");
+        b.write("token", TOKEN);
+        b.write("api-key", &key(0));
+        b
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        fs::write(self.path(name), format!("{content}\n")).expect("write");
+    }
+
+    fn configure(&self, door: &str, telegram: &str, tor: &str) {
+        self.write("config.toml", &format!(
+            "door = \"{door}\"\ntelegram = \"{telegram}\"\ntor = \"{tor}\"\ndata_dir = \"{}\"\nkey_file = \"{}\"\n\
+             [limits]\nper_minute = {MANY}\nper_hour = {MANY}\npolls_per_minute = {MANY}",
+            self.path("data").display(), self.path("keys/store.key").display(),
+        ));
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_molt-bridge"));
+        c.arg("--config").arg(self.path("config.toml")).args(args).stdin(Stdio::null());
+        c
+    }
+
+    async fn call(&self, args: &[&str], stdin: &str) -> Output {
+        let (mut c, stdin) = (self.command(args), stdin.to_owned());
+        // the fakes run on this thread
+        tokio::task::spawn_blocking(move || {
+            let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+            let _ = child.stdin.take().expect("stdin").write_all(stdin.as_bytes());
+            child.wait_with_output().expect("output")
+        })
+        .await
+        .expect("join")
+    }
+
+    async fn run(&mut self, args: &[&str]) -> Output {
+        let out = self.call(args, "").await;
+        if args[0] != "customers" {
+            self.printed.extend([&out.stdout[..], &out.stderr[..]].concat());
+        }
+        out
+    }
+
+    async fn good(&mut self, args: &[&str]) -> String {
+        let out = self.run(args).await;
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        String::from_utf8(out.stdout).expect("utf-8")
+    }
+
+    async fn bad(&mut self, args: &[&str], code: i32, says: &str) {
+        let out = self.run(args).await;
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(says), "{args:?}: {said}");
+        assert!(!said.contains('\u{2014}'), "{said}");
+    }
+
+    async fn setup(&mut self) -> String {
+        let (token, api_key) = (self.path("token"), self.path("api-key"));
+        let (token, api_key) = (token.to_string_lossy().into_owned(), api_key.to_string_lossy().into_owned());
+        self.good(&["setup", "--token-file", &token, "--api-key-file", &api_key]).await
+    }
+
+    fn spawn(&self, name: &str, args: &[&str]) -> Running {
+        let log = self.path(name);
+        let child = self.command(args).stdout(Stdio::null()).stderr(fs::File::create(&log).expect("log")).spawn();
+        Running { child: child.expect("spawn"), log }
+    }
+
+    async fn start(&self, name: &str) -> Running {
+        let mut r = self.spawn(name, &["run"]);
+        until("ready", || {
+            assert!(r.child.try_wait().expect("wait").is_none(), "ended:\n{}", r.log());
+            r.log().contains("event=ready")
+        })
+        .await;
+        r
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.path("data/control.sock")
+    }
+
+    /// Bytes to the socket, and all it says.
+    async fn raw(&self, bytes: &[u8]) -> String {
+        let (socket, bytes) = (self.socket(), bytes.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let mut s = UnixStream::connect(socket).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(15))).expect("timeout");
+            // refused before it is read to its end
+            let _ = s.write_all(&bytes);
+            let mut said = String::new();
+            BufReader::new(s).read_line(&mut said).expect("reply");
+            said
+        })
+        .await
+        .expect("join")
+    }
+
+    async fn ask(&mut self, request: Value) -> Value {
+        let said = self.raw(format!("{request}\n").as_bytes()).await;
+        if request["command"] != "customers" {
+            self.printed.extend(said.as_bytes());
+        }
+        serde_json::from_str(&said).expect("json")
+    }
+
+    async fn status(&mut self) -> Value {
+        self.ask(json!({"command": "status"})).await
+    }
+
+    async fn until_status(&mut self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let start = Instant::now();
+        loop {
+            let s = self.status().await;
+            if done(&s) {
+                return s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "never: {what}: {s}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn anna(&self) -> Person {
+        Person { last_name: Some(LAST.into()), username: Some(USERNAME.into()), ..Person::new(ANNA, FIRST) }
+    }
+
+    async fn admit(&mut self) {
+        let link = self.good(&["invite"]).await;
+        let code = link.trim().strip_prefix("https://t.me/bridge_bot?start=").expect("link").to_owned();
+        self.telegram.message(&self.anna(), &format!("/start {code}"));
+        let start = Instant::now();
+        while self.ask(json!({"command": "customers"})).await["customers"].as_array().expect("list").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "not admitted");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A message of the customer at the door, as its request id.
+    async fn question(&mut self) -> String {
+        let before = self.door.requests().len();
+        self.telegram.message(&self.anna(), QUESTION);
+        until("taken", || self.door.requests().len() > before).await;
+        self.door.requests()[before].id.clone()
+    }
+
+    fn sent(&self) -> usize {
+        self.telegram.sent().len()
+    }
+}
+
+async fn open_door(addr: &str) -> FakeDoor {
+    let door = FakeDoor::start_at(addr).await;
+    door.set_poll_after(1);
+    door.set_limits(door::Limits { per_minute: MANY, per_hour: MANY, polls_per_minute: MANY, ..Default::default() });
+    door
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("dir");
+    fs::set_permissions(to, fs::Permissions::from_mode(0o700)).expect("mode");
+    for f in fs::read_dir(from).expect("read") {
+        let f = f.expect("entry");
+        if f.file_type().expect("type").is_file() {
+            fs::copy(f.path(), to.join(f.file_name())).expect("copy");
+        }
+    }
+}
+
+fn find(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[tokio::test]
+async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
+    let mut b = Bench::new().await;
+    let done = b.setup().await;
+    assert!(done.contains("@bridge_bot"), "{done}");
+    let run = b.start("run.log").await;
+    assert_eq!(fs::metadata(b.socket()).expect("socket").permissions().mode() & 0o777, 0o600);
+    b.admit().await;
+
+    let id = b.question().await;
+    b.door.answer_with(&id, Some(ANSWER), None);
+    until("answered", || b.sent() == 1).await;
+    assert_eq!(b.telegram.sent()[0].text, ANSWER);
+
+    // the reply to the send is lost
+    b.telegram.fault("sendMessage", Fault::After(Break::Cut));
+    let id = b.question().await;
+    let answer = b.door.answer_with(&id, Some(ANSWER), None);
+    let s = b.until_status("uncertain", |s| s["answers"]["uncertain"] == 1).await;
+    assert_eq!(s["uncertain"], json!([{"answer": answer, "part": 1, "parts": 1}]));
+    let shown = b.good(&["status"]).await;
+    assert!(shown.contains(&answer) && !shown.contains(&ANNA.to_string()), "{shown}");
+    until("reported", || b.door.requests().iter().any(|r| r.json.as_ref().is_some_and(|j| j["kind"] == "delivery"))).await;
+    b.good(&["resolve", &answer, "sent"]).await;
+    b.until_status("resolved", |s| s["answers"]["uncertain"] == 0).await;
+    b.bad(&["resolve", &answer, "sent"], 1, "no uncertain").await;
+    assert_eq!(b.sent(), 2, "never repeated");
+
+    b.door.renew(&key(1), Duration::ZERO);
+    b.write("api-key-2", &key(1));
+    let file = b.path("api-key-2").to_string_lossy().into_owned();
+    b.good(&["new-key", "--api-key-file", &file]).await;
+    b.question().await;
+    assert_eq!(b.door.requests().last().expect("taken").key, key(1));
+
+    b.telegram.set_token(TOKEN_2, BOT_ID);
+    let out = b.call(&["new-token"], &format!("{TOKEN_2}\n")).await;
+    assert!(out.status.success(), "{}", text(&out));
+    b.printed.extend([out.stdout, out.stderr].concat());
+    b.question().await;
+
+    // only `customers` names anyone, and still no text
+    let named = b.good(&["customers"]).await;
+    assert!(named.contains(FIRST) && named.contains(USERNAME) && named.contains(&ANNA.to_string()), "{named}");
+    let named = [named, b.good(&["customers", "--json"]).await].concat();
+    for command in [&["status", "--json"][..], &["block", &ANNA.to_string()], &["unblock", &ANNA.to_string()]] {
+        b.good(command).await;
+    }
+    let log = run.log();
+    run.stop().await;
+    assert!(!b.socket().exists());
+
+    let mut places = vec![("printed", b.printed.clone()), ("log", log.into_bytes())];
+    for dir in ["data", "keys"] {
+        for f in fs::read_dir(b.path(dir)).expect("dir") {
+            places.push((dir, fs::read(f.expect("entry").path()).expect("read")));
+        }
+    }
+    let secret = |t: &str| t.split([':', '_']).next_back().expect("part").to_owned();
+    let secrets = [TOKEN.to_owned(), TOKEN_2.into(), secret(TOKEN), secret(TOKEN_2), key(0), key(1), secret(&key(0)), secret(&key(1))];
+    let texts = [QUESTION, "turquoise", ANSWER, "vermilion"].map(str::to_owned);
+    let names = [FIRST, LAST, USERNAME, &ANNA.to_string()].map(str::to_owned);
+    for (place, bytes) in &places {
+        assert!(*place != "printed" || find(bytes, "bridge_bot"), "nothing was kept");
+        for needle in secrets.iter().chain(&texts).chain(&names) {
+            // the operator typed the id of `block`; its reply does not repeat it
+            assert!(!find(bytes, needle), "{needle} in {place}");
+        }
+        assert!(!find(bytes, "/bot") && !find(bytes, "getMe"), "a path in {place}");
+    }
+    for needle in secrets.iter().chain(&texts) {
+        assert!(!find(named.as_bytes(), needle), "{needle} in customers");
+    }
+}
+
+#[tokio::test]
+async fn a_message_in_doubt_is_the_operators_decision() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    let mut lost = Vec::new();
+    for (word, left) in [("again", 0), ("close", 0)] {
+        // taken or not, the reply is lost, and the key dies before the repeat
+        b.door.fault(door::Route::Submit, door::Fault::Before(door::Break::Cut));
+        b.telegram.message(&b.anna(), QUESTION);
+        b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+        let n = lost.len() as u8 + 1;
+        b.door.renew(&key(n), Duration::ZERO);
+        b.write("next", &key(n));
+        let file = b.path("next").to_string_lossy().into_owned();
+        b.good(&["new-key", "--api-key-file", &file]).await;
+        let s = b.until_status("undecided", |s| s["messages"]["undecided"] == 1).await;
+        let message = s["undecided"][0].as_str().expect("id").to_owned();
+        b.good(&["decide", &message, word]).await;
+        b.until_status("decided", |s| s["messages"]["undecided"] == left).await;
+        b.bad(&["decide", &message, word], 1, "not undecided").await;
+        lost.push(message);
+    }
+    until("sent again", || b.door.requests().iter().any(|r| r.idempotency_key == lost[0])).await;
+    assert!(b.door.requests().iter().all(|r| r.idempotency_key != lost[1]));
+    b.bad(&["decide", "tg1:00", "close"], 1, "unknown message").await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn customers_are_blocked_and_removed() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    let anna = ANNA.to_string();
+    let request = b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    b.bad(&["remove", &anna], 1, "open at the DAO").await;
+    b.good(&["block", &anna]).await;
+    assert!(b.good(&["customers"]).await.contains("blocked"));
+    let answer = b.door.answer(&request);
+    b.until_status("held", |s| s["held"]["customer_blocked"] == 1).await;
+    assert_eq!(b.sent(), 0);
+    b.good(&["unblock", &anna]).await;
+    until("sent", || b.sent() == 1).await;
+    b.until_status("confirmed", |s| s["answers"]["unconfirmed"] == 0).await;
+    b.good(&["remove", &anna]).await;
+    assert!(!b.good(&["customers"]).await.contains(&anna));
+    b.bad(&["block", &anna], 1, "unknown customer").await;
+    b.bad(&["resolve", &answer, "failed"], 1, "unknown answer").await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn setup_reads_stdin_and_takes_no_secret_as_an_argument() {
+    let mut b = Bench::new().await;
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
+    assert!(out.status.success(), "{}", text(&out));
+    for args in [&["new-token", TOKEN][..], &["new-key", &key(0)], &["setup", "--token", TOKEN]] {
+        let out = b.run(args).await;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!text(&out).contains(TOKEN) && !text(&out).contains(&key(0)), "{}", text(&out));
+    }
+}
+
+#[tokio::test]
+async fn setup_leaves_nothing_behind_when_a_check_fails() {
+    let mut b = Bench::new().await;
+    let out = b.call(&["setup"], &format!("{TOKEN_2}\n{}\n", key(0))).await;
+    assert!(text(&out).contains("token refused"), "{}", text(&out));
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(5))).await;
+    assert!(text(&out).contains("API key refused"), "{}", text(&out));
+    assert!(!b.path("data").exists() && !b.path("keys").exists());
+    b.bad(&["run"], 2, "setup").await;
+}
+
+#[tokio::test]
+async fn setup_refuses_another_bot_and_another_key_id() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.setup().await;
+    let other_key = key(0).replace(door::KEY_ID, "fedcba9876543210");
+    b.door.renew(&other_key, Duration::ZERO);
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{other_key}\n")).await;
+    assert!(!out.status.success() && text(&out).contains("another id"), "{}", text(&out));
+    b.door.renew(&key(0), Duration::ZERO);
+    let other_bot = "77:AnotherBotsToken";
+    b.telegram.set_token(other_bot, 77);
+    let out = b.call(&["setup"], &format!("{other_bot}\n{}\n", key(0))).await;
+    assert!(!out.status.success() && text(&out).contains("another bot"), "{}", text(&out));
+    b.telegram.set_token(TOKEN, BOT_ID);
+    b.start("run.log").await.stop().await;
+}
+
+#[tokio::test]
+async fn errors_in_the_config_are_named_without_its_values() {
+    let mut b = Bench::new().await;
+    let good = fs::read_to_string(b.path("config.toml")).expect("config");
+    let cases = [
+        (good.replace("[limits]", "bot_token = \"77:hidden\"\n[limits]"), "unknown field `bot_token`"),
+        (good.replace("per_minute", "per_second"), "unknown field `per_second`"),
+        (good.replace(&format!("polls_per_minute = {MANY}"), "polls_per_minute = 2"), "at least 3"),
+        (good.replace(&format!("per_hour = {MANY}"), "per_hour = 0"), "per_hour"),
+        (good.replace(&format!("per_hour = {MANY}"), "per_hour = \"77:hidden\""), "line 8"),
+        (good.replace("tor = \"off\"\n", ""), "missing field `tor`"),
+        (good.replace("tor = \"off\"", "tor = \"localhost:9050\""), "tor"),
+        (good.replace(&b.door.origin(), "http://192.0.2.1:4050"), "loopback"),
+        (good.replace(&b.door.origin(), "http://localhost:4050"), "loopback"),
+        (good.replace(&b.telegram.origin(), "https://77.hidden.example"), "telegram"),
+        (good.replace("tor = \"off\"", "tor = \"127.0.0.1:9050\""), "telegram"),
+        (good.replace(&format!("{}/data", b.tmp.path().display()), "data"), "data_dir"),
+        ("77:hidden".into(), "line 1"),
+    ];
+    for (config, says) in cases {
+        assert_ne!(config, good, "{says}");
+        b.write("config.toml", &config);
+        for command in ["run", "setup", "status"] {
+            b.bad(&[command], 2, says).await;
+        }
+    }
+    assert!(!find(&b.printed, "hidden"));
+    fs::remove_file(b.path("config.toml")).expect("remove");
+    b.bad(&["status"], 2, "config").await;
+}
+
+#[tokio::test]
+async fn garbage_and_too_much_input_change_nothing() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    let garbage: [&[u8]; 6] = [
+        b"\n", b"\xff\x00\xfe\n", b"[]\n", b"{\"command\":\"nothing\"}\n",
+        b"{\"command\":\"block\",\"customer\":\"77:hidden\"}\n", b"{\"command\":\"status\",\"more\":1}\n",
+    ];
+    for bytes in garbage {
+        let said: Value = serde_json::from_str(&b.raw(bytes).await).expect("json");
+        assert_eq!(said, json!({"ok": false, "error": "malformed request"}), "{bytes:?}");
+    }
+    let said = b.raw(&vec![b'x'; 1 << 20]).await;
+    assert!(said.contains("too large"), "{said}");
+    // one that never finishes holds nobody up and is cut
+    let start = Instant::now();
+    let idle = b.raw(b"{\"command\"");
+    let quick = b.raw(b"{\"command\":\"status\"}\n");
+    let (idle, quick) = tokio::join!(idle, async { (quick.await, start.elapsed()) });
+    assert!(quick.0.contains("\"ok\":true") && quick.1 < Duration::from_secs(3), "{quick:?}");
+    assert!(idle.contains("too slow") && start.elapsed() < Duration::from_secs(10), "{idle}");
+    assert!(!run.log().contains("hidden"));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn a_second_instance_is_refused_and_a_stale_socket_replaced() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.bad(&["status"], 1, "not running").await;
+    let mut run = b.start("run.log").await;
+    b.bad(&["run"], 1, "already running").await;
+    b.bad(&["setup"], 1, "already running").await;
+    assert_eq!(b.status().await["ok"], true, "the first one still answers");
+    run.signal(Signal::KILL);
+    run.code(Duration::from_secs(5)).await;
+    assert!(fs::symlink_metadata(b.socket()).expect("left behind").file_type().is_socket());
+    b.bad(&["status"], 1, "not running").await;
+    let run = b.start("again.log").await;
+    b.good(&["status"]).await;
+    run.stop().await;
+    fs::write(b.socket(), "a file").expect("write");
+    b.bad(&["run"], 1, "socket").await;
+    assert_eq!(fs::read(b.socket()).expect("kept"), b"a file");
+}
+
+#[tokio::test]
+async fn a_stop_during_a_send_is_bounded_and_leaves_it_uncertain() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let mut run = b.start("run.log").await;
+    b.admit().await;
+    b.telegram.stall(ANNA, true);
+    let request = b.question().await;
+    let answer = b.door.answer(&request);
+    b.until_status("sending", |s| s["answers"]["sending"] == 1).await;
+    run.signal(Signal::INT);
+    assert_eq!(run.code(Duration::from_secs(28)).await, 0, "{}", run.log());
+    b.telegram.stall(ANNA, false);
+    let run = b.start("again.log").await;
+    let s = b.status().await;
+    assert_eq!(s["uncertain"][0]["answer"], json!(answer));
+    b.good(&["resolve", &answer, "failed"]).await;
+    run.stop().await;
+    assert_eq!(b.sent(), 0);
+}
+
+#[tokio::test]
+async fn it_starts_without_telegram_and_door_and_goes_on_once_they_are_there() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let (door, telegram) = (TcpListener::bind("127.0.0.1:0").expect("bind"), TcpListener::bind("127.0.0.1:0").expect("bind"));
+    let origin = |l: &TcpListener| format!("http://{}", l.local_addr().expect("addr"));
+    let (at_door, at_telegram) = (origin(&door), origin(&telegram));
+    drop((door, telegram));
+    b.configure(&at_door, &at_telegram, "off");
+    let run = b.start("run.log").await;
+    let s = b.until_status("both down", |s| s["waits"].as_array().is_some_and(|w| w.len() >= 2)).await;
+    assert_eq!((&s["telegram"]["last_contact"], &s["door"]["last_contact"]), (&Value::Null, &Value::Null));
+    assert!(b.good(&["status"]).await.contains("connection failed"));
+    // the link needs no Telegram: the name is known since the setup
+    b.good(&["invite", "--valid", "2h"]).await;
+    forward(&at_telegram, &b.telegram.origin()).await;
+    b.door = open_door(at_door.strip_prefix("http://").expect("http")).await;
+    b.admit().await;
+    b.question().await;
+    let start = Instant::now();
+    let s = loop {
+        let s = b.status().await;
+        if s["waits"] == json!([]) && s["door"]["last_contact"].is_i64() {
+            break s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{s}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(s["telegram"]["last_contact"].is_i64() && s["door"]["last_contact"].is_i64());
+    run.stop().await;
+}
+
+/// A listener at `from` that leads to `to`.
+async fn forward(from: &str, to: &str) {
+    let listener = tokio::net::TcpListener::bind(from.strip_prefix("http://").expect("http")).await.expect("bind");
+    let to = to.strip_prefix("http://").expect("http").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            let mut b = tokio::net::TcpStream::connect(&to).await.expect("fake");
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut a, &mut b).await });
+        }
+    });
+}
+
+#[tokio::test]
+async fn another_bot_behind_the_token_ends_the_run() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.telegram.set_token(TOKEN, 77);
+    let mut run = b.spawn("run.log", &["run"]);
+    assert_eq!(run.code(Duration::from_secs(10)).await, 1);
+    assert!(run.log().contains("another bot"), "{}", run.log());
+}
+
+#[tokio::test]
+async fn a_restored_or_copied_state_starts_only_when_told() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let data = b.path("data");
+    let backup = b.path("backup");
+    b.start("one.log").await.stop().await;
+    copy(&data, &backup);
+    let run = b.start("two.log").await;
+    // no restart in between: the commits count
+    b.admit().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    run.stop().await;
+    b.start("three.log").await.stop().await;
+
+    fs::remove_dir_all(&data).expect("remove");
+    copy(&backup, &data);
+    for _ in 0..3 {
+        b.bad(&["run"], 2, "--accept-restored-state").await;
+        b.bad(&["setup"], 2, "--accept-restored-state").await;
+    }
+    let r = b.spawn("accepted.log", &["run", "--accept-restored-state"]);
+    until("ready", || r.log().contains("event=ready")).await;
+    r.stop().await;
+    b.start("four.log").await.stop().await;
+    // what was made before is not newer than what goes on now
+    fs::remove_dir_all(&data).expect("remove");
+    copy(&backup, &data);
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+
+    // a copy elsewhere has no marker
+    fs::remove_file(b.path("keys/store.key.state")).expect("marker");
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+    fs::remove_file(b.path("keys/store.key")).expect("key");
+    b.bad(&["run"], 2, "key file is missing").await;
+}
+
+/// Speaks SOCKS5 far enough to see the target, then refuses it.
+fn proxy() -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let (seen, targets) = std::sync::mpsc::channel();
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.expect("accept");
+            let mut buf = [0u8; 512];
+            let mut read = |s: &mut std::net::TcpStream, n: usize| { s.read_exact(&mut buf[..n]).expect("read"); buf[..n].to_vec() };
+            let n = read(&mut s, 2)[1];
+            read(&mut s, n.into());
+            s.write_all(&[5, 0]).expect("method");
+            let head = read(&mut s, 5);
+            let name = read(&mut s, usize::from(head[4]) + 2);
+            let _ = s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let (name, port) = name.split_at(name.len() - 2);
+            let port = u16::from_be_bytes([port[0], port[1]]);
+            if seen.send(format!("{}:{port}", String::from_utf8_lossy(name))).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, targets)
+}
+
+#[tokio::test]
+async fn with_tor_every_call_to_telegram_goes_over_it() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let (addr, targets) = proxy();
+    b.configure(&b.door.origin(), "https://api.telegram.org", &addr.to_string());
+    let run = b.start("run.log").await;
+    let next = || targets.try_iter().next();
+    let mut target = None;
+    until("getMe over Tor", || { target = next(); target.is_some() }).await;
+    assert_eq!(target.as_deref(), Some("api.telegram.org:443"));
+    b.bad(&["new-token", "--token-file", &b.path("token").to_string_lossy()], 1, "Tor proxy refused").await;
+    assert!(next().is_some_and(|t| t == "api.telegram.org:443"));
+    assert!(b.status().await["telegram"]["last_contact"].is_null());
+    run.stop().await;
+}

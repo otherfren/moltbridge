@@ -1,9 +1,9 @@
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use http::{header, HeaderValue, Method, Uri};
@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use super::dial::{Dialer, Host};
 use super::tls::{server_name, Tls, TlsStream};
 use super::{Error, Kind};
+use crate::store::unix_now;
 
 /// A connection to one origin per exchange; nothing is reused or repeated.
 pub struct Client {
@@ -26,6 +27,7 @@ pub struct Client {
     authority: String,
     dialer: Dialer,
     tls: Option<Tls>,
+    replied: Mutex<Option<(Instant, i64)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +151,12 @@ impl Client {
             other => other.to_string(),
         };
         let authority = if port == default_port(secure) { name } else { format!("{name}:{port}") };
-        Ok(Client { host, port, authority, dialer, tls: secure.then_some(tls) })
+        Ok(Client { host, port, authority, dialer, tls: secure.then_some(tls), replied: Mutex::default() })
+    }
+
+    /// When the last whole reply came, whatever it said; also in Unix seconds.
+    pub fn last_reply(&self) -> Option<(Instant, i64)> {
+        *self.replied.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Dropping the future drops the connection with it.
@@ -158,7 +165,10 @@ impl Client {
         // everything runs inside this future: once it is gone, nothing can still write
         let run = tokio::time::timeout(limits.total, self.run(request, limits, touched.clone())).await;
         let kind = match run {
-            Ok(Ok(reply)) => return Outcome::Reply(reply),
+            Ok(Ok(reply)) => {
+                *self.replied.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), unix_now()));
+                return Outcome::Reply(reply);
+            }
             Ok(Err(kind)) => kind,
             Err(_) => Kind::Deadline,
         };

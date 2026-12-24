@@ -1,0 +1,192 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
+
+use super::commands::Bridge;
+use super::config::Config;
+use super::marker::{Marker, Standing};
+use super::waits::Waits;
+use super::{check, log, socket, Done, Fail};
+use crate::flow::answers::{self, Answers};
+use crate::flow::gate::Gate;
+use crate::flow::submit::{self, Submitter};
+use crate::flow::unless;
+use crate::store::{self, Store};
+use crate::{consulate, telegram};
+
+/// Above the grace that answers on their way get. The service file allows more.
+const STOP_MAX: Duration = Duration::from_secs(25);
+
+pub(super) fn restored() -> Fail {
+    Fail::operator(
+        "The state was restored or copied. Starting it can repeat messages and requests.\n\
+         To start anyway: molt-bridge run --accept-restored-state",
+    )
+}
+
+/// `None` before the setup.
+pub(super) fn open(config: &Config) -> Done<Option<Store>> {
+    match Store::open(&config.data_dir, &config.key_file) {
+        Ok(store) => Ok(Some(store)),
+        Err(store::Error::Missing) => Ok(None),
+        Err(store::Error::Io(_)) if !config.key_file.exists() => {
+            Err(Fail::operator("The key file is missing. Without it the state cannot be read."))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn block_on<T>(work: impl Future<Output = T>) -> Done<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let runtime = runtime.map_err(|e| Fail::new(format!("runtime: {}", e)))?;
+    let out = runtime.block_on(work);
+    // a name lookup may still hang
+    runtime.shutdown_background();
+    Ok(out)
+}
+
+pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
+    let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
+    let marker = Marker::new(&config.marker_file, &config.data_dir)?;
+    let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
+        return Err(Fail::operator("The setup is not finished: run setup again."));
+    };
+    match marker.standing(&store)? {
+        Standing::Current => marker.update(&store)?,
+        Standing::New => return Err(Fail::operator("The setup is not finished: run setup again.")),
+        Standing::Old if accept_restored => {
+            marker.start(&store)?;
+            log::warn("restored_state_accepted").write();
+        }
+        Standing::Old => return Err(restored()),
+    }
+
+    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, bot.token);
+    let bridge = Arc::new(Bridge {
+        telegram: Arc::new(telegram.map_err(|e| Fail::new(e.to_string()))?),
+        door: Arc::new(consulate::Api::new(config.door_client().map_err(Fail::operator)?)),
+        gate: Arc::new(Gate::new(config.limits.polls_per_minute).map_err(|e| Fail::operator(e.to_string()))?),
+        store: Arc::new(store),
+        waits: Waits::default(),
+        started: Instant::now(),
+        config,
+    });
+    block_on(serve(bridge, marker))?
+}
+
+async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
+    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
+    let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+    let socket = socket::Socket::bind(&b.config.socket)?;
+    log::info("ready")
+        .with("version", env!("CARGO_PKG_VERSION"))
+        .with("telegram_over", if b.config.tor.is_some() { "tor" } else { "direct" })
+        .write();
+
+    let (stop, stopped) = watch::channel(false);
+    let handler = b.clone();
+    let mut all = std::pin::pin!(async {
+        tokio::try_join!(
+            telegram_updates(&b, stopped.clone()),
+            submits(&b, stopped.clone()),
+            answers(&b, stopped.clone()),
+            marker.follow(&b.store, stopped.clone()),
+            socket.serve(b.owner(), stopped.clone(), move |r| handler.clone().answer(r)),
+        )
+        .map(|_| ())
+    });
+    let ended = tokio::select! {
+        ended = &mut all => ended.map_err(Fail::from),
+        _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+            log::info("stopping").write();
+            stop.send_replace(true);
+            match tokio::time::timeout(STOP_MAX, &mut all).await {
+                Ok(ended) => ended.map_err(Fail::from),
+                Err(_) => Err(Fail::new("not stopped in time")),
+            }
+        }
+    };
+    ended?;
+    marker.update(&b.store)?;
+    log::info("stopped").write();
+    Ok(())
+}
+
+/// Nothing is polled before Telegram has said that the token is this bot's.
+async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let Some(me) = unless(&mut stop, b.telegram.get_me()).await else { return Ok(()) };
+        let error = match me {
+            Ok(me) if b.store.bot()?.is_some_and(|bot| bot.id == me.id.0) => {
+                if let Some(name) = check::name(&me) {
+                    b.store.set_bot_name(&name)?;
+                }
+                b.waits.clear("bot_check");
+                log::info("bot_checked").write();
+                break;
+            }
+            Ok(_) => return Err(store::Error::OtherBot),
+            Err(e) => e,
+        };
+        let refused = matches!(error, telegram::Error::BadToken);
+        if let telegram::Error::RetryAfter(told) = error {
+            pause = told.min(Duration::from_secs(3600));
+        }
+        let line = if refused { log::alert("bot_not_checked") } else { log::warn("bot_not_checked") };
+        line.with("error", &error).with("retry_s", pause.as_secs()).write();
+        b.waits.telegram("bot_check", &error, pause);
+        if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() {
+            return Ok(());
+        }
+        pause = (pause * 2).min(Duration::from_secs(60));
+    }
+    let poller = telegram::Poller::new(b.telegram.clone(), b.store.clone(), Default::default());
+    let report = |e: telegram::Event| {
+        log::updates(&e).write();
+        match &e {
+            telegram::Event::Failed { error, pause } => b.waits.telegram("updates", error, *pause),
+            telegram::Event::Stuck { pause, .. } => b.waits.telegram("updates", "telegram: unreadable updates", *pause),
+            telegram::Event::Batch { .. } => b.waits.clear("updates"),
+        }
+    };
+    poller.run(stop, report).await
+}
+
+async fn submits(b: &Bridge, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    let submitter =
+        Submitter::new(b.door.clone(), b.store.clone(), b.gate.clone(), b.config.limits, submit::Pace::default());
+    let report = |e: submit::Event| {
+        log::submit(&e).write();
+        match &e {
+            submit::Event::Failed { call: submit::Call::Submit, error, pause } => b.waits.door("submit", error, *pause),
+            submit::Event::Failed { call: submit::Call::Status, error, pause } => b.waits.door("status", error, *pause),
+            submit::Event::Taken { .. } => b.waits.clear("submit"),
+            _ => {}
+        }
+    };
+    submitter.run(stop, report).await
+}
+
+async fn answers(b: &Bridge, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    let answers = Answers::new(
+        b.door.clone(),
+        b.telegram.clone(),
+        b.store.clone(),
+        b.gate.clone(),
+        answers::Pace::default(),
+    );
+    let report = |e: answers::Event| {
+        log::answers(&e).write();
+        match &e {
+            answers::Event::DoorFailed { call, error, pause } => b.waits.door(log::call_name(*call), error, *pause),
+            answers::Event::NotSent { error, pause } => b.waits.telegram("send", error, *pause),
+            answers::Event::Sent { .. } => b.waits.clear("send"),
+            _ => {}
+        }
+    };
+    answers.run(stop, report).await
+}

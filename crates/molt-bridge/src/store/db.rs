@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -48,6 +49,8 @@ pub struct Store {
     // after `db`: fields drop in order, the lock goes last
     pub(super) _lock: Lock,
     commits: watch::Sender<u64>,
+    /// Off while opening: an old copy must not count itself up to date.
+    counting: AtomicBool,
     #[cfg(feature = "testing")]
     pub(super) crash: super::answers::Crash,
 }
@@ -116,10 +119,12 @@ impl Store {
             db,
             _lock: lock,
             commits: watch::Sender::new(0),
+            counting: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
         store.settle_interrupted_sends()?;
+        store.counting.store(true, Ordering::Relaxed);
         Ok(store)
     }
 
@@ -619,6 +624,9 @@ impl Store {
     pub(super) fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
         let tx = Tx { tx: begin_write(&self.db)?, sealer: &self.sealer };
         let out = f(&tx)?;
+        if self.counting.load(Ordering::Relaxed) {
+            tx.count_commit()?;
+        }
         #[cfg(feature = "testing")]
         self.crash.commit(false);
         tx.tx.commit()?;

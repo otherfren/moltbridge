@@ -1,0 +1,148 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::{Done, Fail};
+use crate::flow::fair::Limits;
+use crate::flow::gate::Gate;
+use crate::net::{Client, Dialer};
+
+const TELEGRAM: &str = "https://api.telegram.org";
+
+#[derive(Debug)]
+pub(super) struct Config {
+    pub door: String,
+    telegram: String,
+    pub tor: Option<SocketAddr>,
+    pub data_dir: PathBuf,
+    pub key_file: PathBuf,
+    pub marker_file: PathBuf,
+    pub socket: PathBuf,
+    pub limits: Limits,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    door: String,
+    telegram: Option<String>,
+    tor: String,
+    data_dir: PathBuf,
+    key_file: PathBuf,
+    marker_file: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    #[serde(default)]
+    limits: RawLimits,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    open: Option<usize>,
+    per_minute: Option<usize>,
+    per_hour: Option<usize>,
+    polls_per_minute: Option<usize>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Done<Config> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| Fail::operator(format!("config {}: {}", path.display(), e)))?;
+        Config::read(&text).map_err(|e| Fail::operator(format!("config: {e}")))
+    }
+
+    /// The error quotes no value: a secret may stand in the wrong place.
+    fn read(text: &str) -> Result<Config, String> {
+        let raw: Raw = toml::from_str(text).map_err(|e| {
+            let line = e.span().map_or(1, |s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+            let named = ["unknown field", "missing field"].iter().any(|w| e.message().starts_with(w));
+            match e.message().split(',').next().filter(|_| named) {
+                Some(what) if what.starts_with("missing") => what.to_owned(),
+                Some(what) => format!("line {line}: {what}"),
+                None => format!("line {line} is not valid"),
+            }
+        })?;
+        let default = Limits::default();
+        let limits = Limits {
+            open: raw.limits.open.unwrap_or(default.open),
+            per_minute: raw.limits.per_minute.unwrap_or(default.per_minute),
+            per_hour: raw.limits.per_hour.unwrap_or(default.per_hour),
+            polls_per_minute: raw.limits.polls_per_minute.unwrap_or(default.polls_per_minute),
+        };
+        for (name, limit) in [("open", limits.open), ("per_minute", limits.per_minute), ("per_hour", limits.per_hour)] {
+            if limit == 0 {
+                return Err(format!("limits.{name}: at least 1 is needed"));
+            }
+        }
+        Gate::new(limits.polls_per_minute).map_err(|e| format!("limits: {e}"))?;
+        let tor = match raw.tor.as_str() {
+            "off" => None,
+            addr => Some(addr.parse().map_err(|_| "tor: the IP address and port of its SOCKS proxy, or \"off\"")?),
+        };
+        let marker_file = raw.marker_file.unwrap_or_else(|| {
+            let mut name = raw.key_file.clone().into_os_string();
+            name.push(".state");
+            name.into()
+        });
+        let config = Config {
+            door: raw.door,
+            telegram: raw.telegram.unwrap_or_else(|| TELEGRAM.into()),
+            tor,
+            socket: raw.socket.unwrap_or_else(|| raw.data_dir.join("control.sock")),
+            data_dir: raw.data_dir,
+            key_file: raw.key_file,
+            marker_file,
+            limits,
+        };
+        let paths = [("data_dir", &config.data_dir), ("key_file", &config.key_file), ("marker_file", &config.marker_file), ("socket", &config.socket)];
+        for (name, path) in paths {
+            if !path.is_absolute() {
+                return Err(format!("{name}: an absolute path is needed"));
+            }
+        }
+        config.door_client()?;
+        config.telegram_client()?;
+        Ok(config)
+    }
+
+    pub fn door_client(&self) -> Result<Client, String> {
+        let client = Some(&self.door).filter(|d| d.starts_with("http://")).map(|d| Client::new(d, Dialer::loopback()));
+        match client {
+            Some(Ok(client)) => Ok(client),
+            _ => Err("door: http:// and a loopback address are needed, like http://127.0.0.1:4050".into()),
+        }
+    }
+
+    /// Over Tor if it is configured. The token goes to Telegram, or to a Bot API server on
+    /// this machine.
+    pub fn telegram_client(&self) -> Result<Client, String> {
+        let refused = || "telegram: only https://api.telegram.org, or without Tor http:// and a loopback address".to_owned();
+        let dialer = match self.tor {
+            _ if self.telegram != TELEGRAM => {
+                if self.tor.is_some() || !self.telegram.starts_with("http://") {
+                    return Err(refused());
+                }
+                Dialer::loopback()
+            }
+            Some(proxy) => Dialer::tor(proxy).map_err(|e| format!("tor: {e}"))?,
+            None => Dialer::direct(),
+        };
+        Client::new(&self.telegram, dialer).map_err(|_| refused())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_is_valid_and_uses_the_defaults() {
+        let c = Config::read(include_str!("../../../../scripts/molt-bridge.example.toml")).expect("example");
+        assert_eq!(c.limits, Limits::default());
+        assert_eq!(c.telegram, TELEGRAM);
+        assert!(c.tor.is_some());
+        assert!(!c.marker_file.starts_with(&c.data_dir) && !c.key_file.starts_with(&c.data_dir));
+    }
+}

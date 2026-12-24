@@ -1,0 +1,124 @@
+//! Replies as an operator reads them.
+
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+use super::commands::Request;
+
+/// Characters that steer a terminal or turn the reading direction.
+fn steers(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Customers choose their names.
+fn plain(v: &Value) -> String {
+    v.as_str().unwrap_or_default().chars().map(|c| if steers(c) { '?' } else { c }).collect()
+}
+
+/// The same reply in one line, with such characters escaped. They only stand inside strings.
+pub(super) fn json(reply: &Value) -> String {
+    let mut out = String::new();
+    for c in reply.to_string().chars() {
+        let _ = if steers(c) { write!(out, "\\u{:04x}", c as u32) } else { write!(out, "{c}") };
+    }
+    out
+}
+
+fn age(secs: i64) -> String {
+    match secs.max(0) {
+        s @ 0..120 => format!("{s} s"),
+        s @ 120..7200 => format!("{} min", s / 60),
+        s @ 7200..172_800 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+pub(super) fn text(request: &Request, reply: &Value) -> String {
+    match request {
+        Request::Status {} => status(reply),
+        Request::Customers {} => customers(reply),
+        Request::Invite { .. } => plain(&reply["link"]),
+        _ => plain(&reply["done"]),
+    }
+}
+
+fn counts(v: &Value, names: &[&str]) -> String {
+    names.iter().map(|n| format!("{} {n}", v[*n])).collect::<Vec<_>>().join(", ")
+}
+
+fn status(s: &Value) -> String {
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    let contact = |side: &str| match (s[side]["last_contact"].as_i64(), s["now"].as_i64()) {
+        (Some(at), Some(now)) => format!("last contact {} ago", age(now - at)),
+        _ => "no contact yet".into(),
+    };
+    let r = &s["requests"];
+    rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
+    rows.push(("telegram", contact("telegram")));
+    rows.push(("door", contact("door")));
+    rows.push(("messages", counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"])));
+    rows.push(("requests", format!(
+        "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],
+    )));
+    rows.push(("answers", counts(&s["answers"], &["waiting", "sending", "uncertain", "failed", "unconfirmed"])));
+    rows.push(("dropped", s["dropped"].to_string()));
+    for (why, n) in s["held"].as_object().into_iter().flatten() {
+        rows.push(("held", format!("{n} {}", why.replace('_', " "))));
+    }
+    for w in list(&s["waits"]) {
+        rows.push(("wait", format!("{}: {}, next try in {} s", plain(&w["what"]), plain(&w["reason"]), w["seconds"])));
+    }
+    for u in list(&s["uncertain"]) {
+        rows.push(("uncertain", format!("{} part {} of {}", plain(&u["answer"]), u["part"], u["parts"])));
+    }
+    rows.extend(list(&s["undecided"]).map(|id| ("undecided", plain(id))));
+    rows.extend(list(&s["failed"]).map(|id| ("failed", plain(id))));
+    rows.extend(list(&s["unclaimed"]).map(|n| ("unclaimed", format!("{} {}", plain(&n["id"]), plain(&n["why"]).replace('_', " ")))));
+    rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
+}
+
+fn customers(reply: &Value) -> String {
+    let mut lines = Vec::new();
+    for c in list(&reply["customers"]) {
+        let mut name = plain(&c["first_name"]);
+        if c["last_name"].is_string() {
+            name = format!("{name} {}", plain(&c["last_name"]));
+        }
+        if c["username"].is_string() {
+            name = format!("{name} @{}", plain(&c["username"]));
+        }
+        let state = plain(&c["state"]);
+        lines.push(format!("{:<12} {state:<8} {name}: {}", c["id"].to_string(), counts(c, &["waiting", "open", "dropped"])));
+        for what in ["uncertain", "undecided"] {
+            lines.extend(list(&c[what]).map(|id| format!("{:<12} {what} {}", "", plain(id))));
+        }
+    }
+    if lines.is_empty() { "No customers yet.".into() } else { lines.join("\n") }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_name_cannot_steer_the_terminal() {
+        let evil = "A\u{1b}[2J\nroot \u{9b}2J\u{202e}x";
+        let reply = json!({"customers": [{
+            "id": 5, "state": "active", "first_name": evil, "username": null, "last_name": null,
+            "waiting": 1, "open": 0, "dropped": 0, "uncertain": ["ab"], "undecided": [],
+        }]});
+        let shown = text(&Request::Customers {}, &reply);
+        assert_eq!(shown, "5            active   A?[2J?root ?2J?x: 1 waiting, 0 open, 0 dropped\n             uncertain ab");
+        let line = json(&reply);
+        assert!(!line.chars().any(steers));
+        assert_eq!(serde_json::from_str::<Value>(&line).expect("json"), reply);
+    }
+}

@@ -133,6 +133,8 @@ struct Queued {
 }
 
 struct State {
+    token: String,
+    bot: i64,
     now: i64,
     next_update: i64,
     next_message: i64,
@@ -177,6 +179,8 @@ impl FakeTelegram {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = State {
+            token: TOKEN.into(),
+            bot: BOT_ID,
             now: 1_790_000_000,
             next_update: 870_000_001,
             next_message: 1,
@@ -197,6 +201,12 @@ impl FakeTelegram {
 
     pub fn origin(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// From now on only this token is good, and it is this bot's.
+    pub fn set_token(&self, token: &str, bot: i64) {
+        let mut s = self.shared.lock();
+        (s.token, s.bot) = (token.into(), bot);
     }
 
     /// Queues one more fault for the method; each call uses up one.
@@ -424,7 +434,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let Some((token, method)) = path.strip_prefix("/bot").and_then(|p| p.split_once('/')) else {
         return error(404, "Not Found");
     };
-    if token != TOKEN {
+    if token != shared.lock().token {
         return error(401, "Unauthorized");
     }
     let method = method.to_ascii_lowercase();
@@ -444,7 +454,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         Some(Fault::Pass) | None => None,
     };
     let done = match method.as_str() {
-        "getme" => reply(200, ok(json!({"id": BOT_ID, "is_bot": true, "first_name": "Bridge", "username": "bridge_bot"}))),
+        "getme" => reply(200, ok(json!({"id": shared.lock().bot, "is_bot": true, "first_name": "Bridge", "username": "bridge_bot"}))),
         "getupdates" => get_updates(&shared, &params, after.is_some()).await,
         "sendmessage" => send_message(&mut shared.lock(), params),
         _ => error(404, "Not Found: method not found"),

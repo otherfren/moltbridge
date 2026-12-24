@@ -1,5 +1,6 @@
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -57,7 +58,7 @@ pub enum Doubt {
 
 pub struct Api {
     http: Client,
-    token: Private,
+    token: Mutex<Private>,
 }
 
 impl fmt::Debug for Api {
@@ -89,14 +90,20 @@ struct SentMessage {
 impl Api {
     /// `BadToken` for a token that would not fit into a path.
     pub fn new(http: Client, token: Private) -> Result<Api, Error> {
-        let fits = token.expose().split_once(':').is_some_and(|(id, secret)| {
-            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-            !id.is_empty() && !secret.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && secret.bytes().all(word)
-        });
-        if !fits {
-            return Err(Error::BadToken);
-        }
-        Ok(Api { http, token })
+        fits(&token)?;
+        Ok(Api { http, token: Mutex::new(token) })
+    }
+
+    /// Takes effect with the next call. The caller checks that it is the same bot's.
+    pub fn set_token(&self, token: Private) -> Result<(), Error> {
+        fits(&token)?;
+        *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+        Ok(())
+    }
+
+    /// See [`Client::last_reply`].
+    pub fn last_reply(&self) -> Option<(Instant, i64)> {
+        self.http.last_reply()
     }
 
     pub async fn get_me(&self) -> Result<User, Error> {
@@ -140,7 +147,7 @@ impl Api {
         limits: Limits,
         read: impl FnOnce(&RawValue) -> Option<T>,
     ) -> Result<T, Error> {
-        let path = format!("/bot{}/{method}", self.token.expose());
+        let path = format!("/bot{}/{method}", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose());
         let request = match body {
             Some(body) => Request::post(path, body.to_string()),
             None => Request::get(path),
@@ -151,6 +158,14 @@ impl Api {
             Outcome::Reply(reply) => judge(&reply, read),
         }
     }
+}
+
+fn fits(token: &Private) -> Result<(), Error> {
+    let fits = token.expose().split_once(':').is_some_and(|(id, secret)| {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        !id.is_empty() && !secret.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && secret.bytes().all(word)
+    });
+    fits.then_some(()).ok_or(Error::BadToken)
 }
 
 fn judge<T>(reply: &Reply, read: impl FnOnce(&RawValue) -> Option<T>) -> Result<T, Error> {

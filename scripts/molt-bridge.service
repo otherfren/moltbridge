@@ -1,0 +1,57 @@
+# MoltBridge as a systemd service. Install as /etc/systemd/system/molt-bridge.service, the
+# config as /etc/molt-bridge/config.toml. Run setup as the same user first (README).
+[Unit]
+Description=MoltBridge, a Telegram bot for a MoltRepublic DAO
+Wants=network-online.target
+After=network-online.target tor.service
+
+[Service]
+Type=exec
+User=molt-bridge
+ExecStart=/usr/local/bin/molt-bridge run
+Restart=on-failure
+RestartSec=10
+# 2: the operator has to act first, such as after a restored state
+RestartPreventExitStatus=2
+# above the 25 s a stop may take
+TimeoutStopSec=40
+
+# Only the first belongs in a backup: the second holds the key and notices an old state.
+StateDirectory=molt-bridge molt-bridge-key
+StateDirectoryMode=0700
+UMask=0077
+
+# For Tor and the DAO on this machine. Drop both lines for tor = "off" or another proxy.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# keys and texts are in memory
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

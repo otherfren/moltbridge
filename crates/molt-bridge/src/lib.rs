@@ -1,4 +1,5 @@
 pub mod consulate;
+pub mod control;
 pub mod flow;
 mod json;
 pub mod net;

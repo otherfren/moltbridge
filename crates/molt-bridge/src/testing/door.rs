@@ -279,7 +279,12 @@ impl Drop for FakeDoor {
 impl FakeDoor {
     /// Knows `key(0)`.
     pub async fn start() -> FakeDoor {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        FakeDoor::start_at("127.0.0.1:0").await
+    }
+
+    /// At an address where nothing listened so far.
+    pub async fn start_at(addr: &str) -> FakeDoor {
+        let listener = TcpListener::bind(addr).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = Arc::new(Mutex::new(State {
             ahead: 0,

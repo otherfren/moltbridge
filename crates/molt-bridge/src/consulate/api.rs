@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -80,6 +80,11 @@ struct Confirmed {
 impl Api {
     pub fn new(http: Client) -> Api {
         Api { http }
+    }
+
+    /// See [`Client::last_reply`].
+    pub fn last_reply(&self) -> Option<(Instant, i64)> {
+        self.http.last_reply()
     }
 
     /// `body` goes out byte for byte.

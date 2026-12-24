@@ -1,3 +1,3 @@
-fn main() {
-    println!("molt-bridge {}: nothing to run yet", env!("CARGO_PKG_VERSION"));
+fn main() -> std::process::ExitCode {
+    molt_bridge::control::main()
 }

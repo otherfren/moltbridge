@@ -234,6 +234,21 @@ pub fn create_key_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ours and 0600 at most, or a systemd credential: root's, not writable, and readable for us
+/// by an access list, whose mask shows as the group's bits.
+pub(super) fn check_owner(mode: u32, uid: u32, gid: u32, me: u32) -> std::result::Result<(), &'static str> {
+    if (uid, gid) == (0, 0) && me != 0 && mode & 0o337 == 0 {
+        return Ok(());
+    }
+    if mode & 0o177 != 0 {
+        return Err("permissions wider than 0600");
+    }
+    if uid != me {
+        return Err("owned by another user");
+    }
+    Ok(())
+}
+
 pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key> {
     let path = fs::canonicalize(path)?;
     if path.starts_with(fs::canonicalize(data_dir)?) {
@@ -245,12 +260,7 @@ pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key
     }
     let file = File::open(&path)?;
     let meta = file.metadata()?;
-    if meta.mode() & 0o177 != 0 {
-        return Err(Error::KeyFile("permissions wider than 0600"));
-    }
-    if meta.uid() != me {
-        return Err(Error::KeyFile("owned by another user"));
-    }
+    check_owner(meta.mode(), meta.uid(), meta.gid(), me).map_err(Error::KeyFile)?;
     if meta.nlink() != 1 {
         return Err(Error::KeyFile("more than one hard link"));
     }

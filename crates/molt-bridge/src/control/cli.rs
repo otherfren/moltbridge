@@ -1,0 +1,169 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::error::ErrorKind;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use super::commands::Request;
+use super::config::Config;
+use super::{log, run, secret, setup, show, socket, Done, Fail, OPERATOR};
+
+/// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
+#[derive(Parser)]
+#[command(name = "molt-bridge", version)]
+struct Cli {
+    #[arg(long, global = true, value_name = "FILE", default_value = "/etc/molt-bridge/config.toml")]
+    config: PathBuf,
+    /// Print the reply as one line of JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create key file and store, or renew the token and key of a stopped bridge
+    Setup {
+        /// Read the bot token from this file, not from a prompt or stdin
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
+        /// Read the API key from this file, not from a prompt or stdin
+        #[arg(long, value_name = "FILE")]
+        api_key_file: Option<PathBuf>,
+    },
+    /// Run the bridge until SIGTERM or Ctrl-C
+    Run {
+        /// Start from a restored or copied state: messages and requests may repeat
+        #[arg(long)]
+        accept_restored_state: bool,
+    },
+    /// Show counts, waits and what needs a decision
+    Status,
+    /// Print a link that admits one customer
+    Invite {
+        /// Hours or days, such as 12h or 7d
+        #[arg(long, value_name = "TIME", default_value = "7d", value_parser = valid)]
+        valid: u32,
+    },
+    /// List the customers with names and ids
+    Customers,
+    /// Hold a customer's messages and answers
+    Block { customer: i64 },
+    Unblock { customer: i64 },
+    /// Delete a customer and all that is stored about them
+    Remove { customer: i64 },
+    /// Say whether an uncertain part arrived
+    Resolve { answer: String, outcome: Outcome },
+    /// Send an undecided message again, or close it
+    Decide { message: String, what: Decision },
+    /// Store a renewed API key
+    NewKey {
+        #[arg(long, value_name = "FILE")]
+        api_key_file: Option<PathBuf>,
+    },
+    /// Store a renewed bot token
+    NewToken {
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Outcome {
+    Sent,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Decision {
+    Again,
+    Close,
+}
+
+/// Seconds, up to a year.
+fn valid(text: &str) -> Result<u32, String> {
+    let unit = if text.ends_with('h') { 3600 } else { 86_400 };
+    let number = text.strip_suffix(['h', 'd']).and_then(|n| n.parse::<u32>().ok()).and_then(|n| n.checked_mul(unit));
+    number.filter(|s| (1..=365 * 86_400).contains(s)).ok_or("hours or days up to a year, such as 12h or 7d".into())
+}
+
+pub fn main() -> ExitCode {
+    // key, store and socket are nobody else's
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return usage(&e),
+    };
+    let running = matches!(cli.command, Command::Run { .. });
+    match act(cli) {
+        Ok(text) => {
+            let _ = if text.is_empty() { Ok(()) } else { writeln!(std::io::stdout(), "{text}") };
+            ExitCode::SUCCESS
+        }
+        Err(Fail { code, text }) => {
+            if running {
+                log::alert("ended").with("error", text.replace('\n', " ")).write();
+            } else {
+                let _ = writeln!(std::io::stderr(), "{text}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// clap repeats what it does not understand, which could be a secret.
+fn usage(e: &clap::Error) -> ExitCode {
+    let help = matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
+    if !help && std::env::args().any(|a| a.contains("mrk_") || a.contains(':')) {
+        let _ = writeln!(std::io::stderr(), "Tokens and keys are never arguments: use a prompt, stdin or a file.");
+        return ExitCode::from(OPERATOR);
+    }
+    let _ = e.print();
+    if help { ExitCode::SUCCESS } else { ExitCode::from(OPERATOR) }
+}
+
+fn act(cli: Cli) -> Done<String> {
+    let config = Config::load(&cli.config)?;
+    let request = match cli.command {
+        Command::Setup { token_file, api_key_file } => {
+            return setup::setup(&config, token_file.as_deref(), api_key_file.as_deref());
+        }
+        Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
+        Command::Status => Request::Status {},
+        Command::Invite { valid } => Request::Invite { seconds: valid },
+        Command::Customers => Request::Customers {},
+        Command::Block { customer } => Request::Block { customer },
+        Command::Unblock { customer } => Request::Unblock { customer },
+        Command::Remove { customer } => Request::Remove { customer },
+        Command::Resolve { answer, outcome } => Request::Resolve { answer, arrived: outcome == Outcome::Sent },
+        Command::Decide { message, what } => Request::Decide { message, again: what == Decision::Again },
+        Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
+        Command::NewToken { token_file } => {
+            Request::NewToken { token: secret::read("Bot token", token_file.as_deref())? }
+        }
+    };
+    let reply = run::block_on(socket::call(&config, &request))??;
+    Ok(if cli.json { show::json(&reply) } else { show::text(&request, &reply) })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_link_is_valid_for_hours_or_days() {
+        assert_eq!((valid("12h"), valid("7d")), (Ok(43_200), Ok(604_800)));
+        for bad in ["", "7", "h", "0d", "-1d", "366d", "99999999999d", "1w"] {
+            assert!(valid(bad).is_err(), "{bad}");
+        }
+    }
+}
