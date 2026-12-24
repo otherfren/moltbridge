@@ -187,6 +187,10 @@ struct World {
     named: HashSet<String>,
     /// Whose text the bridge has got and has to keep.
     heard: HashSet<String>,
+    /// By request: the answer the last result showed.
+    newest: HashMap<String, String>,
+    /// When what is on the shelf came there.
+    since: HashMap<String, u64>,
     /// Requests the submitter saw answered while no answer was stored, and when.
     looks: HashMap<String, u64>,
     oracle: Oracle,
@@ -444,6 +448,8 @@ impl World {
             runs: 0,
             named: HashSet::new(),
             heard: HashSet::new(),
+            newest: HashMap::new(),
+            since: HashMap::new(),
             looks: HashMap::new(),
             oracle: Oracle::new(Pace::default(), budget),
             calm: 0,
@@ -569,9 +575,10 @@ impl World {
                 self.asked(&r).submitting = true;
             }
             Turn::Known(r) => {
-                let (key, status) = (&self.requests[&r].key, self.requests[&r].status);
-                let ended = matches!(status, Status::Withdrawn | Status::Discarded).then_some(Ended::Withdrawn);
-                self.store.accepted(key, &r, 7, status == Status::Answered, ended).expect("request id");
+                let (key, status) = (self.requests[&r].key.clone(), self.requests[&r].status);
+                let (ended, reports) = (self.ended(&r), self.reports_of(&r));
+                self.store.accepted(&key, &r, 7, status == Status::Answered, ended).expect("request id");
+                self.reported(&r, reports);
                 self.asked(&r).known = Some(t);
             }
             Turn::Add(item) => self.place(Item { placed: t, ..item }),
@@ -612,8 +619,11 @@ impl World {
                 if self.state(&r) != Some(InboxState::Open) {
                     return;
                 }
-                if matches!(status, Status::Withdrawn | Status::Discarded) {
-                    return self.store.end_request(&key, Ended::Withdrawn).expect("ended");
+                if let Some(ended) = self.ended(&r) {
+                    let reports = self.reports_of(&r);
+                    self.store.end_request(&key, ended).expect("ended");
+                    self.reported(&r, reports);
+                    return self.after_a_send();
                 }
                 self.store.looked_up(&key, status == Status::Answered).expect("looked up");
                 if status == Status::Answered {
@@ -678,6 +688,28 @@ impl World {
         }
     }
 
+    /// As the status tells it.
+    fn ended(&self, request: &str) -> Option<Ended> {
+        let r = &self.requests[request];
+        match r.status {
+            Status::Withdrawn | Status::Discarded => Some(Ended::Withdrawn),
+            _ => r.expired.then_some(Ended::Expired),
+        }
+    }
+
+    fn reports_of(&self, request: &str) -> usize {
+        let inbox = self.store.inbox().expect("read");
+        inbox.iter().filter_map(|m| m.report.as_ref()).filter(|r| r.request_id == request).count()
+    }
+
+    /// An answer that waits did not expire.
+    fn reported(&mut self, request: &str, before: usize) {
+        let waits = self.store.shelf().expect("read").iter().any(|s| s.is_answer_to(request));
+        if waits && self.reports_of(request) > before {
+            self.oracle.breaks("reported as expired while it waits", request.to_owned());
+        }
+    }
+
     fn restart(&mut self) {
         self.runs += 1;
         self.flights.clear();
@@ -703,6 +735,8 @@ impl World {
             self.requests.values_mut().filter(|r| r.chat == chat).for_each(|r| (r.known, r.submitting) = (None, false));
             // from now on what is listed for them is read as nobody's
             self.removed.insert(chat, self.t());
+            let requests = &self.requests;
+            self.newest.retain(|r, _| requests[r].chat != chat);
             let items = &self.items;
             self.heard.retain(|id| shelf.contains(id) || items.iter().any(|i| i.id == *id && i.chat != chat));
         }
@@ -764,6 +798,8 @@ impl World {
         self.settled.clear();
         self.to_confirm.clear();
         self.looks.clear();
+        self.newest.clear();
+        self.since.clear();
         self.restart();
     }
 
@@ -814,9 +850,13 @@ impl World {
             let at = outgoing.iter().position(|o| o.id == letter.id).expect("stored");
             self.oracle.sent(at, &outgoing, self.now);
             let part = (letter.id.clone(), letter.part);
-            let item = self.item(&letter.id);
+            let item = self.item(&letter.id).clone();
             if item.chat != letter.chat || !letter.text.expose().starts_with(&format!("{}/{}", part.0, part.1)) {
                 self.oracle.breaks("another text or customer", format!("{part:?}"));
+            }
+            let is_older = item.is_answer && self.newest.get(&item.request).is_some_and(|id| *id != item.id);
+            if is_older {
+                self.oracle.breaks("an older answer sent", format!("{part:?}"));
             }
             if !self.out.insert(part.clone()) {
                 self.oracle.breaks("sent twice", format!("{part:?}"));
@@ -990,7 +1030,27 @@ impl World {
         let time = |w: &mut World| Duration::from_millis(w.rng.below(500 * w.slow + 1));
         let to = self.now + time(self);
         self.pass(to, false);
+        let early = match &step {
+            Step::Do(Task::Read { request_id, .. }) if self.requests[request_id].submitting => Some(request_id.clone()),
+            _ => None,
+        };
+        let early = early.filter(|_| self.rng.one_in(3));
+        if let Some(r) = early.clone().filter(|_| self.rng.one_in(4)) {
+            self.turn(Turn::Answer(r, None));
+        }
         let reply = self.says(&step);
+        if let Some(r) = early {
+            self.turn(Turn::Known(r.clone()));
+            match self.rng.below(4) {
+                0 => self.turn(Turn::Expire(r)),
+                1 => self.turn(Turn::Answer(r, None)),
+                2 => {
+                    let at = self.t() + self.rng.below(5);
+                    self.later(at, Turn::Expire(r));
+                }
+                _ => {}
+            }
+        }
         let to = self.now + time(self);
         self.pass(to, false);
         if self.runs != run {
@@ -1008,6 +1068,9 @@ impl World {
         let outgoing = self.store.outgoing().expect("read");
         self.oracle.update(self.needs(&outgoing), &outgoing, self.now);
         let news = self.judged(&step, &reply, &outgoing);
+        if let Ok(Reply::Result(r)) = &reply {
+            self.shown(r);
+        }
         let gate = self.gate.clone();
         let pass = gate.enter(1, self.now).expect("free");
         self.desk.replied(&step, reply, view, &pass, self.now, &|_| ()).expect("store");
@@ -1017,6 +1080,23 @@ impl World {
         news(self);
         if matches!(step, Step::Do(Task::Read { .. } | Task::Check { .. } | Task::Answered { .. })) {
             self.after_a_send();
+        }
+    }
+
+    /// Of the answers to one request only the one the last result shows is kept.
+    fn shown(&mut self, r: &RequestResult) {
+        let (request, items) = (&r.request.id, &self.items);
+        let of_it = |id: &str| items.iter().any(|i| i.id == id && i.is_answer && i.request == *request);
+        let (oracle, expired) = (&self.oracle, r.request.status == Status::Answered);
+        let stays = |id: &str| match &r.answer {
+            Some(a) => a.id == id,
+            None => expired && oracle.is_named(id),
+        };
+        self.heard.retain(|id| !of_it(id) || stays(id));
+        match &r.answer {
+            Some(a) => drop(self.newest.insert(request.clone(), a.id.clone())),
+            None if self.newest.get(request).is_some_and(|id| !stays(id)) => drop(self.newest.remove(request)),
+            None => {}
         }
     }
 
@@ -1118,8 +1198,12 @@ impl World {
                     None if expired => named.map(|o| o.id.clone()),
                     None => None,
                 };
+                // to a report: whichever it is goes to nobody
+                let asked = &self.requests[&r.request.id];
+                let is_nobodys = asked.chat == NOBODY && asked.known.is_some();
                 Box::new(move |w| {
                     match (&holds, &task) {
+                        _ if is_nobodys => w.oracle.settled(&task),
                         (Some(id), Task::Read { id: asked, .. }) if id != asked => w.oracle.replaced(&task, w.now),
                         (None, Task::Read { .. } | Task::Answered { .. }) => w.oracle.nothing(&task, w.now),
                         _ => w.oracle.settled(&task),
@@ -1173,6 +1257,26 @@ impl World {
         let waits = |id: &&String| self.requests[&self.item(id).request].known.is_none();
         if let Some(id) = self.heard.iter().filter(waits).find(|id| !shelf.contains(id)).cloned() {
             self.oracle.breaks("lost from the shelf", id);
+        }
+        let mut last = HashMap::new();
+        for s in self.store.shelf().expect("read") {
+            if self.since.get(&s.answer.id).is_some_and(|seq| *seq != s.seq) {
+                self.oracle.breaks("its time on the shelf began anew", s.answer.id.clone());
+            }
+            let of_it = |id: &&String| s.answer.closes_request && **id != s.answer.id;
+            if let Some(id) = self.newest.get(&s.answer.request_id).filter(of_it) {
+                self.oracle.breaks("an older answer on the shelf", format!("{} beside {id}", s.answer.id));
+            }
+            last.insert(s.answer.id, s.seq);
+        }
+        self.since = last;
+        for (request, id) in &self.newest {
+            let holds = |o: OutboxRecord| o.holds && o.parts.iter().all(|p| p.mark != PartMark::Dropped);
+            let is_known = self.requests[request].known.is_some() && self.item(id).chat != NOBODY;
+            if is_known && !self.since.contains_key(id) && !self.store.answer(id).expect("read").is_some_and(holds) {
+                self.oracle.breaks("the newest answer replaced", id.clone());
+                break;
+            }
         }
     }
 

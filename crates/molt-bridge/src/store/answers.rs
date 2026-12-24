@@ -102,43 +102,62 @@ impl Store {
         })
     }
 
-    /// Keeps what was read until its request is known. Never refused: who reads asks
-    /// [`is_full`] first.
+    /// Keeps what was read until its request is known: of the answers to one request only this
+    /// one. Read again it waits no longer, and once given up it is not kept again. Never
+    /// refused: who reads asks [`is_full`] first.
     pub fn shelve(&self, answer: &NewAnswer) -> Result<()> {
         self.write(|tx| {
+            let (id, request_id) = (answer.id.as_bytes(), answer.request_id.as_bytes());
+            if answer.closes_request {
+                tx.drop_shelved(&answer.request_id, &answer.id)?;
+            }
+            let is_known = tx.get::<RequestRecord>(Table::Requests, request_id)?.is_some();
+            let given_up = !is_known && tx.is_noted(&answer.id, Unclaimed::UnknownRequest)?;
+            if given_up || tx.get::<Shelved>(Table::Shelf, id)?.is_some() {
+                return Ok(());
+            }
             tx.give_place(&answer.id)?;
-            let new = Shelved { answer: answer.clone(), seq: tx.next_seq()?, read_at: unix_now() };
-            tx.put(Table::Shelf, answer.id.as_bytes(), &new)
+            tx.put(Table::Shelf, id, &Shelved { answer: answer.clone(), seq: tx.next_seq()?, read_at: unix_now() })
+        })
+    }
+
+    /// The newest answer to a request not known here has no text: noted, and none older waits
+    /// any more. False if that is noted.
+    pub fn shelve_without_text(&self, id: &str, request_id: &str) -> Result<bool> {
+        self.write(|tx| {
+            tx.drop_shelved(request_id, "")?;
+            if tx.is_noted(id, Unclaimed::UnknownRequest)? {
+                return Ok(false);
+            }
+            tx.note(id, Unclaimed::UnknownRequest, Some(request_id)).map(|()| true)
+        })
+    }
+
+    /// The door has no answer to this request any more.
+    pub fn drop_shelved(&self, request_id: &str) -> Result<()> {
+        if !self.shelf()?.iter().any(|s| s.is_answer_to(request_id)) {
+            return Ok(());
+        }
+        self.write(|tx| tx.drop_shelved(request_id, ""))
+    }
+
+    /// Moves it to the outbox if it is still on the shelf and its request is a customer's.
+    /// True if there is something to send.
+    pub fn claim(&self, id: &str) -> Result<bool> {
+        self.write(|tx| {
+            let Some(s) = tx.get::<Shelved>(Table::Shelf, id.as_bytes())? else { return Ok(false) };
+            let request: Option<RequestRecord> = tx.get(Table::Requests, s.answer.request_id.as_bytes())?;
+            if request.is_none_or(|r| r.chat_id == NOBODY) {
+                return Ok(false);
+            }
+            tx.remove(Table::Shelf, id.as_bytes())?;
+            tx.store_answer(&s.answer)
         })
     }
 
     /// In the order of reading.
     pub fn shelf(&self) -> Result<Vec<Shelved>> {
         Ok(in_order(self.all(Table::Shelf)?))
-    }
-
-    /// `listed`: the answers that hold, by the queue. If another to the same request was read
-    /// since, it goes behind that one.
-    pub fn hold_on_shelf(&self, listed: &[&str]) -> Result<()> {
-        let mut last: HashMap<String, Shelved> = HashMap::new();
-        let mut held = Vec::new();
-        for s in self.shelf()?.into_iter().filter(|s| s.answer.closes_request) {
-            if listed.contains(&s.answer.id.as_str()) {
-                held.push(s.clone());
-            }
-            last.insert(s.answer.request_id.clone(), s);
-        }
-        held.retain(|s| last[&s.answer.request_id].answer.id != s.answer.id);
-        if held.is_empty() {
-            return Ok(());
-        }
-        self.write(|tx| {
-            for s in held {
-                let id = s.answer.id.clone();
-                tx.put(Table::Shelf, id.as_bytes(), &Shelved { seq: tx.next_seq()?, ..s })?;
-            }
-            Ok(())
-        })
     }
 
     /// It is about a report, so it is for nobody.
@@ -150,14 +169,13 @@ impl Store {
     /// it. Returns the ids.
     pub fn clear_shelf(&self, now: i64) -> Result<Vec<String>> {
         let before = now.saturating_sub(SHELF_KEPT);
-        let mut old = self.shelf()?;
-        old.retain(|s| s.read_at <= before);
-        if old.is_empty() {
+        let is_old = |s: &Shelved| s.read_at <= before;
+        if !self.shelf()?.iter().any(is_old) {
             return Ok(Vec::new());
         }
         self.write(|tx| {
             let mut gone = Vec::new();
-            for NewAnswer { id, request_id, .. } in old.into_iter().map(|s| s.answer) {
+            for NewAnswer { id, request_id, .. } in tx.shelf()?.into_iter().filter(is_old).map(|s| s.answer) {
                 if tx.get::<RequestRecord>(Table::Requests, request_id.as_bytes())?.is_some() {
                     continue;
                 }
@@ -420,6 +438,12 @@ fn finished(
     Ok(true)
 }
 
+impl Shelved {
+    pub fn is_answer_to(&self, request_id: &str) -> bool {
+        self.answer.closes_request && self.answer.request_id == request_id
+    }
+}
+
 impl OutboxRecord {
     /// What is not sent of an answer that no longer holds never is.
     pub(super) fn drop_unless_held(&mut self) {
@@ -443,6 +467,31 @@ pub fn is_full(shelf: &[Shelved]) -> bool {
 impl Tx<'_> {
     pub(super) fn shelf(&self) -> Result<Vec<Shelved>> {
         self.all(Table::Shelf).map(in_order)
+    }
+
+    /// Only the newest answer of a request holds.
+    fn drop_shelved(&self, request_id: &str, by: &str) -> Result<()> {
+        for s in self.shelf()?.iter().filter(|s| s.is_answer_to(request_id) && s.answer.id != by) {
+            self.remove(Table::Shelf, s.answer.id.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Ends a message as the door says. False if the answer that expired there waits on the
+    /// shelf: it is taken from there instead. One in the outbox has ended the message before.
+    pub(super) fn end(&self, m: &mut InboxRecord, ended: Ended) -> Result<bool> {
+        if let (Ended::Expired, false, Some(request_id)) = (ended, m.state == InboxState::Closed, &m.request_id) {
+            if self.shelf()?.iter().any(|s| s.is_answer_to(request_id)) {
+                (m.missing, m.answered) = (false, true);
+                return Ok(false);
+            }
+        }
+        self.close(m, ended).map(|()| true)
+    }
+
+    fn is_noted(&self, id: &str, why: Unclaimed) -> Result<bool> {
+        let notes: Vec<Note> = self.get(Table::Meta, NOTES)?.unwrap_or_default();
+        Ok(notes.iter().any(|n| n.id == id && n.why == why))
     }
 
     fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<()> {
@@ -533,8 +582,10 @@ impl Tx<'_> {
         self.put_answer(o)
     }
 
-    /// Only the newest answer of a request holds. DAO messages are not replaced.
+    /// Only the newest answer of a request holds, wherever it lies. DAO messages are not
+    /// replaced.
     pub(super) fn drop_replaced(&self, request: &RequestRecord, by: &str) -> Result<()> {
+        self.drop_shelved(&request.request_id, by)?;
         for id in request.answers.iter().filter(|id| *id != by) {
             let o: Option<OutboxRecord> = self.get(Table::Outbox, id.as_bytes())?;
             if let Some(mut o) = o.filter(|o| o.is_answer && o.holds) {

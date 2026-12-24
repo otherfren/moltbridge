@@ -113,7 +113,7 @@ impl Desk {
         let mut rest = Vec::new();
         for s in self.store.shelf()? {
             match self.store.request(&s.answer.request_id)? {
-                Some(r) if r.chat_id != NOBODY => self.put(s.answer, report)?,
+                Some(r) if r.chat_id != NOBODY => self.claim(s.answer, report)?,
                 Some(_) => {
                     self.store.unshelve(&s.answer.id)?;
                     self.fetch.learned(&s.answer.id, s.answer.request_id);
@@ -122,6 +122,13 @@ impl Desk {
             }
         }
         Ok(rest)
+    }
+
+    fn claim(&self, a: NewAnswer, report: Report) -> Stored<()> {
+        if self.store.claim(&a.id)? {
+            report(Event::Stored { id: a.id, request_id: a.request_id, parts: a.parts.len() });
+        }
+        Ok(())
     }
 
     fn unclaimed(&self, id: String, why: Unclaimed, about: Option<&str>, report: Report) -> Stored<()> {
@@ -198,7 +205,6 @@ impl Desk {
     fn listed(&mut self, q: Queue, now: Instant, report: Report) -> Stored<()> {
         let listed: Vec<&str> = q.entries.iter().map(entry_id).collect();
         self.store.put_in_order(&listed)?;
-        self.store.hold_on_shelf(&listed)?;
         if q.entries.len() + q.unknown < LIST_MAX {
             self.store.keep_notes(|id| listed.contains(&id))?;
         }
@@ -255,12 +261,17 @@ impl Desk {
     ) -> Stored<()> {
         let parts = parts(text);
         if parts.is_empty() {
-            // an answer without one still ends its request, so it is then read again
-            let why = if closes_request { Unclaimed::UnknownRequest } else { Unclaimed::NoText };
-            return self.unclaimed(id, why, Some(&request_id), report);
+            if !closes_request {
+                return self.unclaimed(id, Unclaimed::NoText, Some(&request_id), report);
+            }
+            // it still ends its request, so it is read again once that is known
+            if self.store.shelve_without_text(&id, &request_id)? {
+                report(Event::Unclaimed { id, why: Unclaimed::UnknownRequest });
+            }
+            return Ok(());
         }
         // only a message that did not say what it is about is read without room: it stays at the door
-        if is_full(&self.store.shelf()?) {
+        if !closes_request && is_full(&self.store.shelf()?) {
             return Ok(());
         }
         self.store.shelve(&NewAnswer { id, request_id, closes_request, parts })
@@ -271,6 +282,13 @@ impl Desk {
     fn result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
         let task = &w.task;
         let Some(request_id) = task.request_id() else { return Ok(()) };
+        // if the request became known during the call, this may be about the one on the shelf
+        let told = r.answer.as_ref();
+        for s in self.store.shelf()?.into_iter().filter(|s| s.is_answer_to(request_id)) {
+            if told.is_none_or(|a| a.text.is_none() && a.id == s.answer.id) && self.store.request(request_id)?.is_some() {
+                self.claim(s.answer, report)?;
+            }
+        }
         let Some(request) = self.store.request(request_id)? else { return self.unknown_result(w, r, now, report) };
         if request.chat_id == NOBODY {
             // to be confirmed: it became known during the call
@@ -332,6 +350,11 @@ impl Desk {
             return Ok(());
         };
         let Some(answer) = r.answer.filter(|a| a.text.is_some() || !r.request.expired) else {
+            // expired: the one on the shelf, unless the queue has named another since
+            let holds = |s: &Shelved| r.request.expired && self.fetch.is_checked(&s.answer.id);
+            if !self.store.shelf()?.iter().any(|s| s.is_answer_to(request_id) && holds(s)) {
+                self.store.drop_shelved(request_id)?;
+            }
             self.gone(w, now, report);
             return Ok(());
         };

@@ -403,11 +403,12 @@ impl Store {
                 }
             }
             if let Some(why) = ended {
-                tx.close(m, why)?;
-            } else if answered {
+                return Ok(tx.end(m, why)?.then_some(why));
+            }
+            if answered {
                 (m.missing, m.answered) = (false, true);
             }
-            Ok(ended)
+            Ok(None)
         })
     }
 
@@ -455,9 +456,9 @@ impl Store {
         })
     }
 
-    /// The same once the door has spoken.
-    pub(crate) fn end_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<()> {
-        self.change_message(key, |tx, m| tx.close(m, ended))
+    /// The same once the door has spoken. False if a text on the shelf answers it after all.
+    pub(crate) fn end_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<bool> {
+        self.change_message(key, |tx, m| tx.end(m, ended))
     }
 
     fn change_message<R>(

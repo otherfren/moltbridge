@@ -196,7 +196,10 @@ impl Submitter {
             Act::Accept { request_id, received_at, answered, then } => {
                 self.store.accepted(&m.key, &request_id, received_at, answered, then)
             }
-            Act::End(why) => self.store.end_request(&m.key, why).map(none),
+            Act::End(why) => match self.store.end_request(&m.key, why) {
+                Ok(false) => return Ok(Vec::new()),
+                ended => ended.map(|_| None),
+            },
             Act::NotTaken => self.store.not_taken(&m.key),
             Act::Undecided => self.store.leave_undecided(&m.key),
             Act::Rekey => match self.store.not_taken(&m.key) {

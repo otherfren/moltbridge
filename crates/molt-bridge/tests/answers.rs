@@ -1072,7 +1072,7 @@ async fn a_full_shelf_keeps_no_known_request_waiting() {
 }
 
 #[tokio::test]
-async fn of_two_answers_on_the_shelf_the_one_listed_last_counts() {
+async fn only_the_answer_read_last_stays_on_the_shelf() {
     let mut b = Bridge::new().await;
     let r = b.start();
     let mut taken = b.door.barrier(Route::Submit, Point::After);
@@ -1082,11 +1082,12 @@ async fn of_two_answers_on_the_shelf_the_one_listed_last_counts() {
     let first = b.door.answer(&request);
     r.until("the first", || b.s().shelf().expect("read").len() == 1).await;
     b.door.displace(&request);
-    b.door.answer_with(&request, Some("Six."), None);
-    r.until("the second", || b.s().shelf().expect("read").len() == 2).await;
+    let second = b.door.answer_with(&request, Some("Six."), None);
+    let is_there = |id: &str| b.s().shelf().expect("read").iter().map(|s| s.answer.id.as_str()).eq([id]);
+    r.until("the second instead", || is_there(&second)).await;
     b.door.displace(&request);
     b.door.answer_as(&request, &first, Some("Five."), None);
-    b.quiet(&r).await;
+    r.until("the first again", || is_there(&first)).await;
     expire(&b);
     r.stop().await;
     b.restart();
@@ -1094,6 +1095,77 @@ async fn of_two_answers_on_the_shelf_the_one_listed_last_counts() {
     taken.open();
     r.until("sent", || b.texts(ANNA) == ["Five."]).await;
     r.stop().await;
+}
+
+/// `Anna`'s request, answered with "Five.", which is on the shelf: the reply to its submit is held.
+async fn five_on_the_shelf(b: &mut Bridge, r: &Running) -> (String, door::Barrier) {
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    let request = b.door.requests()[0].id.clone();
+    b.door.answer(&request);
+    r.until("shelved", || b.s().shelf().expect("read").len() == 1).await;
+    (request, taken)
+}
+
+#[tokio::test]
+async fn an_answer_read_while_its_request_became_known_replaces_the_shelved_one() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (request, taken) = five_on_the_shelf(&mut b, &r).await;
+    let mut read = b.door.barrier(Route::Result, Point::After);
+    b.door.displace(&request);
+    let six = b.door.answer_with(&request, Some("Six."), None);
+    read.reached().await;
+    let _second = b.door.barrier(Route::Result, Point::Before);
+    taken.open();
+    r.until("known", || b.s().request(&request).expect("read").is_some()).await;
+    read.open();
+    r.event(|e| matches!(e, Event::Stored { id, .. } if *id == six)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.stop().await;
+    expire(&b);
+    b.restart();
+    let r = b.start();
+    r.until("sent", || !b.texts(ANNA).is_empty()).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["Six."]);
+}
+
+#[tokio::test]
+async fn an_answer_without_text_replaces_the_shelved_one() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (request, taken) = five_on_the_shelf(&mut b, &r).await;
+    b.door.displace(&request);
+    b.door.answer_with(&request, None, Some(json!({"n": 6})));
+    r.event(|e| matches!(e, Event::Unclaimed { why: Unclaimed::UnknownRequest, .. })).await;
+    expire(&b);
+    taken.open();
+    r.until("known", || b.s().request(&request).expect("read").is_some()).await;
+    r.stop().await;
+    // asks for the status at once
+    let r = b.start();
+    r.until("ended", || b.s().inbox().expect("inbox")[0].state == InboxState::Closed).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!((b.texts(ANNA).len(), b.reports().len()), (0, 1));
+}
+
+#[tokio::test]
+async fn a_repeated_submit_that_tells_of_an_expired_answer_reports_none_that_waits() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (_, lost) = five_on_the_shelf(&mut b, &r).await;
+    expire(&b);
+    drop(lost);
+    r.until("sent", || b.texts(ANNA) == ["Five."]).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.reports(), [] as [Value; 0]);
+    let inbox = b.s().inbox().expect("inbox");
+    assert_eq!((inbox.len(), inbox[0].state, inbox[0].ended), (1, InboxState::Closed, None));
 }
 
 #[tokio::test]

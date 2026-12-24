@@ -578,16 +578,82 @@ fn a_shelved_text_without_a_request_is_given_up_and_noted_after_seven_days() {
 }
 
 #[test]
+fn the_same_text_read_again_does_not_wait_longer() {
+    let p = Place::new();
+    let s = p.create();
+    let new = answer("a1", &["x"]);
+    s.shelve(&new).expect("shelve");
+    let first = s.shelf().expect("read");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    s.shelve(&new).expect("again");
+    assert_eq!(s.shelf().expect("read"), first);
+    assert_eq!(s.clear_shelf(first[0].read_at + SHELF_KEPT).expect("clear"), ["a1"]);
+    s.shelve(&new).expect("given up");
+    assert!(s.shelf().expect("read").is_empty());
+}
+
+fn on_the_shelf(s: &Store) -> Vec<String> {
+    s.shelf().expect("read").into_iter().map(|s| s.answer.id).collect()
+}
+
+#[test]
+fn whatever_a_result_shows_takes_the_older_answer_off_the_shelf_in_one_commit() {
+    type Shown = fn(&Store);
+    let shown: [(Shown, bool, &[&str]); 6] = [
+        (|s| s.shelve(&answer("a2", &["y"])).expect("shelve"), false, &["m1", "a2"]),
+        (|s| assert!(s.shelve_without_text("a2", "r1").expect("note")), false, &["m1"]),
+        (|s| s.drop_shelved("r1").expect("drop"), false, &["m1"]),
+        (|s| assert!(s.store_answer(&answer("a2", &["y"])).expect("store")), true, &["m1"]),
+        (|s| s.answer_without_text("r1").expect("no text"), true, &["m1"]),
+        (|s| assert!(s.answer_expired("r1").expect("expired")), true, &["m1"]),
+    ];
+    for (i, (show, is_known, want)) in shown.into_iter().enumerate() {
+        let p = Place::new();
+        let s = p.create();
+        s.shelve(&NewAnswer { closes_request: false, ..answer("m1", &["news"]) }).expect("shelve");
+        s.shelve(&answer("a1", &["x"])).expect("shelve");
+        s.shelve(&NewAnswer { request_id: "r9".into(), ..answer("a9", &["x"]) }).expect("shelve");
+        if is_known {
+            open_request(&s);
+        }
+        let commits = *s.commits().borrow();
+        show(&s);
+        assert_eq!(*s.commits().borrow(), commits + 1, "{i}");
+        let left: Vec<String> = on_the_shelf(&s).into_iter().filter(|id| id != "a9").collect();
+        assert_eq!(left, want, "{i}");
+        assert!(!s.claim("a1").expect("no longer there"), "{i}");
+        assert!(s.answer("a1").expect("read").is_none(), "{i}");
+    }
+}
+
+#[test]
+fn an_answer_that_waits_did_not_expire() {
+    let p = Place::new();
+    let s = p.create();
+    s.shelve(&answer("a1", &["x"])).expect("shelve");
+    let key = open_request(&s);
+    assert!(!s.end_request(&key, Ended::Expired).expect("on the shelf"));
+    let m = s.message(&key).expect("read").expect("message");
+    assert_eq!((m.state, m.answered), (InboxState::Open, true));
+    assert!(s.claim("a1").expect("claim"));
+    assert!(matches!(s.end_request(&key, Ended::Expired), Err(Error::Illegal(_))), "in the outbox");
+    assert_eq!((state_of(&s, &key), marks(&s, "a1")), (InboxState::Closed, vec![PENDING]));
+    assert!(reports(&s).is_empty() && on_the_shelf(&s).is_empty());
+}
+
+#[test]
 fn a_shelf_is_full_by_number_or_by_size() {
     let p = Place::new();
     let s = p.create();
-    let shelve = |i: usize, text: &str| s.shelve(&answer(&format!("m{i}"), &[text])).expect("shelve");
+    let shelve = |i: usize, text: &str| {
+        s.shelve(&NewAnswer { closes_request: false, ..answer(&format!("m{i}"), &[text]) }).expect("shelve");
+    };
     (1..SHELF_MAX).for_each(|i| shelve(i, "x"));
     assert!(!is_full(&s.shelf().expect("read")));
     shelve(0, "x");
     assert!(is_full(&s.shelf().expect("read")));
     (1..SHELF_MAX).for_each(|i| s.unshelve(&format!("m{i}")).expect("unshelve"));
-    shelve(0, &"x".repeat(SHELF_BYTES));
+    shelve(1, &"x".repeat(SHELF_BYTES));
     assert!(is_full(&s.shelf().expect("read")));
 }
 
