@@ -289,6 +289,38 @@ impl Whole {
         self.between.keep(None);
         self.settled(200).await;
         eprintln!("  killed between a message and the answer before it");
+        self.shelf().await;
+    }
+
+    /// The DAO writes about a request the bridge does not know the id of yet.
+    async fn shelf(&mut self) {
+        let b = bruno();
+        let id = b.id.to_string();
+        self.between.keep(Some("/v1/requests"));
+        self.write(&b, "Can you dye this maroon?");
+        let r = self.asks("Can you dye this maroon?").await;
+        self.between.kept().await;
+        let news = "Maroon takes a week.";
+        self.texts.push(news.into());
+        self.due.entry(b.id).or_default().push(news.into());
+        self.lab.decide("consulate_send", json!({"key": self.key.0, "about": r["id"], "text": news})).await;
+        self.bridge.until_status("on the shelf", 300, |s| s["shelf"]["waiting"] == 1).await;
+        assert!(self.bridge.say(&["status"]).await.contains("1 from the DAO to an unknown request"));
+        eprintln!("  on the shelf, remove: {}", self.bridge.refused(&["remove", &id]).await.trim());
+        self.bridge.say(&["block", &id]).await;
+        self.again(None).await;
+        self.bridge.until_status("off the shelf, and held", 300, |s| {
+            s["shelf"]["waiting"] == 0 && s["held"]["customer_blocked"] == 1
+        })
+        .await;
+        eprintln!("  off the shelf, remove: {}", self.bridge.refused(&["remove", &id]).await.trim());
+        assert!(!self.got(&b).iter().any(|t| t == news));
+        self.bridge.say(&["unblock", &id]).await;
+        self.gets(&b, news, 200).await;
+        self.answer(&r, &b, "Dyed, and maroon.").await;
+        self.gets(&b, "Dyed, and maroon.", 200).await;
+        self.settled(200).await;
+        eprintln!("  killed with a message on the shelf");
     }
 
     /// SIGKILL and a new start. The rule holds before the new one can call.

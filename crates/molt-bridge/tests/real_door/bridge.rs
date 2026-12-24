@@ -60,14 +60,26 @@ impl Bridge {
 
     /// What it prints; the bridge has to agree.
     pub async fn say(&self, args: &[&str]) -> String {
+        let (done, text) = self.ask(args).await;
+        assert!(done, "{args:?}: {text}");
+        text
+    }
+
+    /// Why it does not agree.
+    pub async fn refused(&self, args: &[&str]) -> String {
+        let (done, text) = self.ask(args).await;
+        assert!(!done, "{args:?}: {text}");
+        text
+    }
+
+    async fn ask(&self, args: &[&str]) -> (bool, String) {
         let mut c = self.command(args);
         let out = tokio::task::spawn_blocking(move || c.output().expect("runs")).await.expect("join");
         let text = [String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)].concat();
         if args[0] != "customers" {
             self.printed.lock().expect("printed").extend(text.as_bytes());
         }
-        assert!(out.status.success(), "{args:?}: {text}");
-        text
+        (out.status.success(), text)
     }
 
     /// With a secret from a file.
@@ -131,7 +143,7 @@ impl Bridge {
 /// Between bridge and door. It can keep the door's reply to itself.
 pub struct Between {
     pub port: u16,
-    /// Calls whose path contains this get no reply.
+    /// Calls whose path ends like this get no reply; with a slash at its end, all below it.
     mute: Arc<Mutex<Option<&'static str>>>,
     muted: watch::Receiver<usize>,
 }
@@ -198,7 +210,7 @@ async fn pass(
     to.write_all(&call[head..]).await?;
     let mut said = Vec::new();
     to.read_to_end(&mut said).await?;
-    let kept = rule.lock().expect("mute").is_some_and(|part| path.contains(part));
+    let kept = rule.lock().expect("mute").is_some_and(|part| path.ends_with(part) || part.ends_with('/') && path.contains(part));
     if kept {
         seen.send_modify(|n| *n += 1);
         // until the bridge hangs up
