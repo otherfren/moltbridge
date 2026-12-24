@@ -194,12 +194,7 @@ impl Submitter {
         let done = match act {
             Act::None => return Ok(event.into_iter().collect()),
             Act::Accept { request_id, received_at, answered, then } => {
-                let closed = self.store.store_request_id(&m.key, &request_id, received_at);
-                match (closed, then) {
-                    (Ok(None), None) if answered => self.store.looked_up(&m.key, true).map(none),
-                    (Ok(None), Some(why)) => self.store.end_request(&m.key, why).map(|()| Some(why)),
-                    (closed, _) => closed,
-                }
+                self.store.accepted(&m.key, &request_id, received_at, answered, then)
             }
             Act::End(why) => self.store.end_request(&m.key, why).map(none),
             Act::NotTaken => self.store.not_taken(&m.key),

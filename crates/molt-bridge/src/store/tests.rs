@@ -1159,6 +1159,35 @@ fn a_dead_key_leaves_the_decision_to_the_operator() {
 }
 
 #[test]
+fn an_undecided_body_keeps_its_key_over_renewals() {
+    let p = Place::new();
+    let s = p.create();
+    let key = submitting(&s);
+    s.leave_undecided(&key).expect("undecided");
+    for (i, secret) in ["k2", "k3", "k4"].into_iter().enumerate() {
+        assert_eq!(s.add_door_key(&door_key(secret)).expect("renew"), i as u32 + 2);
+    }
+    assert_eq!(s.renew_door_key(&door_key("first"), true).expect("back"), 5);
+    s.rekey_body(&key, 5).expect("sent again on request");
+    let body = record(&s, &key).body.expect("body");
+    assert_eq!((body.key_generation, body.maybe_taken), (5, true), "the same secret, so only a repeat");
+}
+
+#[test]
+fn what_a_submit_tells_is_one_commit() {
+    for (answered, ended) in [(true, None), (false, Some(Ended::Discarded)), (false, None)] {
+        let p = Place::new();
+        let s = p.create();
+        let key = submitting(&s);
+        let commits = *s.commits().borrow();
+        assert_eq!(s.accepted(&key, "r1", 7, answered, ended).expect("accepted"), ended);
+        assert_eq!(*s.commits().borrow(), commits + 1);
+        let m = record(&s, &key);
+        assert_eq!((m.request_id.as_deref(), m.answered, m.ended), (Some("r1"), answered, ended));
+    }
+}
+
+#[test]
 fn only_the_first_refusals_are_certain() {
     let p = Place::new();
     let s = p.create();

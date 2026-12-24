@@ -367,39 +367,31 @@ impl Store {
     /// Stores the id the door returned. Repeating the same id is harmless. Returns the
     /// reason if the message was to be closed and now is.
     pub fn store_request_id(&self, key: &IdempotencyKey, request_id: &str, received_at: i64) -> Result<Option<Ended>> {
+        self.accepted(key, request_id, received_at, false, None)
+    }
+
+    /// The same with what else the door said: whether it is answered, or how it ended.
+    pub(crate) fn accepted(
+        &self,
+        key: &IdempotencyKey,
+        request_id: &str,
+        received_at: i64,
+        answered: bool,
+        ended: Option<Ended>,
+    ) -> Result<Option<Ended>> {
         self.change_message(key, |tx, m| {
-            let same = m.request_id.as_deref() == Some(request_id);
-            if same && m.state == InboxState::Open {
-                return Ok(None);
+            if m.request_id.as_deref() != Some(request_id) || m.state != InboxState::Open {
+                tx.map(m, request_id, received_at)?;
+                if let Some(why) = tx.close_as_wished(m)? {
+                    return Ok(Some(why));
+                }
             }
-            if m.state != InboxState::Submitting {
-                return Err(Error::Illegal("request id on a message that is not submitting"));
+            if let Some(why) = ended {
+                tx.close(m, why)?;
+            } else if answered {
+                (m.missing, m.answered) = (false, true);
             }
-            if m.request_id.is_some() && !same {
-                return Err(Error::Illegal("another request id"));
-            }
-            let known: Option<RequestRecord> = tx.get(Table::Requests, request_id.as_bytes())?;
-            if known.as_ref().is_some_and(|r| r.key != *key) {
-                return Err(Error::Illegal("request id of another message"));
-            }
-            if known.is_none() {
-                let request = RequestRecord {
-                    request_id: request_id.to_owned(),
-                    key: key.clone(),
-                    chat_id: m.chat_id,
-                    message_id: m.message_id,
-                    answers: Vec::new(),
-                };
-                tx.put(Table::Requests, request_id.as_bytes(), &request)?;
-            }
-            tx.stop_waiting(m)?;
-            m.request_id = Some(request_id.to_owned());
-            m.received_at = Some(received_at);
-            m.state = InboxState::Open;
-            if let Some(id) = m.report.as_ref().and_then(|r| r.answer_id.as_deref()) {
-                tx.report_taken(id)?;
-            }
-            tx.close_as_wished(m)
+            Ok(ended)
         })
     }
 
@@ -678,7 +670,7 @@ impl Tx<'_> {
         }
         let in_use: Vec<u32> = inbox
             .into_iter()
-            .filter(|m| matches!(m.state, InboxState::Submitting | InboxState::Open))
+            .filter(|m| m.state != InboxState::Closed)
             .filter_map(|m| m.body.map(|b| b.key_generation))
             .collect();
         keys.retain(|k| k.generation + 1 >= generation || in_use.contains(&k.generation));
@@ -805,6 +797,37 @@ impl Tx<'_> {
             self.put(Table::Customers, &id.0.to_le_bytes(), &new)?;
         }
         Ok(())
+    }
+
+    fn map(&self, m: &mut InboxRecord, request_id: &str, received_at: i64) -> Result<()> {
+        if m.state != InboxState::Submitting {
+            return Err(Error::Illegal("request id on a message that is not submitting"));
+        }
+        if m.request_id.as_deref().is_some_and(|known| known != request_id) {
+            return Err(Error::Illegal("another request id"));
+        }
+        match self.get::<RequestRecord>(Table::Requests, request_id.as_bytes())? {
+            Some(r) if r.key != m.key => return Err(Error::Illegal("request id of another message")),
+            Some(_) => {}
+            None => {
+                let request = RequestRecord {
+                    request_id: request_id.to_owned(),
+                    key: m.key.clone(),
+                    chat_id: m.chat_id,
+                    message_id: m.message_id,
+                    answers: Vec::new(),
+                };
+                self.put(Table::Requests, request_id.as_bytes(), &request)?;
+            }
+        }
+        self.stop_waiting(m)?;
+        m.request_id = Some(request_id.to_owned());
+        m.received_at = Some(received_at);
+        m.state = InboxState::Open;
+        match m.report.as_ref().and_then(|r| r.answer_id.as_deref()) {
+            Some(id) => self.report_taken(id),
+            None => Ok(()),
+        }
     }
 
     /// Not for a customer who is not active; a report is nobody's.
