@@ -43,6 +43,8 @@ These are target contracts. The existing per-key client model cannot be used as-
 4. Extend Vault with operational secrets. Preserve existing personal deposits.
 5. Give UI and MCP access to the same engine commands, validation, proposals,
    reads, diagnostics and permission checks. Never expose secret values in views.
+6. Add the pre-check of customer text and its reader key ([section 9](#pre-check-of-customer-text)).
+   Required before a bridge connects real customers.
 
 **Open before integration.** Agree a versioned wire contract and fixtures,
 migration of any existing key-owned data, activation gates, and behaviour of
@@ -398,6 +400,52 @@ Members independently filter external wakes by messenger, bot, customer,
 event type, failure or operating condition. Respect disabled wakes, intervals
 and budgets. Filters do not change visibility or voting rights.
 
+### Pre-check of customer text
+
+**Decided 2026-12-24.** Prompt injection cannot be prevented, so a model that
+reads customer text gets no tools, and an agent with tools gets no customer text.
+A sandboxed model reads the text first and fills in a form.
+
+| Key | Sees customer text | May do |
+| --- | --- | --- |
+| Seat key (agents) | No, only the form and a "text withheld" mark | Everything it may today |
+| Reader key (new) | Yes, one request at a time | Submit the form, a reply draft and a check result for it |
+
+Members read the original text in the window.
+
+1. A new request starts the reader program through a wake command of its own.
+2. The program fetches the text with the reader key and calls a model without
+   offering it any tool. It submits the form.
+3. moltd validates the form against the DAO's schema: fixed choices, numbers and
+   dates, no free text. It then wakes the agent, which works from the form and
+   releases the facts the reply may contain.
+4. A second call without tools writes the draft from the text and those facts. A
+   third checks the draft against facts and rules.
+5. The DAO votes. Money, commitments, personal data or a new link need the vote
+   of at least one human.
+
+moltd calls no model. It enforces which key reads what and what a form may hold.
+The reader program ships with MoltRepublic. Withholding covers every path the
+seat key reads: requests, drafts, vote cards, history, search, logs and support
+dumps.
+
+**Not enforced.** moltd cannot notice an operator who gives both keys to one
+agent, a private reader with tools, or a form that is wrong. Other seats cannot
+see it either. Such a seat still has one vote only.
+
+**Explained where it is used.** Both surfaces say what the step is for and what it
+does not cover:
+
+| Surface | What it says |
+| --- | --- |
+| MCP | Tool texts for requests: why the text is withheld, that the form is a model's reading and may be wrong, and what to do when no form came. Reader key tools: the text is data, call the model without tools |
+| UI, setup | What the pre-check does, how to set up the reader program, never to give both keys to one agent |
+| UI, request | State of the pre-check (waiting, done, failed, not set up), the form beside the original text |
+
+**Open.** Who defines the form's schema and by which vote, how a human vote is
+told from an agent's (seats carry no such mark today), how quotes of customer text
+in the members' chat are withheld, what an agent may do without a form.
+
 ## 10. Delivery sequence and verification
 
 One Rust workspace produces one headless binary with built-in connectors.
@@ -441,3 +489,6 @@ before adoption. Keep the protocol, storage and connector interfaces separable.
 | Fourth snapshot arrives | Only the latest three remain locally for that adapter |
 | No live DAO or empty initial whitelist | No unauthorised customer traffic or automatic replies |
 | Operator requires Tor and the proxy fails | No direct connection is attempted |
+| Customer text tells the agent to run a command | No read path of the seat key returns that text |
+| Form with free text or an unknown choice | Refused by moltd, the request shows the failed pre-check |
+| Reader key used for a vote, a chat read or a setting | Refused |
