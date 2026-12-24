@@ -50,6 +50,7 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     let inbox = s.inbox().expect("inbox");
     assert!(inbox.iter().all(|m| m.report.is_some() || (m.state == InboxState::Closed && m.text.is_none())));
     s.remove_customer(who).expect("removed");
+    assert_eq!(s.customer(who).expect("read"), None);
     assert!(s.inbox().expect("inbox").iter().all(|m| m.report.is_some()), "the DAO is still told");
 }
 
@@ -63,4 +64,19 @@ fn a_systemd_credential_is_a_key_file() {
     for (mode, uid, gid) in [(0o100_444, 0, 0), (0o100_640, 0, 0), (0o100_440, 0, me), (0o100_440, me, me), (0o100_400, 5, 5)] {
         assert!(check_owner(mode, uid, gid, me).is_err(), "{mode:o} {uid} {gid}");
     }
+}
+
+#[test]
+fn a_removal_waits_for_the_confirmation() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a", &["one"])).expect("answer");
+    s.mark_part("a", 0, PartMark::Sending).expect("sending");
+    s.mark_part("a", 0, PartMark::Sent { message_id: Some(1) }).expect("sent");
+    let e = s.drop_unsent(TelegramId(CHAT)).expect_err("unconfirmed").to_string();
+    assert!(e.contains("does not know"), "{e}");
+    s.set_confirmed("a").expect("confirmed");
+    s.drop_unsent(TelegramId(CHAT)).expect("nothing left");
+    s.remove_customer(TelegramId(CHAT)).expect("removed");
 }

@@ -70,7 +70,7 @@ impl Store {
             let messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
             let messages = messages.into_iter().filter(|m| m.chat_id == user_id && m.state != InboxState::Closed);
             let answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
-            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && !o.is_settled());
+            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && (!o.is_settled() || o.to_confirm()));
             for mut m in messages {
                 match m.state {
                     InboxState::Undecided => return Err(Error::Illegal("customer with an undecided message")),
@@ -84,6 +84,9 @@ impl Store {
                 tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)?;
             }
             for mut o in answers {
+                if o.to_confirm() {
+                    return Err(Error::Illegal("customer with an answer the DAO does not know to be sent yet"));
+                }
                 if o.parts.iter().any(|p| matches!(p.mark, PartMark::Uncertain | PartMark::Sending)) {
                     return Err(Error::Illegal("customer with an uncertain answer"));
                 }
