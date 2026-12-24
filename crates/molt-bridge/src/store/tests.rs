@@ -390,12 +390,12 @@ fn another_schema_version_is_refused() {
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
     drop(s);
-    for version in [6u32, 8] {
+    for version in [7u32, 9] {
         let s = p.open();
         raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
         drop(s);
         let opened = Store::open(&p.data, &p.key);
-        assert!(matches!(opened, Err(Error::Schema { found, known: 7 }) if found == version));
+        assert!(matches!(opened, Err(Error::Schema { found, known: 8 }) if found == version));
         let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
         let tx = begin_write(&db).expect("tx");
         tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
@@ -1036,7 +1036,7 @@ fn a_request_the_door_lost_is_sent_again_and_stays_itself() {
     let m = record(&s, &key);
     assert_eq!((m.state, m.missing, m.received_at), (InboxState::Open, true, Some(60)));
     assert!(matches!(s.reopen_request(&key), Err(Error::Illegal(_))), "only once");
-    s.found_request(&key).expect("found");
+    s.looked_up(&key, false).expect("found");
     assert!(!record(&s, &key).missing);
     s.reopen_request(&key).expect("lost another time");
 }
@@ -1183,7 +1183,7 @@ fn a_request_sent_again_waits_again() {
     s.reopen_request(&key).expect("reopen");
     assert_eq!(waiting(), (2, 2 + TEXT.len()));
     s.store_request_id(&key, "r1", 7).expect("id");
-    s.found_request(&key).expect("found");
+    s.looked_up(&key, false).expect("found");
     assert_eq!(waiting(), (1, 2));
     // the answer can come before the door's reply
     s.reopen_request(&key).expect("reopen");

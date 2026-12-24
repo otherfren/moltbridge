@@ -1,5 +1,6 @@
 //! What becomes of a stored answer until its records are deleted.
 
+use std::collections::HashMap;
 use std::ops::Bound;
 
 use redb::{ReadableDatabase, ReadableTable};
@@ -15,6 +16,7 @@ use super::{Error, Result};
 
 const OUTGOING: &[u8] = b"outgoing";
 const NOTES: &[u8] = b"notes";
+const PLACES: &[u8] = b"places";
 
 /// Seconds a closed request stays known.
 pub const MAP_KEPT: i64 = 30 * 24 * 60 * 60;
@@ -52,15 +54,65 @@ impl Store {
         })
     }
 
-    /// Answers that still have to be sent, confirmed or resolved, oldest first.
+    /// Answers that still have to be sent, confirmed or resolved: first what has begun, then in
+    /// the order of the door's queue.
     pub fn outgoing(&self) -> Result<Vec<OutboxRecord>> {
         let ids: Vec<String> = self.get(Table::Meta, OUTGOING)?.unwrap_or_default();
         let mut found = Vec::new();
         for id in ids {
             found.extend(self.answer(&id)?);
         }
-        found.sort_by_key(|o| o.seq);
+        let places = self.places()?;
+        found.sort_by_key(|o| (!o.is_begun(), places.get(&o.id).copied().unwrap_or(o.seq), o.seq));
         Ok(found)
+    }
+
+    /// Where each answer and message stands in the order of the door's queue, by id.
+    pub fn places(&self) -> Result<HashMap<String, u64>> {
+        Ok(self.get(Table::Meta, PLACES)?.unwrap_or_default())
+    }
+
+    /// Takes over the order of a new list. What it does not name keeps its place while there
+    /// is something to do for it.
+    pub fn put_in_order(&self, listed: &[&str]) -> Result<()> {
+        let places = self.places()?;
+        let open: Vec<String> = self.outgoing()?.into_iter().map(|o| o.id).chain(self.shelf()?.into_iter().map(|s| s.id)).collect();
+        let in_order = listed.is_sorted_by_key(|id| places.get(*id)) && listed.iter().all(|id| places.contains_key(*id));
+        if in_order && places.keys().all(|id| listed.contains(&id.as_str()) || open.contains(id)) {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut places = places;
+            places.retain(|id, _| listed.contains(&id.as_str()) || open.contains(id));
+            let mut last = 0;
+            for id in listed {
+                last = match places.get(*id) {
+                    Some(place) if *place > last => *place,
+                    _ => tx.next_seq()?,
+                };
+                places.insert((*id).to_owned(), last);
+            }
+            tx.put(Table::Meta, PLACES, &places)
+        })
+    }
+
+    /// Keeps what was read until its request is known.
+    pub fn shelve(&self, new: &NewAnswer) -> Result<()> {
+        self.write(|tx| {
+            tx.give_place(&new.id)?;
+            tx.put(Table::Shelf, new.id.as_bytes(), new)
+        })
+    }
+
+    pub fn shelf(&self) -> Result<Vec<NewAnswer>> {
+        self.all(Table::Shelf)
+    }
+
+    pub fn unshelve(&self, id: &str) -> Result<()> {
+        if self.get::<NewAnswer>(Table::Shelf, id.as_bytes())?.is_none() {
+            return Ok(());
+        }
+        self.write(|tx| tx.remove(Table::Shelf, id.as_bytes()))
     }
 
     /// Marks a part `sending` and returns its text. `None` if it cannot go now: something
@@ -162,7 +214,7 @@ impl Store {
                 let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
                 // without its body it could not be sent once more
                 if m.state == InboxState::Closed && m.body.is_some() {
-                    (m.state, m.closed_at) = (InboxState::Open, None);
+                    (m.state, m.closed_at, m.answered) = (InboxState::Open, None, false);
                     tx.put(Table::Inbox, key, &m)?;
                 }
             }
@@ -179,7 +231,7 @@ impl Store {
             let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
             tx.stop_waiting(&m)?;
             (m.state, m.ended, m.closed_at) = (InboxState::Closed, Some(Ended::NoText), Some(unix_now()));
-            (m.closing, m.missing) = (None, false);
+            (m.closing, m.missing, m.answered) = (None, false, false);
             (m.text, m.body) = (None, None);
             tx.put(Table::Inbox, key, &m)
         })
@@ -197,7 +249,7 @@ impl Store {
             let news = m.state != InboxState::Closed;
             if news {
                 (m.state, m.body, m.closed_at) = (InboxState::Closed, None, Some(unix_now()));
-                (m.closing, m.missing) = (None, false);
+                (m.closing, m.missing, m.answered) = (None, false, false);
                 tx.put(Table::Inbox, key, &m)?;
             }
             Ok(news)
@@ -339,6 +391,16 @@ impl Tx<'_> {
         Ok(self.get(Table::Meta, OUTGOING)?.unwrap_or_default())
     }
 
+    /// Behind all others, if it has none.
+    pub(super) fn give_place(&self, id: &str) -> Result<()> {
+        let mut places: HashMap<String, u64> = self.get(Table::Meta, PLACES)?.unwrap_or_default();
+        if places.contains_key(id) {
+            return Ok(());
+        }
+        places.insert(id.to_owned(), self.next_seq()?);
+        self.put(Table::Meta, PLACES, &places)
+    }
+
     /// Keeps the list of answers with something left to do.
     pub(super) fn track(&self, id: &str, open: bool) -> Result<()> {
         let mut ids = self.outgoing()?;
@@ -472,6 +534,7 @@ impl Tx<'_> {
             request_id: None,
             received_at: None,
             missing: false,
+            answered: false,
             state: InboxState::New,
             closing: None,
             ended: None,

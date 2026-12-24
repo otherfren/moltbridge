@@ -37,6 +37,7 @@ fn msg(who: i64, id: i64, state: InboxState) -> InboxRecord {
         request_id: (state == InboxState::Open).then(|| format!("r{id}")),
         received_at: (state == InboxState::Open).then_some(WALL - 7200),
         missing: false,
+        answered: false,
         state,
         closing: None,
         ended: None,
@@ -236,8 +237,9 @@ fn an_answer_seen_by_a_poll_makes_room() {
     d.asked(&inbox[1], Ok(is(Status::Open)));
     assert_eq!(d.waits(&inbox), Some(60));
     let key = inbox[0].key.clone();
-    assert_eq!(d.asked(&inbox[0], Ok(is(Status::Answered))), (Act::None, Some(Event::Answered { key })));
-    assert_eq!(d.asked(&inbox[0], Ok(is(Status::Answered))), (Act::None, None), "said once");
+    assert_eq!(d.asked(&inbox[0], Ok(is(Status::Answered))), (Act::Known { answered: true }, Some(Event::Answered { key })));
+    let stored = InboxRecord { answered: true, ..inbox[0].clone() };
+    assert_eq!(d.asked(&stored, Ok(is(Status::Answered))), (Act::None, None), "said once");
     assert_eq!(d.next(&inbox), Step::Submit(2));
 }
 
@@ -426,13 +428,15 @@ fn what_the_door_took_is_followed() {
     let inbox = [msg(1, 1, Submitting)];
     let taken = |request| Ok(Accepted { request, created: true });
     let (act, _) = d.submitted(&inbox, 0, taken(is(Status::Open)));
-    assert_eq!(act, Act::Accept { request_id: "r".into(), received_at: WALL, then: None });
+    assert_eq!(act, Act::Accept { request_id: "r".into(), received_at: WALL, answered: false, then: None });
     assert_eq!(d.waits(&[msg(1, 1, Open)]), Some(60));
     // a clock ahead of ours, or none at all
     for received_at in [Some(WALL + 99), None] {
         let (act, _) = d.submitted(&inbox, 0, taken(RequestStatus { received_at, ..is(Status::Open) }));
-        assert_eq!(act, Act::Accept { request_id: "r".into(), received_at: WALL, then: None });
+        assert_eq!(act, Act::Accept { request_id: "r".into(), received_at: WALL, answered: false, then: None });
     }
+    let (act, _) = d.submitted(&inbox, 0, taken(is(Status::Answered)));
+    assert!(matches!(act, Act::Accept { answered: true, then: None, .. }));
     let (act, _) = d.submitted(&inbox, 0, taken(is(Status::Discarded)));
     assert!(matches!(act, Act::Accept { then: Some(Ended::Discarded), .. }), "already over");
 }
@@ -451,10 +455,14 @@ fn a_status_ends_a_request_only_when_no_answer_can_come() {
     }
     for (status, secs) in [(Status::Open, 60), (Status::CancelRequested, 60), (Status::Other, 60), (Status::Answered, 600)] {
         let mut d = desk();
-        let m = msg(1, 1, Open);
+        let m = InboxRecord { answered: status == Status::Answered, ..msg(1, 1, Open) };
         assert_eq!(d.asked(&m, Ok(is(status))).0, Act::None);
         assert_eq!(d.waits(&[m]), Some(secs), "{status:?}");
     }
+    // stored whenever it changes
+    let act = |answered, status| desk().asked(&InboxRecord { answered, ..msg(1, 1, Open) }, Ok(is(status))).0;
+    assert_eq!(act(false, Status::Answered), Act::Known { answered: true });
+    assert_eq!(act(true, Status::Open), Act::Known { answered: false });
 }
 
 #[test]
@@ -506,8 +514,8 @@ fn a_request_the_door_does_not_know_is_sent_once_more() {
     let lost = (Act::End(Ended::Lost), Some(Event::Ended { key: key.clone(), why: Ended::Lost }));
     let again = missing(1, 1, Open);
     assert_eq!(desk().asked(&again, Err(Error::NotFound)), lost);
-    assert_eq!(desk().asked(&again, Ok(is(Status::Open))), (Act::Found, None));
-    assert_eq!(desk().asked(&again, Ok(is(Status::Answered))), (Act::Found, Some(Event::Answered { key })));
+    assert_eq!(desk().asked(&again, Ok(is(Status::Open))), (Act::Known { answered: false }, None));
+    assert_eq!(desk().asked(&again, Ok(is(Status::Answered))), (Act::Known { answered: true }, Some(Event::Answered { key })));
     assert_eq!(desk().asked(&known, Ok(is(Status::Open))), (Act::None, None));
 }
 

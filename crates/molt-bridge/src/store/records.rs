@@ -264,6 +264,8 @@ pub struct InboxRecord {
     pub received_at: Option<i64>,
     /// The door did not know the request, and has not shown since that it does.
     pub missing: bool,
+    /// The door said so, and no answer is stored yet.
+    pub answered: bool,
     pub state: InboxState,
     /// To be closed for this reason once it is known whether the door took it.
     pub closing: Option<Ended>,
@@ -283,7 +285,7 @@ pub struct RequestRecord {
     pub answers: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAnswer {
     /// Answer or DAO message id.
     pub id: String,
@@ -370,6 +372,11 @@ impl OutboxRecord {
     /// Nothing is left to do, so the record may go.
     pub fn is_done(&self) -> bool {
         self.is_settled() && !self.to_confirm() && !self.is_untold()
+    }
+
+    /// Something of it went out and something has yet to.
+    pub fn is_begun(&self) -> bool {
+        !self.is_settled() && self.parts.iter().any(|p| !matches!(p.mark, PartMark::Pending | PartMark::Dropped))
     }
 
     /// The next part to send. `None` while an earlier one is not settled.

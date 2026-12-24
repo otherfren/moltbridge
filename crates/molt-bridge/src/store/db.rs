@@ -25,7 +25,7 @@ use crate::file::{open_lock, put_made};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 7;
+const SCHEMA: u32 = 8;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -415,15 +415,15 @@ impl Store {
             }
             tx.wait_again(m)?;
             m.state = InboxState::Submitting;
-            m.missing = true;
+            (m.missing, m.answered) = (true, false);
             Ok(())
         })
     }
 
-    /// The door knows the request again.
-    pub(crate) fn found_request(&self, key: &IdempotencyKey) -> Result<()> {
+    /// The door knows the request, and says whether it is answered.
+    pub(crate) fn looked_up(&self, key: &IdempotencyKey, answered: bool) -> Result<()> {
         self.change_message(key, |_, m| {
-            m.missing = false;
+            (m.missing, m.answered) = (false, answered && m.state == InboxState::Open);
             Ok(())
         })
     }
@@ -491,10 +491,12 @@ impl Store {
                 let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
                 tx.stop_waiting(&m)?;
                 m.state = InboxState::Closed;
-                (m.ended, m.closing, m.missing) = (None, None, false);
+                (m.ended, m.closing, m.missing, m.answered) = (None, None, false, false);
                 m.closed_at = Some(unix_now());
                 tx.put(Table::Inbox, id, &m)?;
             }
+            tx.remove(Table::Shelf, answer.id.as_bytes())?;
+            tx.give_place(&answer.id)?;
             match old {
                 Some(o) if !to_send => tx.put_answer(OutboxRecord { holds: true, ..o })?,
                 old => tx.add_answer(answer, old, request.chat_id)?,
@@ -822,7 +824,7 @@ impl Tx<'_> {
         if let (Ended::Expired, None, Some(request_id)) = (ended, &m.report, &m.request_id) {
             self.report_expired(request_id)?;
         }
-        (m.closing, m.missing) = (None, false);
+        (m.closing, m.missing, m.answered) = (None, false, false);
         (m.text, m.body) = (None, None);
         Ok(())
     }
@@ -898,6 +900,7 @@ impl Tx<'_> {
             request_id: None,
             received_at: None,
             missing: false,
+            answered: false,
             state: InboxState::New,
             closing: None,
             ended: None,

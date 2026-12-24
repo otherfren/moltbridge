@@ -72,10 +72,12 @@ pub(super) enum Table {
     Outbox,
     Versions,
     Invites,
+    /// Texts read before the request they are about is known.
+    Shelf,
 }
 
 impl Table {
-    pub(super) const ALL: [Table; 7] = [
+    pub(super) const ALL: [Table; 8] = [
         Table::Meta,
         Table::Customers,
         Table::Inbox,
@@ -83,6 +85,7 @@ impl Table {
         Table::Outbox,
         Table::Versions,
         Table::Invites,
+        Table::Shelf,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -94,6 +97,7 @@ impl Table {
             Table::Outbox => "outbox",
             Table::Versions => "versions",
             Table::Invites => "invites",
+            Table::Shelf => "shelf",
         }
     }
 }
@@ -106,7 +110,7 @@ struct TableKeys {
 }
 
 pub(super) struct Sealer {
-    tables: [TableKeys; 7],
+    tables: [TableKeys; 8],
     idempotency: Key,
     fingerprint: Key,
 }

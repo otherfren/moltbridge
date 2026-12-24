@@ -193,9 +193,10 @@ impl Submitter {
         let instead = matches!(act, Act::Undecided | Act::Rekey);
         let done = match act {
             Act::None => return Ok(event.into_iter().collect()),
-            Act::Accept { request_id, received_at, then } => {
+            Act::Accept { request_id, received_at, answered, then } => {
                 let closed = self.store.store_request_id(&m.key, &request_id, received_at);
                 match (closed, then) {
+                    (Ok(None), None) if answered => self.store.looked_up(&m.key, true).map(none),
                     (Ok(None), Some(why)) => self.store.end_request(&m.key, why).map(|()| Some(why)),
                     (closed, _) => closed,
                 }
@@ -208,7 +209,7 @@ impl Submitter {
                 closed => closed,
             },
             Act::Reopen => self.store.reopen_request(&m.key).map(none),
-            Act::Found => self.store.found_request(&m.key).map(none),
+            Act::Known { answered } => self.store.looked_up(&m.key, answered).map(none),
         };
         match done {
             Ok(None) => Ok(event.into_iter().collect()),

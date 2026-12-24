@@ -69,14 +69,15 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Act {
     None,
-    Accept { request_id: String, received_at: i64, then: Option<Ended> },
+    Accept { request_id: String, received_at: i64, answered: bool, then: Option<Ended> },
     End(Ended),
     /// Refused for certain, and never taken before.
     NotTaken,
     Undecided,
     Rekey,
     Reopen,
-    Found,
+    /// The door knows it, or its being answered changed.
+    Known { answered: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,7 +244,8 @@ impl Submits {
                 let wait = if m.missing { Duration::ZERO } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered: false });
                 let received_at = request.received_at.unwrap_or(now.wall).min(now.wall);
-                let act = Act::Accept { request_id: request.id.clone(), received_at, then: ended(&request) };
+                let (answered, then) = (request.status == Status::Answered, ended(&request));
+                let act = Act::Accept { request_id: request.id.clone(), received_at, answered, then };
                 return (act, Event::Taken { key, request_id: request.id, created });
             }
             Err(e) => e,
@@ -315,7 +317,7 @@ impl Submits {
                 let answered = request.status == Status::Answered;
                 let wait = if answered { self.pace.answered } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered });
-                let act = if m.missing { Act::Found } else { Act::None };
+                let act = if m.missing || m.answered != answered { Act::Known { answered } } else { Act::None };
                 return (act, (answered && !look.answered).then_some(Event::Answered { key }));
             }
             Err(e) => e,

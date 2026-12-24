@@ -127,7 +127,7 @@ fn a_report_is_a_message_of_nobody() {
     s.fail_answer("m1").expect("fail");
     let find = || s.inbox().expect("inbox").into_iter().find(|m| m.report.is_some()).expect("report");
     let m = find();
-    assert_eq!((m.chat_id, m.state, m.text.is_none(), m.seq), (NOBODY, InboxState::New, true, 3));
+    assert_eq!((m.chat_id, m.state, m.text.is_none(), m.seq), (NOBODY, InboxState::New, true, 4));
     assert!(!m.report.as_ref().expect("report").is_answer);
     assert!(m.key.as_str().starts_with("tg1:") && m.key.as_str().len() == 68);
     // through the same steps as any other, though there is no such customer
@@ -526,4 +526,54 @@ fn a_failure_the_dao_was_not_told_of_is_never_forgotten() {
     assert_eq!(run(), 0, "to be confirmed");
     s.set_confirmed("a1").expect("confirmed");
     assert_eq!((run(), s.outbox().expect("outbox").len()), (1, 0));
+}
+
+#[test]
+fn what_is_to_be_sent_keeps_the_order_of_the_queue() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    let dao = |id: &str| NewAnswer { closes_request: false, ..answer(id, &["x", "y"]) };
+    let ids = |s: &Store| s.outgoing().expect("read").into_iter().map(|o| o.id).collect::<Vec<_>>();
+    s.put_in_order(&["m1", "m2", "m3"]).expect("order");
+    s.store_answer(&dao("m3")).expect("store");
+    s.store_answer(&dao("m1")).expect("store");
+    assert_eq!(ids(&s), ["m1", "m3"]);
+    // off the queue, it keeps its place; listed anew it goes to the end
+    s.put_in_order(&["m2", "m3"]).expect("order");
+    s.store_answer(&dao("m2")).expect("store");
+    assert_eq!(ids(&s), ["m1", "m2", "m3"]);
+    s.put_in_order(&["m2", "m3", "m1"]).expect("order");
+    assert_eq!(ids(&s), ["m2", "m3", "m1"]);
+    drop(s);
+    let s = p.open();
+    assert_eq!(ids(&s), ["m2", "m3", "m1"]);
+    // what has begun is ended first
+    assert!(s.begin_part("m1", 0).expect("begin").is_some());
+    assert_eq!(ids(&s), ["m1", "m2", "m3"]);
+    // the places of what is over go
+    s.put_in_order(&["m2", "m9"]).expect("order");
+    s.put_in_order(&["m2"]).expect("order");
+    let mut places: Vec<String> = s.places().expect("read").into_keys().collect();
+    places.sort();
+    assert_eq!(places, ["m1", "m2", "m3"]);
+}
+
+#[test]
+fn a_shelved_text_is_sealed_and_leaves_with_the_answer() {
+    let p = Place::new();
+    let s = p.create();
+    let new = NewAnswer { closes_request: false, ..answer("m1", &["on the shelf"]) };
+    s.shelve(&new).expect("shelve");
+    drop(s);
+    let s = p.open();
+    assert_eq!(s.shelf().expect("read"), std::slice::from_ref(&new));
+    assert!(!format!("{:?}", s.shelf()).contains("on the shelf"));
+    assert!(raw_get(&s, Table::Shelf).iter().all(|(_, v)| !v.windows(5).any(|w| w == b"shelf")));
+    open_request(&s);
+    assert!(s.store_answer(&new).expect("store"));
+    assert!(s.shelf().expect("read").is_empty());
+    s.shelve(&new).expect("shelve");
+    s.unshelve("m1").expect("unshelve");
+    assert!(s.shelf().expect("read").is_empty());
 }
