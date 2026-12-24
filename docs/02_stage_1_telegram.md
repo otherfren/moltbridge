@@ -42,7 +42,7 @@ leave nothing on disk.
 **Request.** Idempotency key `tg1:` + HMAC-SHA256 over bot, chat, message, edit
 date and text digest, each length-prefixed. The body is built once, stored, and
 repeated byte for byte. `text` is the customer's text unchanged; `json` names
-kind, customer label, time, and the request an edit or reply refers to. An edit
+kind, customer (name, username, user id), time, and the request an edit or reply refers to. An edit
 with unchanged text is skipped. A message without text is submitted with
 `omitted` and its caption.
 
@@ -116,6 +116,13 @@ Each step: red tests first, review by Codex, findings fixed, green commit.
 Layout: one package `crates/molt-bridge` with `net`, `telegram`, `consulate`,
 `store`, `flow` (state machines without I/O), `control`.
 
+## Decided
+
+- Members see everything Telegram gives the bot about a customer: first and last
+  name, username, user id (2026-12-24). It travels in `json`, never in `text`,
+  and falls under the pre-check like the rest. Deletion does not reach members'
+  own copies; the privacy notice has to say so.
+
 ## Open for the owner
 
 - **Q1** Who admits customers? Proposed: operator, by single-use link.
@@ -123,8 +130,6 @@ Layout: one package `crates/molt-bridge` with `net`, `telegram`, `consulate`,
   operator status and a request with a delivery report; it uses the key's limits.
 - **Q3** Split long answers? Proposed: yes, at paragraphs, text unchanged.
 - **Q4** Pre-release pure Rust TLS as in MoltRepublic? Proposed: yes.
-- **Q5** What names a customer to members? Proposed: only a label set by the
-  operator, since deletion does not reach members' copies.
 
 The key's default limit of 5 open requests is tight for a whole bot; the DAO can
 raise it to 100.
