@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::body::build;
+use super::body::{build, report_body};
 use super::decide::{Act, Now, Step, Submits};
 use super::{Call, Event, Pace};
 use crate::consulate::{Accepted, Doubt, Error, RequestStatus, Status};
@@ -11,8 +11,8 @@ use crate::flow::fair::Limits;
 use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{
-    Ended, IdempotencyKey, InboxRecord, InboxState, OutboxRecord, Part, PartMark, Private, Profile, StoredBody,
-    TelegramId,
+    Ended, IdempotencyKey, InboxRecord, InboxState, Outcome, OutboxRecord, Part, PartMark, Private, Profile, Report,
+    StoredBody, TelegramId, NOBODY,
 };
 
 const WALL: i64 = 1_790_000_000;
@@ -106,6 +106,23 @@ fn an_edit_and_a_reply_name_the_newest_request_before_them() {
     };
     let outbox = [answer(6, "of another customer"), answer(5, "answered")];
     assert_eq!(details(&reply(77), &inbox, &outbox)["reply_to"], "answered");
+}
+
+#[test]
+fn a_report_names_the_answer_and_no_customer() {
+    let report = |outcome, is_answer| Report { outcome, request_id: "r7".into(), answer_id: "a7".into(), is_answer };
+    let m = InboxRecord { chat_id: NOBODY, text: None, report: Some(report(Outcome::Uncertain, true)), ..msg(0, 1, InboxState::New) };
+    let body = |m: &InboxRecord| -> Value { serde_json::from_str(report_body(m).expect("a report").expose()).expect("json") };
+    let want = json!({"idempotency_key": "tg1:0-1", "json": {
+        "v": 1, "source": "telegram", "kind": "delivery", "outcome": "uncertain", "request": "r7", "answer": "a7",
+    }});
+    assert_eq!(body(&m), want);
+    let m = InboxRecord { report: Some(report(Outcome::Failed, false)), ..m };
+    let want = json!({"idempotency_key": "tg1:0-1", "json": {
+        "v": 1, "source": "telegram", "kind": "delivery", "outcome": "failed", "request": "r7", "message": "a7",
+    }});
+    assert_eq!(body(&m), want);
+    assert_eq!(report_body(&msg(5, 1, InboxState::New)), None);
 }
 
 // --- decisions ---

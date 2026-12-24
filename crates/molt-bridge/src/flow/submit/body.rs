@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::store::{InboxRecord, OutboxRecord, PartMark, Private, Profile};
+use crate::store::{InboxRecord, Outcome, OutboxRecord, PartMark, Private, Profile};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -74,4 +74,41 @@ fn request_of<'a>(
     let sent = PartMark::Sent { message_id: Some(message_id) };
     let answer = || outbox.iter().find(|o| o.chat_id == m.chat_id && o.parts.iter().any(|p| p.mark == sent));
     newest.and_then(|o| o.request_id.as_deref()).or_else(|| answer().map(|o| o.request_id.as_str()))
+}
+
+#[derive(Serialize)]
+struct ReportBody<'a> {
+    idempotency_key: &'a str,
+    json: Delivery<'a>,
+}
+
+#[derive(Serialize)]
+struct Delivery<'a> {
+    v: u8,
+    source: &'static str,
+    kind: &'static str,
+    outcome: Outcome,
+    request: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<&'a str>,
+    /// Instead of `answer`: a DAO message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
+}
+
+/// `None` for a customer's message.
+pub(super) fn report_body(m: &InboxRecord) -> Option<Private> {
+    let r = m.report.as_ref()?;
+    let id = r.answer_id.as_str();
+    let json = Delivery {
+        v: 1,
+        source: "telegram",
+        kind: "delivery",
+        outcome: r.outcome,
+        request: &r.request_id,
+        answer: r.is_answer.then_some(id),
+        message: (!r.is_answer).then_some(id),
+    };
+    let body = ReportBody { idempotency_key: m.key.as_str(), json };
+    Some(Private::new(serde_json::to_string(&body).expect("strings and numbers")))
 }

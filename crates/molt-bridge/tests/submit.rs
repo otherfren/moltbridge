@@ -485,6 +485,60 @@ async fn a_refused_key_is_tried_again_by_itself() {
     assert_eq!((events.len(), b.door.submits().len()), (3, 3));
 }
 
+// --- delivery reports ---
+
+/// An answer to the customer's message that certainly did not arrive.
+fn fail_an_answer(b: &Bridge, message: usize) {
+    let request_id = b.inbox()[message].request_id.clone().expect("taken");
+    let id = b.door.answer(&request_id);
+    let parts = vec![Private::new("Five.")];
+    b.s().store_answer(&NewAnswer { id: id.clone(), request_id, closes_request: true, parts }).expect("answer");
+    b.s().fail_answer(&id, false).expect("fail");
+}
+
+fn kinds(b: &Bridge) -> Vec<String> {
+    let kind = |r: door::Taken| r.json.expect("json")["kind"].as_str().expect("kind").to_owned();
+    b.door.requests().into_iter().map(kind).collect()
+}
+
+#[tokio::test]
+async fn a_failed_delivery_becomes_a_request_and_follows_the_same_rules() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, TEXT);
+    b.run(|e| taken(e) == 1).await;
+    fail_an_answer(&b, 0);
+    b.restart();
+    b.door.fault(Route::Submit, Fault::After(Break::Cut));
+    b.run(|e| failed(e) == 1).await;
+    b.restart();
+    b.run(|e| taken(e) == 1).await;
+    let sent = b.door.submits();
+    assert!(sent.len() >= 3 && sent[1..].iter().all(|s| *s == sent[1]));
+    assert_eq!(kinds(&b), ["message", "delivery"]);
+    let body = String::from_utf8(sent[1].clone()).expect("utf-8");
+    for private in ["parcel", "Five", "Aurelia", "7314159265"] {
+        assert!(!body.contains(private), "{private}");
+    }
+    let report = b.door.requests()[1].id.clone();
+    b.door.discard(&report);
+    let events = b.run(|e| !ended(e).is_empty()).await;
+    assert_eq!(ended(&events), [Ended::Discarded]);
+    assert_eq!((b.inbox().len(), b.states()[1]), (2, InboxState::Closed), "no report about a report");
+}
+
+#[tokio::test]
+async fn customers_go_before_reports() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, "one");
+    b.say(BEN, 2, "two");
+    b.run(|e| taken(e) == 2).await;
+    fail_an_answer(&b, 0);
+    fail_an_answer(&b, 1);
+    b.say(ANNA, 3, "three");
+    b.settle().await;
+    assert_eq!(kinds(&b), ["message", "message", "message", "delivery"], "and one report at a time");
+}
+
 // --- limits and pauses ---
 
 #[tokio::test]

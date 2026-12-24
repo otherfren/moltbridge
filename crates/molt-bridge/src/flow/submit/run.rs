@@ -163,6 +163,9 @@ impl Submitter {
 
     /// Commits the body. False if the customer is no longer active.
     fn build(&self, s: &Snapshot, m: &InboxRecord, generation: u32) -> Result<bool, store::Error> {
+        if let Some(json) = body::report_body(m) {
+            return self.store.store_body(&m.key, &json, generation);
+        }
         let Some(customer) = self.store.customer(m.chat_id)? else { return Ok(false) };
         let outbox = if m.reply_to.is_some() { self.store.outbox()? } else { Vec::new() };
         let json = body::build(m, &customer.profile, &s.inbox, &outbox);

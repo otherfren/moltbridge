@@ -191,8 +191,10 @@ impl Submits {
     }
 
     fn item(&self, m: &InboxRecord, active: &HashSet<TelegramId>, now: Instant) -> Item {
-        let new = Place::New { held: !active.contains(&m.chat_id) };
+        let new = Place::New { held: m.report.is_none() && !active.contains(&m.chat_id) };
         let place = match m.state {
+            // no report builds on an earlier one
+            InboxState::Undecided if m.report.is_some() => Place::Done,
             InboxState::Undecided => Place::New { held: true },
             InboxState::New => new,
             InboxState::Submitting if !maybe_taken(m) => new,

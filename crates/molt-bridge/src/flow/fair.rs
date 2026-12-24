@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::store::TelegramId;
+use crate::store::{TelegramId, NOBODY};
 
 /// Open requests one customer may have.
 const OPEN_EACH: usize = 2;
@@ -67,7 +67,8 @@ pub enum Next {
 }
 
 /// `items` in arrival order. Only the oldest message of a customer that the door has not
-/// taken can go, so a later one always finds the request ids of the earlier ones.
+/// taken can go, so a later one always finds the request ids of the earlier ones. Delivery
+/// reports are one more customer, who comes last.
 pub fn next(items: &[Item], turns: &Turns, limits: &Limits, now: i64) -> Next {
     let mut heads: Vec<(TelegramId, usize)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -76,7 +77,7 @@ pub fn next(items: &[Item], turns: &Turns, limits: &Limits, now: i64) -> Next {
             heads.push((item.customer, i));
         }
     }
-    heads.sort_by_key(|(c, i)| (turns.last.get(c).copied().unwrap_or(0), *i));
+    heads.sort_by_key(|(c, i)| (*c == NOBODY, turns.last.get(c).copied().unwrap_or(0), *i));
     let mut soonest: Option<i64> = None;
     for (customer, i) in heads {
         match items[i].place {
@@ -97,7 +98,9 @@ pub fn next(items: &[Item], turns: &Turns, limits: &Limits, now: i64) -> Next {
 fn room(items: &[Item], customer: TelegramId, limits: &Limits, now: i64) -> Result<(), Option<i64>> {
     let theirs = || items.iter().filter(move |i| i.customer == customer);
     let open = |i: &&Item| matches!(i.place, Place::Open | Place::Submitting { .. });
-    if items.iter().filter(open).count() >= limits.open || theirs().filter(open).count() >= OPEN_EACH {
+    // members may take days to close a report, so it never takes the last place
+    let (most, each) = if customer == NOBODY { (limits.open.saturating_sub(1).max(1), 1) } else { (limits.open, OPEN_EACH) };
+    if items.iter().filter(open).count() >= most || theirs().filter(open).count() >= each {
         return Err(None);
     }
     let waits = [
@@ -124,6 +127,7 @@ fn full_for<'a>(items: impl Iterator<Item = &'a Item>, max: usize, span: i64, no
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::NOBODY;
 
     const NOW: i64 = 1_790_000_000;
     const WIDE: Limits = Limits { open: 100, per_minute: 100, per_hour: 400, polls_per_minute: 60 };
@@ -223,5 +227,32 @@ mod tests {
     fn a_customer_who_is_not_active_waits_alone() {
         let items = [item(1, Place::New { held: true }), item(1, NEW), item(2, NEW)];
         assert_eq!(pick(&items, &WIDE), Next::Go(2));
+    }
+
+    const REPORT: i64 = NOBODY.0;
+
+    #[test]
+    fn a_report_goes_when_no_customer_can() {
+        let mut items = [item(REPORT, NEW), item(1, NEW), item(2, NEW), item(1, NEW)];
+        assert_eq!(order(&mut items, &WIDE), [1, 2, 1, REPORT]);
+        // a customer who waits for their own turn holds up nothing
+        let own = [taken(1, Place::Open, 9), taken(1, Place::Open, 9), item(1, NEW), item(REPORT, NEW)];
+        assert_eq!(pick(&own, &WIDE), Next::Go(3));
+        let repeat = [item(REPORT, Place::Submitting { ready: true }), item(1, NEW)];
+        assert_eq!(pick(&repeat, &WIDE), Next::Go(1));
+        assert_eq!(pick(&repeat[..1], &WIDE), Next::Go(0));
+    }
+
+    #[test]
+    fn reports_leave_room_for_customers() {
+        let open = |c| taken(c, Place::Open, 600);
+        assert_eq!(pick(&[open(REPORT), item(REPORT, NEW)], &WIDE), Next::Wait(None), "one at a time");
+        let limits = Limits::default();
+        assert_eq!(pick(&[open(1), open(2), open(3), item(REPORT, NEW)], &limits), Next::Go(3));
+        let four = [open(1), open(2), open(3), open(4), item(REPORT, NEW)];
+        assert_eq!(pick(&four, &limits), Next::Wait(None), "the last place is a customer's");
+        assert_eq!(pick(&[item(REPORT, NEW)], &Limits { open: 1, ..limits }), Next::Go(0), "but one there must be");
+        let hour: Vec<Item> = (0..5).map(|i| taken(REPORT, Place::Done, 600 + i)).chain([item(REPORT, NEW)]).collect();
+        assert_eq!(pick(&hour, &limits), wait(2996), "a quarter of the hour");
     }
 }
