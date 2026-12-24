@@ -13,7 +13,7 @@ use super::waits::{Replied, Waits};
 use super::check;
 use crate::flow::gate::{Gate, Poll};
 use crate::store::{
-    self, unix_now, Bot, CustomerState, Ended, IdempotencyKey, InboxRecord, InboxState, PartMark, Private, Store,
+    self, unix_now, Bot, CustomerState, IdempotencyKey, InboxRecord, InboxState, PartMark, Private, Store,
     TelegramId,
 };
 use crate::{consulate, telegram};
@@ -157,6 +157,7 @@ impl Bridge {
                 .filter_map(|o| Some(json!({"answer": o.id, "part": o.uncertain_part()? + 1, "parts": o.parts.len()})))
                 .take(LISTED).collect::<Vec<_>>(),
             "failed": failed().rev().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
+            "untold": self.store.untold()?.into_iter().take(LISTED).collect::<Vec<_>>(),
             "undecided": inbox.iter().filter(|m| m.state == InboxState::Undecided)
                 .take(LISTED).map(|m| m.key.as_str()).collect::<Vec<_>>(),
             "unclaimed": self.store.notes()?.iter()
@@ -221,13 +222,21 @@ impl Bridge {
     }
 
     fn remove(&self, id: TelegramId) -> Result<Value, store::Error> {
-        self.store.drop_unsent(id)?;
+        if !self.store.drop_unsent(id)? {
+            return Err(store::Error::Illegal("the DAO still has to be told of a failed answer"));
+        }
         self.store.remove_customer(id)?;
         log::info("customer_removed").write();
         Ok(json!({"done": "Removed, with all that was stored about them."}))
     }
 
     fn resolve(&self, answer: &str, arrived: bool) -> Result<Value, store::Error> {
+        let known = self.store.answer(answer)?.ok_or(store::Error::Unknown("answer"))?;
+        if known.uncertain_part().is_none() && !arrived {
+            self.store.settle_untold(answer)?;
+            log::info("failure_settled").with("answer", answer).write();
+            return Ok(json!({"done": "Settled as failed. The DAO is not told."}));
+        }
         let part = self.store.resolve_part(answer, arrived)? + 1;
         let outcome = if arrived { "sent" } else { "failed" };
         log::info("resolved").with("answer", answer).with("part", part).with("as", outcome).write();
@@ -240,31 +249,41 @@ impl Bridge {
         if m.state != InboxState::Undecided {
             return Err("this message is not undecided".into());
         }
-        let done = if again { self.send_again(&m.key)? } else { self.close(&m.key)? };
+        let done = if again { self.send_again(&m)? } else { self.close(&m.key)? };
         log::info("decided").with("message", message).with("as", if again { "again" } else { "close" }).write();
         Ok(json!({"done": done}))
     }
 
-    fn send_again(&self, key: &IdempotencyKey) -> Result<&'static str, String> {
+    fn send_again(&self, m: &InboxRecord) -> Result<&'static str, String> {
         let current = self.store.current_door_key().map_err(told)?.ok_or("no API key")?;
-        self.store.rekey_body(key, current.generation).map_err(told)?;
-        Ok("Sent again. The DAO may have it twice.")
+        self.store.rekey_body(&m.key, current.generation).map_err(told)?;
+        // to the door the same key is only a repeat
+        let same = m.body.as_ref().is_some_and(|b| b.key_generation == current.generation);
+        Ok(if same { "Sent again." } else { "Sent again. The DAO may have it twice." })
     }
 
     fn close(&self, key: &IdempotencyKey) -> Result<&'static str, String> {
-        self.store.close_request(key, Ended::Lost).map_err(told)?;
+        self.store.close_undecided(key).map_err(told)?;
         Ok("Closed. The customer gets no answer.")
     }
 
     async fn new_key(&self, key: Private) -> Reply {
         // counted as one of the door's polls, but not held back by them
         let _ = self.gate.poll(Poll::Queue, Instant::now());
-        check::key(&self.door, &key).await?;
         let current = self.store.current_door_key().map_err(told)?;
-        if current.is_some_and(|k| k.secret == key) {
+        if let Some(current) = current.filter(|k| k.secret == key) {
             self.gate.resume();
+            let pass = self.gate.enter(current.generation, Instant::now());
+            let checked = check::key(&self.door, &key).await;
+            match (&checked, pass) {
+                (Ok(()), Some(pass)) => pass.accepted(current.generation),
+                (Err(consulate::Error::InvalidKey), Some(pass)) => drop(pass.refused(Instant::now())),
+                _ => {}
+            }
+            checked.map_err(|e| e.to_string())?;
             return Ok(json!({"done": "This key is already in use. Calls to the door go on."}));
         }
+        check::key(&self.door, &key).await.map_err(|e| e.to_string())?;
         let generation = self.store.add_door_key(&key).map_err(told)?;
         log::info("key_renewed").with("generation", generation).write();
         Ok(json!({"done": "API key checked and stored."}))

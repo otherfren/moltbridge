@@ -78,6 +78,7 @@ fn status(s: &Value) -> String {
         rows.push(("uncertain", format!("{} part {} of {}", plain(&u["answer"]), u["part"], u["parts"])));
     }
     rows.extend(list(&s["undecided"]).map(|id| ("undecided", plain(id))));
+    rows.extend(list(&s["untold"]).map(|id| ("untold", format!("{} failed, and the DAO does not know", plain(id)))));
     rows.extend(list(&s["failed"]).map(|id| ("failed", plain(id))));
     rows.extend(list(&s["unclaimed"]).map(|n| ("unclaimed", format!("{} {}", plain(&n["id"]), plain(&n["why"]).replace('_', " ")))));
     rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")

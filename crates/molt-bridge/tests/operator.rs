@@ -369,6 +369,29 @@ async fn a_message_in_doubt_is_the_operators_decision() {
 }
 
 #[tokio::test]
+async fn a_failure_the_dao_cannot_be_told_of_is_settled_by_the_operator() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    let request = b.question().await;
+    b.telegram.fault("sendMessage", Fault::error(400, "Bad Request: chat not found"));
+    b.door.fault(door::Route::Submit, door::Fault::refusal(409, "conflict", None));
+    let answer = b.door.answer(&request);
+    let s = b.until_status("untold", |s| s["untold"] == json!([answer])).await;
+    assert_eq!(s["answers"]["failed"], 1);
+    assert!(b.good(&["status"]).await.contains("the DAO does not know"));
+    b.bad(&["remove", &ANNA.to_string()], 1, "has to be told").await;
+    b.bad(&["resolve", &answer, "sent"], 1, "no uncertain").await;
+    b.good(&["resolve", &answer, "failed"]).await;
+    let confirmed = format!("/v1/queue/{answer}/confirm");
+    until("confirmed", || b.door.calls().iter().any(|c| c.path == confirmed)).await;
+    b.until_status("settled", |s| s["untold"] == json!([]) && s["answers"]["unconfirmed"] == 0).await;
+    b.good(&["remove", &ANNA.to_string()]).await;
+    run.stop().await;
+}
+
+#[tokio::test]
 async fn customers_are_blocked_and_removed() {
     let mut b = Bench::new().await;
     b.setup().await;
@@ -443,6 +466,7 @@ async fn errors_in_the_config_are_named_without_its_values() {
         (good.replace("per_minute", "per_second"), "unknown field `per_second`"),
         (good.replace(&format!("polls_per_minute = {MANY}"), "polls_per_minute = 2"), "at least 3"),
         (good.replace(&format!("per_hour = {MANY}"), "per_hour = 0"), "per_hour"),
+        (good.replace("[limits]", "[limits]\nopen = 1"), "at least 2"),
         (good.replace(&format!("per_hour = {MANY}"), "per_hour = \"77:hidden\""), "line 8"),
         (good.replace("tor = \"off\"\n", ""), "missing field `tor`"),
         (good.replace("tor = \"off\"", "tor = \"localhost:9050\""), "tor"),

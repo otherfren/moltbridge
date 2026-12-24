@@ -17,11 +17,11 @@ pub(super) fn name(me: &User) -> Option<String> {
     fits.then(|| name.to_owned())
 }
 
-pub(super) async fn key(api: &consulate::Api, key: &Private) -> Result<(), String> {
+pub(super) async fn key(api: &consulate::Api, key: &Private) -> Result<(), consulate::Error> {
     use consulate::Error::{Busy, NotSynced, Paused, RateLimited};
     match api.queue(key).await {
         // the door looks at the key before any of these
         Ok(_) | Err(Busy(_) | NotSynced(_) | Paused(_) | RateLimited(_)) => Ok(()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     }
 }

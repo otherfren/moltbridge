@@ -71,7 +71,8 @@ impl Config {
             per_hour: raw.limits.per_hour.unwrap_or(default.per_hour),
             polls_per_minute: raw.limits.polls_per_minute.unwrap_or(default.polls_per_minute),
         };
-        for (name, limit) in [("open", limits.open), ("per_minute", limits.per_minute), ("per_hour", limits.per_hour)] {
+        limits.check().map_err(|e| format!("limits: {e}"))?;
+        for (name, limit) in [("per_minute", limits.per_minute), ("per_hour", limits.per_hour)] {
             if limit == 0 {
                 return Err(format!("limits.{name}: at least 1 is needed"));
             }

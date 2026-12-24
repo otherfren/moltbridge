@@ -166,7 +166,11 @@ copied along (a snapshot of the whole machine), a second copy that runs elsewher
 of the last second before a crash.
 
 `remove` closes what the door never got and fails what was not sent, which the DAO is told.
-It waits for open requests, undecided messages and uncertain parts.
+It waits for open requests, undecided messages, uncertain parts and confirmations.
+
+A failed answer whose report ended or is undecided stays unconfirmed at the door. `status`
+shows it; `resolve ANSWER failed`, or closing the undecided report, settles it without the
+DAO being told.
 
 ## Crash points
 

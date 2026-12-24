@@ -41,8 +41,8 @@ sudo -u molt-bridge molt-bridge status
 | `invite --valid 7d` | prints a link that admits one customer |
 | `customers` | names, ids and what waits; the only command that names anyone |
 | `block ID`, `unblock ID` | holds a customer's messages and answers |
-| `remove ID` | deletes a customer; refused while something is unfinished |
-| `resolve ANSWER sent\|failed` | says whether an uncertain part arrived |
+| `remove ID` | deletes a customer; refused while something is unfinished, so `block` them first |
+| `resolve ANSWER sent\|failed` | says whether an uncertain part arrived; `failed` also settles an answer shown as `untold` |
 | `decide MESSAGE again\|close` | sends an undecided message again, or closes it |
 | `new-key`, `new-token` | checks a renewed API key or bot token and stores it |
 

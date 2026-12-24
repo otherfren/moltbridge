@@ -24,7 +24,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option
     let door = consulate::Api::new(config.door_client().map_err(Fail::operator)?);
     let (id, name) = run::block_on(async {
         let bot = check::bot(&telegram).await?;
-        check::key(&door, &key).await.map(|()| bot)
+        check::key(&door, &key).await.map_err(|e| e.to_string()).map(|()| bot)
     })?
     .map_err(Fail::new)?;
 

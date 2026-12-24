@@ -54,7 +54,7 @@ enum Command {
     Unblock { customer: i64 },
     /// Delete a customer and all that is stored about them
     Remove { customer: i64 },
-    /// Say whether an uncertain part arrived
+    /// Say whether an uncertain part arrived, or settle an untold failure as failed
     Resolve { answer: String, outcome: Outcome },
     /// Send an undecided message again, or close it
     Decide { message: String, what: Decision },

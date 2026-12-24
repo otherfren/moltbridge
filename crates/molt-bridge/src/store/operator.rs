@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::db::{Store, Tx};
 use super::records::{Bot, Ended, InboxRecord, InboxState, Outcome, OutboxRecord, PartMark};
-use super::seal::{Private, Table, TelegramId};
+use super::seal::{IdempotencyKey, Private, Table, TelegramId};
 use super::{Error, Result};
 
 const LINEAGE: &[u8] = b"lineage";
@@ -63,14 +63,16 @@ impl Store {
 
     /// Before a customer is removed: closes what the door never got and fails what was not
     /// sent yet, which the DAO is told. Refused, and nothing changed, while anything else
-    /// about them is not finished.
-    pub fn drop_unsent(&self, user_id: TelegramId) -> Result<()> {
+    /// about them is not finished. False while the DAO still has to be told of a failed
+    /// answer: without its record the door would list it on.
+    pub fn drop_unsent(&self, user_id: TelegramId) -> Result<bool> {
         self.write(|tx| {
             tx.customer(user_id)?.ok_or(Error::Unknown("customer"))?;
             let messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
             let messages = messages.into_iter().filter(|m| m.chat_id == user_id && m.state != InboxState::Closed);
             let answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
-            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && (!o.is_settled() || o.to_confirm()));
+            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && (!o.is_settled() || o.to_confirm() || is_untold(o)));
+            let mut told = true;
             for mut m in messages {
                 match m.state {
                     InboxState::Undecided => return Err(Error::Illegal("customer with an undecided message")),
@@ -84,6 +86,10 @@ impl Store {
                 tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)?;
             }
             for mut o in answers {
+                if is_untold(&o) {
+                    told = false;
+                    continue;
+                }
                 if o.to_confirm() {
                     return Err(Error::Illegal("customer with an answer the DAO does not know to be sent yet"));
                 }
@@ -93,10 +99,65 @@ impl Store {
                 o.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Failed);
                 tx.report(&mut o, Outcome::Failed)?;
                 tx.put_answer(o)?;
+                told = false;
             }
-            Ok(())
+            Ok(told)
         })
     }
+
+    /// Failed answers the DAO will not be told of, because their report ended as well. The
+    /// door lists them until an operator settles them.
+    pub fn untold(&self) -> Result<Vec<String>> {
+        let failed: Vec<OutboxRecord> = self.outbox()?.into_iter().filter(is_untold).collect();
+        if failed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inbox = self.inbox()?;
+        let on_its_way = |id: &str| inbox.iter().any(|m| is_report_of(m, id) && m.state != InboxState::Closed);
+        Ok(failed.into_iter().map(|o| o.id).filter(|id| !on_its_way(id)).collect())
+    }
+
+    /// The operator's word on such an answer: the door may drop it.
+    pub fn settle_untold(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            let o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
+            if !is_untold(&o) {
+                return Err(Error::Illegal("no uncertain part, nor a failure to settle"));
+            }
+            let inbox: Vec<InboxRecord> = tx.all(Table::Inbox)?;
+            match inbox.iter().find(|m| is_report_of(m, id)).map(|m| m.state) {
+                Some(InboxState::Undecided) => Err(Error::Illegal("decide the undecided report on it first")),
+                Some(InboxState::Closed) | None => tx.report_taken(id),
+                Some(_) => Err(Error::Illegal("its report is still on the way to the DAO")),
+            }
+        })
+    }
+
+    /// Closes an undecided message. Of a report, the answer is settled with it.
+    pub fn close_undecided(&self, key: &IdempotencyKey) -> Result<()> {
+        let id = key.as_str().as_bytes();
+        self.write(|tx| {
+            let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
+            if m.state != InboxState::Undecided {
+                return Err(Error::Illegal("message not undecided"));
+            }
+            tx.close(&mut m, Ended::Lost)?;
+            tx.put(Table::Inbox, id, &m)?;
+            match m.report.and_then(|r| r.answer_id) {
+                Some(answer) => tx.report_taken(&answer),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+/// Failed, and the DAO does not know.
+fn is_untold(o: &OutboxRecord) -> bool {
+    !o.confirmed && !o.told && o.is_settled() && o.parts.iter().any(|p| p.mark == PartMark::Failed)
+}
+
+fn is_report_of(m: &InboxRecord, answer: &str) -> bool {
+    m.report.as_ref().is_some_and(|r| r.answer_id.as_deref() == Some(answer))
 }
 
 impl Tx<'_> {

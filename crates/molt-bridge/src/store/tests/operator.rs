@@ -45,10 +45,13 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     s.mark_part("a", 0, PartMark::Uncertain).expect("uncertain");
     refused("uncertain");
     s.resolve_part("a", true).expect("resolve");
-    s.drop_unsent(who).expect("dropped");
+    assert!(!s.drop_unsent(who).expect("dropped"), "the DAO has to be told");
+    assert!(!s.drop_unsent(who).expect("again"));
     assert_eq!(marks(&s, "a"), [PartMark::Sent { message_id: None }, PartMark::Failed]);
     let inbox = s.inbox().expect("inbox");
     assert!(inbox.iter().all(|m| m.report.is_some() || (m.state == InboxState::Closed && m.text.is_none())));
+    s.set_confirmed("a").expect("confirmed");
+    assert!(s.drop_unsent(who).expect("done"));
     s.remove_customer(who).expect("removed");
     assert_eq!(s.customer(who).expect("read"), None);
     assert!(s.inbox().expect("inbox").iter().all(|m| m.report.is_some()), "the DAO is still told");
@@ -77,6 +80,44 @@ fn a_removal_waits_for_the_confirmation() {
     let e = s.drop_unsent(TelegramId(CHAT)).expect_err("unconfirmed").to_string();
     assert!(e.contains("does not know"), "{e}");
     s.set_confirmed("a").expect("confirmed");
-    s.drop_unsent(TelegramId(CHAT)).expect("nothing left");
+    assert!(s.drop_unsent(TelegramId(CHAT)).expect("nothing left"));
     s.remove_customer(TelegramId(CHAT)).expect("removed");
+}
+
+/// A failed answer, and its report as the operator finds it.
+fn failed(s: &Store) -> IdempotencyKey {
+    open_request(s);
+    s.store_answer(&answer("a", &["one"])).expect("answer");
+    s.fail_answer("a").expect("failed");
+    s.inbox().expect("inbox").into_iter().find(|m| m.report.is_some()).expect("report").key
+}
+
+#[test]
+fn a_failed_answer_whose_report_ended_is_the_operators_to_settle() {
+    let p = Place::new();
+    let s = p.create();
+    let report = failed(&s);
+    let to_confirm = || s.answer("a").expect("read").expect("answer").to_confirm();
+    assert!(s.untold().expect("read").is_empty(), "the report is on its way");
+    assert!(s.settle_untold("a").expect_err("early").to_string().contains("on the way"));
+    s.close_request(&report, Ended::Conflict).expect("ended");
+    assert_eq!(s.untold().expect("read"), ["a"]);
+    assert!(!to_confirm());
+    s.settle_untold("a").expect("settled");
+    assert!(s.untold().expect("read").is_empty() && to_confirm());
+    assert!(s.settle_untold("a").is_err(), "once");
+    assert!(s.settle_untold("b").expect_err("unknown").to_string().contains("unknown answer"));
+}
+
+#[test]
+fn closing_an_undecided_report_settles_its_answer() {
+    let p = Place::new();
+    let s = p.create();
+    let report = failed(&s);
+    assert!(s.close_undecided(&report).is_err());
+    s.store_body(&report, &Private::new("{}"), 1).expect("body");
+    s.leave_undecided(&report).expect("undecided");
+    assert!(s.settle_untold("a").expect_err("first").to_string().contains("undecided report"));
+    s.close_undecided(&report).expect("closed");
+    assert!(s.answer("a").expect("read").expect("answer").to_confirm());
 }
