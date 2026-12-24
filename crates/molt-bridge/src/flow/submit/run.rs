@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use super::body;
 use super::decide::{Act, Event, Now, Pace, Step, Submits};
 use crate::consulate::{Api, Doubt, Error};
+use crate::flow::at;
 use crate::flow::fair::Limits;
 use crate::flow::gate::Gate;
 use crate::store::{self, CustomerState, DoorKey, InboxRecord, InboxState, Store, TelegramId};
@@ -54,14 +55,15 @@ impl Submitter {
                 }
             };
             changes.borrow_and_update();
+            let refused = s.key.as_ref().and_then(|k| self.gate.refused_until(k.generation, Instant::now()));
             let step = match &s.key {
-                Some(key) if !self.gate.refuses(key.generation) => {
+                Some(key) if refused.is_none() => {
                     (submits.next(&s.inbox, &s.active, &self.gate, now()), key)
                 }
-                // without a key there is nothing to do but wait for one
+                // without a key there is nothing to do but wait
                 _ => {
                     let woken = unless(&mut stop, async {
-                        tokio::select! { _ = commits.changed() => {}, _ = changes.changed() => {} }
+                        tokio::select! { _ = commits.changed() => {}, _ = changes.changed() => {}, _ = at(refused) => {} }
                     });
                     if woken.await.is_none() {
                         return Ok(());
@@ -85,17 +87,11 @@ impl Submitter {
                     }
                 }
                 (Step::Wait(until), _) => {
-                    let sleep = async {
-                        match until {
-                            Some(until) => tokio::time::sleep_until(until.into()).await,
-                            None => std::future::pending().await,
-                        }
-                    };
                     let woken = unless(&mut stop, async {
                         tokio::select! {
                             _ = commits.changed() => true,
                             _ = changes.changed() => false,
-                            _ = sleep => false,
+                            _ = at(until) => false,
                         }
                     });
                     match woken.await {

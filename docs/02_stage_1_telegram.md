@@ -68,8 +68,8 @@ once the door has said what became of it. If it was taken, its request id is sto
 | none, `busy`, `not_synced` | same body after `Retry-After`, with backoff |
 | `rate_limited` | all submits wait for `Retry-After` |
 | `limit_open` | retry when a request ends, else every 60 s |
-| `paused` | hold submits, keep reading the queue |
-| `invalid_key` | stop door calls, alert, keep taking updates |
+| `paused` | hold submits for `Retry-After`, at most 10 minutes; keep reading the queue |
+| `invalid_key` | stop door calls, alert, keep taking updates; one try every 5 minutes |
 | `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
 | 404 to a status | repeat the stored body once and look before all else; 404 again is terminal, reported, also after a restart. The request id stays |
 | 404 or 403 to a submit | the door serves no REST here: all calls wait, with backoff |
@@ -94,8 +94,8 @@ is closed. Once the door refuses it:
 | was taken, then 404 | closed as lost, reported |
 
 `busy`, `not_synced` and unknown refusals are not certain. A key with another id is
-refused. After `invalid_key` for the newest key only a newer key, a restart or the operator
-starts the calls again.
+refused. After `invalid_key` for the newest key a newer key, a restart, the operator or
+the next try five minutes later starts the calls again.
 
 **Fairness.** One FIFO per customer, round robin, at most 2 open requests and a
 quarter of the hourly budget each, 100 messages or 1 MiB waiting. Anything over

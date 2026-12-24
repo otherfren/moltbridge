@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::consulate::{Accepted, Error, RequestStatus, Status};
 use crate::flow::fair::{self, Item, Limits, Next, Place, Turns};
-use crate::flow::gate::{Gate, Poll};
+use crate::flow::gate::{Gate, Poll, PAUSED_MAX};
 use crate::store::{Ended, IdempotencyKey, InboxRecord, InboxState, TelegramId};
 
 /// Longer waits than the door ever asks for are cut to this.
@@ -53,7 +53,8 @@ pub enum Event {
     Ended { key: IdempotencyKey, why: Ended },
     /// Nothing is lost; tried again after `pause`.
     Failed { call: Call, error: Error, pause: Duration },
-    /// Alert: every call to the door stops until a newer key is stored or `Gate::resume`.
+    /// Alert: every call to the door stops until a newer key is stored, `Gate::resume`, or
+    /// the next try some minutes later.
     KeyRefused { generation: u32 },
     /// The key it was first sent with is dead; it goes on with this one.
     Rekeyed { key: IdempotencyKey, generation: u32 },
@@ -230,6 +231,7 @@ impl Submits {
         let error = match result {
             Ok(Accepted { request, created }) => {
                 self.down = 0;
+                gate.accepted(sent_with);
                 // one that was missing is looked at right away
                 let wait = if m.missing { Duration::ZERO } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered: false });
@@ -251,7 +253,7 @@ impl Submits {
                 return (Act::Rekey, Event::Rekeyed { key, generation: current });
             }
             Error::InvalidKey => {
-                gate.refuse(current);
+                gate.refuse(current, now.mono);
                 return (if before { Act::None } else { Act::NotTaken }, Event::KeyRefused { generation: current });
             }
             Error::LimitOpen => {
@@ -259,7 +261,7 @@ impl Submits {
                 self.pace.full
             }
             Error::RateLimited(told) | Error::Paused(told) => {
-                let pause = self.at_least_first(*told);
+                let pause = self.told(&error, *told);
                 self.until = Some(now.mono + pause);
                 pause
             }
@@ -293,6 +295,7 @@ impl Submits {
         let error = match result {
             Ok(request) => {
                 self.down = 0;
+                gate.accepted(current);
                 if let Some(why) = ended(&request) {
                     return (Act::End(why), Some(Event::Ended { key, why }));
                 }
@@ -310,11 +313,11 @@ impl Submits {
             }
             Error::NotFound => return (Act::Reopen, Some(Event::Missing { key })),
             Error::InvalidKey => {
-                gate.refuse(current);
+                gate.refuse(current, now.mono);
                 return (Act::None, Some(Event::KeyRefused { generation: current }));
             }
             Error::RateLimited(told) | Error::Busy(told) | Error::Paused(told) => {
-                let pause = self.at_least_first(*told);
+                let pause = self.told(&error, *told);
                 gate.hold(now.mono + pause);
                 // said of a status, the Consulate is off, and submits are refused as well
                 if matches!(error, Error::Paused(_)) {
@@ -350,6 +353,12 @@ impl Submits {
 
     fn wait(&self, r: &RequestStatus) -> Duration {
         self.at_least_first(r.poll_after.unwrap_or(self.pace.status))
+    }
+
+    /// What the door told, within bounds.
+    fn told(&self, error: &Error, told: Duration) -> Duration {
+        let most = if matches!(error, Error::Paused(_)) { PAUSED_MAX } else { WAIT_MAX };
+        self.at_least_first(told.min(most))
     }
 
     fn at_least_first(&self, told: Duration) -> Duration {

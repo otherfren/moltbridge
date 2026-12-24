@@ -296,7 +296,7 @@ fn a_refused_key_is_replaced_only_when_nothing_can_be_doubled() {
     ] {
         let mut d = desk();
         assert_eq!(d.submitted(&[m], 0, Err(Error::InvalidKey)), (act, stops.clone()));
-        assert!(d.gate.refuses(1));
+        assert!(d.gate.refused_until(1, d.now.mono).is_some());
     }
     for (m, act, event) in [
         (refused(1, 1), Act::Rekey, Event::Rekeyed { key: key.clone(), generation: 3 }),
@@ -305,12 +305,12 @@ fn a_refused_key_is_replaced_only_when_nothing_can_be_doubled() {
     ] {
         let mut d = Desk { current: 3, ..desk() };
         assert_eq!(d.submitted(&[m], 0, Err(Error::InvalidKey)), (act, event));
-        assert!(!d.gate.refuses(3));
+        assert!(d.gate.refused_until(3, d.now.mono).is_none());
     }
     let mut d = Desk { current: 3, ..desk() };
     let (act, event) = d.asked(&msg(1, 1, Open), Err(Error::InvalidKey));
     assert_eq!((act, event), (Act::None, Some(Event::KeyRefused { generation: 3 })));
-    assert!(d.gate.refuses(3));
+    assert!(d.gate.refused_until(3, d.now.mono).is_some());
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn a_refused_poll_holds_all_polls_or_only_its_own() {
     // a status is only refused as paused when the whole Consulate is off
     let mut d = desk();
     d.asked(&inbox[0], Err(Error::Paused(3600 * SECOND)));
-    assert_eq!(d.waits(&inbox), Some(3600));
+    assert_eq!(d.waits(&inbox), Some(600), "asked again after ten minutes");
     for error in [Error::NotSynced(20 * SECOND), Error::MaybeSent(Doubt::Unreadable(200)), Error::BadRequest, Error::Conflict] {
         let mut d = desk();
         let (act, _) = d.asked(&inbox[0], Err(error));
@@ -563,8 +563,11 @@ mod in_between {
 fn no_wait_is_longer_than_an_hour_or_an_overflow() {
     let mut d = desk();
     let inbox = [msg(1, 1, Submitting)];
-    d.submitted(&inbox, 0, Err(Error::Paused(Duration::MAX)));
+    d.submitted(&inbox, 0, Err(Error::RateLimited(Duration::MAX)));
     assert_eq!(d.waits(&inbox), Some(3600));
+    let mut d = desk();
+    d.submitted(&inbox, 0, Err(Error::Paused(3600 * SECOND)));
+    assert_eq!(d.waits(&inbox), Some(600));
     let mut d = desk();
     d.submitted(&inbox, 0, Err(Error::Busy(Duration::MAX)));
     assert_eq!(d.waits(&inbox), Some(3600));

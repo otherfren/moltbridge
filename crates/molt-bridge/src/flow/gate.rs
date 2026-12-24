@@ -9,6 +9,10 @@ use tokio::sync::watch;
 
 /// One second more than the door counts, which counts whole seconds.
 const WINDOW: Duration = Duration::from_secs(61);
+/// The door may only not know the key yet.
+const KEY_RETRY: Duration = Duration::from_secs(300);
+/// The door names an hour, but members can end a pause any time.
+pub const PAUSED_MAX: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -27,8 +31,8 @@ pub struct TooFewPolls(pub usize);
 
 #[derive(Debug, Default)]
 struct State {
-    /// The newest key the door refused.
-    refused: Option<u32>,
+    /// The newest key the door refused, and when to try it again.
+    refused: Option<(u32, Instant)>,
     polls: VecDeque<(Instant, Poll)>,
     /// When whoever was told to wait may ask again. A place is kept for one window from then.
     claims: Vec<(Poll, Instant)>,
@@ -38,6 +42,7 @@ struct State {
 #[derive(Debug)]
 pub struct Gate {
     polls_per_minute: usize,
+    key_retry: Duration,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
 }
@@ -47,7 +52,7 @@ impl Gate {
         if polls_per_minute < POLLS_MIN {
             return Err(TooFewPolls(polls_per_minute));
         }
-        Ok(Gate { polls_per_minute, state: Mutex::default(), changes: watch::Sender::new(0) })
+        Ok(Gate { polls_per_minute, key_retry: KEY_RETRY, state: Mutex::default(), changes: watch::Sender::new(0) })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -90,22 +95,33 @@ impl Gate {
         s.until = s.until.max(Some(until));
     }
 
-    /// The door refused the key of this generation: no call until a newer one is stored.
-    /// True if that is news.
-    pub fn refuse(&self, generation: u32) -> bool {
+    /// The door refused the key of this generation: no call until a newer one is stored
+    /// or some minutes have passed. True if that is news.
+    pub fn refuse(&self, generation: u32, now: Instant) -> bool {
         let news = {
             let mut s = self.lock();
-            let news = s.refused.is_none_or(|g| g < generation);
-            s.refused = s.refused.max(Some(generation));
+            let news = s.refused.is_none_or(|(g, _)| g < generation);
+            s.refused = s.refused.max(Some((generation, now + self.key_retry)));
             news
         };
         self.changes.send_modify(|n| *n += 1);
         news
     }
 
-    /// Whether calls with this key are pointless.
-    pub fn refuses(&self, generation: u32) -> bool {
-        self.lock().refused.is_some_and(|g| g >= generation)
+    /// While calls with this key are pointless: when to try again.
+    pub fn refused_until(&self, generation: u32, now: Instant) -> Option<Instant> {
+        self.lock().refused.filter(|(g, until)| *g >= generation && now < *until).map(|(_, until)| until)
+    }
+
+    /// The door took the key of this generation.
+    pub fn accepted(&self, generation: u32) {
+        let mut s = self.lock();
+        s.refused = s.refused.filter(|(g, _)| *g > generation);
+    }
+
+    /// Another pause after a refusal.
+    pub fn with_key_retry(self, pause: Duration) -> Gate {
+        Gate { key_retry: pause, ..self }
     }
 
     /// An operator wants the door asked again with the same key. A hold on submits stays.
@@ -250,17 +266,27 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_stays_refused_until_a_newer_one() {
+    fn a_refused_key_rests_for_five_minutes_or_until_a_newer_one() {
+        let now = Instant::now();
         let g = gate(60);
         let mut changes = g.changes();
         changes.borrow_and_update();
-        assert!(!g.refuses(1));
-        assert!(g.refuse(2));
+        assert_eq!(g.refused_until(1, now), None);
+        assert!(g.refuse(2, now));
         assert!(changes.has_changed().expect("open"));
-        assert!(!g.refuse(2) && !g.refuse(1), "said once");
-        assert!(g.refuses(1) && g.refuses(2) && !g.refuses(3));
+        let again = now + 300 * SECOND;
+        assert_eq!((g.refused_until(1, now), g.refused_until(2, now)), (Some(again), Some(again)));
+        assert_eq!(g.refused_until(3, now), None, "a newer one is tried at once");
+        assert_eq!(g.refused_until(2, again), None);
+        assert!(!g.refuse(2, again) && !g.refuse(1, again), "said once");
+        assert_eq!(g.refused_until(2, again), Some(again + 300 * SECOND));
         g.resume();
-        assert!(!g.refuses(2));
-        assert!(g.refuse(2), "said again");
+        assert_eq!(g.refused_until(2, now), None);
+        assert!(g.refuse(2, now), "said again");
+        g.accepted(1);
+        assert!(g.refused_until(2, now).is_some());
+        g.accepted(2);
+        assert_eq!(g.refused_until(2, now), None);
+        assert!(g.refuse(2, now), "it was good in between");
     }
 }

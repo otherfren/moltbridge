@@ -470,6 +470,21 @@ async fn a_refused_key_stops_the_door_but_not_the_intake() {
     assert_eq!(b.taken(), ["one", "three", "two"], "the other customer's turn");
 }
 
+#[tokio::test]
+async fn a_refused_key_is_tried_again_by_itself() {
+    let mut b = Bridge::new().await;
+    b.gate = Arc::new(Gate::new(60).expect("gate").with_key_retry(Duration::from_millis(100)));
+    b.say(ANNA, 1, TEXT);
+    let not_known_yet = || Fault::refusal(401, "invalid_key", None);
+    b.door.fault(Route::Submit, not_known_yet());
+    b.door.fault(Route::Submit, not_known_yet());
+    let start = Instant::now();
+    let events = b.run(|e| taken(e) == 1).await;
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    assert_eq!(events[..2], [Event::KeyRefused { generation: 1 }, Event::KeyRefused { generation: 1 }]);
+    assert_eq!((events.len(), b.door.submits().len()), (3, 3));
+}
+
 // --- limits and pauses ---
 
 #[tokio::test]
