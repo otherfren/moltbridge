@@ -170,7 +170,7 @@ mod tests {
                     seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
                     let pick = (seed >> 33) as usize;
                     // some rounds hold hardly any white space
-                    if round % 3 == 0 && pick % 50 != 0 { "\u{1f469}\u{200d}\u{1f680}" } else { pieces[pick % pieces.len()] }
+                    if round % 3 == 0 && !pick.is_multiple_of(50) { "\u{1f469}\u{200d}\u{1f680}" } else { pieces[pick % pieces.len()] }
                 })
                 .collect();
             parts(&text);

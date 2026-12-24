@@ -135,8 +135,8 @@ fn a_report_is_a_message_of_nobody() {
     s.store_request_id(&m.key, "r2", 9).expect("id");
     s.reopen_request(&m.key).expect("reopen");
     s.store_request_id(&m.key, "r2", 9).expect("id");
-    s.close_report("r2").expect("close");
-    s.close_report("r2").expect("answered once more");
+    assert!(s.close_report("r2").expect("close"));
+    assert!(!s.close_report("r2").expect("answered once more"));
     let m = find();
     assert_eq!((m.state, m.ended, m.body.is_none(), m.closed_at.is_some()), (InboxState::Closed, None, true, true));
     assert!(matches!(s.close_report("r1"), Err(Error::Illegal(_))), "a customer's request");
@@ -269,6 +269,9 @@ fn entries_without_a_recipient_are_noted_once() {
     s.keep_notes(|id| id == "y").expect("keep");
     assert_eq!(s.notes().expect("notes"), [Note { id: "y".into(), why: Unclaimed::UnknownRequest }]);
     assert!(s.note("x", Unclaimed::NoText).expect("note"), "listed again");
+    assert!(s.note("y", Unclaimed::NoText).expect("note"), "its request is known by now");
+    let y = Note { id: "y".into(), why: Unclaimed::NoText };
+    assert_eq!(s.notes().expect("notes").into_iter().filter(|n| n.id == "y").collect::<Vec<_>>(), [y]);
 }
 
 #[test]
@@ -315,4 +318,35 @@ fn one_run_of_the_deletion_is_bounded() {
     commits.borrow_and_update();
     (0..8).for_each(|_| assert_eq!(s.clean_up(later, &mut sweep, 6).expect("clean up"), 0));
     assert!(!commits.has_changed().expect("open"), "nothing to delete, nothing written");
+}
+
+#[test]
+fn a_part_that_did_not_go_is_dropped_if_the_answer_was_replaced_meanwhile() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    s.begin_part("a1", 0).expect("begin");
+    s.store_answer(&answer("a2", &["y"])).expect("next");
+    s.mark_part("a1", 0, PENDING).expect("not sent");
+    assert_eq!((marks(&s, "a1"), marks(&s, "a2")), (vec![DROPPED], vec![PENDING]));
+    s.begin_part("a2", 0).expect("begin");
+    s.mark_part("a2", 0, PENDING).expect("not sent");
+    assert_eq!(marks(&s, "a2"), [PENDING], "the newest stays");
+}
+
+#[test]
+fn an_answer_nobody_can_read_ends_its_request_until_one_with_text_comes() {
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    s.answer_without_text("r1").expect("replaced");
+    assert_eq!((marks(&s, "a1"), outgoing(&s)), (vec![DROPPED], vec![]));
+    let find = || s.message(&key).expect("read").expect("message");
+    assert_eq!((find().ended, find().text), (Some(Ended::NoText), None));
+    s.answer_without_text("r1").expect("again");
+    s.store_answer(&answer("a2", &["y"])).expect("next");
+    assert_eq!((find().ended, marks(&s, "a2")), (None, vec![PENDING]));
+    assert!(matches!(s.answer_without_text("r9"), Err(Error::Unknown("request"))));
 }

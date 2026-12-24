@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,7 +7,7 @@ use tokio::sync::watch;
 use super::body;
 use super::decide::{Act, Event, Now, Pace, Step, Submits};
 use crate::consulate::{Api, Doubt, Error};
-use crate::flow::at;
+use crate::flow::{at, unless};
 use crate::flow::fair::Limits;
 use crate::flow::gate::Gate;
 use crate::store::{self, CustomerState, DoorKey, InboxRecord, InboxState, Store, TelegramId};
@@ -224,13 +223,4 @@ impl Submitter {
 fn now() -> Now {
     let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     Now { wall: i64::try_from(wall).unwrap_or(i64::MAX), mono: Instant::now() }
-}
-
-/// `None` once `stop` is true or has no sender; the work is then dropped.
-async fn unless<T>(stop: &mut watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        _ = stop.wait_for(|stop| *stop) => None,
-        done = work => Some(done),
-    }
 }

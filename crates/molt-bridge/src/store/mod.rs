@@ -10,6 +10,7 @@ mod tests;
 
 pub use answers::{Sweep, MAP_KEPT};
 pub use db::Store;
+pub(crate) use db::unix_now;
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
     IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, Note, Outcome, OutboxRecord, Part, PartMark, Profile,

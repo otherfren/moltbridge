@@ -197,6 +197,8 @@ pub enum Ended {
     Withdrawn,
     /// Answered, but the text was deleted before it was read.
     Expired,
+    /// Answered with nothing a customer could read.
+    NoText,
     /// The door does not know it, not even after a repeat.
     Lost,
     TooLarge,

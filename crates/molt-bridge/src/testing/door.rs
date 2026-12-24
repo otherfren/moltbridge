@@ -247,6 +247,8 @@ struct State {
     behind: HashSet<String>,
     retention: u64,
     slow: Duration,
+    /// What the queue says.
+    poll_after: u64,
     faults: Vec<(Route, VecDeque<Fault>)>,
     roots: Vec<Root>,
     messages: Vec<Message>,
@@ -288,6 +290,7 @@ impl FakeDoor {
             behind: HashSet::new(),
             retention: 3 * 24 * HOUR,
             slow: Duration::ZERO,
+            poll_after: 60,
             faults: Vec::new(),
             roots: Vec::new(),
             messages: Vec::new(),
@@ -353,6 +356,10 @@ impl FakeDoor {
     /// Whether REST is served at all; without it every path is unknown.
     pub fn set_rest(&self, rest: bool) {
         self.lock().rest = rest;
+    }
+
+    pub fn set_poll_after(&self, seconds: u64) {
+        self.lock().poll_after = seconds;
     }
 
     pub fn set_synced(&self, synced: bool) {
@@ -774,7 +781,7 @@ impl State {
         }
         found.sort_by_key(|(at, _)| *at);
         let entries: Vec<Value> = found.into_iter().map(|(_, v)| v).take(QUEUE_MAX).collect();
-        json!({"entries": entries, "poll_after_seconds": 60})
+        json!({"entries": entries, "poll_after_seconds": self.poll_after})
     }
 
     fn confirm(&mut self, id: &str) -> Done<Value> {

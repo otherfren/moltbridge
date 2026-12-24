@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 
 use super::db::{decode, definition, unix_now, version_id, Store, Tx, BOT};
 use super::records::{
-    Bot, CustomerState, InboxRecord, InboxState, NewAnswer, Note, Outcome, OutboxRecord, Part, PartMark, Report,
+    Bot, CustomerState, Ended, InboxRecord, InboxState, NewAnswer, Note, Outcome, OutboxRecord, Part, PartMark, Report,
     RequestRecord, Unclaimed, Version, NOBODY,
 };
 use super::seal::{Private, Table, TelegramId};
@@ -131,8 +131,23 @@ impl Store {
         })
     }
 
-    /// The DAO answered a report.
-    pub fn close_report(&self, request_id: &str) -> Result<()> {
+    /// The newest answer of the request has no text: nothing older goes out any more.
+    pub fn answer_without_text(&self, request_id: &str) -> Result<()> {
+        self.write(|tx| {
+            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
+            tx.drop_replaced(&request, "")?;
+            let key = request.key.as_str().as_bytes();
+            let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
+            tx.stop_waiting(&m)?;
+            (m.state, m.ended, m.closed_at) = (InboxState::Closed, Some(Ended::NoText), Some(unix_now()));
+            (m.closing, m.missing) = (None, false);
+            (m.text, m.body) = (None, None);
+            tx.put(Table::Inbox, key, &m)
+        })
+    }
+
+    /// The DAO answered a report. False if it did so before.
+    pub fn close_report(&self, request_id: &str) -> Result<bool> {
         self.write(|tx| {
             let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
             let key = request.key.as_str().as_bytes();
@@ -140,21 +155,23 @@ impl Store {
             if m.report.is_none() {
                 return Err(Error::Illegal("a customer's request closed as a report"));
             }
-            if m.state != InboxState::Closed {
+            let news = m.state != InboxState::Closed;
+            if news {
                 (m.state, m.body, m.closed_at) = (InboxState::Closed, None, Some(unix_now()));
                 (m.closing, m.missing) = (None, false);
                 tx.put(Table::Inbox, key, &m)?;
             }
-            Ok(())
+            Ok(news)
         })
     }
 
-    /// Remembers a queue entry without a recipient. False if it is known.
+    /// Remembers a queue entry without a recipient. False if it is known for this reason.
     pub fn note(&self, id: &str, why: Unclaimed) -> Result<bool> {
         let mut notes = self.notes()?;
-        if notes.iter().any(|n| n.id == id) {
+        if notes.iter().any(|n| n.id == id && n.why == why) {
             return Ok(false);
         }
+        notes.retain(|n| n.id != id);
         notes.push(Note { id: id.to_owned(), why });
         self.write(|tx| tx.put(Table::Meta, NOTES, &notes))?;
         Ok(true)
@@ -341,6 +358,17 @@ impl Tx<'_> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn is_replaced(&self, o: &OutboxRecord) -> Result<bool> {
+        let request: Option<RequestRecord> = self.get(Table::Requests, o.request_id.as_bytes())?;
+        for id in request.iter().flat_map(|r| &r.answers) {
+            let other: Option<OutboxRecord> = self.get(Table::Outbox, id.as_bytes())?;
+            if other.is_some_and(|other| o.is_answer && other.is_answer && other.seq > o.seq) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Queues the one report of this answer. The caller stores `o`.

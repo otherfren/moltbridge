@@ -558,6 +558,11 @@ impl Store {
             let resolved = o.parts[index].mark == PartMark::Uncertain;
             o.parts[index].mark = next;
             match next {
+                // its answer was replaced while it was on its way
+                PartMark::Pending if tx.is_replaced(o)? => {
+                    o.parts[index].mark = PartMark::Dropped;
+                    Ok(())
+                }
                 PartMark::Uncertain => tx.report(o, Outcome::Uncertain),
                 PartMark::Failed if !resolved => tx.report(o, Outcome::Failed),
                 _ => Ok(()),
@@ -786,7 +791,7 @@ impl Tx<'_> {
     }
 
     /// Call before a message leaves its state, once the door took it or it is closed.
-    fn stop_waiting(&self, m: &InboxRecord) -> Result<()> {
+    pub(super) fn stop_waiting(&self, m: &InboxRecord) -> Result<()> {
         let waits = matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided);
         if m.report.is_some() || !waits {
             return Ok(());
@@ -911,7 +916,7 @@ pub(super) fn decode<T: DeserializeOwned>(sealer: &Sealer, t: Table, k: &[u8], b
 }
 
 /// By this process's clock, Unix seconds.
-pub(super) fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 

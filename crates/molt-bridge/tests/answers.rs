@@ -1,0 +1,719 @@
+//! From the door's queue to a fake Telegram, and what a crash at any commit leaves.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use molt_bridge::flow::answers::{self, Answers, Event};
+use molt_bridge::flow::fair::Limits;
+use molt_bridge::flow::gate::Gate;
+use molt_bridge::flow::submit::{self, Submitter};
+use molt_bridge::net::{Client, Dialer};
+use molt_bridge::store::{
+    create_key_file, Bot, Customer, CustomerState, Ended, InboxState, NewMessage, OutboxRecord, PartMark, Private,
+    Profile, Store, TelegramId, Unclaimed,
+};
+use molt_bridge::testing::door::{self, key, FakeDoor, Route};
+use molt_bridge::testing::telegram::{self, FakeTelegram};
+use molt_bridge::{consulate, telegram as tg};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+const ANNA: i64 = 7_314_159_265;
+const BEN: i64 = 5;
+const DAY: Duration = Duration::from_secs(86_400);
+const PACE: answers::Pace = answers::Pace {
+    first: Duration::from_millis(5),
+    longest: Duration::from_millis(20),
+    queue: Duration::from_millis(5),
+    chat: Duration::from_millis(5),
+    grace: Duration::from_millis(100),
+    clean: Duration::from_millis(5),
+};
+const SUBMIT_PACE: submit::Pace = submit::Pace {
+    first: Duration::from_millis(5),
+    longest: Duration::from_millis(40),
+    full: Duration::from_millis(50),
+    status: Duration::from_millis(20),
+    answered: Duration::from_millis(50),
+};
+const MANY: usize = 100_000;
+
+struct Bridge {
+    tmp: tempfile::TempDir,
+    door: FakeDoor,
+    telegram: FakeTelegram,
+    /// Where Telegram is looked for, if not at the fake.
+    elsewhere: Option<String>,
+    store: Option<Arc<Store>>,
+    updates: i64,
+    ahead: i64,
+}
+
+struct Running {
+    stop: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<Result<(), molt_bridge::store::Error>>>,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+fn paths(dir: &Path) -> (PathBuf, PathBuf) {
+    (dir.join("data"), dir.join("bridge.key"))
+}
+
+fn client(origin: &str) -> Client {
+    Client::new(origin, if origin.contains("127.0.0.1") { Dialer::loopback() } else { Dialer::direct() }).expect("client")
+}
+
+fn start(store: &Arc<Store>, door: &str, telegram: &str, ahead: i64) -> Running {
+    let gate = Arc::new(Gate::new(MANY).expect("gate"));
+    let door = Arc::new(consulate::Api::new(client(door)));
+    let telegram = tg::Api::new(client(telegram), Private::new(telegram::TOKEN)).expect("token");
+    let limits = Limits { per_minute: MANY, per_hour: MANY, ..Limits::default() };
+    let submitter = Submitter::new(door.clone(), store.clone(), gate.clone(), limits, SUBMIT_PACE);
+    let answers = Answers::new(door, Arc::new(telegram), store.clone(), gate, PACE).with_clock(move || now() + ahead);
+    let (stop, stopped) = watch::channel(false);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let tasks = vec![
+        tokio::spawn({
+            let stopped = stopped.clone();
+            async move { submitter.run(stopped, |_| ()).await }
+        }),
+        tokio::spawn(async move { answers.run(stopped, move |e| sink.lock().expect("events").push(e)).await }),
+    ];
+    Running { stop, tasks, events }
+}
+
+fn now() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() as i64
+}
+
+impl Running {
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().expect("events").clone()
+    }
+
+    async fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            let ended = self.tasks.iter().any(JoinHandle::is_finished);
+            assert!(start.elapsed() < Duration::from_secs(10) && !ended, "never: {what}: {:?}", self.events());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn event(&self, done: impl Fn(&Event) -> bool) {
+        self.until("event", || self.events().iter().any(&done)).await;
+    }
+
+    async fn stop(self) -> Vec<Event> {
+        self.stop.send(true).expect("running");
+        for task in self.tasks {
+            let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("did not stop");
+            ended.expect("task").expect("store");
+        }
+        let events = self.events.lock().expect("events").clone();
+        events
+    }
+}
+
+fn create(dir: &Path) -> Store {
+    let (data, key_file) = paths(dir);
+    create_key_file(&key_file).expect("key file");
+    let store = Store::create(&data, &key_file).expect("create");
+    store.set_bot(&Bot { id: telegram::BOT_ID, token: Private::new(telegram::TOKEN) }).expect("bot");
+    store.add_door_key(&Private::new(key(0))).expect("key");
+    for (id, name) in [(ANNA, "Aurelia"), (BEN, "Ben")] {
+        let profile = Profile { first_name: Private::new(name), last_name: None, username: None };
+        store.add_customer(&Customer { user_id: TelegramId(id), profile, state: CustomerState::Active }).expect("customer");
+    }
+    store
+}
+
+impl Bridge {
+    async fn new() -> Bridge {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Some(Arc::new(create(tmp.path())));
+        let (door, telegram) = (FakeDoor::start().await, FakeTelegram::start().await);
+        door.set_poll_after(0);
+        door.set_limits(door::Limits { per_minute: MANY, per_hour: MANY, polls_per_minute: MANY, ..Default::default() });
+        telegram.meet(ANNA);
+        telegram.meet(BEN);
+        Bridge { tmp, door, telegram, elsewhere: None, store, updates: 0, ahead: 0 }
+    }
+
+    fn s(&self) -> &Arc<Store> {
+        self.store.as_ref().expect("open")
+    }
+
+    fn start(&self) -> Running {
+        let telegram = self.elsewhere.clone().unwrap_or_else(|| self.telegram.origin());
+        start(self.s(), &self.door.origin(), &telegram, self.ahead)
+    }
+
+    /// Ends the process and opens the store again.
+    fn restart(&mut self) {
+        let store = Arc::try_unwrap(self.store.take().expect("open")).expect("still in use");
+        drop(store);
+        let (data, key_file) = paths(self.tmp.path());
+        self.store = Some(Arc::new(Store::open(&data, &key_file).expect("open")));
+    }
+
+    fn say(&mut self, who: i64, text: &str) {
+        self.updates += 1;
+        let m = NewMessage {
+            update_id: self.updates,
+            chat_id: TelegramId(who),
+            message_id: self.updates,
+            date: 1_790_000_000,
+            edit_date: None,
+            reply_to: None,
+            text: Some(Private::new(text)),
+            omitted: None,
+        };
+        assert_eq!(self.s().commit_batch(self.updates + 1, &[m]).expect("batch").added, 1);
+    }
+
+    /// The customer's message at the door, as its request id.
+    async fn ask(&mut self, running: &Running, who: i64) -> String {
+        let before = self.door.requests().len();
+        self.say(who, "Where is my parcel?");
+        running.until("taken", || self.door.requests().len() > before).await;
+        let id = self.door.requests()[before].id.clone();
+        running.until("request id stored", || self.s().request(&id).expect("read").is_some()).await;
+        id
+    }
+
+    fn texts(&self, who: i64) -> Vec<String> {
+        self.telegram.sent().into_iter().filter(|s| s.chat_id == who).map(|s| s.text).collect()
+    }
+
+    fn stored(&self, id: &str) -> OutboxRecord {
+        self.s().answer(id).expect("read").expect("answer")
+    }
+
+    fn marks(&self, id: &str) -> Vec<PartMark> {
+        self.stored(id).parts.iter().map(|p| p.mark).collect()
+    }
+
+    fn calls(&self, end: &str) -> usize {
+        self.door.calls().iter().filter(|c| c.path.ends_with(end)).count()
+    }
+
+    /// Some more looks at the queue: whatever they lead to has begun.
+    async fn quiet(&self, running: &Running) {
+        let before = self.calls("/v1/queue");
+        running.until("more polls", || self.calls("/v1/queue") >= before + 4).await;
+    }
+
+    fn state(&self, who: i64) -> CustomerState {
+        self.s().customer(TelegramId(who)).expect("read").expect("customer").state
+    }
+
+    fn set_state(&self, who: i64, state: CustomerState) {
+        self.s().set_customer_state(TelegramId(who), state).expect("state");
+    }
+
+    fn reports(&self) -> Vec<Value> {
+        let json = self.door.requests().into_iter().filter_map(|r| r.json);
+        json.filter(|j| j["kind"] == "delivery").collect()
+    }
+}
+
+fn is_sent(marks: &[PartMark]) -> bool {
+    marks.iter().all(|m| matches!(m, PartMark::Sent { .. }))
+}
+
+fn three_parts() -> (String, Vec<String>) {
+    let parts: Vec<String> = ["a", "b", "c"].iter().map(|c| c.repeat(4000)).collect();
+    (parts.join("\n\n"), parts)
+}
+
+// --- the usual way ---
+
+#[tokio::test]
+async fn an_answer_arrives_is_confirmed_and_leaves_no_text() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    let id = b.door.answer(&request);
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    b.quiet(&r).await;
+    let want = [
+        Event::Stored { id: id.clone(), request_id: request, parts: 1 },
+        Event::Sent { id: id.clone(), part: 0 },
+        Event::Confirmed { id: id.clone() },
+    ];
+    assert_eq!(r.stop().await, want);
+    assert_eq!(b.texts(ANNA), ["Five."]);
+    let m = &b.s().inbox().expect("inbox")[0];
+    assert_eq!((m.state, m.text.is_none(), m.body.is_none()), (InboxState::Closed, true, true));
+    assert!(b.stored(&id).parts[0].text.is_none());
+    assert_eq!(b.s().outgoing().expect("outgoing"), []);
+}
+
+#[tokio::test]
+async fn a_dao_message_follows_its_request_which_stays_open() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.door.message(Some(&request));
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    assert_eq!(b.s().inbox().expect("inbox")[0].state, InboxState::Open);
+    b.door.answer(&request);
+    r.until("both", || b.texts(ANNA).len() == 2).await;
+    assert_eq!(b.texts(ANNA), ["We are closed tomorrow.", "Five."]);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_long_answer_comes_in_parts_and_is_confirmed_after_the_last() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    let (text, parts) = three_parts();
+    b.telegram.stall(ANNA, true);
+    let id = b.door.answer_with(&request, Some(&text), None);
+    r.until("on its way", || b.s().answer(&id).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+    b.quiet(&r).await;
+    assert_eq!(b.calls("/confirm"), 0);
+    b.telegram.stall(ANNA, false);
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    assert_eq!(b.texts(ANNA), parts);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_customer_holds_up_nobody() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (anna, ben) = (b.ask(&r, ANNA).await, b.ask(&r, BEN).await);
+    b.telegram.stall(ANNA, true);
+    let first = b.door.answer_with(&anna, Some("one"), None);
+    r.until("on its way", || b.s().answer(&first).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+    b.door.message_with(Some(&anna), Some("two"), None);
+    b.door.answer(&ben);
+    r.until("Ben", || b.texts(BEN) == ["Five."]).await;
+    assert!(b.texts(ANNA).is_empty());
+    b.telegram.stall(ANNA, false);
+    r.until("Anna", || b.texts(ANNA) == ["one", "two"]).await;
+    r.stop().await;
+}
+
+// --- outcomes of a send ---
+
+#[tokio::test]
+async fn an_uncertain_middle_part_is_never_repeated_and_holds_the_last() {
+    for arrived in [true, false] {
+        let mut b = Bridge::new().await;
+        let (text, parts) = three_parts();
+        let r = b.start();
+        let request = b.ask(&r, ANNA).await;
+        b.telegram.stall(ANNA, true);
+        let id = b.door.answer_with(&request, Some(&text), None);
+        r.until("on its way", || b.s().answer(&id).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+        // the first call passes, the second is cut off after it took effect
+        b.telegram.fault("sendMessage", telegram::Fault::Pass);
+        b.telegram.fault("sendMessage", telegram::Fault::After(telegram::Break::Cut));
+        b.telegram.stall(ANNA, false);
+        r.event(|e| matches!(e, Event::Uncertain { part: 1, .. })).await;
+        r.until("reported", || b.reports().len() == 1).await;
+        b.quiet(&r).await;
+        r.stop().await;
+        b.restart();
+        let r = b.start();
+        r.event(|e| matches!(e, Event::Uncertain { part: 1, .. })).await;
+        b.quiet(&r).await;
+        assert_eq!(b.texts(ANNA), parts[..2]);
+        assert_eq!(b.s().resolve_part(&id, arrived).expect("resolve"), 1);
+        r.until("the last", || b.texts(ANNA).len() == 3).await;
+        r.until("settled", || b.stored(&id).is_settled()).await;
+        b.quiet(&r).await;
+        r.stop().await;
+        assert_eq!(b.texts(ANNA), parts);
+        assert_eq!(b.calls("/confirm"), usize::from(arrived), "confirmed only if all arrived");
+        let want = json!({"v": 1, "source": "telegram", "kind": "delivery", "outcome": "uncertain", "request": request, "answer": id});
+        assert_eq!(b.reports(), [want], "one per answer");
+    }
+}
+
+#[tokio::test]
+async fn too_many_messages_and_no_connection_are_repeated() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.fault("sendMessage", telegram::Fault::retry_after(1));
+    let asked = Instant::now();
+    b.door.answer(&request);
+    r.until("sent", || !b.texts(ANNA).is_empty()).await;
+    assert!(asked.elapsed() >= Duration::from_secs(1));
+    let events = r.stop().await;
+    let error = tg::Error::RetryAfter(Duration::from_secs(1));
+    assert!(events.contains(&Event::NotSent { error, pause: Duration::from_secs(1) }));
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    b.elsewhere = Some(format!("http://{closed}"));
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    let id = b.door.answer(&request);
+    r.event(|e| matches!(e, Event::NotSent { error: tg::Error::NotSent(_), .. })).await;
+    r.stop().await;
+    assert_eq!(b.marks(&id), [PartMark::Pending]);
+    b.elsewhere = None;
+    b.restart();
+    let r = b.start();
+    r.until("sent", || b.texts(ANNA).len() == 2).await;
+    r.stop().await;
+    assert_eq!(b.reports(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_refused_answer_fails_whole_and_is_reported_without_a_word_of_it() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
+    let id = b.door.answer_with(&request, Some(&three_parts().0), None);
+    r.event(|e| matches!(e, Event::Failed { .. })).await;
+    r.until("reported", || b.reports().len() == 1).await;
+    b.quiet(&r).await;
+    assert_eq!((b.marks(&id), b.calls("/confirm")), (vec![PartMark::Failed; 3], 0));
+    assert_eq!((b.texts(ANNA).len(), b.state(ANNA)), (0, CustomerState::Active));
+    let report = b.door.requests()[1].clone();
+    assert_eq!((report.text, &report.json.expect("json")["outcome"]), (None, &json!("failed")));
+
+    // the members answer the report: nobody gets it, and it is no news to them
+    b.door.answer(&report.id);
+    r.event(|e| matches!(e, Event::ReportAnswered { .. })).await;
+    r.until("confirmed", || b.calls("/confirm") == 1).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!((b.telegram.sent().len(), b.door.requests().len(), b.calls("/confirm")), (0, 2, 1));
+}
+
+#[tokio::test]
+async fn a_customer_who_blocked_the_bot_gets_nothing_until_they_return() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (one, two) = (b.ask(&r, ANNA).await, b.ask(&r, ANNA).await);
+    let anna = telegram::Person::new(ANNA, "Aurelia");
+    b.telegram.block(&anna);
+    let first = b.door.answer(&one);
+    r.event(|e| matches!(e, Event::Failed { error: tg::Error::Blocked, .. })).await;
+    assert_eq!(b.state(ANNA), CustomerState::Left);
+    b.telegram.unblock(&anna);
+    let second = b.door.answer_with(&two, Some("Six."), None);
+    r.until("stored", || b.s().answer(&second).expect("read").is_some()).await;
+    r.until("reported", || b.reports().len() == 1).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty());
+    b.set_state(ANNA, CustomerState::Active);
+    r.until("sent", || b.texts(ANNA) == ["Six."]).await;
+    assert_eq!(b.marks(&first), [PartMark::Failed]);
+    r.stop().await;
+}
+
+// --- answers that change ---
+
+#[tokio::test]
+async fn only_the_newest_answer_goes_out_and_one_already_sent_is_followed() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.set_state(ANNA, CustomerState::Left);
+    let first = b.door.answer_with(&request, Some("one"), None);
+    r.until("stored", || b.s().answer(&first).expect("read").is_some()).await;
+    b.door.displace(&request);
+    let second = b.door.answer_with(&request, Some("two"), None);
+    r.until("stored", || b.s().answer(&second).expect("read").is_some()).await;
+    b.set_state(ANNA, CustomerState::Active);
+    r.until("sent", || !b.texts(ANNA).is_empty()).await;
+    assert_eq!(b.marks(&first), [PartMark::Dropped]);
+    b.door.displace(&request);
+    b.door.answer_with(&request, Some("three"), None);
+    r.until("sent", || b.texts(ANNA).len() == 2).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["two", "three"]);
+    assert_eq!(b.reports(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_withdrawn_answer_is_not_sent_but_the_next_one_is() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.set_state(ANNA, CustomerState::Left);
+    let first = b.door.answer_with(&request, Some("one"), None);
+    r.until("stored", || b.s().answer(&first).expect("read").is_some()).await;
+    b.door.displace(&request);
+    r.event(|e| *e == Event::Withdrawn { id: first.clone() }).await;
+    b.set_state(ANNA, CustomerState::Active);
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty());
+    assert_eq!(b.s().inbox().expect("inbox")[0].state, InboxState::Open);
+    b.door.answer_with(&request, Some("two"), None);
+    r.until("sent", || b.texts(ANNA) == ["two"]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_came_back_is_sent_after_all() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.set_state(ANNA, CustomerState::Left);
+    let id = b.door.answer_with(&request, Some("one"), None);
+    r.until("stored", || b.s().answer(&id).expect("read").is_some()).await;
+    b.door.displace(&request);
+    r.event(|e| matches!(e, Event::Withdrawn { .. })).await;
+    b.set_state(ANNA, CustomerState::Active);
+    b.door.answer_as(&request, &id, Some("one"), None);
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["one"]);
+}
+
+// --- entries without a recipient ---
+
+#[tokio::test]
+async fn what_has_no_recipient_is_said_once_and_left() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    let data = b.door.answer_with(&request, None, Some(json!({"n": 5})));
+    let general = b.door.message(None);
+    let strange = b.door.message(Some(&"f".repeat(64)));
+    let unclaimed = |events: Vec<Event>| -> Vec<(String, Unclaimed)> {
+        let found = events.into_iter().filter_map(|e| match e {
+            Event::Unclaimed { id, why } => Some((id, why)),
+            _ => None,
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by_key(|(_, why)| *why as u8);
+        found
+    };
+    r.until("all said", || unclaimed(r.events()).len() == 3).await;
+    b.quiet(&r).await;
+    let want = [(data, Unclaimed::NoText), (general, Unclaimed::NoRequest), (strange, Unclaimed::UnknownRequest)];
+    assert_eq!(unclaimed(r.stop().await), want);
+    assert_eq!(b.s().inbox().expect("inbox")[0].ended, Some(Ended::NoText));
+    b.restart();
+    let r = b.start();
+    b.quiet(&r).await;
+    assert_eq!(unclaimed(r.stop().await), []);
+    assert_eq!((b.calls("/result"), b.calls("/confirm"), b.telegram.sent().len()), (1, 0, 0));
+}
+
+// --- the door ---
+
+#[tokio::test]
+async fn a_text_gone_before_it_was_read_is_told_and_ends_the_request() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    r.stop().await;
+    let id = b.door.answer(&request);
+    b.door.fault(Route::Result, door::Fault::refusal(404, "not_found", None));
+    let r = b.start();
+    r.event(|e| *e == Event::Gone { id: id.clone() }).await;
+    r.until("read later", || b.texts(ANNA) == ["Five."]).await;
+    let request = b.ask(&r, ANNA).await;
+    r.stop().await;
+    b.door.answer(&request);
+    b.door.advance(4 * DAY);
+    let r = b.start();
+    r.until("ended", || b.s().inbox().expect("inbox")[1].ended == Some(Ended::Expired)).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["Five."]);
+}
+
+#[tokio::test]
+async fn a_lost_confirmation_is_repeated_and_the_message_is_not() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.door.fault(Route::Confirm, door::Fault::After(door::Break::Cut));
+    let id = b.door.answer(&request);
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!((b.calls("/confirm"), b.texts(ANNA).len()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_door_in_trouble_loses_nothing() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    r.stop().await;
+    for route in [Route::Queue, Route::Result, Route::Confirm] {
+        b.door.fault(route, door::Fault::Before(door::Break::Cut));
+        b.door.fault(route, door::Fault::After(door::Break::Cut));
+        b.door.fault(route, door::Fault::refusal(500, "internal", None));
+    }
+    b.door.answer(&request);
+    let r = b.start();
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["Five."]);
+}
+
+// --- the end ---
+
+#[tokio::test]
+async fn a_stop_waits_a_little_for_what_is_on_its_way() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.stall(ANNA, true);
+    let id = b.door.answer(&request);
+    r.until("on its way", || b.s().answer(&id).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+    let events = r.stop().await;
+    assert!(events.contains(&Event::Uncertain { id: id.clone(), request_id: request, part: 0 }), "{events:?}");
+    assert_eq!(b.marks(&id), [PartMark::Uncertain]);
+    b.telegram.stall(ANNA, false);
+    b.s().resolve_part(&id, false).expect("resolve");
+
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.stall(ANNA, true);
+    let id = b.door.answer(&request);
+    r.until("on its way", || b.s().answer(&id).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+    r.stop.send(true).expect("running");
+    b.telegram.stall(ANNA, false);
+    r.stop().await;
+    assert!(is_sent(&b.marks(&id)));
+}
+
+#[tokio::test]
+async fn an_answer_for_a_removed_customer_has_no_recipient() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (anna, ben) = (b.ask(&r, ANNA).await, b.ask(&r, BEN).await);
+    b.door.answer(&anna);
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    b.door.displace(&anna);
+    let id = b.door.answer_with(&anna, Some("Six."), None);
+    b.s().remove_customer(TelegramId(ANNA)).expect("remove");
+    let r = b.start();
+    b.door.answer(&ben);
+    r.until("Ben", || b.texts(BEN) == ["Five."]).await;
+    r.event(|e| *e == Event::Unclaimed { id: id.clone(), why: Unclaimed::UnknownRequest }).await;
+    r.stop().await;
+    assert_eq!(b.texts(ANNA), ["Five."]);
+}
+
+#[tokio::test]
+async fn what_ended_a_month_ago_is_forgotten() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.door.answer(&request);
+    r.event(|e| matches!(e, Event::Confirmed { .. })).await;
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!(b.s().inbox().expect("inbox").len(), 1);
+    b.ahead = 31 * 86_400;
+    let r = b.start();
+    r.until("gone", || b.s().inbox().expect("inbox").is_empty()).await;
+    r.stop().await;
+    assert_eq!((b.s().outbox().expect("outbox"), b.s().request(&request).expect("read")), (vec![], None));
+}
+
+// --- a crash at any commit ---
+
+/// Whether all that came from the door is with its customer and confirmed.
+fn done(s: &Store) -> bool {
+    let inbox = s.inbox().expect("inbox");
+    inbox.iter().all(|m| m.state == InboxState::Closed) && s.outgoing().expect("outgoing").is_empty()
+}
+
+#[tokio::test]
+#[ignore = "child process of the test below"]
+async fn child() {
+    let var = |name: &str| std::env::var(name).expect("set by the parent");
+    let (data, key_file) = paths(Path::new(&var("MB_DIR")));
+    let store = Arc::new(Store::open(&data, &key_file).expect("open"));
+    store.abort_at(var("MB_AT").parse().expect("number"), var("MB_AFTER") == "true");
+    let r = start(&store, &var("MB_DOOR"), &var("MB_TELEGRAM"), 0);
+    r.until("done", || done(&store)).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_crash_at_any_commit_repeats_nothing() {
+    let (text, parts) = three_parts();
+    let mut uncertain = 0;
+    for after in [false, true] {
+        for at in 1.. {
+            let mut b = Bridge::new().await;
+            b.say(ANNA, "Where is my parcel?");
+            drop(b.store.take());
+            let child = Command::new(std::env::current_exe().expect("exe"))
+                .args(["--exact", "child", "--ignored"])
+                .env("MB_DIR", b.tmp.path())
+                .env("MB_AT", at.to_string())
+                .env("MB_AFTER", after.to_string())
+                .env("MB_DOOR", b.door.origin())
+                .env("MB_TELEGRAM", b.telegram.origin())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let mut child = child.expect("child");
+            // the members answer whatever comes, reports as well
+            let answer_all = |answered: &mut usize| {
+                for r in &b.door.requests()[*answered..] {
+                    b.door.answer_with(&r.id, Some(&text), None);
+                    *answered += 1;
+                }
+            };
+            let mut answered = 0;
+            let status = loop {
+                answer_all(&mut answered);
+                if let Some(status) = child.try_wait().expect("wait") {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let (data, key_file) = paths(b.tmp.path());
+            let store = Arc::new(Store::open(&data, &key_file).expect("open"));
+            if status.success() {
+                assert!(at > 10 && done(&store), "it ended before commit {at}");
+                break;
+            }
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6), "commit {at}: not the crash");
+            let r = start(&store, &b.door.origin(), &b.telegram.origin(), 0);
+            let from = Instant::now();
+            while !done(&store) {
+                assert!(from.elapsed() < Duration::from_secs(10), "commit {at}, after {after}: {:?}", r.events());
+                answer_all(&mut answered);
+                // the operator looks into the chat
+                for o in store.outgoing().expect("outgoing") {
+                    let Some(part) = o.uncertain_part() else { continue };
+                    let arrived = b.texts(ANNA).contains(&parts[part]);
+                    store.resolve_part(&o.id, arrived).expect("resolve");
+                    uncertain += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            r.stop().await;
+            let kinds: Vec<Value> = b.door.requests().iter().map(|r| r.json.as_ref().expect("json")["kind"].clone()).collect();
+            assert_eq!(kinds.iter().filter(|k| *k == "message").count(), 1, "commit {at}, after {after}");
+            assert!(kinds.len() <= 2, "one report at most");
+            let texts = b.texts(ANNA);
+            let mut once = texts.clone();
+            once.dedup();
+            assert!(texts == once, "commit {at}, after {after}: a part came twice");
+            assert!(parts.iter().filter(|p| texts.contains(p)).eq(&texts), "in order");
+            assert!(texts.len() >= 2, "only the part in doubt may be missing");
+        }
+    }
+    assert!(uncertain > 0, "no crash hit a send");
+}

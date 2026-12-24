@@ -21,10 +21,13 @@ use tokio::task::{JoinHandle, JoinSet};
 pub const TOKEN: &str = "110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
 pub const BOT_ID: i64 = 110_201_543;
 const DAY: i64 = 24 * 60 * 60;
+const CONFLICT: &str = "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running";
 
 /// What goes wrong with one call, before or after the server acted on it.
 #[derive(Debug, Clone)]
 pub enum Fault {
+    /// Nothing: a later call is meant.
+    Pass,
     Before(Break),
     After(Break),
 }
@@ -57,7 +60,7 @@ impl Fault {
     }
 
     pub fn conflict() -> Fault {
-        Fault::error(409, "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running")
+        Fault::error(409, CONFLICT)
     }
 
     pub fn bad_token() -> Fault {
@@ -144,6 +147,8 @@ struct State {
     /// Number of the long poll that may still answer.
     poller: u64,
     sent: Vec<Sent>,
+    /// Chats whose messages wait before they have any effect.
+    stalled: HashSet<i64>,
 }
 
 type Watcher = Arc<dyn Fn(&Poll) + Send + Sync>;
@@ -183,6 +188,7 @@ impl FakeTelegram {
             polls: Vec::new(),
             poller: 0,
             sent: Vec::new(),
+            stalled: HashSet::new(),
         };
         let shared = Shared { watcher: Arc::default(), state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
         let server = tokio::spawn(serve(listener, shared.clone()));
@@ -236,6 +242,23 @@ impl FakeTelegram {
 
     pub fn sent(&self) -> Vec<Sent> {
         self.shared.lock().sent.clone()
+    }
+
+    /// Messages to this chat wait until it is lifted.
+    pub fn stall(&self, chat_id: i64, on: bool) {
+        let mut s = self.shared.lock();
+        if on {
+            s.stalled.insert(chat_id);
+        } else {
+            s.stalled.remove(&chat_id);
+        }
+        drop(s);
+        self.shared.news.notify_waiters();
+    }
+
+    /// As if this person had written to the bot.
+    pub fn meet(&self, chat_id: i64) {
+        self.shared.lock().met.insert(chat_id);
     }
 
     /// Ids of the updates not yet confirmed or expired.
@@ -391,6 +414,7 @@ fn broken(b: Break) -> Reply {
 fn error(code: u16, description: &str) -> Reply {
     match Fault::error(code, description) {
         Fault::Before(b) | Fault::After(b) => broken(b),
+        Fault::Pass => unreachable!("an error"),
     }
 }
 
@@ -405,6 +429,9 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     }
     let method = method.to_ascii_lowercase();
     let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
+    if method == "sendmessage" {
+        shared.pass(params["chat_id"].as_i64()).await;
+    }
     let fault = shared.lock().faults.get_mut(&method).and_then(VecDeque::pop_front);
     let after = match fault {
         Some(Fault::Before(b)) => {
@@ -414,7 +441,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
             return broken(b);
         }
         Some(Fault::After(b)) => Some(b),
-        None => None,
+        Some(Fault::Pass) | None => None,
     };
     let done = match method.as_str() {
         "getme" => reply(200, ok(json!({"id": BOT_ID, "is_bot": true, "first_name": "Bridge", "username": "bridge_bot"}))),
@@ -430,6 +457,18 @@ fn ok(result: Value) -> String {
 }
 
 impl Shared {
+    async fn pass(&self, chat_id: Option<i64>) {
+        loop {
+            let news = self.news.notified();
+            tokio::pin!(news);
+            news.as_mut().enable();
+            if !chat_id.is_some_and(|id| self.lock().stalled.contains(&id)) {
+                return;
+            }
+            news.await;
+        }
+    }
+
     fn record_poll(&self, params: &Value) -> Poll {
         let poll = record_poll(&mut self.lock(), params);
         let watcher = self.watcher.lock().expect("watcher").clone();
@@ -472,9 +511,7 @@ async fn get_updates(shared: &Shared, params: &Value, at_once: bool) -> Reply {
         {
             let mut s = shared.lock();
             if s.poller != me {
-                return match Fault::conflict() {
-                    Fault::Before(b) | Fault::After(b) => broken(b),
-                };
+                return error(409, CONFLICT);
             }
             let updates = s.take(poll.offset.unwrap_or(0), poll.limit as usize);
             if !updates.is_empty() || at_once || tokio::time::Instant::now() >= end {
@@ -490,7 +527,7 @@ fn send_message(s: &mut State, params: Value) -> Reply {
         return error(400, "Bad Request: chat_id or text is missing");
     };
     let text = text.to_owned();
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return error(400, "Bad Request: message text is empty");
     }
     if text.encode_utf16().count() > 4096 {
