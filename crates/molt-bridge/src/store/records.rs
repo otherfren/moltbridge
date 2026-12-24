@@ -147,6 +147,8 @@ pub(super) struct Version {
     pub chat_id: TelegramId,
     pub message_id: i64,
     pub fingerprint: [u8; 32],
+    /// When it was stored, Unix seconds.
+    pub at: i64,
 }
 
 /// One update of the replay window, whatever became of it. Says nothing about whose it was.
@@ -211,6 +213,28 @@ pub struct StoredBody {
     pub maybe_taken: bool,
 }
 
+/// No Telegram user has it. The chat of a [`Report`].
+pub const NOBODY: TelegramId = TelegramId(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Uncertain,
+    Failed,
+}
+
+/// Tells the DAO that an answer may not have reached its customer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub request_id: String,
+    /// Answer or DAO message id.
+    pub answer_id: String,
+    /// False for a DAO message.
+    pub is_answer: bool,
+}
+
+/// A customer's message, or a report of the bridge's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxRecord {
     /// Arrival order across all customers.
@@ -238,6 +262,9 @@ pub struct InboxRecord {
     /// To be closed for this reason once it is known whether the door took it.
     pub closing: Option<Ended>,
     pub ended: Option<Ended>,
+    /// Unix seconds.
+    pub closed_at: Option<i64>,
+    pub report: Option<Report>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,18 +296,22 @@ pub enum PartMark {
     Sent { message_id: Option<i64> },
     Uncertain,
     Failed,
+    /// Never sent, because the answer no longer holds.
+    Dropped,
 }
 
 impl PartMark {
     pub fn is_settled(self) -> bool {
-        matches!(self, PartMark::Sent { .. } | PartMark::Failed)
+        matches!(self, PartMark::Sent { .. } | PartMark::Failed | PartMark::Dropped)
     }
 
     pub fn may_become(self, next: PartMark) -> bool {
         use PartMark::*;
         matches!(
             (self, next),
-            (Pending, Sending | Failed)
+            (Pending, Sending | Failed | Dropped)
+                // the same answer holds again
+                | (Dropped, Pending)
                 // back to pending only when it is certain that nothing was sent
                 | (Sending, Pending | Sent { .. } | Uncertain | Failed)
                 | (Uncertain, Sent { .. } | Failed)
@@ -300,11 +331,52 @@ pub struct OutboxRecord {
     pub id: String,
     pub request_id: String,
     pub chat_id: TelegramId,
+    /// False for a DAO message.
+    pub is_answer: bool,
     pub parts: Vec<Part>,
+    /// The door took it off the queue, or no longer has it.
+    pub confirmed: bool,
+    pub reported: bool,
 }
 
 impl OutboxRecord {
     pub fn is_settled(&self) -> bool {
         self.parts.iter().all(|p| p.mark.is_settled())
     }
+
+    pub fn to_confirm(&self) -> bool {
+        !self.confirmed && self.parts.iter().all(|p| matches!(p.mark, PartMark::Sent { .. }))
+    }
+
+    /// The next part to send. `None` while an earlier one is not settled.
+    pub fn next_part(&self) -> Option<usize> {
+        let next = self.parts.iter().position(|p| !p.mark.is_settled())?;
+        (self.parts[next].mark == PartMark::Pending).then_some(next)
+    }
+
+    pub fn uncertain_part(&self) -> Option<usize> {
+        self.parts.iter().position(|p| p.mark == PartMark::Uncertain)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.parts.iter().any(|p| p.mark == PartMark::Pending)
+    }
+}
+
+/// Why an entry of the door's queue reaches no customer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unclaimed {
+    /// It has no text a customer could read.
+    NoText,
+    /// A DAO message that names no request.
+    NoRequest,
+    UnknownRequest,
+}
+
+/// Stays while the queue lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub why: Unclaimed,
 }

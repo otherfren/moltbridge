@@ -40,6 +40,8 @@ fn msg(who: i64, id: i64, state: InboxState) -> InboxRecord {
         state,
         closing: None,
         ended: None,
+        closed_at: None,
+        report: None,
     }
 }
 
@@ -97,7 +99,10 @@ fn an_edit_and_a_reply_name_the_newest_request_before_them() {
         id: "a".into(),
         request_id: request.into(),
         chat_id: TelegramId(chat),
+        is_answer: true,
         parts: vec![part(76), part(77)],
+        confirmed: false,
+        reported: false,
     };
     let outbox = [answer(6, "of another customer"), answer(5, "answered")];
     assert_eq!(details(&reply(77), &inbox, &outbox)["reply_to"], "answered");

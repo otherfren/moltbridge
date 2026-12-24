@@ -1,0 +1,405 @@
+//! What becomes of a stored answer until its records are deleted.
+
+use std::ops::Bound;
+
+use redb::{ReadableDatabase, ReadableTable};
+use serde::de::DeserializeOwned;
+
+use super::db::{decode, definition, unix_now, version_id, Store, Tx, BOT};
+use super::records::{
+    Bot, CustomerState, InboxRecord, InboxState, NewAnswer, Note, Outcome, OutboxRecord, Part, PartMark, Report,
+    RequestRecord, Unclaimed, Version, NOBODY,
+};
+use super::seal::{Private, Table, TelegramId};
+use super::{Error, Result};
+
+const OUTGOING: &[u8] = b"outgoing";
+const NOTES: &[u8] = b"notes";
+
+/// Seconds a closed request stays known.
+pub const MAP_KEPT: i64 = 30 * 24 * 60 * 60;
+
+/// How far the deletion of old records has come. Starts over in each process.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    versions: bool,
+    after: Option<Vec<u8>>,
+}
+
+impl Store {
+    /// Parts left in `sending` become uncertain. Only while nothing is being sent.
+    pub fn settle_interrupted_sends(&self) -> Result<()> {
+        if !self.outgoing()?.iter().any(|o| o.parts.iter().any(|p| p.mark == PartMark::Sending)) {
+            return Ok(());
+        }
+        self.write(|tx| {
+            for id in tx.outgoing()? {
+                let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
+                let Some(part) = o.parts.iter_mut().find(|p| p.mark == PartMark::Sending) else { continue };
+                part.mark = PartMark::Uncertain;
+                tx.report(&mut o, Outcome::Uncertain)?;
+                tx.put_answer(o)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn change_answer(&self, id: &str, f: impl FnOnce(&Tx, &mut OutboxRecord) -> Result<()>) -> Result<()> {
+        self.write(|tx| {
+            let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
+            f(tx, &mut o)?;
+            tx.put_answer(o)
+        })
+    }
+
+    /// Answers that still have to be sent, confirmed or resolved, oldest first.
+    pub fn outgoing(&self) -> Result<Vec<OutboxRecord>> {
+        let ids: Vec<String> = self.get(Table::Meta, OUTGOING)?.unwrap_or_default();
+        let mut found = Vec::new();
+        for id in ids {
+            found.extend(self.answer(&id)?);
+        }
+        found.sort_by_key(|o| o.seq);
+        Ok(found)
+    }
+
+    /// Marks a part `sending` and returns its text. `None` if it cannot go now: something
+    /// changed, or its customer is not active.
+    pub fn begin_part(&self, id: &str, index: usize) -> Result<Option<Private>> {
+        self.write(|tx| {
+            let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
+            let customer = tx.customer(o.chat_id)?;
+            if o.next_part() != Some(index) || customer.is_none_or(|c| c.customer.state != CustomerState::Active) {
+                return Ok(None);
+            }
+            o.parts[index].mark = PartMark::Sending;
+            let text = o.parts[index].text.clone();
+            tx.put_answer(o)?;
+            Ok(text)
+        })
+    }
+
+    /// Certainly refused: what is not sent yet fails with it. `left`: the customer blocked
+    /// the bot.
+    pub fn fail_answer(&self, id: &str, left: bool) -> Result<()> {
+        self.change_answer(id, |tx, o| {
+            for part in o.parts.iter_mut().filter(|p| matches!(p.mark, PartMark::Pending | PartMark::Sending)) {
+                part.mark = PartMark::Failed;
+            }
+            if left {
+                tx.update_customer(o.chat_id, CustomerState::Active, |c| c.state = CustomerState::Left)?;
+            }
+            tx.report(o, Outcome::Failed)
+        })
+    }
+
+    /// The operator's word on the uncertain part; later parts then go on. Returns its index.
+    pub fn resolve_part(&self, id: &str, arrived: bool) -> Result<usize> {
+        let mut resolved = 0;
+        self.change_answer(id, |_, o| {
+            resolved = o.uncertain_part().ok_or(Error::Illegal("no uncertain part"))?;
+            o.parts[resolved].mark = if arrived { PartMark::Sent { message_id: None } } else { PartMark::Failed };
+            Ok(())
+        })?;
+        Ok(resolved)
+    }
+
+    /// The door needs no confirmation any more.
+    pub fn set_confirmed(&self, id: &str) -> Result<()> {
+        self.write(|tx| match tx.get::<OutboxRecord>(Table::Outbox, id.as_bytes())? {
+            Some(o) if !o.confirmed => tx.put_answer(OutboxRecord { confirmed: true, ..o }),
+            _ => Ok(()),
+        })
+    }
+
+    /// The answer no longer holds and nothing took its place. `open`: its request waits for
+    /// another one.
+    pub fn withdraw_answer(&self, id: &str, open: bool) -> Result<()> {
+        self.change_answer(id, |tx, o| {
+            drop_pending(o);
+            if open {
+                let request: RequestRecord = tx.need(Table::Requests, o.request_id.as_bytes(), "request")?;
+                let key = request.key.as_str().as_bytes();
+                let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
+                // without its body it could not be sent once more
+                if m.state == InboxState::Closed && m.body.is_some() {
+                    (m.state, m.closed_at) = (InboxState::Open, None);
+                    tx.put(Table::Inbox, key, &m)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The DAO answered a report.
+    pub fn close_report(&self, request_id: &str) -> Result<()> {
+        self.write(|tx| {
+            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
+            let key = request.key.as_str().as_bytes();
+            let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
+            if m.report.is_none() {
+                return Err(Error::Illegal("a customer's request closed as a report"));
+            }
+            if m.state != InboxState::Closed {
+                (m.state, m.body, m.closed_at) = (InboxState::Closed, None, Some(unix_now()));
+                (m.closing, m.missing) = (None, false);
+                tx.put(Table::Inbox, key, &m)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Remembers a queue entry without a recipient. False if it is known.
+    pub fn note(&self, id: &str, why: Unclaimed) -> Result<bool> {
+        let mut notes = self.notes()?;
+        if notes.iter().any(|n| n.id == id) {
+            return Ok(false);
+        }
+        notes.push(Note { id: id.to_owned(), why });
+        self.write(|tx| tx.put(Table::Meta, NOTES, &notes))?;
+        Ok(true)
+    }
+
+    pub fn notes(&self) -> Result<Vec<Note>> {
+        Ok(self.get(Table::Meta, NOTES)?.unwrap_or_default())
+    }
+
+    /// Forgets every note the queue no longer lists.
+    pub fn keep_notes(&self, listed: impl Fn(&str) -> bool) -> Result<()> {
+        let mut notes = self.notes()?;
+        let before = notes.len();
+        notes.retain(|n| listed(&n.id));
+        if notes.len() == before {
+            return Ok(());
+        }
+        self.write(|tx| tx.put(Table::Meta, NOTES, &notes))
+    }
+
+    /// Looks at the next `rows` records and deletes what ended more than [`MAP_KEPT`]
+    /// before `now`. Returns how many messages went.
+    pub fn clean_up(&self, now: i64, sweep: &mut Sweep, rows: usize) -> Result<usize> {
+        let before = now.saturating_sub(MAP_KEPT);
+        if sweep.versions {
+            let old: Vec<Version> = self.page(Table::Versions, sweep, rows)?;
+            let old: Vec<_> = old.into_iter().filter(|v| v.at <= before).collect();
+            if !old.is_empty() {
+                self.write(|tx| old.iter().try_for_each(|v| tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))))?;
+            }
+            return Ok(0);
+        }
+        let mut gone = Vec::new();
+        for m in self.page::<InboxRecord>(Table::Inbox, sweep, rows)? {
+            if m.closed_at.is_some_and(|at| at <= before) && finished(&m, |t, id| self.get(t, id), |id| self.answer(id))? {
+                gone.push(m.key);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            let mut removed = 0;
+            for key in &gone {
+                let id = key.as_str().as_bytes();
+                let Some(m) = tx.get::<InboxRecord>(Table::Inbox, id)? else { continue };
+                let answer = |id: &str| tx.get(Table::Outbox, id.as_bytes());
+                if m.state != InboxState::Closed || !finished(&m, |t, id| tx.get(t, id), answer)? {
+                    continue;
+                }
+                if let Some(request_id) = &m.request_id {
+                    let request: Option<RequestRecord> = tx.get(Table::Requests, request_id.as_bytes())?;
+                    for answer in request.iter().flat_map(|r| &r.answers) {
+                        tx.remove(Table::Outbox, answer.as_bytes())?;
+                    }
+                    tx.remove(Table::Requests, request_id.as_bytes())?;
+                }
+                tx.remove(Table::Inbox, id)?;
+                removed += 1;
+            }
+            Ok(removed)
+        })
+    }
+
+    /// The next `rows` records of the table; the sweep turns to the other one at its end.
+    fn page<T: DeserializeOwned>(&self, t: Table, sweep: &mut Sweep, rows: usize) -> Result<Vec<T>> {
+        let table = self.db.begin_read()?.open_table(definition(t))?;
+        let from = sweep.after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut out = Vec::new();
+        let mut last = None;
+        for row in table.range((from, Bound::<&[u8]>::Unbounded))?.take(rows.max(1)) {
+            let (k, v) = row?;
+            out.push(decode(&self.sealer, t, k.value(), v.value())?);
+            last = Some(k.value().to_vec());
+        }
+        if out.len() < rows.max(1) {
+            (sweep.versions, last) = (!sweep.versions, None);
+        }
+        sweep.after = last;
+        Ok(out)
+    }
+}
+
+/// Whether nothing is left to do for the message's answers.
+fn finished(
+    m: &InboxRecord,
+    request: impl Fn(Table, &[u8]) -> Result<Option<RequestRecord>>,
+    answer: impl Fn(&str) -> Result<Option<OutboxRecord>>,
+) -> Result<bool> {
+    let Some(request_id) = &m.request_id else { return Ok(true) };
+    let request = request(Table::Requests, request_id.as_bytes())?;
+    for id in request.iter().flat_map(|r| &r.answers) {
+        if answer(id)?.is_some_and(|o| !is_done(&o)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_done(o: &OutboxRecord) -> bool {
+    o.is_settled() && !o.to_confirm()
+}
+
+fn drop_pending(o: &mut OutboxRecord) {
+    o.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Dropped);
+}
+
+impl Tx<'_> {
+    fn outgoing(&self) -> Result<Vec<String>> {
+        Ok(self.get(Table::Meta, OUTGOING)?.unwrap_or_default())
+    }
+
+    /// Keeps the list of answers with something left to do.
+    pub(super) fn track(&self, id: &str, open: bool) -> Result<()> {
+        let mut ids = self.outgoing()?;
+        match (ids.iter().position(|i| i == id), open) {
+            (None, true) => ids.push(id.to_owned()),
+            (Some(at), false) => drop(ids.remove(at)),
+            _ => return Ok(()),
+        }
+        self.put(Table::Meta, OUTGOING, &ids)
+    }
+
+    /// Stores the answer. Its texts go once it is settled, the customer's once the request
+    /// is closed and all its answers are.
+    fn put_answer(&self, mut o: OutboxRecord) -> Result<()> {
+        let settled = o.is_settled();
+        if settled {
+            o.parts.iter_mut().for_each(|p| p.text = None);
+        }
+        self.put(Table::Outbox, o.id.as_bytes(), &o)?;
+        self.track(&o.id, !is_done(&o))?;
+        if !settled {
+            return Ok(());
+        }
+        let Some(request) = self.get::<RequestRecord>(Table::Requests, o.request_id.as_bytes())? else { return Ok(()) };
+        let key = request.key.as_str().as_bytes();
+        let Some(mut m) = self.get::<InboxRecord>(Table::Inbox, key)? else { return Ok(()) };
+        if m.state != InboxState::Closed || (m.text.is_none() && m.body.is_none()) {
+            return Ok(());
+        }
+        for id in &request.answers {
+            if self.get::<OutboxRecord>(Table::Outbox, id.as_bytes())?.is_some_and(|o| !o.is_settled()) {
+                return Ok(());
+            }
+        }
+        (m.text, m.body) = (None, None);
+        self.put(Table::Inbox, key, &m)
+    }
+
+    /// `old`: the same answer, dropped in part, which holds again.
+    pub(super) fn add_answer(&self, a: &NewAnswer, old: Option<OutboxRecord>, chat_id: TelegramId) -> Result<()> {
+        let part = |t: &Private| Part { text: Some(t.clone()), mark: PartMark::Pending };
+        let Some(mut o) = old else {
+            return self.put_answer(OutboxRecord {
+                seq: self.next_seq()?,
+                id: a.id.clone(),
+                request_id: a.request_id.clone(),
+                chat_id,
+                is_answer: a.closes_request,
+                parts: a.parts.iter().map(part).collect(),
+                confirmed: false,
+                reported: false,
+            });
+        };
+        o.seq = self.next_seq()?;
+        let same_cuts = o.parts.len() == a.parts.len();
+        for (i, p) in o.parts.iter_mut().enumerate().filter(|(_, p)| p.mark == PartMark::Dropped) {
+            *p = if same_cuts { part(&a.parts[i]) } else { Part { text: None, mark: PartMark::Failed } };
+        }
+        if !same_cuts {
+            self.report(&mut o, Outcome::Failed)?;
+        }
+        self.put_answer(o)
+    }
+
+    /// Only the newest answer of a request holds. DAO messages are not replaced.
+    pub(super) fn drop_replaced(&self, request: &RequestRecord, by: &str) -> Result<()> {
+        for id in request.answers.iter().filter(|id| *id != by) {
+            let o: Option<OutboxRecord> = self.get(Table::Outbox, id.as_bytes())?;
+            if let Some(mut o) = o.filter(|o| o.is_answer && o.has_pending()) {
+                drop_pending(&mut o);
+                self.put_answer(o)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues the one report of this answer. The caller stores `o`.
+    pub(super) fn report(&self, o: &mut OutboxRecord, outcome: Outcome) -> Result<()> {
+        if std::mem::replace(&mut o.reported, true) {
+            return Ok(());
+        }
+        let bot: Bot = self.need(Table::Meta, BOT, "bot")?;
+        let key = self.sealer.report_key(bot.id, &o.id);
+        let (request_id, answer_id) = (o.request_id.clone(), o.id.clone());
+        let record = InboxRecord {
+            seq: self.next_seq()?,
+            key: key.clone(),
+            chat_id: NOBODY,
+            message_id: 0,
+            date: unix_now(),
+            edit_date: None,
+            reply_to: None,
+            text: None,
+            omitted: None,
+            body: None,
+            request_id: None,
+            received_at: None,
+            missing: false,
+            state: InboxState::New,
+            closing: None,
+            ended: None,
+            closed_at: None,
+            report: Some(Report { outcome, request_id, answer_id, is_answer: o.is_answer }),
+        };
+        self.put(Table::Inbox, key.as_str().as_bytes(), &record)
+    }
+}
+
+/// Ends the process at a chosen commit.
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+pub(super) struct Crash {
+    /// Commits to go, and whether the last one still happens.
+    at: std::sync::Mutex<Option<(u64, bool)>>,
+}
+
+#[cfg(feature = "testing")]
+impl Crash {
+    pub(super) fn commit(&self, done: bool) {
+        let mut at = self.at.lock().expect("crash");
+        if let Some((left, after)) = at.as_mut() {
+            *left -= u64::from(!done);
+            if *left == 0 && *after == done {
+                std::process::abort();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Store {
+    /// Aborts the process at the `n`th commit from here, just before it or just after.
+    pub fn abort_at(&self, n: u64, after: bool) {
+        *self.crash.at.lock().expect("crash") = Some((n, after));
+    }
+}

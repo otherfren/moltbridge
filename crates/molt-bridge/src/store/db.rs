@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use super::records::BatchResult;
 use super::records::{
     Bot, Cursor, Customer, CustomerRecord, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
-    IntakeOp, IntakeResult, IntakeStep, Invite, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile,
+    IntakeOp, IntakeResult, IntakeStep, Invite, NewAnswer, NewMessage, Outcome, OutboxRecord, PartMark, Profile,
     Redeemed, RequestRecord, Seen, StoredBody, Version, WaitingCap,
 };
 use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
@@ -23,12 +23,12 @@ use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
-const BOT: &[u8] = b"bot";
+pub(super) const BOT: &[u8] = b"bot";
 const CURSOR: &[u8] = b"cursor";
 const DOOR_KEYS: &[u8] = b"door_keys";
 const SEQ: &[u8] = b"seq";
@@ -48,6 +48,8 @@ pub struct Store {
     // after `db`: fields drop in order, the lock goes last
     pub(super) _lock: Lock,
     commits: watch::Sender<u64>,
+    #[cfg(feature = "testing")]
+    pub(super) crash: super::answers::Crash,
 }
 
 pub(super) struct Lock(pub(super) File);
@@ -109,25 +111,16 @@ impl Store {
     fn start(sealer: Sealer, path: &Path, lock: Lock) -> Result<Self> {
         let db = builder().open(path)?;
         check_schema(&db, &sealer)?;
-        let store = Self { sealer, db, _lock: lock, commits: watch::Sender::new(0) };
+        let store = Self {
+            sealer,
+            db,
+            _lock: lock,
+            commits: watch::Sender::new(0),
+            #[cfg(feature = "testing")]
+            crash: Default::default(),
+        };
         store.settle_interrupted_sends()?;
         Ok(store)
-    }
-
-    fn settle_interrupted_sends(&self) -> Result<()> {
-        self.write(|tx| {
-            for mut o in tx.all::<OutboxRecord>(Table::Outbox)? {
-                let mut changed = false;
-                for part in o.parts.iter_mut().filter(|p| p.mark == PartMark::Sending) {
-                    part.mark = PartMark::Uncertain;
-                    changed = true;
-                }
-                if changed {
-                    tx.put(Table::Outbox, o.id.as_bytes(), &o)?;
-                }
-            }
-            Ok(())
-        })
     }
 
     // --- bot and door keys ---
@@ -237,6 +230,7 @@ impl Store {
                     return Err(Error::Illegal("customer with an unsettled answer"));
                 }
                 tx.remove(Table::Outbox, o.id.as_bytes())?;
+                tx.track(&o.id, false)?;
             }
             for r in tx.all::<RequestRecord>(Table::Requests)?.iter().filter(|r| r.chat_id == user_id) {
                 tx.remove(Table::Requests, r.request_id.as_bytes())?;
@@ -351,7 +345,7 @@ impl Store {
                 return Err(Error::Illegal("body on a message that is not new"));
             }
             tx.need_door_key(key_generation)?;
-            if !tx.is_active(m.chat_id)? {
+            if !tx.may_go(m)? {
                 return Ok(false);
             }
             m.body = Some(StoredBody { json: json.clone(), key_generation, maybe_taken: true });
@@ -364,7 +358,7 @@ impl Store {
     /// customer is not active.
     pub(crate) fn send_again(&self, key: &IdempotencyKey) -> Result<bool> {
         self.change_message(key, |tx, m| {
-            if !tx.is_active(m.chat_id)? {
+            if !tx.may_go(m)? {
                 return Ok(false);
             }
             sent_body(m)?.maybe_taken = true;
@@ -512,30 +506,29 @@ impl Store {
             return Err(Error::Illegal("answer without parts"));
         }
         self.write(|tx| {
-            if tx.get::<OutboxRecord>(Table::Outbox, answer.id.as_bytes())?.is_some() {
+            let old: Option<OutboxRecord> = tx.get(Table::Outbox, answer.id.as_bytes())?;
+            if old.as_ref().is_some_and(|o| !o.parts.iter().any(|p| p.mark == PartMark::Dropped)) {
                 return Ok(false);
             }
             let request_id = answer.request_id.as_bytes();
             let mut request: RequestRecord = tx.need(Table::Requests, request_id, "request")?;
-            request.answers.push(answer.id.clone());
-            tx.put(Table::Requests, request_id, &request)?;
+            if old.is_none() {
+                request.answers.push(answer.id.clone());
+                tx.put(Table::Requests, request_id, &request)?;
+            }
             if answer.closes_request {
                 let id = request.key.as_str().as_bytes();
                 let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
                 tx.stop_waiting(&m)?;
                 m.state = InboxState::Closed;
                 (m.ended, m.closing, m.missing) = (None, None, false);
+                m.closed_at = Some(unix_now());
                 tx.put(Table::Inbox, id, &m)?;
             }
-            let part = |t: &Private| Part { text: Some(t.clone()), mark: PartMark::Pending };
-            let record = OutboxRecord {
-                seq: tx.next_seq()?,
-                id: answer.id.clone(),
-                request_id: answer.request_id.clone(),
-                chat_id: request.chat_id,
-                parts: answer.parts.iter().map(part).collect(),
-            };
-            tx.put(Table::Outbox, answer.id.as_bytes(), &record)?;
+            tx.add_answer(answer, old, request.chat_id)?;
+            if answer.closes_request {
+                tx.drop_replaced(&request, &answer.id)?;
+            }
             Ok(true)
         })
     }
@@ -551,21 +544,24 @@ impl Store {
         Ok(rows)
     }
 
-    /// Moves one part to its next mark. A part is sent only after every earlier one.
+    /// Moves one part to its next mark. A part is sent only once every earlier one is
+    /// settled. An uncertain or failed one is reported to the DAO in the same commit.
     pub fn mark_part(&self, answer_id: &str, index: usize, next: PartMark) -> Result<()> {
-        self.write(|tx| {
-            let mut o: OutboxRecord = tx.need(Table::Outbox, answer_id.as_bytes(), "answer")?;
+        self.change_answer(answer_id, |tx, o| {
             let part = o.parts.get(index).ok_or(Error::Unknown("part"))?;
             if !part.mark.may_become(next) {
                 return Err(Error::Illegal("part mark"));
             }
-            let earlier_sent =
-                o.parts[..index].iter().all(|p| matches!(p.mark, PartMark::Sent { .. }));
-            if next == PartMark::Sending && !earlier_sent {
-                return Err(Error::Illegal("an earlier part is not sent"));
+            if next == PartMark::Sending && !o.parts[..index].iter().all(|p| p.mark.is_settled()) {
+                return Err(Error::Illegal("an earlier part is not settled"));
             }
+            let resolved = o.parts[index].mark == PartMark::Uncertain;
             o.parts[index].mark = next;
-            tx.put(Table::Outbox, answer_id.as_bytes(), &o)
+            match next {
+                PartMark::Uncertain => tx.report(o, Outcome::Uncertain),
+                PartMark::Failed if !resolved => tx.report(o, Outcome::Failed),
+                _ => Ok(()),
+            }
         })
     }
 
@@ -604,10 +600,14 @@ impl Store {
         self.commits.subscribe()
     }
 
-    fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
+    pub(super) fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
         let tx = Tx { tx: begin_write(&self.db)?, sealer: &self.sealer };
         let out = f(&tx)?;
+        #[cfg(feature = "testing")]
+        self.crash.commit(false);
         tx.tx.commit()?;
+        #[cfg(feature = "testing")]
+        self.crash.commit(true);
         self.commits.send_modify(|n| *n += 1);
         Ok(out)
     }
@@ -640,22 +640,22 @@ fn text_len(text: &Option<Private>) -> usize {
     text.as_ref().map_or(0, |t| t.expose().len())
 }
 
-struct Tx<'a> {
-    tx: WriteTransaction,
-    sealer: &'a Sealer,
+pub(super) struct Tx<'a> {
+    pub(super) tx: WriteTransaction,
+    pub(super) sealer: &'a Sealer,
 }
 
 impl Tx<'_> {
-    fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
+    pub(super) fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
         let k = self.sealer.record_key(t, id);
         read_one(self.sealer, t, &self.tx.open_table(definition(t))?, &k)
     }
 
-    fn customer(&self, id: TelegramId) -> Result<Option<CustomerRecord>> {
+    pub(super) fn customer(&self, id: TelegramId) -> Result<Option<CustomerRecord>> {
         self.get(Table::Customers, &id.0.to_le_bytes())
     }
 
-    fn need<T: DeserializeOwned>(&self, t: Table, id: &[u8], what: &'static str) -> Result<T> {
+    pub(super) fn need<T: DeserializeOwned>(&self, t: Table, id: &[u8], what: &'static str) -> Result<T> {
         self.get(t, id)?.ok_or(Error::Unknown(what))
     }
 
@@ -665,11 +665,11 @@ impl Tx<'_> {
         known.then_some(()).ok_or(Error::Unknown("door key generation"))
     }
 
-    fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
+    pub(super) fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
         read_all(self.sealer, t, &self.tx.open_table(definition(t))?)
     }
 
-    fn put<T: Serialize>(&self, t: Table, id: &[u8], value: &T) -> Result<()> {
+    pub(super) fn put<T: Serialize>(&self, t: Table, id: &[u8], value: &T) -> Result<()> {
         let k = self.sealer.record_key(t, id);
         let plain =
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Malformed(t.name()))?);
@@ -678,7 +678,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
+    pub(super) fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
         let k = self.sealer.record_key(t, id);
         self.tx.open_table(definition(t))?.remove(k.as_slice())?;
         Ok(())
@@ -749,7 +749,7 @@ impl Tx<'_> {
     }
 
     /// Only a customer in the state `when`; nothing is written without a change.
-    fn update_customer(&self, id: TelegramId, when: CustomerState, f: impl FnOnce(&mut Customer)) -> Result<()> {
+    pub(super) fn update_customer(&self, id: TelegramId, when: CustomerState, f: impl FnOnce(&mut Customer)) -> Result<()> {
         let Some(old) = self.customer(id)?.filter(|r| r.customer.state == when) else { return Ok(()) };
         let mut new = old.clone();
         f(&mut new.customer);
@@ -759,8 +759,10 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn is_active(&self, id: TelegramId) -> Result<bool> {
-        Ok(self.customer(id)?.is_some_and(|r| r.customer.state == CustomerState::Active))
+    /// Not for a customer who is not active; a report is nobody's.
+    fn may_go(&self, m: &InboxRecord) -> Result<bool> {
+        let active = |r: CustomerRecord| r.customer.state == CustomerState::Active;
+        Ok(m.report.is_some() || self.customer(m.chat_id)?.is_some_and(active))
     }
 
     fn close(&self, m: &mut InboxRecord, ended: Ended) -> Result<()> {
@@ -770,6 +772,7 @@ impl Tx<'_> {
         self.stop_waiting(m)?;
         m.state = InboxState::Closed;
         m.ended = Some(ended);
+        m.closed_at = Some(unix_now());
         (m.closing, m.missing) = (None, false);
         (m.text, m.body) = (None, None);
         Ok(())
@@ -784,7 +787,8 @@ impl Tx<'_> {
 
     /// Call before a message leaves its state, once the door took it or it is closed.
     fn stop_waiting(&self, m: &InboxRecord) -> Result<()> {
-        if !matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided) {
+        let waits = matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided);
+        if m.report.is_some() || !waits {
             return Ok(());
         }
         let id = m.chat_id.0.to_le_bytes();
@@ -796,6 +800,9 @@ impl Tx<'_> {
 
     /// The opposite, for a message the door has to take again.
     fn wait_again(&self, m: &InboxRecord) -> Result<()> {
+        if m.report.is_some() {
+            return Ok(());
+        }
         let id = m.chat_id.0.to_le_bytes();
         let mut r: CustomerRecord = self.need(Table::Customers, &id, "customer")?;
         r.waiting += 1;
@@ -844,6 +851,8 @@ impl Tx<'_> {
             state: InboxState::New,
             closing: None,
             ended: None,
+            closed_at: None,
+            report: None,
         };
         self.put(Table::Inbox, id, &record)?;
         Ok(added)
@@ -862,12 +871,12 @@ impl Tx<'_> {
         if !room {
             return Ok(Added::Full);
         }
-        let v = Version { chat_id: m.chat_id, message_id: m.message_id, fingerprint };
+        let v = Version { chat_id: m.chat_id, message_id: m.message_id, fingerprint, at: unix_now() };
         self.put(Table::Versions, &id, &v)?;
         Ok(Added::New)
     }
 
-    fn next_seq(&self) -> Result<u64> {
+    pub(super) fn next_seq(&self) -> Result<u64> {
         let seq = self.get::<u64>(Table::Meta, SEQ)?.unwrap_or(0) + 1;
         self.put(Table::Meta, SEQ, &seq)?;
         Ok(seq)
@@ -896,12 +905,17 @@ fn read_all<T: DeserializeOwned>(
     Ok(out)
 }
 
-fn decode<T: DeserializeOwned>(sealer: &Sealer, t: Table, k: &[u8], blob: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(sealer: &Sealer, t: Table, k: &[u8], blob: &[u8]) -> Result<T> {
     // serde_json errors can quote the value, so they are not passed on
     serde_json::from_slice(&sealer.open(t, k, blob)?).map_err(|_| Error::Malformed(t.name()))
 }
 
-fn version_id(chat: TelegramId, message: i64) -> [u8; 16] {
+/// By this process's clock, Unix seconds.
+pub(super) fn unix_now() -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+pub(super) fn version_id(chat: TelegramId, message: i64) -> [u8; 16] {
     let mut id = [0; 16];
     id[..8].copy_from_slice(&chat.0.to_le_bytes());
     id[8..].copy_from_slice(&message.to_le_bytes());

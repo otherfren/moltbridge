@@ -1,5 +1,6 @@
 //! Local state: one redb file, every value sealed, every record key an HMAC.
 
+mod answers;
 mod db;
 mod records;
 mod seal;
@@ -7,11 +8,12 @@ mod seal;
 #[cfg(test)]
 mod tests;
 
+pub use answers::{Sweep, MAP_KEPT};
 pub use db::Store;
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
-    IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed,
-    RequestRecord, StoredBody, WaitingCap,
+    IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, Note, Outcome, OutboxRecord, Part, PartMark, Profile,
+    Redeemed, Report, RequestRecord, StoredBody, Unclaimed, WaitingCap, NOBODY,
 };
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 

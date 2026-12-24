@@ -169,6 +169,12 @@ impl Sealer {
         IdempotencyKey(format!("tg1:{}", hex(&mac)))
     }
 
+    /// One per answer. Its fields never have the lengths of a message's.
+    pub(super) fn report_key(&self, bot: i64, answer_id: &str) -> IdempotencyKey {
+        let mac = hmac(&self.idempotency, &[b"delivery report", &bot.to_le_bytes(), answer_id.as_bytes()]);
+        IdempotencyKey(format!("tg1:{}", hex(&mac)))
+    }
+
     /// Bound to the message, so equal texts of two messages do not look equal.
     pub(super) fn fingerprint(&self, chat: TelegramId, message: i64, text: Option<&str>) -> [u8; 32] {
         let digest = text.map(Sha256::digest);

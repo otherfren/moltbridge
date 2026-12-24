@@ -354,12 +354,12 @@ fn another_schema_version_is_refused() {
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
     drop(s);
-    for version in [4u32, 6] {
+    for version in [5u32, 7] {
         let s = p.open();
         raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
         drop(s);
         let opened = Store::open(&p.data, &p.key);
-        assert!(matches!(opened, Err(Error::Schema { found, known: 5 }) if found == version));
+        assert!(matches!(opened, Err(Error::Schema { found, known: 6 }) if found == version));
         let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
         let tx = begin_write(&db).expect("tx");
         tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
@@ -817,7 +817,8 @@ fn a_customer_is_removed_whole_and_only_when_settled() {
     s.mark_part("a1", 0, PartMark::Failed).expect("failed");
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(s.customers().expect("read"), [customer(5)]);
-    assert_eq!(s.inbox().expect("inbox").len(), 1);
+    // the other customer's message, and the report of the failed answer
+    assert_eq!(s.inbox().expect("inbox").len(), 2);
     assert_eq!((count(Table::Requests), count(Table::Outbox), count(Table::Versions)), (0, 0, 1));
     assert_eq!(s.commit_batch(3, &[msg(2, "second")]).expect("refetch"), added(0));
     assert_eq!(s.commit_batch(5, &[msg(4, "fourth")]).expect("batch").refused, 1);
@@ -1461,3 +1462,5 @@ fn the_cap_counts_bytes_and_goes_with_the_customer() {
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(s.dropped().expect("dropped"), vec![]);
 }
+
+mod answers;
