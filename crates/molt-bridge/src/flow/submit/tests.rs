@@ -33,10 +33,12 @@ fn msg(who: i64, id: i64, state: InboxState) -> InboxRecord {
         reply_to: None,
         text: Some(Private::new("hi")),
         omitted: None,
-        body: Some(StoredBody { json: Private::new("{}"), key_generation: 1 }),
+        body: (state != InboxState::New).then(|| StoredBody { json: Private::new("{}"), key_generation: 1, maybe_taken: true }),
         request_id: (state == InboxState::Open).then(|| format!("r{id}")),
         received_at: (state == InboxState::Open).then_some(WALL - 7200),
+        missing: false,
         state,
+        closing: None,
         ended: None,
     }
 }
@@ -189,6 +191,8 @@ fn a_full_key_waits_a_minute_or_for_the_end_of_a_request() {
     d.pass(59 * SECOND);
     assert_eq!(d.waits(&still), Some(1));
     d.pass(SECOND);
+    assert_eq!(d.next(&still), Step::Ask(2), "due as well, and its turn");
+    d.asked(&still[2], Ok(is(Status::Open)));
     assert!(matches!(d.next(&still), Step::Submit(_)));
 }
 
@@ -247,7 +251,7 @@ fn a_door_that_is_not_there_holds_all_calls() {
             assert!(d.gate.poll(Poll::Queue, d.now.mono).is_err(), "{error}");
             d.pass(Duration::from_secs(pause));
         }
-        assert!(matches!(d.next(&inbox), Step::Submit(_)));
+        assert!(!matches!(d.next(&inbox), Step::Wait(_)));
     }
 }
 
@@ -264,21 +268,110 @@ fn final_refusals_end_the_message() {
     }
 }
 
+/// Every try so far was refused for certain.
+fn refused(who: i64, id: i64) -> InboxRecord {
+    let body = StoredBody { json: Private::new("{}"), key_generation: 1, maybe_taken: false };
+    InboxRecord { body: Some(body), ..msg(who, id, Submitting) }
+}
+
+/// The door did not know it, whatever happened since.
+fn missing(who: i64, id: i64, state: InboxState) -> InboxRecord {
+    InboxRecord { missing: true, request_id: Some(format!("r{id}")), ..msg(who, id, state) }
+}
+
 #[test]
-fn a_refused_key_stops_or_is_replaced() {
-    let mut d = desk();
-    let inbox = [msg(1, 1, Submitting)];
-    assert_eq!(d.submitted(&inbox, 0, Err(Error::InvalidKey)), (Act::None, Event::KeyRefused { generation: 1 }));
-    assert!(d.gate.refuses(1));
+fn a_refused_key_is_replaced_only_when_nothing_can_be_doubled() {
+    let key = msg(1, 1, New).key;
+    let stops = Event::KeyRefused { generation: 1 };
+    for (m, act) in [
+        (msg(1, 1, New), Act::NotTaken),
+        (refused(1, 1), Act::NotTaken),
+        (msg(1, 1, Submitting), Act::None),
+        (missing(1, 1, Submitting), Act::None),
+    ] {
+        let mut d = desk();
+        assert_eq!(d.submitted(&[m], 0, Err(Error::InvalidKey)), (act, stops.clone()));
+        assert!(d.gate.refuses(1));
+    }
+    for (m, act, event) in [
+        (refused(1, 1), Act::Rekey, Event::Rekeyed { key: key.clone(), generation: 3 }),
+        (msg(1, 1, Submitting), Act::Undecided, Event::Undecided { key: key.clone() }),
+        (missing(1, 1, Submitting), Act::End(Ended::Lost), Event::Ended { key: key.clone(), why: Ended::Lost }),
+    ] {
+        let mut d = Desk { current: 3, ..desk() };
+        assert_eq!(d.submitted(&[m], 0, Err(Error::InvalidKey)), (act, event));
+        assert!(!d.gate.refuses(3));
+    }
     let mut d = Desk { current: 3, ..desk() };
-    let key = inbox[0].key.clone();
-    let want = (Act::Rekey, Event::Rekeyed { key, generation: 3 });
-    assert_eq!(d.submitted(&inbox, 0, Err(Error::InvalidKey)), want);
-    assert!(!d.gate.refuses(3));
-    assert_eq!(d.next(&inbox), Step::Submit(0), "at once");
     let (act, event) = d.asked(&msg(1, 1, Open), Err(Error::InvalidKey));
     assert_eq!((act, event), (Act::None, Some(Event::KeyRefused { generation: 3 })));
     assert!(d.gate.refuses(3));
+}
+
+#[test]
+fn only_a_certain_refusal_of_a_first_try_is_one() {
+    let certain = [
+        closed(), Error::Forbidden, Error::NotFound, Error::LimitOpen, Error::RateLimited(SECOND), Error::Paused(SECOND),
+    ];
+    // these say nothing about a request the door may have
+    let open = [
+        Error::Busy(SECOND), Error::NotSynced(SECOND), Error::MaybeSent(Doubt::Unreadable(502)),
+        Error::Unknown { status: 418, code: "other", retry_after: None },
+    ];
+    for (errors, act) in [(&certain[..], Act::NotTaken), (&open[..], Act::None)] {
+        for error in errors {
+            for m in [msg(1, 1, New), refused(1, 1)] {
+                assert_eq!(desk().submitted(&[m], 0, Err(error.clone())).0, act, "{error}");
+            }
+            for m in [msg(1, 1, Submitting), missing(1, 1, Submitting)] {
+                assert_eq!(desk().submitted(&[m], 0, Err(error.clone())).0, Act::None, "{error}: maybe taken before");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_was_refused_for_certain_waits_like_a_new_message() {
+    let mut d = desk();
+    let inbox = [refused(1, 1), msg(2, 2, New)];
+    assert_eq!(d.next(&inbox), Step::Submit(0));
+    d.active.remove(&TelegramId(1));
+    assert_eq!(d.next(&inbox), Step::Submit(1));
+    assert_eq!(d.next(&[msg(1, 1, Submitting)]), Step::Submit(0), "maybe taken: the outcome must be known");
+}
+
+#[test]
+fn an_undecided_message_holds_back_its_customer_only() {
+    let mut d = desk();
+    d.submits = Submits::new(Limits { open: 1, ..Limits::default() }, Pace::default());
+    let inbox = [msg(1, 1, InboxState::Undecided), msg(1, 2, New), msg(2, 3, New)];
+    assert_eq!(d.next(&inbox), Step::Submit(2));
+    assert_eq!(d.waits(&inbox[..2]), None);
+}
+
+#[test]
+fn submits_and_polls_take_turns() {
+    let mut d = desk();
+    // refused for good one after the other, so no limit ever holds them
+    let mut inbox: Vec<InboxRecord> = (1..=20).map(|i| msg(1, i, New)).collect();
+    inbox.extend((21..=24).map(|i| msg(i, i, Open)));
+    let mut steps = Vec::new();
+    for _ in 0..8 {
+        match d.next(&inbox) {
+            Step::Submit(i) => {
+                d.submitted(&inbox, i, Err(Error::TooLarge));
+                inbox[i].state = InboxState::Closed;
+                steps.push('s');
+            }
+            Step::Ask(i) => {
+                d.asked(&inbox[i], Ok(is(Status::Open)));
+                steps.push('a');
+            }
+            Step::Wait(_) => panic!("both are waiting"),
+        }
+    }
+    assert_eq!(String::from_iter(steps), "sasasasa");
+    assert!(matches!(d.next(&inbox), Step::Submit(_)), "nothing left to ask");
 }
 
 #[test]
@@ -359,22 +452,76 @@ fn a_refused_poll_holds_all_polls_or_only_its_own() {
 
 #[test]
 fn a_request_the_door_does_not_know_is_sent_once_more() {
-    let mut d = desk();
-    let (open, again) = ([msg(1, 1, Open)], [msg(1, 1, Submitting)]);
-    let key = open[0].key.clone();
-    let round = |d: &mut Desk| {
-        assert_eq!(d.next(&open), Step::Ask(0));
-        assert_eq!(d.asked(&open[0], Err(Error::NotFound)), (Act::Reopen, Some(Event::Missing { key: key.clone() })));
-        assert_eq!(d.next(&again), Step::Submit(0));
-        d.submitted(&again, 0, Ok(Accepted { request: is(Status::Open), created: false }));
-        assert_eq!(d.next(&open), Step::Ask(0), "looked at right away");
-    };
-    round(&mut d);
-    d.asked(&open[0], Ok(is(Status::Open)));
-    d.pass(60 * SECOND);
-    round(&mut d);
+    let key = msg(1, 1, New).key;
+    // each step as after a restart: the record says it all
+    let known = msg(1, 1, Open);
+    let want = (Act::Reopen, Some(Event::Missing { key: key.clone() }));
+    assert_eq!(desk().asked(&known, Err(Error::NotFound)), want);
     let lost = (Act::End(Ended::Lost), Some(Event::Ended { key: key.clone(), why: Ended::Lost }));
-    assert_eq!(d.asked(&open[0], Err(Error::NotFound)), lost);
+    let again = missing(1, 1, Open);
+    assert_eq!(desk().asked(&again, Err(Error::NotFound)), lost);
+    assert_eq!(desk().asked(&again, Ok(is(Status::Open))), (Act::Found, None));
+    assert_eq!(desk().asked(&again, Ok(is(Status::Answered))), (Act::Found, Some(Event::Answered { key })));
+    assert_eq!(desk().asked(&known, Ok(is(Status::Open))), (Act::None, None));
+}
+
+#[test]
+fn a_repeated_request_is_looked_at_before_all_else() {
+    let mut d = desk();
+    let sent = [msg(2, 1, New), missing(1, 2, Submitting), msg(3, 3, Open)];
+    let taken = Accepted { request: is(Status::Open), created: false };
+    d.submitted(&sent, 1, Ok(taken));
+    let inbox = [msg(2, 1, New), msg(3, 3, Open), missing(1, 2, Open)];
+    assert_eq!(d.next(&inbox), Step::Ask(2));
+    d.asked(&inbox[1], Ok(is(Status::Open)));
+    assert_eq!(d.next(&inbox), Step::Ask(2), "even out of turn");
+    assert_eq!(desk().next(&inbox), Step::Ask(2), "after a restart too");
+    d.asked(&inbox[2], Err(Error::NotSynced(9 * SECOND)));
+    assert_eq!(d.next(&inbox), Step::Submit(0), "but nobody waits for it");
+}
+
+/// Blocked between the choice of the message and its first submit.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_customer_blocked_in_the_meantime_is_not_sent() {
+    use std::sync::Arc;
+
+    use super::Submitter;
+    use crate::consulate::Api;
+    use crate::net::{Client, Dialer};
+    use crate::store::{create_key_file, Bot, Customer, CustomerState, NewMessage, Store};
+    use crate::testing::door::{key, FakeDoor};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key_file = tmp.path().join("bridge.key");
+    create_key_file(&key_file).expect("key file");
+    let store = Arc::new(Store::create(&tmp.path().join("data"), &key_file).expect("create"));
+    store.set_bot(&Bot { id: 42, token: Private::new("42:x") }).expect("bot");
+    store.add_door_key(&Private::new(key(0))).expect("key");
+    let id = TelegramId(1);
+    store.add_customer(&Customer { user_id: id, profile: who(), state: CustomerState::Active }).expect("customer");
+    let m = NewMessage {
+        update_id: 1,
+        chat_id: id,
+        message_id: 1,
+        date: WALL,
+        edit_date: None,
+        reply_to: None,
+        text: Some(Private::new("hi")),
+        omitted: None,
+    };
+    store.commit_batch(2, &[m]).expect("batch");
+    let door = FakeDoor::start().await;
+    let api = Api::new(Client::new(&door.origin(), Dialer::loopback()).expect("client"));
+    let gate = Arc::new(Gate::new(60).expect("gate"));
+    let submitter = Submitter::new(Arc::new(api), store.clone(), gate, Limits::default(), Pace::default());
+    let seen = submitter.read().expect("read");
+    store.set_customer_state(id, CustomerState::Blocked).expect("block");
+    let mut submits = Submits::new(Limits::default(), Pace::default());
+    let current = seen.key.as_ref().expect("key");
+    submitter.submit(&seen, &seen.inbox[0], current, &mut submits, &mut |e| panic!("{e:?}")).await.expect("store");
+    assert!(door.calls().is_empty());
+    assert_eq!(store.inbox().expect("inbox")[0].state, New);
 }
 
 #[test]

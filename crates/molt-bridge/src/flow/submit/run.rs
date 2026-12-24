@@ -22,10 +22,10 @@ pub struct Submitter {
 }
 
 /// The stored state between two commits.
-struct Snapshot {
-    inbox: Vec<InboxRecord>,
+pub(super) struct Snapshot {
+    pub inbox: Vec<InboxRecord>,
     active: HashSet<TelegramId>,
-    key: Option<DoorKey>,
+    pub key: Option<DoorKey>,
 }
 
 impl Submitter {
@@ -80,8 +80,8 @@ impl Submitter {
                     let call = self.api.status(&key.secret, m.request_id.as_deref().unwrap_or_default());
                     let Some(result) = unless(&mut stop, call).await else { return Ok(()) };
                     let (act, event) = submits.asked(m, result, (&self.gate, key.generation), now());
-                    if self.carry_out(m, act, key.generation)? {
-                        event.into_iter().for_each(&mut report);
+                    for event in self.carry_out(m, act, event, key.generation)? {
+                        report(event);
                     }
                 }
                 (Step::Wait(until), _) => {
@@ -109,13 +109,13 @@ impl Submitter {
         }
     }
 
-    fn read(&self) -> Result<Snapshot, store::Error> {
+    pub(super) fn read(&self) -> Result<Snapshot, store::Error> {
         let customers = self.store.customers()?;
         let active = customers.into_iter().filter(|c| c.state == CustomerState::Active).map(|c| c.user_id).collect();
         Ok(Snapshot { inbox: self.store.inbox()?, active, key: self.store.current_door_key()? })
     }
 
-    async fn submit(
+    pub(super) async fn submit(
         &self,
         s: &Snapshot,
         m: &InboxRecord,
@@ -125,7 +125,13 @@ impl Submitter {
     ) -> Result<(), store::Error> {
         let stored;
         let body = match &m.body {
-            Some(body) => body,
+            Some(body) if body.maybe_taken => body,
+            Some(body) => {
+                if !self.store.send_again(&m.key)? {
+                    return Ok(());
+                }
+                body
+            }
             None => {
                 if !self.build(s, m, current.generation)? {
                     return Ok(());
@@ -138,57 +144,83 @@ impl Submitter {
         };
         let result = match self.store.door_key(body.key_generation)? {
             Some(key) => self.api.submit(&key.secret, &body.json).await,
-            // dropped after two renewals: dead at the door as well
+            // as dead at the door as here
             None => Err(Error::InvalidKey),
         };
         let result = match result {
-            Ok(a) if self.store.request(&a.request.id)?.is_some_and(|r| r.key != m.key) => {
+            Ok(a) if self.is_foreign(m, &a.request.id)? => {
                 Err(Error::MaybeSent(Doubt::Unreadable(if a.created { 201 } else { 200 })))
             }
             other => other,
         };
         let gate = (&*self.gate, current.generation);
         let (act, event) = submits.submitted((m, body.key_generation), result, gate, &s.inbox, now());
-        if self.carry_out(m, act, current.generation)? {
-            report(event);
-        }
+        self.carry_out(m, act, Some(event), current.generation)?.into_iter().for_each(report);
         Ok(())
     }
 
-    /// Commits the body. False if the message is gone.
+    /// The id of another message, or another than the door gave for this one before.
+    fn is_foreign(&self, m: &InboxRecord, id: &str) -> Result<bool, store::Error> {
+        let other = self.store.request(id)?.is_some_and(|r| r.key != m.key);
+        Ok(other || m.request_id.as_deref().is_some_and(|known| known != id))
+    }
+
+    /// Commits the body. False if the message is gone or its customer no longer active.
     fn build(&self, s: &Snapshot, m: &InboxRecord, generation: u32) -> Result<bool, store::Error> {
         let Some(customer) = self.store.customer(m.chat_id)? else { return Ok(false) };
         let outbox = if m.reply_to.is_some() { self.store.outbox()? } else { Vec::new() };
         let json = body::build(m, &customer.profile, &s.inbox, &outbox);
-        self.unless_ended(m, self.store.store_body(&m.key, &json, generation))
+        match self.store.store_body(&m.key, &json, generation) {
+            Err(e) => self.unless_ended(m, e).map(|()| false),
+            stored => stored,
+        }
     }
 
-    /// False if the message has ended elsewhere since.
-    fn carry_out(&self, m: &InboxRecord, act: Act, generation: u32) -> Result<bool, store::Error> {
+    /// Returns what there is to report: nothing if the message has ended elsewhere since.
+    fn carry_out(
+        &self,
+        m: &InboxRecord,
+        act: Act,
+        event: Option<Event>,
+        generation: u32,
+    ) -> Result<Vec<Event>, store::Error> {
+        let none = |()| None;
+        // what these report does not happen to a message that is closed instead
+        let instead = matches!(act, Act::Undecided | Act::Rekey);
         let done = match act {
-            Act::None => return Ok(true),
+            Act::None => return Ok(event.into_iter().collect()),
             Act::Accept { request_id, received_at, then } => {
-                let taken = self.store.store_request_id(&m.key, &request_id, received_at);
-                match then {
-                    Some(why) => taken.and_then(|()| self.store.close_request(&m.key, why)),
-                    None => taken,
+                let closed = self.store.store_request_id(&m.key, &request_id, received_at);
+                match (closed, then) {
+                    (Ok(None), Some(why)) => self.store.end_request(&m.key, why).map(|()| Some(why)),
+                    (closed, _) => closed,
                 }
             }
-            Act::End(why) => self.store.close_request(&m.key, why),
-            Act::Rekey => self.store.rekey_body(&m.key, generation),
-            Act::Reopen => self.store.reopen_request(&m.key),
+            Act::End(why) => self.store.end_request(&m.key, why).map(none),
+            Act::NotTaken => self.store.not_taken(&m.key),
+            Act::Undecided => self.store.leave_undecided(&m.key),
+            Act::Rekey => match self.store.not_taken(&m.key) {
+                Ok(None) => self.store.rekey_body(&m.key, generation).map(none),
+                closed => closed,
+            },
+            Act::Reopen => self.store.reopen_request(&m.key).map(none),
+            Act::Found => self.store.found_request(&m.key).map(none),
         };
-        self.unless_ended(m, done)
+        match done {
+            Ok(None) => Ok(event.into_iter().collect()),
+            Ok(Some(why)) => {
+                let closed = Event::Ended { key: m.key.clone(), why };
+                Ok(event.filter(|_| !instead).into_iter().chain([closed]).collect())
+            }
+            Err(e) => self.unless_ended(m, e).map(|()| Vec::new()),
+        }
     }
 
     /// An answer or an operator can end a message while a call about it runs.
-    fn unless_ended(&self, m: &InboxRecord, done: Result<(), store::Error>) -> Result<bool, store::Error> {
-        match done {
-            Ok(()) => Ok(true),
-            Err(e) => match self.store.message(&m.key)?.map(|m| m.state) {
-                None | Some(InboxState::Closed) => Ok(false),
-                Some(_) => Err(e),
-            },
+    fn unless_ended(&self, m: &InboxRecord, e: store::Error) -> Result<(), store::Error> {
+        match self.store.message(&m.key)?.map(|m| m.state) {
+            None | Some(InboxState::Closed) => Ok(()),
+            Some(_) => Err(e),
         }
     }
 }

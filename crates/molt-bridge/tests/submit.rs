@@ -13,7 +13,7 @@ use molt_bridge::store::{
     create_key_file, Bot, Customer, CustomerState, Ended, InboxRecord, InboxState, NewAnswer, NewMessage, PartMark,
     Private, Profile, Store, TelegramId,
 };
-use molt_bridge::testing::door::{self, key, Break, FakeDoor, Fault, Mode, Route};
+use molt_bridge::testing::door::{self, key, Break, FakeDoor, Fault, Mode, Point, Route};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -122,6 +122,14 @@ impl Bridge {
     async fn run(&self, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
         let running = self.start();
         running.until(done).await;
+        running.stop().await
+    }
+
+    /// Runs until the next call on the route is held at the door, and stops there.
+    async fn cut(&self, route: Route, point: Point) -> Vec<Event> {
+        let mut held = self.door.barrier(route, point);
+        let running = self.start();
+        held.reached().await;
         running.stop().await
     }
 
@@ -316,14 +324,14 @@ async fn retry_after_is_waited_for() {
 async fn the_same_bytes_go_out_after_a_restart() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, TEXT);
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.cut(Route::Submit, Point::After).await;
+    assert_eq!((b.door.submits().len(), b.door.requests().len(), b.states()), (1, 1, vec![InboxState::Submitting]));
     b.restart();
     // what is known by now would give another body
     b.s().update_profile(TelegramId(ANNA), &profile("Renamed")).expect("profile");
     b.run(|e| taken(e) == 1).await;
     let sent = b.door.submits();
-    assert!(sent.len() >= 2 && sent.iter().all(|s| *s == sent[0]));
+    assert_eq!((sent.len(), &sent[0]), (2, &sent[1]));
     assert_eq!(b.door.requests().len(), 1);
 }
 
@@ -346,33 +354,84 @@ async fn a_door_that_is_not_there_loses_nothing() {
 async fn a_key_renewed_before_the_reply_gives_one_request() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, TEXT);
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.cut(Route::Submit, Point::After).await;
     b.renew(1);
     b.say(BEN, 2, "new");
     b.run(|e| taken(e) == 2).await;
     assert_eq!(b.door.requests().len(), 2);
     let calls = b.door.calls();
     let keys: Vec<_> = calls.iter().filter(|c| c.path == "/v1/requests").map(|c| c.key.clone()).collect();
-    let old = keys.iter().take(keys.len() - 1).all(|k| *k == key(0));
-    assert!(old && keys.last() == Some(&key(1)), "{keys:?}");
+    assert_eq!(keys.len(), 3);
+    assert!(keys[..2].iter().all(|k| *k == key(0)) && keys[2] == key(1), "wrong keys");
+}
+
+/// Its key is dead at the door, and the reply to the only try got lost.
+async fn with_an_undecided_message() -> Bridge {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, "one");
+    b.cut(Route::Submit, Point::After).await;
+    b.renew(1);
+    b.renew(2);
+    b.say(ANNA, 2, "two");
+    b.say(BEN, 3, "three");
+    let undecided = Event::Undecided { key: b.inbox()[0].key.clone() };
+    let events = b.run(|e| taken(e) == 1 && e.contains(&undecided)).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    b
 }
 
 #[tokio::test]
-async fn a_key_renewed_twice_still_gives_one_request() {
+async fn a_body_that_may_be_taken_never_gets_another_key_by_itself() {
+    let mut b = with_an_undecided_message().await;
+    b.restart();
+    b.settle().await;
+    assert_eq!(b.states(), [InboxState::Undecided, InboxState::New, InboxState::Open]);
+    assert_eq!(b.taken(), ["one", "three"], "the customer's next one waits, the others do not");
+    assert_eq!(b.door.submits().len(), 3);
+    // the operator takes the risk
+    b.s().rekey_body(&b.inbox()[0].key, 3).expect("rekey");
+    b.run(|e| taken(e) == 2).await;
+    assert_eq!(b.taken(), ["one", "three", "two"]);
+}
+
+#[tokio::test]
+async fn an_undecided_message_can_be_given_up() {
+    let b = with_an_undecided_message().await;
+    assert!(b.s().close_request(&b.inbox()[0].key, Ended::Lost).expect("close"));
+    b.run(|e| taken(e) == 1).await;
+    assert_eq!(b.taken(), ["one", "three", "two"]);
+}
+
+#[tokio::test]
+async fn a_body_refused_from_the_start_goes_on_with_the_new_key() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, TEXT);
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.door.renew(&key(1), Duration::ZERO);
+    b.run(|e| e.contains(&Event::KeyRefused { generation: 1 })).await;
+    b.restart();
+    b.s().add_door_key(&Private::new(key(1))).expect("renew");
+    let events = b.run(|e| taken(e) == 1).await;
+    assert_eq!(events[0], Event::Rekeyed { key: b.inbox()[0].key.clone(), generation: 2 });
+    assert!(matches!(events[1], Event::Taken { created: true, .. }));
+    assert_eq!((b.door.requests().len(), b.door.submits().len()), (1, 3));
+}
+
+#[tokio::test]
+async fn a_forgotten_request_whose_key_is_dead_is_lost_and_not_doubled() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, TEXT);
+    b.run(|e| taken(e) == 1).await;
     b.renew(1);
     b.renew(2);
-    let events = b.run(|e| taken(e) == 1).await;
+    b.restart();
+    b.door.forget(&b.door.requests()[0].id);
+    let events = b.run(|e| !ended(e).is_empty()).await;
     let id = b.inbox()[0].key.clone();
-    assert_eq!(events[0], Event::Rekeyed { key: id, generation: 3 });
-    assert!(matches!(events[1], Event::Taken { created: false, .. }));
-    assert_eq!(b.door.requests().len(), 1);
-    let sent = b.door.submits();
-    assert_eq!(sent.first(), sent.last());
+    assert_eq!(events, [Event::Missing { key: id.clone() }, Event::Ended { key: id, why: Ended::Lost }]);
+    let calls = b.door.calls();
+    let submits: Vec<_> = calls.iter().filter(|c| c.path == "/v1/requests").collect();
+    assert!(submits.iter().all(|c| c.key == key(0)), "sent with another key");
+    assert_eq!((submits.len(), b.door.requests().len()), (2, 0));
 }
 
 #[tokio::test]
@@ -528,10 +587,10 @@ async fn a_discarded_request_is_seen_and_closed() {
 async fn a_repeat_that_finds_the_request_discarded_closes_it() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, TEXT);
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.cut(Route::Submit, Point::After).await;
     b.door.requests().iter().for_each(|r| b.door.discard(&r.id));
-    b.run(|e| taken(e) == 1).await;
+    let events = b.run(|e| !ended(e).is_empty()).await;
+    assert_eq!((taken(&events), ended(&events)), (1, vec![Ended::Discarded]));
     assert_eq!((b.states(), b.inbox()[0].ended), (vec![InboxState::Closed], Some(Ended::Discarded)));
 }
 
@@ -562,11 +621,68 @@ async fn a_request_the_door_forgot_is_sent_once_more() {
     assert_eq!(b.door.requests()[0].id, id);
     let sent = b.door.submits();
     assert_eq!((sent.len(), &sent[0]), (2, &sent[1]));
+}
+
+#[tokio::test]
+async fn a_request_lost_twice_ends_whenever_the_bridge_restarts() {
+    let no = || Fault::refusal(404, "not_found", None);
+    for restarts in [[false; 3], [true, false, false], [false, true, false], [false, false, true], [true; 3]] {
+        let mut b = Bridge::new().await;
+        b.say(ANNA, 1, TEXT);
+        b.run(|e| taken(e) == 1).await;
+        b.door.fault(Route::Status, no());
+        // the 404 is stored, its repeat not sent
+        assert_eq!(b.cut(Route::Submit, Point::Before).await.len(), 1);
+        assert_eq!(b.door.submits().len(), 2);
+        if restarts[0] {
+            b.restart();
+        }
+        assert!(b.inbox()[0].missing);
+        // the repeat has arrived, its reply not
+        b.cut(Route::Submit, Point::After).await;
+        if restarts[1] {
+            b.restart();
+        }
+        // taken again, not looked at yet
+        assert_eq!(taken(&b.cut(Route::Status, Point::Before).await), 1);
+        if restarts[2] {
+            b.restart();
+        }
+        assert_eq!((b.states(), b.door.submits().len()), (vec![InboxState::Open], 4));
+        b.door.fault(Route::Status, no());
+        let events = b.run(|e| !e.is_empty()).await;
+        assert_eq!(ended(&events), [Ended::Lost], "{restarts:?}");
+        assert_eq!(b.door.submits().len(), 4, "{restarts:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_found_again_may_get_lost_another_time() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, TEXT);
+    b.run(|e| taken(e) == 1).await;
     for _ in 0..2 {
         b.door.fault(Route::Status, Fault::refusal(404, "not_found", None));
+        let running = b.start();
+        running.until(|e| taken(e) == 1 && !b.inbox()[0].missing).await;
+        assert_eq!(ended(&running.stop().await), []);
     }
-    let events = b.run(|e| !ended(e).is_empty()).await;
-    assert_eq!((ended(&events), b.door.submits().len()), (vec![Ended::Lost], 3));
+}
+
+/// Each refusal lets the next message go, without using up any limit.
+#[tokio::test]
+async fn a_run_of_refused_messages_does_not_hide_a_discarded_request() {
+    let mut b = Bridge::new().await;
+    b.say(BEN, 1, "short");
+    b.run(|e| taken(e) == 1).await;
+    b.door.discard(&b.door.requests()[0].id);
+    b.door.set_limits(door::Limits { bytes: 10, per_minute: 1000, ..Default::default() });
+    for id in 2..=40 {
+        b.say(ANNA, id, "much too long");
+    }
+    let events = b.run(|e| ended(e).len() == 40).await;
+    let at = ended(&events).iter().position(|e| *e == Ended::Discarded).expect("discarded");
+    assert!(at <= 2, "seen after {at} others");
 }
 
 // --- restarts and races ---
@@ -577,75 +693,106 @@ async fn a_restart_after_every_commit_gives_one_request() {
     b.say(ANNA, 1, TEXT);
     b.restart();
     assert_eq!(b.states(), [InboxState::New]);
-    // body stored, not sent
-    b.door.fault(Route::Submit, Fault::Before(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    let at = |b: &Bridge| (b.states()[0], b.door.submits().len(), b.door.requests().len());
+    // body stored, on its way
+    b.cut(Route::Submit, Point::Before).await;
     b.restart();
-    assert_eq!(b.states(), [InboxState::Submitting]);
+    assert_eq!(at(&b), (InboxState::Submitting, 1, 0));
     // taken, reply lost
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.cut(Route::Submit, Point::After).await;
     b.restart();
-    // another key stored for the body, its reply lost as well
-    b.renew(1);
-    b.renew(2);
-    b.door.fault(Route::Submit, Fault::refusal(401, "invalid_key", None));
-    b.door.fault(Route::Submit, Fault::After(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
-    b.restart();
-    assert_eq!(b.inbox()[0].body.as_ref().expect("body").key_generation, 3);
-    b.run(|e| taken(e) == 1).await;
+    assert_eq!(at(&b), (InboxState::Submitting, 2, 1));
     // id stored
+    let events = b.run(|e| taken(e) == 1).await;
+    assert!(matches!(events[..], [Event::Taken { created: false, .. }]), "{events:?}");
     b.restart();
-    let sent = b.door.submits().len();
-    b.settle().await;
-    assert_eq!(b.door.submits().len(), sent, "an open request is only asked for");
-    assert!(b.statuses() > 0);
+    assert_eq!(at(&b), (InboxState::Open, 3, 1));
     // reopened, not sent again yet
     b.door.fault(Route::Status, Fault::refusal(404, "not_found", None));
-    b.door.fault(Route::Submit, Fault::Before(Break::Cut));
-    b.run(|e| failed(e) == 1).await;
+    b.cut(Route::Submit, Point::Before).await;
     b.restart();
-    assert_eq!(b.states(), [InboxState::Submitting]);
-    b.run(|e| taken(e) == 1).await;
+    assert_eq!(at(&b), (InboxState::Submitting, 4, 1));
+    b.cut(Route::Status, Point::Before).await;
+    b.restart();
+    assert_eq!(at(&b), (InboxState::Open, 5, 1));
     // closed
-    assert_eq!(b.door.requests().len(), 1);
     b.door.discard(&b.door.requests()[0].id);
     b.run(|e| !ended(e).is_empty()).await;
     b.restart();
     let calls = b.door.calls().len();
     b.settle().await;
-    assert_eq!((b.door.calls().len(), b.states()), (calls, vec![InboxState::Closed]));
+    assert_eq!((b.door.calls().len(), at(&b)), (calls, (InboxState::Closed, 5, 1)));
     let sent = b.door.submits();
     assert!(sent.iter().all(|s| *s == sent[0]));
 }
 
 #[tokio::test]
 async fn a_call_cut_off_by_stop_is_repeated() {
-    let mut b = Bridge::new().await;
-    b.say(ANNA, 1, TEXT);
-    b.door.set_slow(Duration::from_secs(30));
-    let running = b.start();
-    running.until(|_| b.states() == [InboxState::Submitting]).await;
-    running.stop().await;
-    b.door.set_slow(Duration::ZERO);
-    b.restart();
-    b.run(|e| taken(e) == 1).await;
-    assert_eq!(b.door.requests().len(), 1);
+    for (point, there) in [(Point::Before, 0), (Point::After, 1)] {
+        let mut b = Bridge::new().await;
+        b.say(ANNA, 1, TEXT);
+        assert_eq!(b.cut(Route::Submit, point).await, []);
+        assert_eq!((b.states(), b.door.submits().len()), (vec![InboxState::Submitting], 1));
+        assert_eq!(b.door.requests().len(), there);
+        b.restart();
+        b.run(|e| taken(e) == 1).await;
+        assert_eq!((b.door.submits().len(), b.door.requests().len()), (2, 1));
+    }
 }
 
 #[tokio::test]
-async fn a_message_closed_during_the_call_stays_closed() {
+async fn a_message_closed_during_the_call_keeps_its_request() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, "one");
-    b.door.set_slow(Duration::from_millis(100));
+    let mut held = b.door.barrier(Route::Submit, Point::After);
     let running = b.start();
-    running.until(|_| b.states() == [InboxState::Submitting]).await;
+    held.reached().await;
+    let key = b.inbox()[0].key.clone();
+    assert!(!b.s().close_request(&key, Ended::Withdrawn).expect("close"));
+    held.open();
+    running.until(|e| !ended(e).is_empty()).await;
+    let events = running.stop().await;
+    let id = b.door.requests()[0].id.clone();
+    let taken = Event::Taken { key: key.clone(), request_id: id.clone(), created: true };
+    assert_eq!(events, [taken, Event::Ended { key: key.clone(), why: Ended::Withdrawn }]);
+    assert_eq!(b.states(), [InboxState::Closed]);
+    assert_eq!(b.s().request(&id).expect("read").expect("mapped").key, key);
+}
+
+#[tokio::test]
+async fn a_message_closed_during_the_call_is_not_sent_again_once_refused() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, "one");
+    b.door.set_mode(Mode::Paused);
+    let mut held = b.door.barrier(Route::Submit, Point::After);
+    let running = b.start();
+    held.reached().await;
     b.s().close_request(&b.inbox()[0].key, Ended::Withdrawn).expect("close");
-    b.say(BEN, 2, "two");
+    held.open();
+    running.until(|e| !ended(e).is_empty()).await;
+    running.stop().await;
+    assert_eq!((b.states(), b.door.submits().len()), (vec![InboxState::Closed], 1));
+}
+
+#[tokio::test]
+async fn an_answer_during_the_repeat_keeps_the_request() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, "one");
+    b.run(|e| taken(e) == 1).await;
+    let id = b.door.requests()[0].id.clone();
+    b.door.fault(Route::Status, Fault::refusal(404, "not_found", None));
+    let mut held = b.door.barrier(Route::Submit, Point::After);
+    let running = b.start();
+    held.reached().await;
+    let parts = vec![Private::new("five")];
+    let answer = NewAnswer { id: "a1".into(), request_id: id.clone(), closes_request: true, parts };
+    b.s().store_answer(&answer).expect("answer");
+    held.open();
+    b.message(NewMessage { edit_date: Some(1_790_000_050), ..text_of(ANNA, 1, "one, corrected") });
     running.until(|e| taken(e) == 1).await;
     running.stop().await;
-    assert_eq!(b.states(), [InboxState::Closed, InboxState::Open]);
+    let edit = b.door.requests().into_iter().find(|r| r.id != id).expect("taken");
+    assert_eq!(edit.json.expect("json")["edits"], id);
 }
 
 #[tokio::test]
@@ -660,6 +807,20 @@ async fn an_id_of_another_message_is_not_believed() {
     let events = b.run(|e| taken(e) == 1).await;
     assert_eq!(failed(&events), 1);
     assert_eq!(b.taken(), ["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_request_known_once_gets_no_other_id() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, "one");
+    b.run(|e| taken(e) == 1).await;
+    let id = b.door.requests()[0].id.clone();
+    b.door.fault(Route::Status, Fault::refusal(404, "not_found", None));
+    let body = json!({"id": "c".repeat(64), "status": "open"}).to_string();
+    b.door.fault(Route::Submit, Fault::Before(Break::Reply { status: 201, retry_after: None, body }));
+    let events = b.run(|e| taken(e) == 1).await;
+    assert_eq!(failed(&events), 1);
+    assert_eq!(b.inbox()[0].request_id.as_deref(), Some(id.as_str()));
 }
 
 // --- what is shown ---

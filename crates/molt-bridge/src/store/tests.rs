@@ -354,12 +354,12 @@ fn another_schema_version_is_refused() {
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
     drop(s);
-    for version in [3u32, 5] {
+    for version in [4u32, 6] {
         let s = p.open();
         raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
         drop(s);
         let opened = Store::open(&p.data, &p.key);
-        assert!(matches!(opened, Err(Error::Schema { found, known: 4 }) if found == version));
+        assert!(matches!(opened, Err(Error::Schema { found, known: 5 }) if found == version));
         let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
         let tx = begin_write(&db).expect("tx");
         tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
@@ -721,8 +721,12 @@ fn renewals_keep_the_secret_of_an_unconfirmed_body() {
     let first = s.door_key(generation).expect("read").expect("kept");
     assert_eq!(first.secret.expose(), KEY);
     assert_eq!(s.door_key(2).expect("read"), None);
+    // the door may forget the request, and then only this secret names it
     s.store_request_id(&key, "r1", 7).expect("confirmed");
     s.add_door_key(&door_key("k5")).expect("renew");
+    assert!(s.door_key(1).expect("read").is_some(), "open");
+    s.close_request(&key, Ended::Discarded).expect("close");
+    s.add_door_key(&door_key("k6")).expect("renew");
     assert_eq!(s.door_key(1).expect("read"), None, "no longer needed");
 }
 
@@ -834,7 +838,7 @@ fn a_body_is_stored_once_and_a_request_id_never_changes() {
     s.store_body(a, &body, 3).expect("body");
     assert!(matches!(s.store_body(a, &Private::new("{}"), 4), Err(Error::Illegal(_))));
     let m = s.message(a).expect("read").expect("message");
-    assert_eq!(m.body, Some(StoredBody { json: body, key_generation: 3 }));
+    assert_eq!(m.body, Some(StoredBody { json: body, key_generation: 3, maybe_taken: true }));
     s.store_request_id(a, "r1", 7).expect("id");
     s.store_request_id(a, "r1", 7).expect("the same reply again");
     assert!(matches!(s.store_request_id(a, "r2", 7), Err(Error::Illegal(_))));
@@ -951,28 +955,166 @@ fn a_request_without_answer_keeps_its_reason_and_no_text() {
     assert_eq!((m.text, m.body, m.state, m.ended), (None, None, InboxState::Closed, Some(Ended::Expired)));
 }
 
+fn record(s: &Store, key: &IdempotencyKey) -> InboxRecord {
+    s.message(key).expect("read").expect("message")
+}
+
+/// One message whose body is stored and may be on its way.
+fn submitting(s: &Store) -> IdempotencyKey {
+    s.commit_batch(2, &[msg(1, TEXT)]).expect("batch");
+    let key = first_key(s);
+    assert!(s.store_body(&key, &Private::new("{}"), 1).expect("body"));
+    key
+}
+
 #[test]
-fn a_request_the_door_lost_is_sent_again() {
+fn a_request_the_door_lost_is_sent_again_and_stays_itself() {
+    let p = Place::new();
+    let s = p.create();
+    let key = submitting(&s);
+    assert!(matches!(s.reopen_request(&key), Err(Error::Illegal(_))), "never taken");
+    s.store_request_id(&key, "r1", 50).expect("id");
+    s.reopen_request(&key).expect("reopen");
+    drop(s);
+    let s = p.open();
+    let m = record(&s, &key);
+    assert_eq!((m.state, m.missing, m.request_id.as_deref()), (InboxState::Submitting, true, Some("r1")));
+    assert_eq!(m.body.map(|b| (b.key_generation, b.maybe_taken)), Some((1, true)));
+    assert!(matches!(s.rekey_body(&key, 1), Err(Error::Illegal(_))), "was taken with its key");
+    assert!(matches!(s.store_request_id(&key, "r2", 60), Err(Error::Illegal(_))), "another id");
+    assert_eq!(s.request("r2").expect("read"), None);
+    s.store_request_id(&key, "r1", 60).expect("the same id");
+    let m = record(&s, &key);
+    assert_eq!((m.state, m.missing, m.received_at), (InboxState::Open, true, Some(60)));
+    assert!(matches!(s.reopen_request(&key), Err(Error::Illegal(_))), "only once");
+    s.found_request(&key).expect("found");
+    assert!(!record(&s, &key).missing);
+    s.reopen_request(&key).expect("lost another time");
+}
+
+#[test]
+fn an_answer_during_the_repeat_keeps_its_request() {
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    s.reopen_request(&key).expect("reopen");
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    let m = record(&s, &key);
+    assert_eq!((m.state, m.request_id.as_deref()), (InboxState::Closed, Some("r1")));
+    assert!(matches!(s.delete_text(&key), Err(Error::Illegal(_))), "answer not settled");
+    s.mark_part("a1", 0, PartMark::Failed).expect("failed");
+    s.delete_text(&key).expect("delete");
+    assert!(s.answer("a1").expect("read").expect("answer").parts[0].text.is_none());
+}
+
+#[test]
+fn a_body_is_stored_and_sent_again_only_for_an_active_customer() {
     let p = Place::new();
     let s = p.create();
     s.commit_batch(2, &[msg(1, TEXT)]).expect("batch");
     let key = first_key(&s);
-    assert!(matches!(s.reopen_request(&key), Err(Error::Illegal(_))), "never sent");
-    s.store_body(&key, &Private::new("{}"), 1).expect("body");
-    s.store_request_id(&key, "r1", 50).expect("id");
-    let m = s.message(&key).expect("read").expect("message");
-    assert_eq!(m.received_at, Some(50));
-    s.reopen_request(&key).expect("reopen");
-    let m = s.message(&key).expect("read").expect("message");
-    assert_eq!((m.state, m.request_id, m.received_at), (InboxState::Submitting, None, None));
-    assert_eq!(m.body.map(|b| b.key_generation), Some(1));
-    // usually the same id; both lead to the message
-    s.store_request_id(&key, "r1", 60).expect("the same id");
-    s.reopen_request(&key).expect("reopen");
-    s.store_request_id(&key, "r2", 70).expect("another id");
-    for id in ["r1", "r2"] {
-        assert_eq!(s.request(id).expect("read").expect("request").key, key);
+    for state in [CustomerState::Blocked, CustomerState::Left] {
+        s.set_customer_state(TelegramId(CHAT), state).expect("state");
+        assert!(!s.store_body(&key, &Private::new("{}"), 1).expect("held"));
+        let m = record(&s, &key);
+        assert_eq!((m.state, m.body), (InboxState::New, None));
     }
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Active).expect("state");
+    assert!(s.store_body(&key, &Private::new("{}"), 1).expect("body"));
+    assert_eq!(s.not_taken(&key).expect("refused"), None);
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Blocked).expect("state");
+    assert!(!s.send_again(&key).expect("held"));
+    let maybe = || record(&s, &key).body.expect("body").maybe_taken;
+    assert!(!maybe());
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Active).expect("state");
+    assert!(s.send_again(&key).expect("again"));
+    assert!(maybe(), "known before it goes out");
+}
+
+#[test]
+fn a_message_on_its_way_is_closed_once_the_door_has_spoken() {
+    let waiting = |s: &Store| {
+        let r: CustomerRecord = s.get(Table::Customers, &CHAT.to_le_bytes()).expect("read").expect("customer");
+        (r.waiting, r.waiting_bytes)
+    };
+    let why = Ended::Withdrawn;
+    let setup = |p: &Place| {
+        let s = p.create();
+        let key = submitting(&s);
+        assert!(!s.close_request(&key, why).expect("close"), "remembered");
+        drop(s);
+        let s = p.open();
+        let m = record(&s, &key);
+        assert_eq!((m.state, m.closing, m.text.is_some()), (InboxState::Submitting, Some(why), true));
+        (s, key)
+    };
+    let closed = |s: &Store, key: &IdempotencyKey| {
+        let m = record(s, key);
+        assert_eq!((m.state, m.ended, m.closing), (InboxState::Closed, Some(why), None));
+        assert_eq!((m.text, m.body), (None, None));
+        assert_eq!(waiting(s), (0, 0));
+    };
+    let p = Place::new();
+    let (s, key) = setup(&p);
+    assert_eq!(s.store_request_id(&key, "r1", 7).expect("taken after all"), Some(why));
+    closed(&s, &key);
+    assert_eq!(s.request("r1").expect("read").expect("request").key, key);
+    assert_eq!(record(&s, &key).request_id.as_deref(), Some("r1"));
+    let p = Place::new();
+    let (s, key) = setup(&p);
+    assert_eq!(s.not_taken(&key).expect("refused"), Some(why));
+    closed(&s, &key);
+    let p = Place::new();
+    let (s, key) = setup(&p);
+    assert_eq!(s.leave_undecided(&key).expect("dead key"), Some(why));
+    closed(&s, &key);
+    let p = Place::new();
+    let (s, key) = setup(&p);
+    s.end_request(&key, Ended::TooLarge).expect("refused for good");
+    assert_eq!((record(&s, &key).ended, record(&s, &key).closing), (Some(Ended::TooLarge), None));
+    // nothing is on its way
+    let p = Place::new();
+    let s = p.create();
+    let key = submitting(&s);
+    s.not_taken(&key).expect("refused");
+    assert!(s.close_request(&key, why).expect("at once"));
+    closed(&s, &key);
+}
+
+#[test]
+fn a_dead_key_leaves_the_decision_to_the_operator() {
+    let p = Place::new();
+    let s = p.create();
+    let key = submitting(&s);
+    s.add_door_key(&door_key("k2")).expect("renew");
+    assert!(matches!(s.rekey_body(&key, 2), Err(Error::Illegal(_))), "maybe taken");
+    assert_eq!(s.leave_undecided(&key).expect("undecided"), None);
+    drop(s);
+    let s = p.open();
+    assert_eq!(record(&s, &key).state, InboxState::Undecided);
+    assert!(record(&s, &key).text.is_some());
+    assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
+    s.rekey_body(&key, 2).expect("sent again on request");
+    let m = record(&s, &key);
+    let body = m.body.expect("body");
+    assert_eq!((m.state, body.key_generation, body.maybe_taken), (InboxState::Submitting, 2, false));
+    assert!(s.send_again(&key).expect("again"));
+    s.leave_undecided(&key).expect("undecided");
+    assert!(s.close_request(&key, Ended::Lost).expect("given up"));
+    let r: CustomerRecord = s.get(Table::Customers, &CHAT.to_le_bytes()).expect("read").expect("customer");
+    assert_eq!((r.waiting, r.waiting_bytes), (0, 0));
+}
+
+#[test]
+fn only_the_first_refusals_are_certain() {
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    assert!(matches!(s.not_taken(&key), Err(Error::Illegal(_))), "open");
+    assert!(matches!(s.leave_undecided(&key), Err(Error::Illegal(_))), "open");
+    s.reopen_request(&key).expect("reopen");
+    assert!(matches!(s.not_taken(&key), Err(Error::Illegal(_))), "was taken");
+    assert!(matches!(s.leave_undecided(&key), Err(Error::Illegal(_))), "was taken");
 }
 
 #[test]
@@ -988,6 +1130,7 @@ fn a_request_sent_again_waits_again() {
     s.reopen_request(&key).expect("reopen");
     assert_eq!(waiting(), (2, 2 + TEXT.len()));
     s.store_request_id(&key, "r1", 7).expect("id");
+    s.found_request(&key).expect("found");
     assert_eq!(waiting(), (1, 2));
     // the answer can come before the door's reply
     s.reopen_request(&key).expect("reopen");
@@ -1004,6 +1147,8 @@ fn a_body_can_move_to_a_newer_key() {
     s.add_door_key(&door_key("k2")).expect("renew");
     assert!(matches!(s.rekey_body(&key, 2), Err(Error::Illegal(_))), "no body");
     s.store_body(&key, &Private::new("{}"), 1).expect("body");
+    assert!(matches!(s.rekey_body(&key, 2), Err(Error::Illegal(_))), "maybe taken");
+    s.not_taken(&key).expect("refused");
     assert!(matches!(s.rekey_body(&key, 3), Err(Error::Unknown(_))));
     s.rekey_body(&key, 2).expect("rekey");
     drop(s);
@@ -1051,7 +1196,7 @@ fn steps() -> Vec<Step> {
         ),
         (
             "body",
-            |s| s.store_body(&first_key(s), &Private::new("{\"a\": 1}"), 1).expect("body"),
+            |s| assert!(s.store_body(&first_key(s), &Private::new("{\"a\": 1}"), 1).expect("body")),
             |s| {
                 let body = s.inbox().expect("inbox")[0].body.clone().expect("body");
                 assert_eq!((body.json.expose(), body.key_generation), ("{\"a\": 1}", 1));
@@ -1062,7 +1207,7 @@ fn steps() -> Vec<Step> {
         ),
         (
             "request id",
-            |s| s.store_request_id(&first_key(s), "r1", 7).expect("id"),
+            |s| assert_eq!(s.store_request_id(&first_key(s), "r1", 7).expect("id"), None),
             |s| {
                 assert_eq!(s.request("r1").expect("read").expect("request").chat_id, TelegramId(CHAT));
                 assert_eq!(state(s), InboxState::Open);

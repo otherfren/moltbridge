@@ -21,6 +21,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::json::object_bytes;
@@ -93,6 +94,39 @@ impl Fault {
     }
 }
 
+/// Where a call is held: read but without effect, or done but not answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    Before,
+    After,
+}
+
+struct Held {
+    route: Route,
+    point: Point,
+    here: oneshot::Sender<()>,
+    go: oneshot::Receiver<()>,
+}
+
+/// Holds one call at the door. Dropped, it cuts the call there.
+pub struct Barrier {
+    here: Option<oneshot::Receiver<()>>,
+    go: oneshot::Sender<()>,
+}
+
+impl Barrier {
+    /// Until a call is held here.
+    pub async fn reached(&mut self) {
+        let Some(here) = self.here.take() else { return };
+        tokio::time::timeout(Duration::from_secs(5), here).await.expect("no call came").expect("door");
+    }
+
+    /// Lets the call go on.
+    pub fn open(self) {
+        let _ = self.go.send(());
+    }
+}
+
 /// One request the door took.
 #[derive(Clone, PartialEq)]
 pub struct Taken {
@@ -112,7 +146,7 @@ pub struct Call {
     pub path: String,
     pub key: String,
     pub body: Vec<u8>,
-    /// `None` for a cut connection.
+    /// `None` for a cut connection or a call still running.
     pub status: Option<u16>,
 }
 
@@ -179,6 +213,7 @@ struct State {
     polls: VecDeque<u64>,
     confirms: VecDeque<u64>,
     in_flight: usize,
+    barriers: Vec<Held>,
     calls: Vec<Call>,
     minted: u64,
 }
@@ -219,6 +254,7 @@ impl FakeDoor {
             polls: VecDeque::new(),
             confirms: VecDeque::new(),
             in_flight: 0,
+            barriers: Vec::new(),
             calls: Vec::new(),
             minted: 0,
         }));
@@ -250,6 +286,13 @@ impl FakeDoor {
             Some((_, all)) => all.push_back(fault),
             None => s.faults.push((route, VecDeque::from([fault]))),
         }
+    }
+
+    /// Holds the next call on the route that is neither refused at once nor cut before.
+    pub fn barrier(&self, route: Route, point: Point) -> Barrier {
+        let ((here, reached), (go, wait)) = (oneshot::channel(), oneshot::channel());
+        self.lock().barriers.push(Held { route, point, here, go: wait });
+        Barrier { here: Some(reached), go }
     }
 
     pub fn set_limits(&self, limits: Limits) {
@@ -333,6 +376,7 @@ impl FakeDoor {
         self.lock().roots.iter().map(|r| r.taken.clone()).collect()
     }
 
+    /// Every call as it arrived, also one still running.
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
     }
@@ -670,12 +714,28 @@ async fn call(state: Arc<Mutex<State>>, request: Request<Incoming>, port: u16) -
     let mut all = head.headers.get_all(header::AUTHORIZATION).iter();
     let one = all.next().filter(|_| all.next().is_none()).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let key = one.split_once(' ').filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map_or("", |(_, k)| k.trim()).to_owned();
-    let mut seen = Vec::new();
-    let out = answer(&state, &head, body, &key, port, &mut seen).await;
-    let status = out.as_ref().ok().map(|r| r.status().as_u16());
     let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
-    lock(&state).calls.push(Call { method, path, key, body: seen, status });
+    let n = {
+        let mut s = lock(&state);
+        s.calls.push(Call { method, path, key: key.clone(), body: Vec::new(), status: None });
+        s.calls.len() - 1
+    };
+    let out = answer(&state, &head, body, &key, port, n).await;
+    lock(&state).calls[n].status = out.as_ref().ok().map(|r| r.status().as_u16());
     out
+}
+
+async fn hold(state: &Mutex<State>, route: Route, point: Point) -> io::Result<()> {
+    let held = {
+        let mut s = lock(state);
+        let i = s.barriers.iter().position(|h| h.route == route && h.point == point);
+        i.map(|i| s.barriers.remove(i))
+    };
+    if let Some(h) = held {
+        let _ = h.here.send(());
+        h.go.await.map_err(|_| io::ErrorKind::ConnectionAborted)?;
+    }
+    Ok(())
 }
 
 /// Gives back its place among the calls of the key.
@@ -693,7 +753,7 @@ async fn answer(
     body: Incoming,
     key: &str,
     port: u16,
-    seen: &mut Vec<u8>,
+    n: usize,
 ) -> Reply {
     let refuse = |r: Refusal| reply(r.status, r.retry_after, r.body().to_string());
     if !from_here(head, port) {
@@ -709,14 +769,21 @@ async fn answer(
     let fault = lock(state).faults.iter_mut().find(|(r, _)| *r == route).and_then(|(_, all)| all.pop_front());
     let after = match fault {
         Some(Fault::Before(b)) => {
-            *seen = body.collect().await.map_err(io::Error::other)?.to_bytes().to_vec();
+            let body = body.collect().await.map_err(io::Error::other)?.to_bytes().to_vec();
+            lock(state).calls[n].body = body;
             return broken(b);
         }
         Some(Fault::After(b)) => Some(b),
         None => None,
     };
-    let done = match admitted(state, head, body, key, route, seen).await {
-        Ok(_slot) => lock(state).act(route, &id, key, seen),
+    let done = match admitted(state, head, body, key, route).await {
+        Ok((_slot, body)) => {
+            lock(state).calls[n].body = body.clone();
+            hold(state, route, Point::Before).await?;
+            let done = lock(state).act(route, &id, key, &body);
+            hold(state, route, Point::After).await?;
+            done
+        }
         Err(r) => Err(r),
     };
     match (after, done) {
@@ -733,8 +800,7 @@ async fn admitted(
     body: Incoming,
     key: &str,
     route: Route,
-    seen: &mut Vec<u8>,
-) -> Done<Slot> {
+) -> Done<(Slot, Vec<u8>)> {
     let (slot, slow) = {
         let mut s = lock(state);
         s.check_key(key)?;
@@ -750,6 +816,7 @@ async fn admitted(
     if head.uri.query().is_some() {
         return Err(Refusal::malformed("no query here"));
     }
+    let mut read = Vec::new();
     if route != Route::Submit {
         if !body.is_end_stream() {
             return Err(Refusal::malformed("no body here"));
@@ -759,14 +826,14 @@ async fn admitted(
         if !kind.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json") {
             return Err(Refusal::malformed("Content-Type: application/json"));
         }
-        *seen = match Limited::new(body, BODY_MAX).collect().await {
+        read = match Limited::new(body, BODY_MAX).collect().await {
             Ok(all) => all.to_bytes().to_vec(),
             Err(e) if e.is::<LengthLimitError>() => return Err(Refusal::new(413, "too_large")),
             Err(_) => return Err(Refusal::malformed("incomplete body")),
         };
     }
     tokio::time::sleep(slow).await;
-    Ok(slot)
+    Ok((slot, read))
 }
 
 fn route(path: &str) -> Option<(Method, Route, String)> {

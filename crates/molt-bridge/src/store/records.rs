@@ -177,7 +177,11 @@ impl CustomerRecord {
 #[serde(rename_all = "snake_case")]
 pub enum InboxState {
     New,
+    /// Sent, or about to be; the door has not said what became of it.
     Submitting,
+    /// Maybe taken, and the key it was sent with is dead. Repeating it with another could
+    /// make a second request, so an operator decides.
+    Undecided,
     Open,
     Closed,
 }
@@ -203,6 +207,8 @@ pub enum Ended {
 pub struct StoredBody {
     pub json: Private,
     pub key_generation: u32,
+    /// False only while every try so far was refused for certain.
+    pub maybe_taken: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,10 +228,15 @@ pub struct InboxRecord {
     /// Kind of content that is not passed on, such as `photo`.
     pub omitted: Option<String>,
     pub body: Option<StoredBody>,
+    /// Stays once known.
     pub request_id: Option<String>,
     /// When the door took it, Unix seconds.
     pub received_at: Option<i64>,
+    /// The door did not know the request, and has not shown since that it does.
+    pub missing: bool,
     pub state: InboxState,
+    /// To be closed for this reason once it is known whether the door took it.
+    pub closing: Option<Ended>,
     pub ended: Option<Ended>,
 }
 

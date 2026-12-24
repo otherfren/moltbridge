@@ -23,7 +23,7 @@ use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -145,7 +145,7 @@ impl Store {
     }
 
     /// Adds a door key `mrk_<id>_<secret>` and returns its generation. The id cannot
-    /// change. The previous key stays, and every key an unconfirmed body was sent with.
+    /// change. The previous key stays, and every key a body without an end was sent with.
     pub fn add_door_key(&self, secret: &Private) -> Result<u32> {
         let id = door_key_id(secret.expose()).ok_or(Error::Malformed("door key"))?;
         self.write(|tx| {
@@ -158,7 +158,7 @@ impl Store {
             let in_use: Vec<u32> = tx
                 .all::<InboxRecord>(Table::Inbox)?
                 .into_iter()
-                .filter(|m| m.state == InboxState::Submitting)
+                .filter(|m| matches!(m.state, InboxState::Submitting | InboxState::Open))
                 .filter_map(|m| m.body.map(|b| b.key_generation))
                 .collect();
             keys.retain(|k| k.generation + 1 >= generation || in_use.contains(&k.generation));
@@ -343,49 +343,92 @@ impl Store {
 
     // --- request ---
 
-    /// Stores the request body before its first submit. It cannot be replaced.
-    pub fn store_body(&self, key: &IdempotencyKey, json: &Private, key_generation: u32) -> Result<()> {
+    /// Stores the request body before its first submit; it cannot be replaced. False, and
+    /// nothing is stored, while the customer is not active.
+    pub fn store_body(&self, key: &IdempotencyKey, json: &Private, key_generation: u32) -> Result<bool> {
         self.change_message(key, |tx, m| {
             if m.state != InboxState::New {
                 return Err(Error::Illegal("body on a message that is not new"));
             }
             tx.need_door_key(key_generation)?;
-            m.body = Some(StoredBody { json: json.clone(), key_generation });
+            if !tx.is_active(m.chat_id)? {
+                return Ok(false);
+            }
+            m.body = Some(StoredBody { json: json.clone(), key_generation, maybe_taken: true });
             m.state = InboxState::Submitting;
-            Ok(())
+            Ok(true)
         })
     }
 
-    /// Stores the id the door returned. Repeating the same id is harmless.
-    pub fn store_request_id(&self, key: &IdempotencyKey, request_id: &str, received_at: i64) -> Result<()> {
-        self.write(|tx| {
-            let mut m: InboxRecord = tx.need(Table::Inbox, key.as_str().as_bytes(), "message")?;
-            if m.request_id.as_deref() == Some(request_id) {
-                return Ok(());
+    /// Call before a body goes out again that was refused for certain. False while the
+    /// customer is not active.
+    pub(crate) fn send_again(&self, key: &IdempotencyKey) -> Result<bool> {
+        self.change_message(key, |tx, m| {
+            if !tx.is_active(m.chat_id)? {
+                return Ok(false);
+            }
+            sent_body(m)?.maybe_taken = true;
+            Ok(true)
+        })
+    }
+
+    /// The first submit, or the first since the last such refusal, was refused for certain.
+    /// Returns the reason if this let the message be closed.
+    pub(crate) fn not_taken(&self, key: &IdempotencyKey) -> Result<Option<Ended>> {
+        self.change_message(key, |tx, m| {
+            if m.request_id.is_some() {
+                return Err(Error::Illegal("the door took it"));
+            }
+            sent_body(m)?.maybe_taken = false;
+            tx.close_as_wished(m)
+        })
+    }
+
+    /// Maybe taken with a key that is dead now. Returns the reason if this closed the message.
+    pub(crate) fn leave_undecided(&self, key: &IdempotencyKey) -> Result<Option<Ended>> {
+        self.change_message(key, |tx, m| {
+            if m.request_id.is_some() {
+                return Err(Error::Illegal("the door took it"));
+            }
+            sent_body(m)?;
+            m.state = InboxState::Undecided;
+            tx.close_as_wished(m)
+        })
+    }
+
+    /// Stores the id the door returned. Repeating the same id is harmless. Returns the
+    /// reason if the message was to be closed and now is.
+    pub fn store_request_id(&self, key: &IdempotencyKey, request_id: &str, received_at: i64) -> Result<Option<Ended>> {
+        self.change_message(key, |tx, m| {
+            let same = m.request_id.as_deref() == Some(request_id);
+            if same && m.state == InboxState::Open {
+                return Ok(None);
             }
             if m.state != InboxState::Submitting {
                 return Err(Error::Illegal("request id on a message that is not submitting"));
+            }
+            if m.request_id.is_some() && !same {
+                return Err(Error::Illegal("another request id"));
             }
             let known: Option<RequestRecord> = tx.get(Table::Requests, request_id.as_bytes())?;
             if known.as_ref().is_some_and(|r| r.key != *key) {
                 return Err(Error::Illegal("request id of another message"));
             }
-            tx.stop_waiting(&m)?;
+            if known.is_none() {
+                let request = RequestRecord {
+                    request_id: request_id.to_owned(),
+                    key: key.clone(),
+                    chat_id: m.chat_id,
+                    message_id: m.message_id,
+                    answers: Vec::new(),
+                };
+                tx.put(Table::Requests, request_id.as_bytes(), &request)?;
+            }
+            tx.stop_waiting(m)?;
             m.request_id = Some(request_id.to_owned());
             m.received_at = Some(received_at);
             m.state = InboxState::Open;
-            tx.put(Table::Inbox, key.as_str().as_bytes(), &m)?;
-            if known.is_some() {
-                return Ok(());
-            }
-            let request = RequestRecord {
-                request_id: request_id.to_owned(),
-                key: key.clone(),
-                chat_id: m.chat_id,
-                message_id: m.message_id,
-                answers: Vec::new(),
-            };
-            tx.put(Table::Requests, request_id.as_bytes(), &request)
+            tx.close_as_wished(m)
         })
     }
 
@@ -393,56 +436,71 @@ impl Store {
         self.get(Table::Requests, request_id.as_bytes())
     }
 
-    /// The door no longer knows an open request: its body is to be sent again.
+    /// The door does not know an open request: its body is to be sent once more.
     pub fn reopen_request(&self, key: &IdempotencyKey) -> Result<()> {
         self.change_message(key, |tx, m| {
-            if m.state != InboxState::Open {
-                return Err(Error::Illegal("another submit of a message that is not open"));
+            if m.state != InboxState::Open || m.missing {
+                return Err(Error::Illegal("another submit of a message that is not open, or was missing before"));
             }
             tx.wait_again(m)?;
             m.state = InboxState::Submitting;
-            m.request_id = None;
-            m.received_at = None;
+            m.missing = true;
             Ok(())
         })
     }
 
-    /// The key the body was first sent with is dead; from now on it goes with another.
+    /// The door knows the request again.
+    pub(crate) fn found_request(&self, key: &IdempotencyKey) -> Result<()> {
+        self.change_message(key, |_, m| {
+            m.missing = false;
+            Ok(())
+        })
+    }
+
+    /// From now on the body goes with another key. Refused if the door may have taken it,
+    /// but for an undecided message: then it is the operator's decision.
     pub fn rekey_body(&self, key: &IdempotencyKey, key_generation: u32) -> Result<()> {
         self.change_message(key, |tx, m| {
-            let body = m.body.as_mut().filter(|_| m.state == InboxState::Submitting);
-            let body = body.ok_or(Error::Illegal("another key on a message that is not submitting"))?;
+            let undecided = m.state == InboxState::Undecided;
+            let free = m.state == InboxState::Submitting && m.request_id.is_none();
+            let body = m.body.as_mut().filter(|b| undecided || (free && !b.maybe_taken));
+            let body = body.ok_or(Error::Illegal("another key on a message the door may have taken"))?;
             tx.need_door_key(key_generation)?;
-            body.key_generation = key_generation;
+            (body.key_generation, body.maybe_taken) = (key_generation, false);
+            m.state = InboxState::Submitting;
             Ok(())
         })
     }
 
-    /// Ends a message that gets no answer, and drops its text and body.
-    pub fn close_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<()> {
+    /// Ends a message that gets no answer, and drops its text and body. False if it may be
+    /// on its way: then it is closed as soon as the door has said what became of it.
+    pub fn close_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<bool> {
         self.change_message(key, |tx, m| {
-            if m.state == InboxState::Closed {
-                return Err(Error::Illegal("message already closed"));
+            if m.state == InboxState::Submitting && m.body.as_ref().is_some_and(|b| b.maybe_taken) {
+                m.closing = Some(ended);
+                return Ok(false);
             }
-            tx.stop_waiting(m)?;
-            m.state = InboxState::Closed;
-            m.ended = Some(ended);
-            m.text = None;
-            m.body = None;
-            Ok(())
+            tx.close(m, ended)?;
+            Ok(true)
         })
     }
 
-    fn change_message(
+    /// The same once the door has spoken.
+    pub(crate) fn end_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<()> {
+        self.change_message(key, |tx, m| tx.close(m, ended))
+    }
+
+    fn change_message<R>(
         &self,
         key: &IdempotencyKey,
-        f: impl FnOnce(&Tx, &mut InboxRecord) -> Result<()>,
-    ) -> Result<()> {
+        f: impl FnOnce(&Tx, &mut InboxRecord) -> Result<R>,
+    ) -> Result<R> {
         let id = key.as_str().as_bytes();
         self.write(|tx| {
             let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
-            f(tx, &mut m)?;
-            tx.put(Table::Inbox, id, &m)
+            let out = f(tx, &mut m)?;
+            tx.put(Table::Inbox, id, &m)?;
+            Ok(out)
         })
     }
 
@@ -466,7 +524,7 @@ impl Store {
                 let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
                 tx.stop_waiting(&m)?;
                 m.state = InboxState::Closed;
-                m.ended = None;
+                (m.ended, m.closing, m.missing) = (None, None, false);
                 tx.put(Table::Inbox, id, &m)?;
             }
             let part = |t: &Private| Part { text: Some(t.clone()), mark: PartMark::Pending };
@@ -571,6 +629,11 @@ enum Added {
     Known,
     Refused,
     Full,
+}
+
+fn sent_body(m: &mut InboxRecord) -> Result<&mut StoredBody> {
+    let sent = m.state == InboxState::Submitting;
+    m.body.as_mut().filter(|_| sent).ok_or(Error::Illegal("no body on its way"))
 }
 
 fn text_len(text: &Option<Private>) -> usize {
@@ -696,9 +759,32 @@ impl Tx<'_> {
         Ok(())
     }
 
+    fn is_active(&self, id: TelegramId) -> Result<bool> {
+        Ok(self.customer(id)?.is_some_and(|r| r.customer.state == CustomerState::Active))
+    }
+
+    fn close(&self, m: &mut InboxRecord, ended: Ended) -> Result<()> {
+        if m.state == InboxState::Closed {
+            return Err(Error::Illegal("message already closed"));
+        }
+        self.stop_waiting(m)?;
+        m.state = InboxState::Closed;
+        m.ended = Some(ended);
+        (m.closing, m.missing) = (None, false);
+        (m.text, m.body) = (None, None);
+        Ok(())
+    }
+
+    fn close_as_wished(&self, m: &mut InboxRecord) -> Result<Option<Ended>> {
+        if let Some(why) = m.closing {
+            self.close(m, why)?;
+        }
+        Ok(m.ended)
+    }
+
     /// Call before a message leaves its state, once the door took it or it is closed.
     fn stop_waiting(&self, m: &InboxRecord) -> Result<()> {
-        if !matches!(m.state, InboxState::New | InboxState::Submitting) {
+        if !matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided) {
             return Ok(());
         }
         let id = m.chat_id.0.to_le_bytes();
@@ -754,7 +840,9 @@ impl Tx<'_> {
             body: None,
             request_id: None,
             received_at: None,
+            missing: false,
             state: InboxState::New,
+            closing: None,
             ended: None,
         };
         self.put(Table::Inbox, id, &record)?;

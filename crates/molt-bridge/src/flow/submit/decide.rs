@@ -59,6 +59,8 @@ pub enum Event {
     Rekeyed { key: IdempotencyKey, generation: u32 },
     /// The door does not know a request it took. Its body is sent once more.
     Missing { key: IdempotencyKey },
+    /// Alert: maybe taken, and the key it was sent with is dead. The operator decides.
+    Undecided { key: IdempotencyKey },
 }
 
 /// What the loop has to store.
@@ -67,8 +69,12 @@ pub(super) enum Act {
     None,
     Accept { request_id: String, received_at: i64, then: Option<Ended> },
     End(Ended),
+    /// Refused for certain, and never taken before.
+    NotTaken,
+    Undecided,
     Rekey,
     Reopen,
+    Found,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,8 +119,8 @@ pub(super) struct Submits {
     down: u32,
     pauses: HashMap<IdempotencyKey, Pause>,
     looks: HashMap<IdempotencyKey, Look>,
-    /// Requests the door did not know, until it does.
-    missing: HashSet<IdempotencyKey>,
+    /// The last call was a submit: a due poll goes first now.
+    asks_turn: bool,
 }
 
 impl Submits {
@@ -128,7 +134,7 @@ impl Submits {
             down: 0,
             pauses: HashMap::new(),
             looks: HashMap::new(),
-            missing: HashSet::new(),
+            asks_turn: false,
         }
     }
 
@@ -141,18 +147,19 @@ impl Submits {
     }
 
     /// `inbox` in arrival order; new messages of customers outside `active` are held.
+    /// Submits and due polls take turns; a request that was missing is looked at first.
     pub fn next(&mut self, inbox: &[InboxRecord], active: &HashSet<TelegramId>, gate: &Gate, now: Now) -> Step {
         self.forget(inbox);
         let mut wake: Option<Instant> = None;
         let mut at = |t: Instant| wake = Some(wake.map_or(t, |w| w.min(t)));
 
-        let held = self.held(inbox, now.mono);
-        match held {
+        let mut submit = None;
+        match self.held(inbox, now.mono) {
             Some(until) => at(until),
             None => {
                 let items: Vec<Item> = inbox.iter().map(|m| self.item(m, active, now.mono)).collect();
                 match fair::next(&items, &self.turns, &self.limits, now.wall) {
-                    Next::Go(i) => return Step::Submit(i),
+                    Next::Go(i) => submit = Some(i),
                     // short, because the wall clock can be set
                     Next::Wait(Some(wait)) => at(now.mono + wait.min(Duration::from_secs(60))),
                     Next::Wait(None) => {}
@@ -162,18 +169,17 @@ impl Submits {
         }
 
         let due = |m: &InboxRecord| self.looks.get(&m.key).map(|l| l.due);
-        let open = inbox.iter().enumerate().filter(|(_, m)| m.state == InboxState::Open);
-        // never looked at comes first, then the one waiting longest
-        if let Some((i, m)) = open.min_by_key(|(_, m)| due(m)) {
-            match due(m).filter(|t| *t > now.mono) {
-                Some(later) => at(later),
-                None => match gate.poll(Poll::Status, now.mono) {
-                    Ok(()) => return Step::Ask(i),
-                    Err(until) => at(until),
-                },
+        let open = || inbox.iter().enumerate().filter(|(_, m)| m.state == InboxState::Open);
+        open().filter_map(|(_, m)| due(m)).filter(|t| *t > now.mono).for_each(&mut at);
+        // never looked at comes before the one waiting longest
+        let ask = open().filter(|(_, m)| due(m).is_none_or(|t| t <= now.mono)).min_by_key(|(_, m)| (!m.missing, due(m)));
+        if let Some((i, _)) = ask.filter(|(_, m)| m.missing || self.asks_turn || submit.is_none()) {
+            match gate.poll(Poll::Status, now.mono) {
+                Ok(()) => return Step::Ask(i),
+                Err(until) => at(until),
             }
         }
-        Step::Wait(wake)
+        submit.map_or(Step::Wait(wake), Step::Submit)
     }
 
     fn held(&mut self, inbox: &[InboxRecord], now: Instant) -> Option<Instant> {
@@ -184,8 +190,11 @@ impl Submits {
     }
 
     fn item(&self, m: &InboxRecord, active: &HashSet<TelegramId>, now: Instant) -> Item {
+        let new = Place::New { held: !active.contains(&m.chat_id) };
         let place = match m.state {
-            InboxState::New => Place::New { held: !active.contains(&m.chat_id) },
+            InboxState::Undecided => Place::New { held: true },
+            InboxState::New => new,
+            InboxState::Submitting if !maybe_taken(m) => new,
             InboxState::Submitting => {
                 Place::Submitting { ready: self.pauses.get(&m.key).is_none_or(|p| p.until <= now) }
             }
@@ -202,10 +211,10 @@ impl Submits {
         let (sending, open) = (keys(InboxState::Submitting), keys(InboxState::Open));
         self.pauses.retain(|k, _| sending.contains(k));
         self.looks.retain(|k, _| open.contains(k));
-        self.missing.retain(|k| sending.contains(k) || open.contains(k));
     }
 
-    /// `m` as it was sent with the key of `sent_with`, while `current` is the newest one.
+    /// `m` as it was before it went out with the key of `sent_with`, while `current` is the
+    /// newest one.
     pub fn submitted(
         &mut self,
         (m, sent_with): (&InboxRecord, u32),
@@ -215,12 +224,14 @@ impl Submits {
         now: Now,
     ) -> (Act, Event) {
         self.turns.served(m.chat_id);
+        self.asks_turn = true;
         let key = m.key.clone();
+        let before = maybe_taken(m);
         let error = match result {
             Ok(Accepted { request, created }) => {
                 self.down = 0;
                 // one that was missing is looked at right away
-                let wait = if self.missing.contains(&key) { Duration::ZERO } else { self.wait(&request) };
+                let wait = if m.missing { Duration::ZERO } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered: false });
                 let received_at = request.received_at.unwrap_or(now.wall).min(now.wall);
                 let act = Act::Accept { request_id: request.id.clone(), received_at, then: ended(&request) };
@@ -233,12 +244,15 @@ impl Submits {
             Error::TooLarge => return end(Ended::TooLarge),
             Error::BadRequest => return end(Ended::BadRequest),
             Error::Conflict => return end(Ended::Conflict),
+            // with another secret the door would not recognise what it once took
+            Error::InvalidKey if sent_with != current && m.request_id.is_some() => return end(Ended::Lost),
+            Error::InvalidKey if sent_with != current && before => return (Act::Undecided, Event::Undecided { key }),
             Error::InvalidKey if sent_with != current => {
                 return (Act::Rekey, Event::Rekeyed { key, generation: current });
             }
             Error::InvalidKey => {
                 gate.refuse(current);
-                return (Act::None, Event::KeyRefused { generation: current });
+                return (if before { Act::None } else { Act::NotTaken }, Event::KeyRefused { generation: current });
             }
             Error::LimitOpen => {
                 self.full = Some((now.mono + self.pace.full, self.open(inbox)));
@@ -259,7 +273,11 @@ impl Submits {
             }
         };
         self.found_door(&error);
-        (Act::None, Event::Failed { call: Call::Submit, error, pause })
+        let certain = !matches!(
+            error,
+            Error::NotSynced(_) | Error::Busy(_) | Error::Unknown { .. } | Error::MaybeSent(_)
+        );
+        (if certain && !before { Act::NotTaken } else { Act::None }, Event::Failed { call: Call::Submit, error, pause })
     }
 
     pub fn asked(
@@ -269,30 +287,28 @@ impl Submits {
         (gate, current): (&Gate, u32),
         now: Now,
     ) -> (Act, Option<Event>) {
+        self.asks_turn = false;
         let key = m.key.clone();
         let look = self.looks.get(&key).copied().unwrap_or(Look { due: now.mono, failures: 0, answered: false });
         let error = match result {
             Ok(request) => {
                 self.down = 0;
-                self.missing.remove(&key);
                 if let Some(why) = ended(&request) {
                     return (Act::End(why), Some(Event::Ended { key, why }));
                 }
                 let answered = request.status == Status::Answered;
                 let wait = if answered { self.pace.answered } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered });
-                return (Act::None, (answered && !look.answered).then_some(Event::Answered { key }));
+                let act = if m.missing { Act::Found } else { Act::None };
+                return (act, (answered && !look.answered).then_some(Event::Answered { key }));
             }
             Err(e) => e,
         };
         let pause = match &error {
-            Error::NotFound if self.missing.contains(&key) => {
+            Error::NotFound if m.missing => {
                 return (Act::End(Ended::Lost), Some(Event::Ended { key, why: Ended::Lost }));
             }
-            Error::NotFound => {
-                self.missing.insert(key.clone());
-                return (Act::Reopen, Some(Event::Missing { key }));
-            }
+            Error::NotFound => return (Act::Reopen, Some(Event::Missing { key })),
             Error::InvalidKey => {
                 gate.refuse(current);
                 return (Act::None, Some(Event::KeyRefused { generation: current }));
@@ -352,6 +368,11 @@ impl Submits {
     fn backoff(&self, failures: u32) -> Duration {
         self.pace.first.saturating_mul(1 << (failures - 1).min(16)).min(self.pace.longest)
     }
+}
+
+/// Whether an earlier try may have reached the door.
+fn maybe_taken(m: &InboxRecord) -> bool {
+    m.request_id.is_some() || m.body.as_ref().is_some_and(|b| b.maybe_taken)
 }
 
 /// Whether no answer can come any more.
