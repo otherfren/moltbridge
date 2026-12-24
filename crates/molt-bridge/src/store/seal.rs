@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -67,11 +67,20 @@ pub(super) enum Table {
     Inbox,
     Requests,
     Outbox,
+    Versions,
+    Invites,
 }
 
 impl Table {
-    pub(super) const ALL: [Table; 5] =
-        [Table::Meta, Table::Customers, Table::Inbox, Table::Requests, Table::Outbox];
+    pub(super) const ALL: [Table; 7] = [
+        Table::Meta,
+        Table::Customers,
+        Table::Inbox,
+        Table::Requests,
+        Table::Outbox,
+        Table::Versions,
+        Table::Invites,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -80,6 +89,8 @@ impl Table {
             Table::Inbox => "inbox",
             Table::Requests => "requests",
             Table::Outbox => "outbox",
+            Table::Versions => "versions",
+            Table::Invites => "invites",
         }
     }
 }
@@ -92,8 +103,9 @@ struct TableKeys {
 }
 
 pub(super) struct Sealer {
-    tables: [TableKeys; 5],
+    tables: [TableKeys; 7],
     idempotency: Key,
+    fingerprint: Key,
 }
 
 impl Sealer {
@@ -111,6 +123,7 @@ impl Sealer {
                 index: derive(&format!("index/{}", t.name())),
             }),
             idempotency: derive("idempotency"),
+            fingerprint: derive("fingerprint"),
         }
     }
 
@@ -157,7 +170,14 @@ impl Sealer {
                 digest.as_ref().map_or(&[], |d| d.as_slice()),
             ],
         );
-        IdempotencyKey(mac.iter().fold("tg1:".to_owned(), |s, b| s + &format!("{b:02x}")))
+        IdempotencyKey(format!("tg1:{}", hex(&mac)))
+    }
+
+    /// Bound to the message, so equal texts of two messages do not look equal.
+    pub(super) fn fingerprint(&self, chat: TelegramId, message: i64, text: Option<&str>) -> [u8; 32] {
+        let digest = text.map(Sha256::digest);
+        let digest = digest.as_ref().map_or(&[][..], |d| d.as_slice());
+        hmac(&self.fingerprint, &[&chat.0.to_le_bytes(), &message.to_le_bytes(), digest])
     }
 
     fn cipher(&self, t: Table) -> XChaCha20Poly1305 {
@@ -184,6 +204,17 @@ fn hmac(key: &Key, fields: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// A new single-use code, fit for a Telegram `/start` link.
+pub(super) fn invite_code() -> Result<Private> {
+    let mut bytes = Zeroizing::new([0u8; 16]);
+    getrandom::getrandom(&mut *bytes).map_err(|_| Error::Random)?;
+    Ok(Private::new(hex(&*bytes)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Writes a new random key file, mode 0600. Never replaces one.
 pub fn create_key_file(path: &Path) -> Result<()> {
     let mut key = Zeroizing::new([0u8; 32]);
@@ -196,7 +227,7 @@ pub fn create_key_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn load_key_file(path: &Path, data_dir: &Path) -> Result<Key> {
+pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key> {
     let path = fs::canonicalize(path)?;
     if path.starts_with(fs::canonicalize(data_dir)?) {
         return Err(Error::KeyFile("inside the data directory"));
@@ -206,8 +237,15 @@ pub(super) fn load_key_file(path: &Path, data_dir: &Path) -> Result<Key> {
         return Err(Error::KeyFile("not a regular file"));
     }
     let file = File::open(&path)?;
-    if file.metadata()?.permissions().mode() & 0o177 != 0 {
+    let meta = file.metadata()?;
+    if meta.mode() & 0o177 != 0 {
         return Err(Error::KeyFile("permissions wider than 0600"));
+    }
+    if meta.uid() != me {
+        return Err(Error::KeyFile("owned by another user"));
+    }
+    if meta.nlink() != 1 {
+        return Err(Error::KeyFile("more than one hard link"));
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(64));
     file.take(33).read_to_end(&mut bytes)?;

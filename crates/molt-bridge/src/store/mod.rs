@@ -9,8 +9,8 @@ mod tests;
 
 pub use db::Store;
 pub use records::{
-    Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, NewAnswer, NewMessage,
-    OutboxRecord, Part, PartMark, Profile, RequestRecord, StoredBody,
+    BatchResult, Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, NewAnswer,
+    NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed, RequestRecord, StoredBody,
 };
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 
@@ -27,6 +27,8 @@ pub enum Error {
     Random,
     #[error("key file refused: {0}")]
     KeyFile(&'static str),
+    #[error("data directory refused: {0}")]
+    DataDir(&'static str),
     #[error("data directory in use by another process")]
     Locked,
     #[error("store already exists")]
@@ -43,6 +45,8 @@ pub enum Error {
     Unknown(&'static str),
     #[error("store belongs to another bot")]
     OtherBot,
+    #[error("door key with another id")]
+    OtherDoorKey,
     #[error("illegal transition: {0}")]
     Illegal(&'static str),
 }

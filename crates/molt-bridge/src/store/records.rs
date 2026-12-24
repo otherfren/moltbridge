@@ -11,6 +11,8 @@ pub struct Bot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoorKey {
     pub generation: u32,
+    /// Stable part of `mrk_<id>_<secret>`; the same across renewals.
+    pub id: String,
     pub secret: Private,
 }
 
@@ -40,6 +42,7 @@ pub struct Customer {
 /// One Telegram message or edit, as intake hands it over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMessage {
+    /// Private chat, so this is also the sender's user id.
     pub chat_id: TelegramId,
     pub message_id: i64,
     /// Telegram's send time, Unix seconds.
@@ -51,6 +54,42 @@ pub struct NewMessage {
     pub text: Option<Private>,
     /// Kind of content that is not passed on, such as `photo`.
     pub omitted: Option<String>,
+}
+
+/// What became of the messages of a batch. Known messages and edits without a new
+/// text count as neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BatchResult {
+    pub added: usize,
+    /// From senders who are not active customers. Nothing of them is stored.
+    pub refused: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redeemed {
+    Admitted,
+    /// Already an active customer; the code stays valid.
+    AlreadyActive,
+    /// A blocked customer; the code stays valid.
+    Blocked,
+    /// Unknown, used or expired.
+    Invalid,
+}
+
+/// Stored under the HMAC of its code, which is kept nowhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Invite {
+    pub expires_at: i64,
+}
+
+/// The last known text of one Telegram message, as a keyed fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Version {
+    pub chat_id: TelegramId,
+    pub message_id: i64,
+    pub fingerprint: [u8; 32],
+    /// Edits that changed nothing; a refetch must find them known.
+    pub unchanged: Vec<IdempotencyKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

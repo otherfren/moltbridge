@@ -206,6 +206,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "redb",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

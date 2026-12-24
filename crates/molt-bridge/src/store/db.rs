@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use redb::{
@@ -11,10 +11,11 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::records::{
-    Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, NewAnswer, NewMessage,
-    OutboxRecord, Part, PartMark, Profile, RequestRecord, StoredBody,
+    BatchResult, Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, Invite,
+    NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed, RequestRecord,
+    StoredBody, Version,
 };
-use super::seal::{load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
+use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
@@ -50,8 +51,8 @@ impl fmt::Debug for Store {
 impl Store {
     /// Sets up a new store. Never replaces one.
     pub fn create(data_dir: &Path, key_file: &Path) -> Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
-        let sealer = Sealer::new(&*load_key_file(key_file, data_dir)?);
+        create_dirs(data_dir, sync_dir)?;
+        let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
         let path = data_dir.join(DB_FILE);
         if path.try_exists()? {
@@ -65,7 +66,7 @@ impl Store {
         }
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
         let db = builder().create(&fresh)?;
-        let tx = db.begin_write()?;
+        let tx = begin_write(&db)?;
         for t in Table::ALL {
             tx.open_table(definition(t))?;
         }
@@ -73,7 +74,7 @@ impl Store {
         tx.commit()?;
         db.close()?;
         fs::rename(&fresh, &path)?;
-        File::open(data_dir)?.sync_all()?;
+        sync_dir(data_dir)?;
         Self::start(sealer, &path, lock)
     }
 
@@ -83,7 +84,7 @@ impl Store {
         if !path.try_exists()? {
             return Err(Error::Missing);
         }
-        let sealer = Sealer::new(&*load_key_file(key_file, data_dir)?);
+        let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
         Self::start(sealer, &path, lock)
     }
@@ -126,14 +127,24 @@ impl Store {
         self.get(Table::Meta, BOT)
     }
 
-    /// Adds a door key, keeps the previous one, and returns the new generation.
+    /// Adds a door key `mrk_<id>_<secret>` and returns its generation. The id cannot
+    /// change. The previous key stays, and every key an unconfirmed body was sent with.
     pub fn add_door_key(&self, secret: &Private) -> Result<u32> {
+        let id = door_key_id(secret.expose()).ok_or(Error::Malformed("door key"))?;
         self.write(|tx| {
             let mut keys: Vec<DoorKey> = tx.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
+            if keys.last().is_some_and(|k| k.id != id) {
+                return Err(Error::OtherDoorKey);
+            }
             let generation = keys.last().map_or(1, |k| k.generation + 1);
-            keys.push(DoorKey { generation, secret: secret.clone() });
-            let old = keys.len().saturating_sub(2);
-            keys.drain(..old);
+            keys.push(DoorKey { generation, id: id.to_owned(), secret: secret.clone() });
+            let in_use: Vec<u32> = tx
+                .all::<InboxRecord>(Table::Inbox)?
+                .into_iter()
+                .filter(|m| m.state == InboxState::Submitting)
+                .filter_map(|m| m.body.map(|b| b.key_generation))
+                .collect();
+            keys.retain(|k| k.generation + 1 >= generation || in_use.contains(&k.generation));
             tx.put(Table::Meta, DOOR_KEYS, &keys)?;
             Ok(generation)
         })
@@ -190,20 +201,96 @@ impl Store {
         self.all(Table::Customers)
     }
 
+    /// Removes everything about a customer. Refused while a message of theirs is not
+    /// closed or an answer is not settled.
+    pub fn remove_customer(&self, user_id: TelegramId) -> Result<()> {
+        let id = user_id.0.to_le_bytes();
+        self.write(|tx| {
+            tx.need::<Customer>(Table::Customers, &id, "customer")?;
+            for m in tx.all::<InboxRecord>(Table::Inbox)?.iter().filter(|m| m.chat_id == user_id) {
+                if m.state != InboxState::Closed {
+                    return Err(Error::Illegal("customer with an open message"));
+                }
+                tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
+            }
+            for o in tx.all::<OutboxRecord>(Table::Outbox)?.iter().filter(|o| o.chat_id == user_id) {
+                if !o.is_settled() {
+                    return Err(Error::Illegal("customer with an unsettled answer"));
+                }
+                tx.remove(Table::Outbox, o.id.as_bytes())?;
+            }
+            for r in tx.all::<RequestRecord>(Table::Requests)?.iter().filter(|r| r.chat_id == user_id) {
+                tx.remove(Table::Requests, r.request_id.as_bytes())?;
+            }
+            for v in tx.all::<Version>(Table::Versions)?.iter().filter(|v| v.chat_id == user_id) {
+                tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))?;
+            }
+            tx.remove(Table::Customers, &id)
+        })
+    }
+
+    // --- invitations ---
+
+    /// Returns a new single-use code, which cannot be read again. Times are Unix
+    /// seconds; expired invitations are dropped on the way.
+    pub fn create_invite(&self, now: i64, expires_at: i64) -> Result<Private> {
+        let code = invite_code()?;
+        self.write(|tx| {
+            tx.retain::<Invite>(Table::Invites, |i| now < i.expires_at)?;
+            tx.put(Table::Invites, code.expose().as_bytes(), &Invite { expires_at })
+        })?;
+        Ok(code)
+    }
+
+    /// Uses up the code and admits the sender in one commit. A customer who had left
+    /// comes back. Any result but `Admitted` changes nothing.
+    pub fn redeem_invite(
+        &self,
+        code: &str,
+        now: i64,
+        user_id: TelegramId,
+        profile: &Profile,
+    ) -> Result<Redeemed> {
+        let id = user_id.0.to_le_bytes();
+        self.write(|tx| {
+            match tx.get::<Invite>(Table::Invites, code.as_bytes())? {
+                Some(i) if now < i.expires_at => {}
+                _ => return Ok(Redeemed::Invalid),
+            }
+            match tx.get::<Customer>(Table::Customers, &id)?.map(|c| c.state) {
+                Some(CustomerState::Active) => return Ok(Redeemed::AlreadyActive),
+                Some(CustomerState::Blocked) => return Ok(Redeemed::Blocked),
+                Some(CustomerState::Left) | None => {}
+            }
+            tx.remove(Table::Invites, code.as_bytes())?;
+            let c = Customer { user_id, profile: profile.clone(), state: CustomerState::Active };
+            tx.put(Table::Customers, &id, &c)?;
+            Ok(Redeemed::Admitted)
+        })
+    }
+
     // --- intake ---
 
-    /// Stores the batch and the next `getUpdates` offset in one commit and returns how
-    /// many messages were new. The offset may be lower than the last: ids can restart.
-    pub fn commit_batch(&self, offset: i64, messages: &[NewMessage]) -> Result<usize> {
+    /// Stores the batch and the next `getUpdates` offset in one commit. The offset may
+    /// be lower than the last: ids can restart.
+    pub fn commit_batch(&self, offset: i64, messages: &[NewMessage]) -> Result<BatchResult> {
         self.write(|tx| {
             let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
-            let mut added = 0;
+            let mut result = BatchResult::default();
             for m in messages {
+                let sender = tx.get::<Customer>(Table::Customers, &m.chat_id.0.to_le_bytes())?;
+                if sender.is_none_or(|c| c.state != CustomerState::Active) {
+                    result.refused += 1;
+                    continue;
+                }
                 let text = m.text.as_ref().map(Private::expose);
                 let key =
                     self.sealer.idempotency_key(bot.id, m.chat_id, m.message_id, m.edit_date, text);
                 let id = key.as_str().as_bytes();
                 if tx.get::<InboxRecord>(Table::Inbox, id)?.is_some() {
+                    continue;
+                }
+                if !tx.take_version(m, &key)? {
                     continue;
                 }
                 let record = InboxRecord {
@@ -221,10 +308,10 @@ impl Store {
                     state: InboxState::New,
                 };
                 tx.put(Table::Inbox, id, &record)?;
-                added += 1;
+                result.added += 1;
             }
             tx.put(Table::Meta, OFFSET, &offset)?;
-            Ok(added)
+            Ok(result)
         })
     }
 
@@ -247,9 +334,13 @@ impl Store {
 
     /// Stores the request body before its first submit. It cannot be replaced.
     pub fn store_body(&self, key: &IdempotencyKey, json: &Private, key_generation: u32) -> Result<()> {
-        self.change_message(key, |m| {
+        self.change_message(key, |tx, m| {
             if m.state != InboxState::New {
                 return Err(Error::Illegal("body on a message that is not new"));
+            }
+            let keys: Vec<DoorKey> = tx.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
+            if !keys.iter().any(|k| k.generation == key_generation) {
+                return Err(Error::Unknown("door key generation"));
             }
             m.body = Some(StoredBody { json: json.clone(), key_generation });
             m.state = InboxState::Submitting;
@@ -290,7 +381,7 @@ impl Store {
 
     /// Ends a message that gets no answer: refused, discarded or dropped.
     pub fn close_request(&self, key: &IdempotencyKey) -> Result<()> {
-        self.change_message(key, |m| {
+        self.change_message(key, |_, m| {
             if m.state == InboxState::Closed {
                 return Err(Error::Illegal("message already closed"));
             }
@@ -302,12 +393,12 @@ impl Store {
     fn change_message(
         &self,
         key: &IdempotencyKey,
-        f: impl FnOnce(&mut InboxRecord) -> Result<()>,
+        f: impl FnOnce(&Tx, &mut InboxRecord) -> Result<()>,
     ) -> Result<()> {
         let id = key.as_str().as_bytes();
         self.write(|tx| {
             let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
-            f(&mut m)?;
+            f(tx, &mut m)?;
             tx.put(Table::Inbox, id, &m)
         })
     }
@@ -406,7 +497,7 @@ impl Store {
     // --- access ---
 
     fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
-        let tx = Tx { tx: self.db.begin_write()?, sealer: &self.sealer };
+        let tx = Tx { tx: begin_write(&self.db)?, sealer: &self.sealer };
         let out = f(&tx)?;
         tx.tx.commit()?;
         Ok(out)
@@ -451,6 +542,51 @@ impl Tx<'_> {
         Ok(())
     }
 
+    fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
+        let k = self.sealer.record_key(t, id);
+        self.tx.open_table(definition(t))?.remove(k.as_slice())?;
+        Ok(())
+    }
+
+    fn retain<T: DeserializeOwned>(&self, t: Table, keep: impl Fn(&T) -> bool) -> Result<()> {
+        let mut table = self.tx.open_table(definition(t))?;
+        let mut gone = Vec::new();
+        for row in table.iter()? {
+            let (k, v) = row?;
+            if !keep(&decode(self.sealer, t, k.value(), v.value())?) {
+                gone.push(k.value().to_vec());
+            }
+        }
+        for k in gone {
+            table.remove(k.as_slice())?;
+        }
+        Ok(())
+    }
+
+    /// Records the message's text as its latest. False for an edit that changed nothing.
+    fn take_version(&self, m: &NewMessage, key: &IdempotencyKey) -> Result<bool> {
+        let id = version_id(m.chat_id, m.message_id);
+        let text = m.text.as_ref().map(Private::expose);
+        let fingerprint = self.sealer.fingerprint(m.chat_id, m.message_id, text);
+        let mut v = match self.get::<Version>(Table::Versions, &id)? {
+            Some(v) if v.unchanged.contains(key) => return Ok(false),
+            Some(v) => v,
+            None => Version {
+                chat_id: m.chat_id,
+                message_id: m.message_id,
+                fingerprint: [0; 32],
+                unchanged: Vec::new(),
+            },
+        };
+        let changed = v.fingerprint != fingerprint;
+        if !changed {
+            v.unchanged.push(key.clone());
+        }
+        v.fingerprint = fingerprint;
+        self.put(Table::Versions, &id, &v)?;
+        Ok(changed)
+    }
+
     fn next_seq(&self) -> Result<u64> {
         let seq = self.get::<u64>(Table::Meta, SEQ)?.unwrap_or(0) + 1;
         self.put(Table::Meta, SEQ, &seq)?;
@@ -483,6 +619,70 @@ fn read_all<T: DeserializeOwned>(
 fn decode<T: DeserializeOwned>(sealer: &Sealer, t: Table, k: &[u8], blob: &[u8]) -> Result<T> {
     // serde_json errors can quote the value, so they are not passed on
     serde_json::from_slice(&sealer.open(t, k, blob)?).map_err(|_| Error::Malformed(t.name()))
+}
+
+fn version_id(chat: TelegramId, message: i64) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&chat.0.to_le_bytes());
+    id[8..].copy_from_slice(&message.to_le_bytes());
+    id
+}
+
+/// The door's format: `mrk_`, 16 hex digits, `_`, secret.
+fn door_key_id(key: &str) -> Option<&str> {
+    let (id, secret) = key.strip_prefix("mrk_")?.split_once('_')?;
+    let ok = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !secret.is_empty();
+    ok.then_some(id)
+}
+
+/// With one phase redb falls back to the commit before a damaged one, which would
+/// turn `sending` into `pending`; with two it refuses to open. Header byte 9, which
+/// names the newest commit slot, has no checksum: damage there still goes unnoticed.
+pub(super) fn begin_write(db: &Database) -> Result<WriteTransaction> {
+    let mut tx = db.begin_write()?;
+    tx.set_two_phase_commit(true);
+    Ok(tx)
+}
+
+/// Creates the missing directories one by one and syncs the parent of each.
+pub(super) fn create_dirs(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .collect();
+    for d in missing.into_iter().rev() {
+        DirBuilder::new().mode(0o700).create(d)?;
+        sync(d.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn unlock(data_dir: &Path, key_file: &Path) -> Result<Sealer> {
+    let me = rustix::process::geteuid().as_raw();
+    check_data_dir(data_dir, me)?;
+    Ok(Sealer::new(&*load_key_file(key_file, data_dir, me)?))
+}
+
+/// Another user with write access could swap the lock file and the database.
+pub(super) fn check_data_dir(dir: &Path, me: u32) -> Result<()> {
+    let meta = fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(Error::DataDir("not a directory"));
+    }
+    if meta.uid() != me {
+        return Err(Error::DataDir("owned by another user"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(Error::DataDir("permissions wider than 0700"));
+    }
+    Ok(())
 }
 
 fn builder() -> Builder {

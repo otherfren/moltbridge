@@ -1,16 +1,17 @@
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use redb::ReadableTable;
 
-use super::db::{definition, DB_FILE};
-use super::seal::{Sealer, Table};
+use super::db::{begin_write, check_data_dir, create_dirs, definition, DB_FILE};
+use super::seal::{load_key_file, Sealer, Table};
 use super::*;
 
 const CHAT: i64 = 7_314_159_265;
 const TOKEN: &str = "110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+const KEY: &str = "mrk_0123456789abcdef_first";
 const TEXT: &str = "Where is my parcel?";
 
 struct Place {
@@ -26,9 +27,12 @@ impl Place {
         create_key_file(&key).expect("key file");
         Self { _tmp: tmp, data, key }
     }
+    /// A store with the bot, one door key and the active customer `CHAT`.
     fn create(&self) -> Store {
         let s = Store::create(&self.data, &self.key).expect("create");
         s.set_bot(&Bot { id: 42, token: Private::new(TOKEN) }).expect("bot");
+        assert_eq!(s.add_door_key(&Private::new(KEY)).expect("door key"), 1);
+        assert!(s.add_customer(&customer(CHAT)).expect("customer"));
         s
     }
     fn open(&self) -> Store {
@@ -49,6 +53,19 @@ fn msg(message_id: i64, text: &str) -> NewMessage {
         text: Some(Private::new(text)),
         omitted: None,
     }
+}
+
+fn customer(id: i64) -> Customer {
+    Customer { user_id: TelegramId(id), profile: profile("Aurelia"), state: CustomerState::Active }
+}
+
+fn added(n: usize) -> BatchResult {
+    BatchResult { added: n, refused: 0 }
+}
+
+fn make_dir(p: &Path) {
+    fs::create_dir(p).expect("dir");
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
 fn profile(first: &str) -> Profile {
@@ -84,7 +101,7 @@ fn marks(s: &Store, id: &str) -> Vec<PartMark> {
 const SENT: PartMark = PartMark::Sent { message_id: Some(900) };
 
 fn raw_get(s: &Store, t: Table) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let tx = s.db.begin_write().expect("tx");
+    let tx = begin_write(&s.db).expect("tx");
     let table = tx.open_table(definition(t)).expect("table");
     let rows = table
         .iter()
@@ -95,7 +112,7 @@ fn raw_get(s: &Store, t: Table) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 fn raw_put(s: &Store, t: Table, k: &[u8], v: &[u8]) {
-    let tx = s.db.begin_write().expect("tx");
+    let tx = begin_write(&s.db).expect("tx");
     tx.open_table(definition(t)).expect("table").insert(k, v).expect("insert");
     tx.commit().expect("commit");
 }
@@ -148,7 +165,7 @@ fn idempotency_key_is_pinned_and_separates_every_field() {
     assert_eq!(base, "tg1:08a055617fe96975c5345048b8ae08e37794e89394a4b8051f50f10bc76275fa");
     for other in [
         k(43, 5, 6, None, Some("hi")),
-        k(42, 6, 5, None, Some("hi")),
+        k(42, 6, 6, None, Some("hi")),
         k(42, 5, 7, None, Some("hi")),
         k(42, 5, 6, Some(9), Some("hi")),
         k(42, 5, 6, None, Some("ho")),
@@ -172,6 +189,14 @@ fn swapped_moved_and_foreign_records_fail_in_the_store() {
     assert_eq!(s.inbox().expect("restored").len(), 2);
     raw_put(&s, Table::Outbox, &rows[0].0, &rows[0].1);
     assert!(matches!(s.outbox(), Err(Error::Unseal("outbox"))), "moved to another table");
+    let other = Place::new().create();
+    other.commit_batch(3, &[msg(1, "one")]).expect("batch");
+    let foreign = raw_get(&other, Table::Inbox).remove(0);
+    raw_put(&s, Table::Inbox, &rows[0].0, &foreign.1);
+    assert!(matches!(s.inbox(), Err(Error::Unseal("inbox"))), "foreign value under an own key");
+    raw_put(&s, Table::Inbox, &rows[0].0, &rows[0].1);
+    raw_put(&s, Table::Inbox, &foreign.0, &foreign.1);
+    assert!(matches!(s.inbox(), Err(Error::Unseal("inbox"))), "whole foreign row");
 }
 
 // --- key file, lock, schema ---
@@ -218,7 +243,8 @@ fn key_file_with_wider_permissions_or_wrong_length_is_refused() {
 #[test]
 fn key_file_inside_the_data_directory_is_refused() {
     let p = Place::new();
-    fs::create_dir_all(p.data.join("sub")).expect("dir");
+    make_dir(&p.data);
+    make_dir(&p.data.join("sub"));
     let inside = p.data.join("sub/bridge.key");
     create_key_file(&inside).expect("key");
     let refused = |data: &Path, key: &Path| matches!(Store::create(data, key), Err(Error::KeyFile(_)));
@@ -230,6 +256,63 @@ fn key_file_inside_the_data_directory_is_refused() {
     symlink(&p.data, &alias).expect("symlink");
     assert!(refused(&alias, &inside), "data directory behind a symlink");
     assert!(!p.data.join(DB_FILE).exists());
+}
+
+#[test]
+fn a_key_file_with_a_second_link_or_another_owner_is_refused() {
+    let p = Place::new();
+    drop(p.create());
+    let copy = p.data.join("copy");
+    fs::hard_link(&p.key, &copy).expect("link");
+    assert!(matches!(Store::open(&p.data, &p.key), Err(Error::KeyFile("more than one hard link"))));
+    fs::remove_file(&copy).expect("unlink");
+    let me = fs::metadata(&p.key).expect("meta").uid();
+    load_key_file(&p.key, &p.data, me).expect("own file");
+    let other = load_key_file(&p.key, &p.data, me + 1);
+    assert!(matches!(other, Err(Error::KeyFile("owned by another user"))));
+}
+
+#[test]
+fn a_data_directory_open_to_others_is_refused() {
+    let p = Place::new();
+    make_dir(&p.data);
+    let chmod = |m| fs::set_permissions(&p.data, fs::Permissions::from_mode(m)).expect("chmod");
+    for mode in [0o750, 0o710, 0o720, 0o701, 0o704, 0o1777] {
+        chmod(mode);
+        let created = Store::create(&p.data, &p.key);
+        assert!(matches!(created, Err(Error::DataDir(_))), "create in {mode:o}");
+    }
+    assert_eq!(fs::read_dir(&p.data).expect("dir").count(), 0, "nothing written");
+    chmod(0o700);
+    drop(p.create());
+    chmod(0o770);
+    assert!(matches!(Store::open(&p.data, &p.key), Err(Error::DataDir(_))));
+    chmod(0o700);
+    let me = fs::metadata(&p.data).expect("meta").uid();
+    check_data_dir(&p.data, me).expect("own directory");
+    assert!(matches!(check_data_dir(&p.data, me + 1), Err(Error::DataDir("owned by another user"))));
+}
+
+#[test]
+fn the_parent_of_every_created_directory_is_synced() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let mut synced = Vec::new();
+    let mut run = |dir: &Path| {
+        synced.clear();
+        create_dirs(dir, |d| {
+            synced.push(d.to_path_buf());
+            Ok(())
+        })
+        .expect("create");
+        synced.clone()
+    };
+    let deep = root.join("a/b/c");
+    assert_eq!(run(&deep), [root.to_path_buf(), root.join("a"), root.join("a/b")]);
+    assert_eq!(run(&deep), Vec::<PathBuf>::new());
+    for d in ["a", "a/b", "a/b/c"] {
+        assert_eq!(fs::metadata(root.join(d)).expect("meta").mode() & 0o777, 0o700, "{d}");
+    }
 }
 
 #[test]
@@ -249,7 +332,7 @@ fn open_never_creates_and_create_never_replaces() {
 #[test]
 fn an_interrupted_create_can_be_repeated() {
     let p = Place::new();
-    fs::create_dir_all(&p.data).expect("dir");
+    make_dir(&p.data);
     fs::write(p.data.join(format!("{DB_FILE}.new")), b"half").expect("leftover");
     p.create();
 }
@@ -279,6 +362,11 @@ fn child() {
             Err(_) => std::process::exit(8),
             Ok(_) => std::process::exit(0),
         },
+        "sending" => {
+            let s = Store::open(&data, &key).expect("open");
+            s.mark_part("a1", 0, PartMark::Sending).expect("sending");
+            std::process::abort();
+        }
         step => {
             let s = Store::open(&data, &key).expect("open");
             steps()[step.parse::<usize>().expect("index")].1(&s);
@@ -309,15 +397,52 @@ fn a_second_process_is_refused() {
     assert_eq!(run_child(&p, "open").code(), Some(0));
 }
 
+/// A process dies after committing `sending`, then that commit is damaged on disk.
+/// Not covered: header byte 9, see `begin_write`.
+#[test]
+fn a_damaged_newest_commit_never_brings_back_the_one_before() {
+    const PAGE: usize = 4096;
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    drop(s);
+    let old = p.raw();
+    run_child(&p, "sending");
+    let new = p.raw();
+    let file = p.data.join(DB_FILE);
+    let mark_after = |at: usize| {
+        let mut bad = new.clone();
+        bad[at] ^= 0xff;
+        fs::write(&file, &bad).expect("damage");
+        Store::open(&p.data, &p.key).ok().map(|s| marks(&s, "a1")[0])
+    };
+
+    // redb's header: byte 9 names the newest of the two commit slots at 64 and 192
+    let slot = 64 + 128 * usize::from(new[9] & 1);
+    assert_eq!(mark_after(slot + 20), None, "commit slot");
+
+    let mut refused = 0;
+    for page in 1..new.len() / PAGE {
+        let range = page * PAGE..(page + 1) * PAGE;
+        if old.get(range.clone()) == Some(&new[range.clone()]) {
+            continue;
+        }
+        match mark_after(range.start + 8) {
+            None => refused += 1,
+            // a page the newest commit does not use
+            Some(mark) => assert_eq!(mark, PartMark::Uncertain, "page {page}"),
+        }
+    }
+    assert!(refused > 0);
+}
+
 // --- what the file and Debug show ---
 
 #[test]
 fn nothing_readable_in_the_raw_file() {
     let p = Place::new();
     let s = p.create();
-    let customer = Customer { user_id: TelegramId(CHAT), profile: profile("Aurelia"), state: CustomerState::Active };
-    s.add_customer(&customer).expect("customer");
-    s.add_door_key(&Private::new("mrk_doorsecret")).expect("door key");
     open_request(&s);
     s.store_answer(&answer("ans-visible", &["It arrives tomorrow"])).expect("answer");
     drop(s);
@@ -326,7 +451,7 @@ fn nothing_readable_in_the_raw_file() {
     let (le, be) = (CHAT.to_le_bytes(), CHAT.to_be_bytes());
     for needle in [
         id.as_bytes(), &le, &be, TEXT.as_bytes(), b"parcel", b"Aurelia", b"Quillfeather",
-        b"aurelia_q", b"It arrives", b"ans-visible", b"mrk_", TOKEN.as_bytes(), b"tg1:", b"message_id",
+        b"aurelia_q", b"It arrives", b"ans-visible", b"mrk_", b"0123456789abcdef", TOKEN.as_bytes(), b"tg1:", b"message_id",
     ] {
         let hit = raw.windows(needle.len()).any(|w| w == needle);
         assert!(!hit, "readable: {}", String::from_utf8_lossy(needle));
@@ -337,9 +462,6 @@ fn nothing_readable_in_the_raw_file() {
 fn debug_shows_no_secret_and_no_customer_data() {
     let p = Place::new();
     let s = p.create();
-    let customer = Customer { user_id: TelegramId(CHAT), profile: profile("Aurelia"), state: CustomerState::Active };
-    s.add_customer(&customer).expect("customer");
-    s.add_door_key(&Private::new("mrk_doorsecret")).expect("door key");
     let key = open_request(&s);
     s.store_answer(&answer("a1", &["It arrives tomorrow"])).expect("answer");
     let shown = format!(
@@ -358,14 +480,66 @@ fn a_refetched_batch_adds_nothing() {
     let p = Place::new();
     let s = p.create();
     let batch = [msg(1, "one"), msg(2, "two"), msg(2, "two")];
-    assert_eq!(s.commit_batch(3, &batch).expect("batch"), 2);
+    assert_eq!(s.commit_batch(3, &batch).expect("batch"), added(2));
     let before = s.inbox().expect("inbox");
     s.store_body(&before[0].key, &Private::new("{}"), 1).expect("body");
     let before = s.inbox().expect("inbox");
-    assert_eq!(s.commit_batch(3, &batch).expect("refetch"), 0);
+    assert_eq!(s.commit_batch(3, &batch).expect("refetch"), added(0));
     assert_eq!(s.inbox().expect("inbox"), before);
     let edit = NewMessage { edit_date: Some(77), ..msg(1, "one, corrected") };
-    assert_eq!(s.commit_batch(4, &[edit]).expect("edit"), 1);
+    assert_eq!(s.commit_batch(4, &[edit]).expect("edit"), added(1));
+}
+
+fn edit(date: i64, text: &str) -> NewMessage {
+    NewMessage { edit_date: Some(date), ..msg(1, text) }
+}
+
+#[test]
+fn an_edit_without_a_new_text_is_no_second_request() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(2, &[msg(1, TEXT)]).expect("batch");
+    assert_eq!(s.commit_batch(3, &[edit(5, TEXT)]).expect("same text"), added(0));
+    let key = first_key(&s);
+    s.close_request(&key).expect("close");
+    s.delete_text(&key).expect("delete");
+    drop(s);
+    let s = p.open();
+    assert_eq!(s.commit_batch(4, &[edit(6, TEXT)]).expect("after deletion"), added(0));
+    assert_eq!(s.commit_batch(5, &[edit(7, "b")]).expect("change"), added(1));
+    assert_eq!(s.commit_batch(6, &[edit(8, TEXT)]).expect("changed back"), added(1));
+    assert_eq!(s.commit_batch(7, &[msg(2, TEXT)]).expect("another message"), added(1));
+}
+
+#[test]
+fn a_refetch_with_an_unchanged_edit_adds_nothing() {
+    let p = Place::new();
+    let s = p.create();
+    let batch = [msg(1, "a"), edit(5, "a"), edit(6, "b"), edit(7, "a"), edit(7, "a")];
+    assert_eq!(s.commit_batch(2, &batch).expect("batch"), added(3));
+    assert_eq!(s.commit_batch(2, &batch).expect("refetch"), added(0));
+    assert_eq!(s.commit_batch(3, &[edit(8, "a")]).expect("still a"), added(0));
+    assert_eq!(s.commit_batch(3, &[edit(9, "b")]).expect("b again"), added(1));
+}
+
+#[test]
+fn only_active_customers_leave_messages() {
+    let p = Place::new();
+    let s = p.create();
+    let from = |id| NewMessage { chat_id: TelegramId(id), ..msg(1, "stranger's words") };
+    for (id, state) in [(5, CustomerState::Blocked), (6, CustomerState::Left)] {
+        s.add_customer(&customer(id)).expect("add");
+        s.set_customer_state(TelegramId(id), state).expect("state");
+    }
+    let got = s.commit_batch(9, &[from(4), from(5), msg(1, TEXT), from(6)]).expect("batch");
+    assert_eq!(got, BatchResult { added: 1, refused: 3 });
+    assert_eq!(s.offset().expect("offset"), Some(9));
+    assert_eq!(s.inbox().expect("inbox").len(), 1);
+    assert_eq!(raw_get(&s, Table::Versions).len(), 1, "no trace of the refused");
+    // refused earlier, so an unchanged edit is new once the customer is active
+    s.set_customer_state(TelegramId(5), CustomerState::Active).expect("state");
+    let edited = NewMessage { edit_date: Some(3), ..from(5) };
+    assert_eq!(s.commit_batch(10, &[edited]).expect("batch"), added(1));
 }
 
 #[test]
@@ -432,9 +606,8 @@ fn a_profile_update_leaves_the_state_alone() {
     let p = Place::new();
     let s = p.create();
     let user_id = TelegramId(CHAT);
-    let c = Customer { user_id, profile: profile("Aurelia"), state: CustomerState::Active };
-    assert!(matches!(s.update_profile(user_id, &profile("X")), Err(Error::Unknown("customer"))));
-    assert!(s.add_customer(&c).expect("add"));
+    let c = customer(CHAT);
+    assert!(matches!(s.update_profile(TelegramId(1), &profile("X")), Err(Error::Unknown("customer"))));
     s.set_customer_state(user_id, CustomerState::Blocked).expect("block");
     assert!(!s.add_customer(&c).expect("add again"), "an existing customer is not replaced");
     let renamed = Profile { first_name: Private::new("Aurelie"), last_name: None, username: None };
@@ -445,17 +618,136 @@ fn a_profile_update_leaves_the_state_alone() {
     assert_eq!(s.customers().expect("read"), vec![Customer { state: CustomerState::Active, ..want }]);
 }
 
+fn door_key(secret: &str) -> Private {
+    Private::new(format!("mrk_0123456789abcdef_{secret}"))
+}
+
 #[test]
 fn door_keys_keep_current_and_previous() {
     let p = Place::new();
     let s = p.create();
-    assert_eq!(s.current_door_key().expect("read"), None);
-    for (n, secret) in ["k1", "k2", "k3"].iter().enumerate() {
-        assert_eq!(s.add_door_key(&Private::new(*secret)).expect("add"), n as u32 + 1);
-    }
-    assert_eq!(s.current_door_key().expect("read").expect("key").secret.expose(), "k3");
-    assert_eq!(s.door_key(2).expect("read").expect("key").secret.expose(), "k2");
+    assert_eq!(s.add_door_key(&door_key("k2")).expect("add"), 2);
+    assert_eq!(s.add_door_key(&door_key("k3")).expect("add"), 3);
+    assert_eq!(s.current_door_key().expect("read").expect("key").secret, door_key("k3"));
+    assert_eq!(s.door_key(2).expect("read").expect("key").secret, door_key("k2"));
     assert_eq!(s.door_key(1).expect("read"), None);
+}
+
+#[test]
+fn a_door_key_with_another_id_or_shape_is_refused() {
+    let p = Place::new();
+    let s = p.create();
+    let other = Private::new("mrk_0123456789abcdee_first");
+    assert!(matches!(s.add_door_key(&other), Err(Error::OtherDoorKey)));
+    for bad in ["", "mrk_0123456789abcdef", "mrk_0123456789abcdef_", "mrk_0123_x", "0123456789abcdef_x"] {
+        assert!(matches!(s.add_door_key(&Private::new(bad)), Err(Error::Malformed(_))), "{bad}");
+    }
+    let key = s.current_door_key().expect("read").expect("key");
+    assert_eq!((key.generation, key.id.as_str(), key.secret.expose()), (1, "0123456789abcdef", KEY));
+}
+
+#[test]
+fn renewals_keep_the_secret_of_an_unconfirmed_body() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(2, &[msg(1, TEXT)]).expect("batch");
+    let key = first_key(&s);
+    assert!(matches!(s.store_body(&key, &Private::new("{}"), 2), Err(Error::Unknown(_))));
+    s.store_body(&key, &Private::new("{}"), 1).expect("body");
+    for k in ["k2", "k3", "k4"] {
+        s.add_door_key(&door_key(k)).expect("renew");
+    }
+    drop(s);
+    let s = p.open();
+    let generation = s.message(&key).expect("read").expect("message").body.expect("body").key_generation;
+    let first = s.door_key(generation).expect("read").expect("kept");
+    assert_eq!(first.secret.expose(), KEY);
+    assert_eq!(s.door_key(2).expect("read"), None);
+    s.store_request_id(&key, "r1").expect("confirmed");
+    s.add_door_key(&door_key("k5")).expect("renew");
+    assert_eq!(s.door_key(1).expect("read"), None, "no longer needed");
+}
+
+#[test]
+fn an_invitation_admits_once() {
+    let p = Place::new();
+    let s = p.create();
+    let (id, who) = (TelegramId(5), profile("Berta"));
+    let code = s.create_invite(100, 200).expect("invite");
+    assert!(code.expose().len() == 32 && code != s.create_invite(100, 200).expect("invite"));
+    let rows = raw_get(&s, Table::Invites);
+    assert_eq!(rows.len(), 2);
+    drop(s);
+    let raw = p.raw();
+    assert!(!raw.windows(32).any(|w| w == code.expose().as_bytes()), "code readable");
+    let s = p.open();
+    let redeem = |code: &str, now, id| s.redeem_invite(code, now, id, &who).expect("redeem");
+    assert_eq!(redeem("0123", 150, id), Redeemed::Invalid, "unknown");
+    assert_eq!(redeem(code.expose(), 200, id), Redeemed::Invalid, "expired");
+    assert_eq!(s.customer(id).expect("read"), None);
+    assert_eq!(raw_get(&s, Table::Invites), rows, "nothing changed");
+    assert_eq!(redeem(code.expose(), 199, id), Redeemed::Admitted);
+    let want = Customer { user_id: id, profile: who.clone(), state: CustomerState::Active };
+    assert_eq!(s.customer(id).expect("read"), Some(want));
+    assert_eq!(redeem(code.expose(), 150, TelegramId(6)), Redeemed::Invalid, "used");
+    assert_eq!(s.customer(TelegramId(6)).expect("read"), None);
+}
+
+#[test]
+fn an_invitation_is_kept_for_known_customers_and_brings_back_who_left() {
+    let p = Place::new();
+    let s = p.create();
+    let id = TelegramId(CHAT);
+    let code = s.create_invite(100, 200).expect("invite");
+    let redeem = || s.redeem_invite(code.expose(), 150, id, &profile("New")).expect("redeem");
+    let state = || s.customer(id).expect("read").expect("customer");
+    assert_eq!(redeem(), Redeemed::AlreadyActive);
+    s.set_customer_state(id, CustomerState::Blocked).expect("block");
+    assert_eq!(redeem(), Redeemed::Blocked);
+    assert_eq!(state(), Customer { state: CustomerState::Blocked, ..customer(CHAT) });
+    s.set_customer_state(id, CustomerState::Left).expect("left");
+    assert_eq!(redeem(), Redeemed::Admitted);
+    assert_eq!(state(), Customer { profile: profile("New"), ..customer(CHAT) });
+}
+
+#[test]
+fn expired_invitations_are_dropped() {
+    let p = Place::new();
+    let s = p.create();
+    s.create_invite(100, 200).expect("invite");
+    s.create_invite(100, 300).expect("invite");
+    s.create_invite(200, 300).expect("invite");
+    assert_eq!(raw_get(&s, Table::Invites).len(), 2);
+}
+
+#[test]
+fn a_customer_is_removed_whole_and_only_when_settled() {
+    let p = Place::new();
+    let s = p.create();
+    let other = NewMessage { chat_id: TelegramId(5), ..msg(1, "stays") };
+    s.add_customer(&customer(5)).expect("add");
+    s.commit_batch(2, &[other]).expect("batch");
+    s.commit_batch(3, &[msg(2, "second"), msg(3, "third")]).expect("batch");
+    let keys: Vec<_> = s.inbox().expect("inbox").into_iter().map(|m| m.key).collect();
+    let count = |t| raw_get(&s, t).len();
+    let refused = || {
+        let before = Table::ALL.map(|t| raw_get(&s, t));
+        assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
+        assert_eq!(Table::ALL.map(|t| raw_get(&s, t)), before, "refusal changed something");
+    };
+    s.close_request(&keys[1]).expect("close");
+    refused();
+    s.store_body(&keys[2], &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&keys[2], "r1").expect("id");
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    refused();
+    s.mark_part("a1", 0, PartMark::Failed).expect("failed");
+    s.remove_customer(TelegramId(CHAT)).expect("remove");
+    assert_eq!(s.customers().expect("read"), [customer(5)]);
+    assert_eq!(s.inbox().expect("inbox").len(), 1);
+    assert_eq!((count(Table::Requests), count(Table::Outbox), count(Table::Versions)), (0, 0, 1));
+    assert_eq!(s.commit_batch(3, &[msg(2, "second")]).expect("refetch").refused, 1);
+    assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Unknown("customer"))));
 }
 
 #[test]
@@ -466,6 +758,8 @@ fn a_body_is_stored_once_and_a_request_id_never_changes() {
     let rows = s.inbox().expect("inbox");
     let (a, b) = (&rows[0].key, &rows[1].key);
     assert!(matches!(s.store_request_id(a, "r1"), Err(Error::Illegal(_))), "before a body");
+    s.add_door_key(&door_key("k2")).expect("key");
+    s.add_door_key(&door_key("k3")).expect("key");
     let body = Private::new("{ \"text\" : \"\\u00e4 ä\" }");
     s.store_body(a, &body, 3).expect("body");
     assert!(matches!(s.store_body(a, &Private::new("{}"), 4), Err(Error::Illegal(_))));
@@ -560,7 +854,7 @@ fn text_goes_only_when_closed_and_settled() {
     assert_eq!((m.text, m.body, m.state), (None, None, InboxState::Closed));
     let a = s.answer("a1").expect("read").expect("answer stays");
     assert!(a.parts.iter().all(|p| p.text.is_none()));
-    assert_eq!(s.commit_batch(11, &[msg(1, TEXT)]).expect("refetch"), 0, "still known");
+    assert_eq!(s.commit_batch(11, &[msg(1, TEXT)]).expect("refetch"), added(0), "still known");
 }
 
 #[test]
@@ -591,7 +885,7 @@ fn steps() -> Vec<Step> {
     vec![
         (
             "batch",
-            |s| assert_eq!(s.commit_batch(11, &[msg(1, TEXT)]).expect("batch"), 1),
+            |s| assert_eq!(s.commit_batch(11, &[msg(1, TEXT)]).expect("batch"), added(1)),
             |s| {
                 assert_eq!(s.offset().expect("offset"), Some(11));
                 assert_eq!(s.inbox().expect("inbox")[0].text, Some(Private::new(TEXT)));
@@ -604,6 +898,8 @@ fn steps() -> Vec<Step> {
             |s| {
                 let body = s.inbox().expect("inbox")[0].body.clone().expect("body");
                 assert_eq!((body.json.expose(), body.key_generation), ("{\"a\": 1}", 1));
+                let sent_with = s.door_key(body.key_generation).expect("read").expect("key");
+                assert_eq!(sent_with.secret.expose(), KEY);
                 assert_eq!(state(s), InboxState::Submitting);
             },
         ),
@@ -658,6 +954,8 @@ fn every_commit_survives_a_clean_reopen() {
     }
 }
 
+/// Process death only: the kernel still holds what was written, so this says nothing
+/// about a power loss.
 #[test]
 fn every_commit_survives_an_aborted_process() {
     let p = Place::new();
