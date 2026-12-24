@@ -113,21 +113,19 @@ points, U+2800. One message a second to each customer, 30 in all.
 The door's word counts per run: a stored answer goes once the queue or a result showed in
 this run that it still holds, a DAO message once the queue was read. The others go on.
 
-Everything asked of the door stands in one line, and each try moves it to the end, so
-nothing is tried twice while something ready has not been tried once. The queue itself,
-once due, is read every other time. When the door refuses a call for all, all wait as long
-as it says, and the others go first then.
+The queue, all entries to be read and all confirmations stand in one line, and each try
+moves to the end. So nothing is tried twice while something else that is ready has not been
+tried once. When the door refuses a call for all, all wait as long as it says.
 
 The order of the queue holds per customer. An entry that cannot be read yet, or a stored
 answer that cannot be asked about, holds back only the later ones of its customer. This
-ends when it is read, the door no longer has it, it leaves the queue, or 10 minutes after
-the first failure in what waits for the customer; it is still tried then. That clock is the
-customer's: a replaced answer, a 404 or a further failure does not start it again, only an
-empty backlog. A message the door no longer has holds nobody and starts no clock.
-After an outage of the door each entry has one more try before it is passed; one try after
-the 10 minutes is enough, whatever else is refused.
-An entry with an unknown request holds those customers whose request id is not stored yet,
-from its first listing on. `flow/answers/tests/simulation.rs` tests these rules on random days.
+ends when it is read, the door no longer has it, it leaves the queue, or the customer's
+clock shows 10 minutes. The clock starts with the first failure in what waits for them,
+whatever failed: a refusal, a 404, a replaced answer, no door, or an unknown request (which
+concerns all customers whose request id is not stored yet). It stops only when nothing waits
+for them any more. Past 10 minutes nothing holds back anything of theirs, so after a longer
+outage of the door their messages can arrive in another order.
+`flow/answers/tests/oracle.rs` judges random days by these rules.
 Only the operator ends the hold of an uncertain part. The one exception to the order: a
 message listed without `about` holds nobody until it is read, because nobody knows whose
 it is. What reading it told is kept, and if an earlier entry holds that customer it waits
