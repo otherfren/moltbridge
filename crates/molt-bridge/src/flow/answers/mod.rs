@@ -1,5 +1,6 @@
 //! From the door's queue to the customers, and back to the door as confirmed.
 
+mod desk;
 mod fetch;
 mod run;
 mod send;

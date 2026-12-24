@@ -723,6 +723,66 @@ async fn a_message_about_a_request_not_stored_yet_keeps_its_place() {
     assert!(!events.iter().any(|e| matches!(e, Event::Unclaimed { .. })), "{events:?}");
 }
 
+/// The queue is never read again.
+fn blind(b: &Bridge) {
+    for _ in 0..MANY {
+        b.door.fault(Route::Queue, door::Fault::refusal(503, "busy", Some(0)));
+    }
+}
+
+#[tokio::test]
+async fn a_message_about_a_report_is_confirmed_though_the_queue_is_always_due() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
+    b.door.answer(&request);
+    r.until("reported", || b.reports().len() == 1).await;
+    b.door.set_slow(PACE.queue * 4);
+    let about_report = b.door.message(Some(&b.door.requests()[1].id));
+    r.until("confirmed", || b.door.confirmed().contains(&about_report)).await;
+    r.stop().await;
+    assert_eq!(b.calls(&format!("/v1/messages/{about_report}")), 1);
+}
+
+#[tokio::test]
+async fn an_answer_listed_before_its_request_was_stored_needs_no_other_look_at_the_queue() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    b.door.answer(&b.door.requests()[0].id);
+    b.quiet(&r).await;
+    blind(&b);
+    b.quiet(&r).await;
+    taken.open();
+    r.until("read", || b.texts(ANNA) == ["Five."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_left_the_queue_on_its_way_out_is_checked_when_it_did_not_arrive() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (one, two) = (b.ask(&r, ANNA).await, b.ask(&r, ANNA).await);
+    b.telegram.fault("sendMessage", telegram::Fault::retry_after(0));
+    b.telegram.stall(ANNA, true);
+    let first = b.door.answer_with(&one, Some("one"), None);
+    r.until("on its way", || b.telegram.held() == 1).await;
+    b.door.answer_with(&two, Some("two"), None);
+    r.until("stored", || b.s().outbox().expect("read").len() == 2).await;
+    let none = json!({"entries": [], "poll_after_seconds": 0}).to_string();
+    b.door.fault(Route::Queue, door::Fault::Before(door::Break::Reply { status: 200, retry_after: None, body: none }));
+    blind(&b);
+    b.quiet(&r).await;
+    assert_eq!(b.marks(&first), [PartMark::Sending]);
+    b.telegram.stall(ANNA, false);
+    r.until("both", || b.texts(ANNA) == ["one", "two"]).await;
+    r.stop().await;
+}
+
 // --- the door ---
 
 #[tokio::test]

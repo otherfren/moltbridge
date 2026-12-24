@@ -1,5 +1,6 @@
-//! What an onlooker holds against the scheduler. It knows only what was listed, asked and
-//! answered, and judges each step by the rules of the plan. Nothing here asks `Fetch`.
+//! What an onlooker holds against the scheduler. It knows what the door listed and answered,
+//! what is true there, and the store, and judges each step by the rules of the plan. Nothing
+//! here asks `Fetch`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -8,10 +9,19 @@ use super::super::fetch::{Step, Task};
 use super::super::Pace;
 use crate::consulate::Error;
 use crate::flow::gate::PAUSED_MAX;
-use crate::store::{OutboxRecord, TelegramId};
+use crate::store::{OutboxRecord, PartMark, TelegramId};
 
 const QUEUE: &str = "the queue";
 const WINDOW: Duration = Duration::from_secs(61);
+
+/// What an entry of the last list needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Need {
+    Read,
+    Confirm,
+    /// Its request is not stored yet, so it cannot be asked for.
+    Unknown,
+}
 
 /// A listed entry that is not settled.
 #[derive(Clone, Debug)]
@@ -20,8 +30,7 @@ pub(super) struct Seen {
     pub subject: String,
     /// For whom it is, or may be.
     pub of: Vec<TelegramId>,
-    /// Its request is not stored yet, so it cannot be asked for.
-    pub unknown: bool,
+    pub need: Need,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,8 +49,8 @@ pub(super) struct Oracle {
     waits: Vec<Seen>,
     /// Asked for since it was listed, and the door had nothing.
     gone: HashSet<String>,
-    /// Stored answers that left the queue.
-    checks: Vec<(String, String)>,
+    /// For whom the stored ones are.
+    whose: HashMap<String, TelegramId>,
     listed: HashSet<String>,
     checked: HashSet<String>,
     queue_due: Option<Instant>,
@@ -51,8 +60,9 @@ pub(super) struct Oracle {
     tried: HashMap<String, u64>,
     /// Ready without a break or a try since this turn.
     ready: HashMap<(Kind, String, String), u64>,
-    /// Failures in a row, and when the longest pause for them is over.
-    pauses: HashMap<String, (u32, Instant)>,
+    pauses: HashMap<String, Rest>,
+    /// The queue has a time of its own as well.
+    queue_early: Option<Instant>,
     /// No call, no poll, no confirmation before.
     closed: Option<Instant>,
     no_poll: Option<Instant>,
@@ -60,6 +70,16 @@ pub(super) struct Oracle {
     /// No door: how long the bridge waits is up to it.
     down: (u32, Option<Instant>),
     polls: VecDeque<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Rest {
+    /// In a row.
+    failures: u32,
+    /// No try before.
+    from: Instant,
+    /// Then it is ready for certain.
+    until: Instant,
 }
 
 fn key(task: &Task) -> String {
@@ -74,7 +94,7 @@ impl Oracle {
             broken: BTreeMap::new(),
             waits: Vec::new(),
             gone: HashSet::new(),
-            checks: Vec::new(),
+            whose: HashMap::new(),
             listed: HashSet::new(),
             checked: HashSet::new(),
             queue_due: None,
@@ -83,6 +103,7 @@ impl Oracle {
             tried: HashMap::new(),
             ready: HashMap::new(),
             pauses: HashMap::new(),
+            queue_early: None,
             closed: None,
             no_poll: None,
             no_confirm: None,
@@ -106,17 +127,25 @@ impl Oracle {
         self.listed.contains(id) || self.checked.contains(id)
     }
 
-    /// To be called before each decision, also one to wait. Stops the clocks of customers for
-    /// whom nothing waits, and sees who is ready.
-    pub fn look(&mut self, outgoing: &[OutboxRecord], now: Instant) {
+    /// To be called before each decision, also one to wait. `waits`: the entries of the last
+    /// list and what each needs now. Stops the clocks of customers for whom nothing waits.
+    pub fn look(&mut self, waits: Vec<Seen>, outgoing: &[OutboxRecord], now: Instant) {
+        self.waits = waits;
+        self.whose = outgoing.iter().map(|o| (o.id.clone(), o.chat_id)).collect();
         let mut waiting: HashSet<TelegramId> = HashSet::new();
-        for w in self.waits.iter().filter(|w| !self.gone.contains(&w.id)) {
+        for w in self.waits.iter().filter(|w| self.holds_others(w)) {
             waiting.extend(&w.of);
         }
-        let open = outgoing.iter().filter(|o| o.is_answer && o.has_pending() && !self.stands(&o.id));
+        let open = outgoing.iter().filter(|o| o.has_pending() && !self.stands(&o.id));
         waiting.extend(open.map(|o| o.chat_id));
         self.clocks.retain(|c, _| waiting.contains(c));
+        let unknown = self.waits.iter().filter(|w| w.need == Need::Unknown).flat_map(|w| w.of.clone());
+        self.start(&unknown.collect::<Vec<_>>(), now);
         self.see(outgoing, now);
+    }
+
+    fn holds_others(&self, w: &Seen) -> bool {
+        w.need != Need::Confirm && !self.gone.contains(&w.id)
     }
 
     fn over(&self, chat: TelegramId, now: Instant) -> bool {
@@ -131,24 +160,31 @@ impl Oracle {
 
     /// The earlier entry that `at` has to wait for.
     fn holder(&self, at: usize, chat: TelegramId, now: Instant) -> Option<&Seen> {
-        let earlier = self.waits[..at].iter().filter(|w| w.of.contains(&chat) && !self.gone.contains(&w.id));
+        let earlier = self.waits[..at].iter().filter(|w| w.of.contains(&chat) && self.holds_others(w));
         earlier.take(usize::from(!self.over(chat, now))).next()
     }
 
     fn all_ready(&self, outgoing: &[OutboxRecord], now: Instant) -> Vec<(Kind, String, String)> {
-        let rested = |subject: &str| self.pauses.get(subject).is_none_or(|(_, until)| now >= *until);
+        let rested = |subject: &str| self.pauses.get(subject).is_none_or(|r| now >= r.until);
         let mut all = Vec::new();
         if self.queue_due.is_none_or(|t| now >= t) {
             all.push((Kind::Queue, QUEUE.to_owned(), String::new()));
         }
-        for (i, w) in self.waits.iter().enumerate().filter(|(_, w)| !w.unknown && rested(&w.subject)) {
-            if w.of.iter().all(|c| self.holder(i, *c, now).is_none()) {
-                all.push((Kind::Read, w.subject.clone(), w.id.clone()));
+        for (i, w) in self.waits.iter().enumerate().filter(|(_, w)| rested(&w.subject)) {
+            match w.need {
+                Need::Unknown => {}
+                Need::Confirm => all.push((Kind::Confirm, w.id.clone(), w.id.clone())),
+                Need::Read if w.of.iter().all(|c| self.holder(i, *c, now).is_none()) => {
+                    all.push((Kind::Read, w.subject.clone(), w.id.clone()));
+                }
+                Need::Read => {}
             }
         }
-        for (request, id) in self.checks.iter().filter(|(request, id)| rested(request) && !self.stands(id)) {
-            if outgoing.iter().any(|o| o.id == *id && o.has_pending()) {
-                all.push((Kind::Read, request.clone(), id.clone()));
+        for o in outgoing.iter().filter(|o| o.has_pending() && !self.stands(&o.id)) {
+            let subject = if o.is_answer { &o.request_id } else { &o.id };
+            // reading the one that took its place tells as much
+            if rested(subject) && !self.waits.iter().any(|w| w.need == Need::Read && w.subject == *subject) {
+                all.push((Kind::Read, subject.clone(), o.id.clone()));
             }
         }
         for o in outgoing.iter().filter(|o| o.to_confirm() && rested(&o.id)) {
@@ -191,6 +227,10 @@ impl Oracle {
         if before(self.closed) || before(own) {
             self.breaks("a call in a pause", format!("{step:?}"));
         }
+        let rest = self.pauses.get(&subject).map(|r| r.from).filter(|_| kind != Kind::Queue);
+        if before(rest) || (kind == Kind::Queue && before(self.queue_early)) {
+            self.breaks("a call before its time", format!("{step:?}"));
+        }
         let last = self.tried.insert(subject.clone(), self.turn);
         let (polls, confirms) = (self.may_poll(now), !before(self.no_confirm));
         self.ready.retain(|(k, s, _), _| (*k, s) != (kind, &subject));
@@ -227,19 +267,20 @@ impl Oracle {
         }
     }
 
-    pub fn listed(&mut self, seen: Vec<Seen>, all: Vec<String>, outgoing: &[OutboxRecord], now: Instant) {
+    /// `subjects`: of its entries that were not in the list before.
+    pub fn listed(&mut self, all: Vec<String>, subjects: &[String], still: impl Fn(&str) -> bool, now: Instant) {
         self.down = (0, None);
-        self.queue_due = Some(now + self.pace.queue);
+        (self.queue_due, self.queue_early) = (Some(now + self.pace.queue), Some(now + self.pace.queue));
         self.listed = all.into_iter().collect();
         self.checked.retain(|id| !self.listed.contains(id));
-        self.gone.retain(|id| seen.iter().any(|s| s.id == *id));
-        for s in seen.iter().filter(|s| s.unknown) {
-            self.start(&s.of, now);
+        self.gone.retain(|id| self.listed.contains(id));
+        self.pauses.retain(|subject, _| still(subject));
+        // a new one may be tried at once
+        for s in subjects {
+            if let Some(r) = self.pauses.get_mut(s) {
+                r.from = now;
+            }
         }
-        let open = outgoing.iter().filter(|o| o.is_answer && o.has_pending() && !self.stands(&o.id));
-        let checks = open.filter(|o| !seen.iter().any(|s| s.subject == o.request_id));
-        self.checks = checks.map(|o| (o.request_id.clone(), o.id.clone())).collect();
-        self.waits = seen;
     }
 
     pub fn failed(&mut self, step: &Step, error: &Error, now: Instant) {
@@ -274,29 +315,29 @@ impl Oracle {
         self.down = down;
         let Step::Do(task) = step else {
             self.queue_due = Some(now + pause.max(self.pace.longest) + first);
+            self.queue_early = Some(now + pause);
             return;
         };
-        self.rest(key(task), pause, now);
+        // the limit of confirmations is nobody's own
+        if kind != Kind::Confirm || !matches!(error, Error::RateLimited(_)) {
+            self.rest(key(task), pause, now);
+        }
         if kind == Kind::Read {
             self.failed_for(task, now);
         }
     }
 
     fn rest(&mut self, subject: String, pause: Duration, now: Instant) {
-        let (n, until) = self.pauses.entry(subject).or_insert((0, now));
-        *n += 1;
-        *until = now + self.pace.backoff(*n).max(pause) + self.pace.first;
+        let r = self.pauses.entry(subject).or_insert(Rest { failures: 0, from: now, until: now });
+        r.failures += 1;
+        r.from = now + self.pace.backoff(r.failures).max(pause);
+        r.until = r.from + self.pace.first;
     }
 
     fn failed_for(&mut self, task: &Task, now: Instant) {
-        let mut of: Vec<TelegramId> = Vec::new();
+        let mut of: Vec<TelegramId> = self.whose.get(task.id()).copied().into_iter().collect();
         self.waits.iter().filter(|w| w.id == task.id()).for_each(|w| of.extend(&w.of));
         self.start(&of, now);
-    }
-
-    /// A check that found nothing new, or a failed one, is about a stored answer.
-    pub fn check_failed(&mut self, chat: TelegramId, now: Instant) {
-        self.start(&[chat], now);
     }
 
     /// The door has nothing there, or a newer one that it did not list yet.
@@ -307,28 +348,27 @@ impl Oracle {
         self.gone.insert(task.id().to_owned());
     }
 
+    /// The door named a newer one, so the queue is read again at once.
+    pub fn replaced(&mut self, task: &Task, now: Instant) {
+        self.nothing(task, now);
+        (self.queue_due, self.queue_early) = (None, None);
+    }
+
     pub fn settled(&mut self, task: &Task) {
         self.down = (0, None);
         self.pauses.remove(&key(task));
-        self.waits.retain(|w| w.id != task.id());
-        self.checks.retain(|(_, id)| id != task.id());
+        // it was read, so it is there
+        self.gone.remove(task.id());
+    }
+
+    /// The door took it off the queue.
+    pub fn confirmed(&mut self, id: &str) {
+        self.listed.remove(id);
     }
 
     /// The door named it as the one that holds, though not in the queue.
     pub fn holds(&mut self, id: &str) {
         self.checked.insert(id.to_owned());
-    }
-
-    pub fn told_whose(&mut self, id: &str, of: &[TelegramId], unknown: bool, now: Instant) {
-        self.down = (0, None);
-        for w in self.waits.iter_mut().filter(|w| w.id == id) {
-            (w.of, w.unknown) = (of.to_vec(), unknown);
-        }
-        // it was read, so it is there
-        self.gone.remove(id);
-        if unknown {
-            self.start(of, now);
-        }
     }
 
     pub fn stored(&mut self, id: &str, chat: TelegramId, now: Instant) {
@@ -341,11 +381,18 @@ impl Oracle {
         }
     }
 
-    /// `outgoing[at]` goes to its customer.
+    /// A part of `outgoing[at]` went to its customer.
     pub fn sent(&mut self, at: usize, outgoing: &[OutboxRecord], now: Instant) {
         let o = &outgoing[at];
-        let before = outgoing[..at].iter().find(|b| b.chat_id == o.chat_id && b.has_pending());
-        if let Some(before) = before.filter(|_| !self.over(o.chat_id, now)) {
+        if !self.stands(&o.id) {
+            self.breaks("sent without the door's word", o.id.clone());
+        }
+        let earlier = || outgoing[..at].iter().filter(|b| b.chat_id == o.chat_id);
+        let is_open = |m: &PartMark| matches!(m, PartMark::Sending | PartMark::Uncertain);
+        if let Some(before) = earlier().find(|b| b.parts.iter().any(|p| is_open(&p.mark))) {
+            self.breaks("sent past one on its way or uncertain", format!("{} before {}", o.id, before.id));
+        }
+        if let Some(before) = earlier().find(|b| b.has_pending()).filter(|_| !self.over(o.chat_id, now)) {
             let since = self.clocks.get(&o.chat_id).map(|t| now - *t);
             let example = format!("{} before {}, clock {since:?}", o.id, before.id);
             self.breaks("sent out of order", example);

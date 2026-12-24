@@ -88,16 +88,20 @@ impl Store {
         }
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
         let db = builder().create(&fresh)?;
-        let tx = begin_write(&db)?;
-        for t in Table::ALL {
-            tx.open_table(definition(t))?;
-        }
-        tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema_value(&sealer)?.as_slice())?;
-        tx.commit()?;
+        fill(&db, &sealer)?;
         db.close()?;
         fs::rename(&fresh, &path)?;
         sync_dir(data_dir)?;
-        Self::start(sealer, &path, lock)
+        Self::start(sealer, builder().open(path)?, lock)
+    }
+
+    /// Without files, for tests that write very often.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Result<Self> {
+        let sealer = Sealer::new(&[7; 32]);
+        let db = builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        fill(&db, &sealer)?;
+        Self::start(sealer, db, Lock(File::open("/dev/null")?))
     }
 
     /// Opens an existing store. Parts left in `sending` become uncertain.
@@ -108,11 +112,10 @@ impl Store {
         }
         let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
-        Self::start(sealer, &path, lock)
+        Self::start(sealer, builder().open(path)?, lock)
     }
 
-    fn start(sealer: Sealer, path: &Path, lock: Lock) -> Result<Self> {
-        let db = builder().open(path)?;
+    fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
         check_schema(&db, &sealer)?;
         let store = Self {
             sealer,
@@ -975,6 +978,16 @@ fn door_key_id(key: &str) -> Option<&str> {
     let (id, secret) = key.strip_prefix("mrk_")?.split_once('_')?;
     let ok = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !secret.is_empty();
     ok.then_some(id)
+}
+
+/// The tables and the schema of a new store.
+fn fill(db: &Database, sealer: &Sealer) -> Result<()> {
+    let tx = begin_write(db)?;
+    for t in Table::ALL {
+        tx.open_table(definition(t))?;
+    }
+    tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema_value(sealer)?.as_slice())?;
+    Ok(tx.commit()?)
 }
 
 /// With one phase redb falls back to the commit before a damaged one, which would
