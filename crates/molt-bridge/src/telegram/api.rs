@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 
-use super::types::{Batch, User};
+use super::types::{object, Batch, User};
 use crate::net::{self, Client, Limits, Outcome, Reply, Request};
 use crate::store::{Private, TelegramId};
 
@@ -65,6 +65,7 @@ struct Envelope<'a> {
     ok: bool,
     #[serde(borrow)]
     result: Option<&'a RawValue>,
+    error_code: Option<i64>,
     description: Option<String>,
     parameters: Option<Parameters>,
 }
@@ -93,7 +94,7 @@ impl Api {
     }
 
     pub async fn get_me(&self) -> Result<User, Error> {
-        self.call("getMe", None, limits(Duration::ZERO, SMALL_REPLY), |raw| serde_json::from_str(raw.get()).ok()).await
+        self.call("getMe", None, limits(Duration::ZERO, SMALL_REPLY), |raw| object(raw.get())).await
     }
 
     /// Confirms every update below `offset`.
@@ -118,7 +119,7 @@ impl Api {
             "text": text,
             "link_preview_options": {"is_disabled": true},
         });
-        let read = |raw: &RawValue| serde_json::from_str::<SentMessage>(raw.get()).ok().map(|m| m.message_id);
+        let read = |raw: &RawValue| object::<SentMessage>(raw.get()).map(|m| m.message_id);
         let sent = self.call("sendMessage", Some(body), limits(Duration::ZERO, SMALL_REPLY), read).await;
         sent.map_err(|e| match e {
             Error::Rejected { status: 403, .. } => Error::Blocked,
@@ -151,7 +152,12 @@ impl Api {
             return Err(Error::MaybeSent(Doubt::Server(status)));
         }
         let unreadable = Error::MaybeSent(Doubt::Unreadable(status));
-        let Ok(e) = serde_json::from_slice::<Envelope>(&reply.body) else { return Err(unreadable) };
+        let body = std::str::from_utf8(&reply.body).ok();
+        let Some(e) = body.and_then(object::<Envelope>) else { return Err(unreadable) };
+        // anything short of a whole, consistent refusal may hide a message that went out
+        if !e.ok && e.error_code != Some(status.into()) {
+            return Err(unreadable);
+        }
         Err(match (status, e.ok) {
             (200..=299, true) => return e.result.and_then(read).ok_or(unreadable),
             (429, false) => {

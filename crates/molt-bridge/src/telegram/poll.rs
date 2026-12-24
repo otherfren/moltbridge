@@ -1,16 +1,22 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
 use super::api::{Api, Doubt, Error};
 use crate::flow::intake::{decide, WAITING_CAP};
 use crate::net::Kind;
-use crate::store::{self, IntakeResult, Store};
+use crate::store::{self, Cursor, IntakeResult, Store};
 
 /// The most Telegram gives, and well below the store's replay window.
 const LIMIT: u8 = 100;
+
+/// After a week without updates the ids restart anywhere, and an old offset just above
+/// them would make Telegram forget the new ones. Before that the offset is left out until
+/// something arrives. That is safe: by then everything earlier is confirmed or expired,
+/// and the store's replay window skips what is not.
+const QUIET: Duration = Duration::from_secs(6 * 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
@@ -41,11 +47,19 @@ pub struct Poller {
     api: Arc<Api>,
     store: Arc<Store>,
     pace: Pace,
+    clock: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Poller {
     pub fn new(api: Arc<Api>, store: Arc<Store>, pace: Pace) -> Poller {
-        Poller { api, store, pace }
+        let unix = || SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64);
+        Poller { api, store, pace, clock: Box::new(unix) }
+    }
+
+    /// Unix seconds from elsewhere than the system.
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Poller {
+        self.clock = Box::new(clock);
+        self
     }
 
     /// Runs until `stop` is true or its sender is gone. Only the store ends it with an
@@ -55,7 +69,9 @@ impl Poller {
         let mut failures = 0;
         loop {
             // read back every time: only what is committed can be confirmed
-            let offset = self.store.offset()?;
+            let cursor = self.store.cursor()?;
+            let fresh = |c: &Cursor| (self.clock)().abs_diff(c.received_at) <= QUIET.as_secs();
+            let offset = cursor.filter(fresh).map(|c| c.offset);
             let start = Instant::now();
             let poll = self.api.get_updates(offset, limit, self.pace.poll);
             let Some(polled) = unless(&mut stop, poll).await else { return Ok(()) };
@@ -72,7 +88,8 @@ impl Poller {
                     match batch.next_offset {
                         Some(next) => {
                             failures = 0;
-                            let result = self.store.commit_intake(next, &decide(batch.updates), WAITING_CAP)?;
+                            let cursor = Cursor { offset: next, received_at: (self.clock)() };
+                            let result = self.store.commit_intake(cursor, &decide(batch.updates), WAITING_CAP)?;
                             report(Event::Batch { received, unreadable, result });
                             if offset == Some(next) { self.pace.first } else { Duration::ZERO }
                         }

@@ -71,7 +71,7 @@ pub struct BatchResult {
 /// must never fail on its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntakeOp {
-    /// Refreshes the profile of a known customer.
+    /// Refreshes the profile of an active customer.
     Profile { user_id: TelegramId, profile: Profile },
     /// The customer blocked the bot.
     Left(TelegramId),
@@ -80,6 +80,24 @@ pub enum IntakeOp {
     /// `at` is compared with the expiry, Unix seconds.
     Redeem { user_id: TelegramId, code: Private, at: i64, profile: Profile },
     Message(NewMessage),
+}
+
+/// One update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeStep {
+    pub update_id: i64,
+    /// When it happened, Unix seconds. Ids restart, so an id alone can return.
+    pub at: i64,
+    pub ops: Vec<IntakeOp>,
+}
+
+/// How far Telegram was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// For the next `getUpdates`.
+    pub offset: i64,
+    /// Local time of the last received update, Unix seconds.
+    pub received_at: i64,
 }
 
 /// What one customer may have waiting before the door took it.
@@ -131,11 +149,28 @@ pub(super) struct Version {
     pub fingerprint: [u8; 32],
 }
 
-/// One update of the replay window.
+/// One update of the replay window, whatever became of it. Says nothing about whose it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Seen {
-    pub chat_id: TelegramId,
-    pub key: IdempotencyKey,
+    pub update_id: i64,
+    pub at: i64,
+}
+
+/// A customer with the totals that intake must not have to add up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CustomerRecord {
+    pub customer: Customer,
+    /// Messages and text bytes the door has not taken yet.
+    pub waiting: usize,
+    pub waiting_bytes: usize,
+    /// Messages dropped over the cap.
+    pub dropped: u64,
+}
+
+impl CustomerRecord {
+    pub fn new(customer: Customer) -> Self {
+        Self { customer, waiting: 0, waiting_bytes: 0, dropped: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -123,6 +123,8 @@ struct State {
     /// Kept between calls, as Telegram does.
     allowed: Option<Vec<String>>,
     blocked: HashSet<i64>,
+    /// Who has written: a bot cannot open a chat.
+    met: HashSet<i64>,
     faults: HashMap<String, VecDeque<Fault>>,
     polls: Vec<Poll>,
     /// Number of the long poll that may still answer.
@@ -130,8 +132,11 @@ struct State {
     sent: Vec<Sent>,
 }
 
+type Watcher = Arc<dyn Fn(&Poll) + Send + Sync>;
+
 #[derive(Clone)]
 struct Shared {
+    watcher: Arc<Mutex<Option<Watcher>>>,
     state: Arc<Mutex<State>>,
     news: Arc<Notify>,
 }
@@ -159,12 +164,13 @@ impl FakeTelegram {
             queue: VecDeque::new(),
             allowed: None,
             blocked: HashSet::new(),
+            met: HashSet::new(),
             faults: HashMap::new(),
             polls: Vec::new(),
             poller: 0,
             sent: Vec::new(),
         };
-        let shared = Shared { state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
+        let shared = Shared { watcher: Arc::default(), state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
         let server = tokio::spawn(serve(listener, shared.clone()));
         FakeTelegram { addr, shared, server }
     }
@@ -180,6 +186,17 @@ impl FakeTelegram {
 
     pub fn now(&self) -> i64 {
         self.shared.lock().now
+    }
+
+    /// The fake's time for whoever is under test.
+    pub fn clock(&self) -> impl Fn() -> i64 + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move || shared.lock().now
+    }
+
+    /// Called for every poll as it arrives, before it has any effect.
+    pub fn on_poll(&self, watcher: impl Fn(&Poll) + Send + Sync + 'static) {
+        *self.shared.watcher.lock().expect("watcher") = Some(Arc::new(watcher));
     }
 
     pub fn advance(&self, by: Duration) {
@@ -288,6 +305,10 @@ impl State {
     fn push(&mut self, mut update: Value) -> i64 {
         let id = self.next_update;
         self.next_update += 1;
+        let chat = &update["message"]["chat"];
+        if let (Some("private"), Some(chat)) = (chat["type"].as_str(), chat["id"].as_i64()) {
+            self.met.insert(chat);
+        }
         let wanted = |allowed: &Vec<String>| {
             let fields = update.as_object().expect("update is an object");
             fields.keys().any(|kind| allowed.contains(kind))
@@ -369,7 +390,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let after = match fault {
         Some(Fault::Before(b)) => {
             if method == "getupdates" {
-                record_poll(&mut shared.lock(), &params);
+                shared.record_poll(&params);
             }
             return broken(b);
         }
@@ -389,6 +410,17 @@ fn ok(result: Value) -> String {
     json!({"ok": true, "result": result}).to_string()
 }
 
+impl Shared {
+    fn record_poll(&self, params: &Value) -> Poll {
+        let poll = record_poll(&mut self.lock(), params);
+        let watcher = self.watcher.lock().expect("watcher").clone();
+        if let Some(watcher) = watcher {
+            watcher(&poll);
+        }
+        poll
+    }
+}
+
 fn record_poll(s: &mut State, params: &Value) -> Poll {
     let number = |key: &str, default| params[key].as_i64().unwrap_or(default);
     if let Some(kinds) = params["allowed_updates"].as_array() {
@@ -405,10 +437,11 @@ fn record_poll(s: &mut State, params: &Value) -> Poll {
 }
 
 async fn get_updates(shared: &Shared, params: &Value, at_once: bool) -> Reply {
-    let (poll, me) = {
+    let poll = shared.record_poll(params);
+    let me = {
         let mut s = shared.lock();
         s.poller += 1;
-        (record_poll(&mut s, params), s.poller)
+        s.poller
     };
     shared.news.notify_waiters();
     let end = tokio::time::Instant::now() + Duration::from_secs(poll.timeout as u64);
@@ -443,6 +476,9 @@ fn send_message(s: &mut State, params: Value) -> Reply {
     }
     if text.encode_utf16().count() > 4096 {
         return error(400, "Bad Request: message is too long");
+    }
+    if !s.met.contains(&chat_id) {
+        return error(400, "Bad Request: chat not found");
     }
     if s.blocked.contains(&chat_id) {
         return error(403, "Forbidden: bot was blocked by the user");

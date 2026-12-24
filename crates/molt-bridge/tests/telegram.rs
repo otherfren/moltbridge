@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use molt_bridge::flow::intake::{decide, WAITING_CAP};
 use molt_bridge::net::{Client, Dialer, Kind};
 use molt_bridge::store::{
-    create_key_file, Bot, CustomerState, Dropped, IntakeResult, Private, Store, TelegramId, WaitingCap,
+    create_key_file, Bot, Cursor, Customer, CustomerState, Dropped, InboxRecord, IntakeResult, OutboxRecord, Private,
+    Store, TelegramId, WaitingCap,
 };
 use molt_bridge::telegram::{Api, Batch, Doubt, Error, Event, Pace, Poller};
 use molt_bridge::testing::telegram::{Break, FakeTelegram, Fault, Person, BOT_ID, TOKEN};
@@ -58,6 +59,12 @@ fn aurelia() -> Person {
     }
 }
 
+/// A person the bot may write to.
+fn met(t: &FakeTelegram) -> TelegramId {
+    t.message(&Person::new(5, "Eve"), "/start");
+    TelegramId(5)
+}
+
 /// Sends the person's `/start` link; the poll that follows admits them.
 fn invite(t: &FakeTelegram, s: &Store, who: &Person) {
     let code = s.create_invite(t.now(), t.now() + 3600).expect("invite");
@@ -65,14 +72,14 @@ fn invite(t: &FakeTelegram, s: &Store, who: &Person) {
 }
 
 /// One poll and one commit, as the loop does it.
-async fn step(api: &Api, s: &Store) -> IntakeResult {
-    let batch = api.get_updates(s.offset().expect("offset"), 100, Duration::ZERO).await.expect("poll");
-    commit(s, batch)
+async fn step(t: &FakeTelegram, s: &Store) -> IntakeResult {
+    let batch = api(t).get_updates(s.offset().expect("offset"), 100, Duration::ZERO).await.expect("poll");
+    commit(t, s, batch)
 }
 
-fn commit(s: &Store, batch: Batch) -> IntakeResult {
-    let offset = batch.next_offset.expect("an update");
-    s.commit_intake(offset, &decide(batch.updates), WAITING_CAP).expect("commit")
+fn commit(t: &FakeTelegram, s: &Store, batch: Batch) -> IntakeResult {
+    let cursor = Cursor { offset: batch.next_offset.expect("an update"), received_at: t.now() };
+    s.commit_intake(cursor, &decide(batch.updates), WAITING_CAP).expect("commit")
 }
 
 fn state(s: &Store, who: &Person) -> Option<CustomerState> {
@@ -91,7 +98,7 @@ fn texts(s: &Store) -> Vec<String> {
 
 /// Runs the poller until `done`, then stops it. Returns what it reported.
 async fn run(t: &FakeTelegram, s: &Arc<Store>, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
-    let poller = Poller::new(Arc::new(api(t)), s.clone(), PACE);
+    let poller = Poller::new(Arc::new(api(t)), s.clone(), PACE).with_clock(t.clock());
     let (stop, stopped) = watch::channel(false);
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -122,8 +129,9 @@ async fn get_me_names_the_bot() {
 #[tokio::test]
 async fn a_message_goes_out_plain_and_without_a_preview() {
     let t = FakeTelegram::start().await;
+    let eve = met(&t);
     let text = "<b>1 * 2</b> _https://example.org_ \u{1f4e6}";
-    let id = api(&t).send_message(TelegramId(5), text).await.expect("send");
+    let id = api(&t).send_message(eve, text).await.expect("send");
     let sent = t.sent();
     assert_eq!((sent.len(), sent[0].message_id, sent[0].text.as_str()), (1, id, text));
     let want = json!({"chat_id": 5, "text": text, "link_preview_options": {"is_disabled": true}});
@@ -157,8 +165,9 @@ fn after(status: u16, body: &str) -> Fault {
 /// The error of one `sendMessage`, and whether the fake took the message.
 async fn send_with(fault: Fault) -> (Error, bool) {
     let t = FakeTelegram::start().await;
+    let eve = met(&t);
     t.fault("sendMessage", fault);
-    let e = api(&t).send_message(TelegramId(5), "hello").await.expect_err("fault");
+    let e = api(&t).send_message(eve, "hello").await.expect_err("fault");
     (e, t.sent().len() == 1)
 }
 
@@ -201,6 +210,16 @@ async fn a_message_that_may_have_been_sent() {
         (after(429, "slow down"), Doubt::Unreadable(429), true),
         (after(400, r#"{"ok":true,"result":{"message_id":1}}"#), Doubt::Unreadable(400), true),
         (after(302, error_200), Doubt::Unreadable(302), true),
+        // a refusal counts only when it is whole and agrees with the status
+        (after(429, error_500), Doubt::Unreadable(429), true),
+        (after(429, r#"{"ok":false,"parameters":{"retry_after":1}}"#), Doubt::Unreadable(429), true),
+        (after(403, r#"{"ok":false}"#), Doubt::Unreadable(403), true),
+        (after(400, r#"{"ok":false,"error_code":"400"}"#), Doubt::Unreadable(400), true),
+        (after(400, r#"{"ok":false,"error_code":400.0}"#), Doubt::Unreadable(400), true),
+        (after(404, r#"{"ok":false,"error_code":null}"#), Doubt::Unreadable(404), true),
+        (after(400, r#"{"error_code":400}"#), Doubt::Unreadable(400), true),
+        (after(400, "[false,null,400,null,null]"), Doubt::Unreadable(400), true),
+        (after(200, r#"{"ok":true,"result":[7]}"#), Doubt::Unreadable(200), true),
     ];
     for (fault, doubt, taken) in cases {
         let what = format!("{fault:?}");
@@ -211,6 +230,14 @@ async fn a_message_that_may_have_been_sent() {
         assert!(matches!(&e, Error::MaybeSent(Doubt::Net(n)) if n.kind == Kind::Lost), "{e:?}");
         assert_eq!(sent, taken);
     }
+}
+
+#[tokio::test]
+async fn nobody_is_written_to_who_never_wrote() {
+    let t = FakeTelegram::start().await;
+    let e = api(&t).send_message(TelegramId(6), "hello").await.expect_err("unknown chat");
+    assert_eq!(e, Error::Rejected { status: 400, description: "Bad Request: chat not found".into() });
+    assert_eq!(t.sent(), []);
 }
 
 #[tokio::test]
@@ -248,11 +275,11 @@ async fn no_error_shows_the_token() {
             Fault::Before(Break::Cut),
         ]
     };
-    let api = api(&t);
+    let (api, eve) = (api(&t), met(&t));
     let mut seen = format!("{api:?}");
     for f in faults() {
         t.fault("sendMessage", f);
-        let e = api.send_message(TelegramId(5), "hello").await.expect_err("fault");
+        let e = api.send_message(eve, "hello").await.expect_err("fault");
         seen += &format!("{e} {e:?}");
         if let Error::Rejected { description, .. } = &e {
             assert!(description.len() <= 200 && !description.contains('\n'), "{description:?}");
@@ -281,7 +308,7 @@ async fn a_batch_lost_before_its_commit_comes_again() {
     drop((batch, s));
     let s = p.open();
     assert_eq!((s.offset().expect("offset"), t.pending().len()), (None, 2));
-    assert_eq!(step(&api(&t), &s).await.added, 1);
+    assert_eq!(step(&t, &s).await.added, 1);
     assert_eq!(texts(&s), ["Where is my parcel?"]);
 }
 
@@ -291,17 +318,34 @@ async fn a_batch_committed_but_not_confirmed_adds_nothing_twice() {
     let s = p.create();
     invite(&t, &s, &aurelia());
     t.message(&aurelia(), "Where is my parcel?");
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     drop(s);
     let s = p.open();
     assert_eq!(t.pending().len(), 2, "Telegram does not know yet");
     // even if Telegram ignored the offset and sent it all again
     let again = api(&t).get_updates(None, 100, Duration::ZERO).await.expect("poll");
-    assert_eq!(commit(&s, again).added, 0);
+    assert_eq!(commit(&t, &s, again).added, 0);
     t.message(&aurelia(), "And now?");
-    assert_eq!(step(&api(&t), &s).await.added, 1);
+    assert_eq!(step(&t, &s).await.added, 1);
     assert_eq!(texts(&s), ["Where is my parcel?", "And now?"]);
     assert_eq!(t.pending().len(), 1);
+}
+
+#[tokio::test]
+async fn a_replay_does_not_take_what_came_before_the_admission() {
+    let (t, p) = (FakeTelegram::start().await, Place::new());
+    let s = p.create();
+    let id = t.message(&aurelia(), "early");
+    t.edit(&aurelia(), id, json!({"text": "early edit"}));
+    invite(&t, &s, &aurelia());
+    t.message(&aurelia(), "hello");
+    let r = step(&t, &s).await;
+    assert_eq!((r.added, r.refused), (1, 2));
+    let before = holdings(&s);
+    let again = api(&t).get_updates(None, 100, Duration::ZERO).await.expect("poll");
+    assert_eq!(again.updates.len(), 4);
+    assert_eq!(commit(&t, &s, again), IntakeResult::default());
+    assert_eq!(holdings(&s), before);
 }
 
 #[tokio::test]
@@ -309,7 +353,7 @@ async fn a_reply_lost_after_telegram_confirmed_loses_nothing() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = Arc::new(p.create());
     invite(&t, &s, &aurelia());
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     t.message(&aurelia(), "one");
     t.fault("getUpdates", Fault::After(Break::Cut));
     t.fault("getUpdates", after(200, "{\"ok\":true,\"result\":[{\"update"));
@@ -332,6 +376,51 @@ async fn ids_that_start_again_lower_are_taken() {
     run(&t, &s, |_| texts(&s).len() == 2 && t.pending().is_empty()).await;
     assert_eq!(s.offset().expect("offset"), Some(1002));
     assert!(high > 1002);
+}
+
+/// Telegram takes an offset near its queue at its word and forgets what lies below.
+#[tokio::test]
+async fn ids_that_start_again_close_to_the_old_offset_are_taken() {
+    // first new id against the old offset, number of messages
+    for (from, count) in [(-1, 1), (-3, 3), (-2, 5), (-20, 15), (-1, 0), (0, 2), (7, 1)] {
+        let (t, p) = (FakeTelegram::start().await, Place::new());
+        let s = Arc::new(p.create());
+        invite(&t, &s, &aurelia());
+        run(&t, &s, |_| state(&s, &aurelia()).is_some() && t.pending().is_empty()).await;
+        let old = s.offset().expect("offset").expect("set");
+        t.quiet_week(old + from);
+        let want: Vec<String> = (0..count).map(|i| format!("m{i}")).collect();
+        for m in &want {
+            t.message(&aurelia(), m);
+        }
+        let polls = t.polls().len();
+        run(&t, &s, |_| t.polls().len() > polls && t.pending().is_empty()).await;
+        assert_eq!(texts(&s), want, "restart at {from}");
+        if count > 0 {
+            assert_eq!(s.offset().expect("offset"), Some(old + from + count));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_offset_rests_after_six_quiet_days() {
+    let (t, p) = (FakeTelegram::start().await, Place::new());
+    let s = Arc::new(p.create());
+    invite(&t, &s, &aurelia());
+    let last = async || {
+        let polls = t.polls().len();
+        run(&t, &s, |_| t.polls().len() > polls && t.pending().is_empty()).await;
+        t.polls().last().expect("poll").offset
+    };
+    last().await;
+    let offset = s.offset().expect("offset");
+    t.advance(Duration::from_secs(6 * 24 * 3600));
+    assert_eq!(last().await, offset, "six days");
+    t.advance(Duration::from_secs(1));
+    assert_eq!(last().await, None, "longer");
+    t.message(&aurelia(), "hello");
+    assert_eq!(last().await, s.offset().expect("offset"), "after an update");
+    assert_eq!(texts(&s), ["hello"]);
 }
 
 #[tokio::test]
@@ -357,10 +446,15 @@ async fn a_broken_update_is_counted_and_blocks_nothing() {
 async fn an_update_without_a_usable_id_never_confirms_anything() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = Arc::new(p.create());
-    for id in [json!("7"), json!(-5), json!(0), json!(null)] {
-        t.fault("getUpdates", after(200, &json!({"ok": true, "result": [{"update_id": id}]}).to_string()));
+    let id = |id| json!({"update_id": id});
+    let huge = [json!(i32::MAX), json!(1_i64 << 40), json!(i64::MAX)].map(id);
+    let bad = [json!("7"), json!(-5), json!(0), json!(null)].map(id);
+    let shapes = [json!([870_000_005]), json!([870_000_005, null]), json!(870_000_005), json!(null)];
+    let all: Vec<Value> = [&huge[..], &bad, &shapes].concat();
+    for update in &all {
+        t.fault("getUpdates", after(200, &json!({"ok": true, "result": [update]}).to_string()));
     }
-    let events = run(&t, &s, |e| e.len() >= 4).await;
+    let events = run(&t, &s, |e| e.len() >= all.len()).await;
     assert!(events.iter().all(|e| matches!(e, Event::Stuck { unreadable: 1, .. })), "{events:?}");
     assert_eq!(s.offset().expect("offset"), None);
     assert!(t.polls().iter().all(|p| p.offset.is_none()));
@@ -384,7 +478,7 @@ async fn every_kind_of_message_from_a_customer() {
     // written by the app: no message of the customer
     t.post(&a, json!({"pinned_message": {}}));
     t.post(&a, json!({"message_auto_delete_timer_changed": {}}));
-    assert_eq!(step(&api(&t), &s).await.added, 8);
+    assert_eq!(step(&t, &s).await.added, 8);
     let row = |t: Option<&str>, o: Option<&str>, r| (t.map(str::to_owned), o.map(str::to_owned), r);
     let want = [
         row(Some("first"), None, None),
@@ -410,7 +504,7 @@ async fn edits_count_by_their_text() {
     t.edit(&a, id, json!({"text": "two"}));
     t.advance(Duration::from_secs(5));
     t.edit(&a, id, json!({"text": "two"}));
-    assert_eq!(step(&api(&t), &s).await.added, 4);
+    assert_eq!(step(&t, &s).await.added, 4);
     assert_eq!(texts(&s), ["one", "two", "three", "two"]);
     let rows = s.inbox().expect("inbox");
     assert!(rows.iter().all(|m| m.message_id == id));
@@ -420,14 +514,16 @@ async fn edits_count_by_their_text() {
 
 // --- who is heard ---
 
-/// Everything the store shows, without the offset.
-fn holdings(s: &Store) -> String {
-    format!(
-        "{:?} {:?} {:?} {:?}",
+type Holdings = (Vec<Customer>, Vec<InboxRecord>, Vec<OutboxRecord>, Vec<Dropped>);
+
+/// Everything the store shows, without the cursor. What it keeps inside is compared in
+/// the store's own tests.
+fn holdings(s: &Store) -> Holdings {
+    (
         s.customers().expect("customers"),
         s.inbox().expect("inbox"),
         s.outbox().expect("outbox"),
-        s.dropped().expect("dropped")
+        s.dropped().expect("dropped"),
     )
 }
 
@@ -436,7 +532,7 @@ async fn strangers_groups_and_channels_leave_nothing_and_hear_nothing() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = Arc::new(p.create());
     invite(&t, &s, &aurelia());
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     let before = holdings(&s);
     let stranger = Person { username: Some("zz_stranger".into()), ..Person::new(6_020_304_050, "Zebulon") };
     let id = t.message(&stranger, "zz unwanted text");
@@ -482,7 +578,7 @@ async fn an_invitation_works_once_and_start_is_no_request() {
     t.message(&a, "/start@bridge_bot");
     let id = t.message(&a, "/start is broken");
     t.edit(&a, id, json!({"text": "/start"}));
-    let r = step(&api(&t), &s).await;
+    let r = step(&t, &s).await;
     assert_eq!((r.admitted, r.added, r.refused), (vec![TelegramId(a.id)], 1, 1));
     assert_eq!((state(&s, &a), state(&s, &b)), (Some(CustomerState::Active), None));
     assert_eq!(texts(&s), ["/start is broken"]);
@@ -495,7 +591,7 @@ async fn an_expired_invitation_admits_nobody() {
     let code = s.create_invite(t.now(), t.now() + 60).expect("invite");
     t.advance(Duration::from_secs(60));
     t.message(&aurelia(), &format!("/start {}", code.expose()));
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     assert_eq!(state(&s, &aurelia()), None);
 }
 
@@ -503,24 +599,29 @@ async fn an_expired_invitation_admits_nobody() {
 async fn a_customer_blocks_and_comes_back_but_not_past_the_operator() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let (s, a) = (p.create(), aurelia());
-    let api = api(&t);
     invite(&t, &s, &a);
     t.block(&a);
-    step(&api, &s).await;
+    step(&t, &s).await;
     assert_eq!(state(&s, &a), Some(CustomerState::Left));
     t.unblock(&a);
     t.message(&a, "/start");
     t.message(&a, "back");
-    step(&api, &s).await;
+    step(&t, &s).await;
     assert_eq!((state(&s, &a), texts(&s).len()), (Some(CustomerState::Active), 1));
 
     s.set_customer_state(TelegramId(a.id), CustomerState::Blocked).expect("operator");
+    let blocked = s.customer(TelegramId(a.id)).expect("read").expect("customer");
     t.block(&a);
     t.unblock(&a);
     t.message(&a, "/start");
     t.message(&a, "let me in");
-    step(&api, &s).await;
+    step(&t, &s).await;
+    let hidden = Person { username: Some("other".into()), ..Person::new(a.id, "Renamed") };
+    let id = t.message(&hidden, "new name");
+    t.edit(&hidden, id, json!({"text": "new name, edited"}));
+    step(&t, &s).await;
     assert_eq!((state(&s, &a), texts(&s).len()), (Some(CustomerState::Blocked), 1));
+    assert_eq!(s.customer(TelegramId(a.id)).expect("read"), Some(blocked), "nothing new about them");
 }
 
 /// Nobody can write to a bot they block, so the message itself is proof.
@@ -531,14 +632,14 @@ async fn a_message_brings_back_a_customer_whose_unblock_was_lost() {
     invite(&t, &s, &a);
     let id = t.message(&a, "one");
     t.block(&a);
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     t.unblock(&a);
     t.advance(Duration::from_secs(25 * 3600));
     t.edit(&a, id, json!({"text": "an edit is no proof"}));
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     assert_eq!((state(&s, &a), texts(&s).len()), (Some(CustomerState::Left), 1));
     t.message(&a, "two");
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     assert_eq!((state(&s, &a), texts(&s)), (Some(CustomerState::Active), vec!["one".into(), "two".into()]));
 }
 
@@ -547,7 +648,7 @@ async fn the_profile_follows_telegram() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let (s, a) = (p.create(), aurelia());
     invite(&t, &s, &a);
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     let names = || {
         let p = s.customer(TelegramId(a.id)).expect("read").expect("customer").profile;
         let show = |x: Option<Private>| x.map(|x| x.expose().to_owned());
@@ -555,7 +656,7 @@ async fn the_profile_follows_telegram() {
     };
     assert_eq!(names(), ("Aurelia".into(), Some("Quillfeather".into()), Some("aurelia_q".into())));
     t.message(&Person { username: Some("aq".into()), ..Person::new(a.id, "Aura") }, "hi");
-    step(&api(&t), &s).await;
+    step(&t, &s).await;
     assert_eq!(names(), ("Aura".into(), None, Some("aq".into())));
 }
 
@@ -632,18 +733,22 @@ async fn a_batch_the_store_refuses_is_never_confirmed() {
 }
 
 #[tokio::test]
-async fn every_offset_sent_was_committed_before() {
+async fn every_offset_sent_was_committed_when_it_arrived() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = Arc::new(p.create());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (store, sink) = (s.clone(), seen.clone());
+    t.on_poll(move |poll| {
+        let committed = store.offset().expect("offset");
+        sink.lock().expect("seen").push((poll.offset, committed));
+    });
     invite(&t, &s, &aurelia());
-    for i in 0..3 {
-        let want = i + 1;
+    for i in 1..4 {
         t.message(&aurelia(), &format!("m{i}"));
-        run(&t, &s, |_| texts(&s).len() == want).await;
-        let committed = s.offset().expect("offset");
-        assert!(t.polls().iter().all(|p| p.offset <= committed));
+        run(&t, &s, |_| texts(&s).len() == i && t.pending().is_empty()).await;
     }
-    assert_eq!(texts(&s), ["m0", "m1", "m2"]);
+    let seen = seen.lock().expect("seen");
+    assert!(seen.len() >= 4 && seen.iter().all(|(sent, committed)| sent == committed), "{seen:?}");
 }
 
 #[tokio::test]
@@ -717,9 +822,13 @@ async fn the_fake_keeps_the_queue_rules() {
         let api = api_at(&t.origin());
         async move { api.get_updates(None, 100, Duration::from_secs(20)).await }
     });
-    while t.polls().len() < 4 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let arrived = async {
+        while t.polls().len() < 4 {
+            assert!(!old.is_finished(), "ended without reaching the fake");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), arrived).await.expect("the poll never arrived");
     poll(None, 100).await.expect("poll");
     assert_eq!(old.await.expect("task").err(), Some(Error::Conflict));
 }

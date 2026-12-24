@@ -1,43 +1,50 @@
 //! From Telegram updates to store steps.
 
-use crate::store::{IntakeOp, NewMessage, Private, Profile, WaitingCap};
+use crate::store::{IntakeOp, IntakeStep, NewMessage, Private, Profile, WaitingCap};
 use crate::telegram::{Content, Message, Update, User};
 
 pub const WAITING_CAP: WaitingCap = WaitingCap { messages: 100, bytes: 1 << 20 };
 
 /// Who is a customer is not asked here: the store ignores every step of a stranger.
-pub fn decide(updates: Vec<Update>) -> Vec<IntakeOp> {
+pub fn decide(updates: Vec<Update>) -> Vec<IntakeStep> {
+    updates.into_iter().filter_map(step).collect()
+}
+
+fn step(Update { id, content }: Update) -> Option<IntakeStep> {
     let mut ops = Vec::new();
-    for Update { id, content } in updates {
-        match content {
-            Content::Message(m) if !m.service => {
-                let user_id = m.from.id;
-                // nobody can write to a bot they block; the update that said so may be lost
-                ops.push(IntakeOp::Returned(user_id));
-                ops.push(IntakeOp::Profile { user_id, profile: profile(&m.from) });
-                match start(&m) {
-                    None => ops.push(request(id, m)),
-                    Some("") => {}
-                    Some(code) => ops.push(IntakeOp::Redeem {
-                        user_id,
-                        code: Private::new(code),
-                        at: m.date,
-                        profile: profile(&m.from),
-                    }),
-                }
+    let at = match content {
+        Content::Message(m) if !m.service => {
+            let (user_id, at) = (m.from.id, m.date);
+            // nobody can write to a bot they block; the update that said so may be lost
+            ops.push(IntakeOp::Returned(user_id));
+            ops.push(IntakeOp::Profile { user_id, profile: profile(&m.from) });
+            match start(&m) {
+                None => ops.push(request(id, m)),
+                Some("") => {}
+                Some(code) => ops.push(IntakeOp::Redeem {
+                    user_id,
+                    code: Private::new(code),
+                    at,
+                    profile: profile(&m.from),
+                }),
             }
-            Content::Edited(m) if !m.service => {
-                ops.push(IntakeOp::Profile { user_id: m.from.id, profile: profile(&m.from) });
-                if start(&m).is_none() {
-                    ops.push(request(id, m));
-                }
-            }
-            Content::Reachable { chat, reachable: true } => ops.push(IntakeOp::Returned(chat)),
-            Content::Reachable { chat, reachable: false } => ops.push(IntakeOp::Left(chat)),
-            Content::Message(_) | Content::Edited(_) | Content::Other => {}
+            at
         }
-    }
-    ops
+        Content::Edited(m) if !m.service => {
+            let at = m.edit_date.unwrap_or(m.date);
+            ops.push(IntakeOp::Profile { user_id: m.from.id, profile: profile(&m.from) });
+            if start(&m).is_none() {
+                ops.push(request(id, m));
+            }
+            at
+        }
+        Content::Reachable { chat, at, reachable } => {
+            ops.push(if reachable { IntakeOp::Returned(chat) } else { IntakeOp::Left(chat) });
+            at
+        }
+        Content::Message(_) | Content::Edited(_) | Content::Other => return None,
+    };
+    Some(IntakeStep { update_id: id, at, ops })
 }
 
 /// The code of `/start CODE`, empty for a bare `/start`. Anything longer is a message.

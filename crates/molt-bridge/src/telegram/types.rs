@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -27,7 +28,7 @@ pub enum Content {
     Message(Message),
     Edited(Message),
     /// The bot's own standing in a private chat: false when the user blocked it.
-    Reachable { chat: TelegramId, reachable: bool },
+    Reachable { chat: TelegramId, at: i64, reachable: bool },
     /// Groups, channels and every kind of update not asked for.
     Other,
 }
@@ -82,6 +83,10 @@ const SERVICE: &[&str] = &[
     "video_chat_participants_invited", "web_app_data",
 ];
 
+/// Telegram's server keeps ids and offsets as positive 32-bit numbers. A negative offset
+/// would make it forget updates.
+const IDS: Range<i64> = 1..i32::MAX as i64;
+
 #[derive(Deserialize)]
 struct RawId {
     update_id: i64,
@@ -127,6 +132,7 @@ struct RawReply {
 
 #[derive(Deserialize)]
 struct RawMember {
+    date: i64,
     new_chat_member: RawStatus,
 }
 
@@ -139,10 +145,9 @@ impl Batch {
     pub(super) fn read(raw: &[&RawValue]) -> Batch {
         let mut out = Batch::default();
         for one in raw {
-            // real ids are positive; a negative offset would make Telegram forget updates
-            let id = serde_json::from_str::<RawId>(one.get()).ok().map(|r| r.update_id).filter(|id| *id > 0);
-            if let Some(id) = id {
-                out.next_offset = Some(id.saturating_add(1));
+            let id = parse::<RawId>(one).map(|r| r.update_id).filter(|id| IDS.contains(id));
+            if let Some(next) = id.and_then(|id| id.checked_add(1)) {
+                out.next_offset = Some(next);
             }
             match id.zip(content(one)) {
                 Some((id, content)) => out.updates.push(Update { id, content }),
@@ -182,15 +187,20 @@ fn standing(raw: &RawValue) -> Option<Content> {
     }
     let m: RawMember = parse(raw)?;
     match m.new_chat_member.status.as_str() {
-        "member" => Some(Content::Reachable { chat: chat.id, reachable: true }),
-        "kicked" => Some(Content::Reachable { chat: chat.id, reachable: false }),
+        "member" => Some(Content::Reachable { chat: chat.id, at: m.date, reachable: true }),
+        "kicked" => Some(Content::Reachable { chat: chat.id, at: m.date, reachable: false }),
         _ => Some(Content::Other),
     }
 }
 
-/// serde_json errors can quote the text, so they are not passed on.
+/// Objects only: serde would also fill a struct from an array, by position. Its errors can
+/// quote the text, so they are not passed on.
+pub(super) fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    json.trim_start().starts_with('{').then(|| serde_json::from_str(json).ok()).flatten()
+}
+
 fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
-    serde_json::from_str(raw.get()).ok()
+    object(raw.get())
 }
 
 impl From<RawMessage> for Message {

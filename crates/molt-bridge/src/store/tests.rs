@@ -354,12 +354,12 @@ fn another_schema_version_is_refused() {
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
     drop(s);
-    for version in [1u32, 3] {
+    for version in [2u32, 4] {
         let s = p.open();
         raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
         drop(s);
         let opened = Store::open(&p.data, &p.key);
-        assert!(matches!(opened, Err(Error::Schema { found, known: 2 }) if found == version));
+        assert!(matches!(opened, Err(Error::Schema { found, known: 3 }) if found == version));
         let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
         let tx = begin_write(&db).expect("tx");
         tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
@@ -582,7 +582,7 @@ fn the_replay_window_covers_a_full_batch_and_stays_bounded() {
 fn only_active_customers_leave_messages() {
     let p = Place::new();
     let s = p.create();
-    let from = |id| NewMessage { chat_id: TelegramId(id), ..msg(1, "stranger's words") };
+    let from = |id| NewMessage { update_id: 10 + id, chat_id: TelegramId(id), ..msg(1, "stranger's words") };
     for (id, state) in [(5, CustomerState::Blocked), (6, CustomerState::Left)] {
         s.add_customer(&customer(id)).expect("add");
         s.set_customer_state(TelegramId(id), state).expect("state");
@@ -641,7 +641,8 @@ fn batch_and_offset_commit_together_or_not_at_all() {
     let (k, v) = raw_get(&s, Table::Inbox).remove(0);
     raw_put(&s, Table::Inbox, &k, b"broken");
     // message 1 is written before message 2 fails
-    assert!(s.commit_batch(9, &[msg(1, "one"), msg(2, "two"), msg(3, "three")]).is_err());
+    let again = NewMessage { update_id: 20, ..msg(2, "two") };
+    assert!(s.commit_batch(9, &[msg(1, "one"), again, msg(3, "three")]).is_err());
     raw_put(&s, Table::Inbox, &k, &v);
     assert_eq!(s.offset().expect("offset"), Some(2));
     assert_eq!(s.inbox().expect("inbox").len(), 1);
@@ -814,9 +815,8 @@ fn a_customer_is_removed_whole_and_only_when_settled() {
     assert_eq!(s.customers().expect("read"), [customer(5)]);
     assert_eq!(s.inbox().expect("inbox").len(), 1);
     assert_eq!((count(Table::Requests), count(Table::Outbox), count(Table::Versions)), (0, 0, 1));
-    let seen: Vec<Seen> = s.get(Table::Meta, b"seen").expect("read").expect("window");
-    assert_eq!(seen.iter().map(|s| s.chat_id).collect::<Vec<_>>(), [TelegramId(5)]);
-    assert_eq!(s.commit_batch(3, &[msg(2, "second")]).expect("refetch").refused, 1);
+    assert_eq!(s.commit_batch(3, &[msg(2, "second")]).expect("refetch"), added(0));
+    assert_eq!(s.commit_batch(5, &[msg(4, "fourth")]).expect("batch").refused, 1);
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Unknown("customer"))));
 }
 
@@ -1045,6 +1045,13 @@ fn from(id: i64, message_id: i64, text: &str) -> IntakeOp {
     IntakeOp::Message(NewMessage { chat_id: TelegramId(id), ..msg(message_id, text) })
 }
 
+/// Each op as an update of its own, numbered from `first`.
+fn intake_from(s: &Store, first: i64, ops: &[IntakeOp]) -> IntakeResult {
+    let steps: Vec<_> =
+        ops.iter().zip(first..).map(|(op, update_id)| IntakeStep { update_id, at: 7, ops: vec![op.clone()] }).collect();
+    s.commit_intake(Cursor { offset: first + ops.len() as i64, received_at: 50 }, &steps, CAP).expect("intake")
+}
+
 fn state(s: &Store, id: i64) -> Option<CustomerState> {
     s.customer(TelegramId(id)).expect("read").map(|c| c.state)
 }
@@ -1061,23 +1068,32 @@ fn intake_admits_and_takes_messages_in_one_commit() {
         profile: profile("Bertram"),
     };
     let ops = [from(8, 1, "early"), redeem(8, &code), from(8, 3, "hello"), redeem(9, &code), from(9, 1, "me too")];
-    let r = s.commit_intake(12, &ops, CAP).expect("intake");
+    let r = intake_from(&s, 7, &ops);
     let want = IntakeResult { added: 1, refused: 2, admitted: vec![TelegramId(8)], dropped: vec![] };
     assert_eq!(r, want);
     assert_eq!((state(&s, 8), state(&s, 9)), (Some(CustomerState::Active), None));
     assert_eq!(s.inbox().expect("inbox")[0].message_id, 3);
-    assert_eq!(s.offset().expect("offset"), Some(12));
-    // the same batch again
-    let r = s.commit_intake(12, &ops[1..], CAP).expect("intake");
-    assert_eq!(r, IntakeResult { refused: 1, ..Default::default() });
+    assert_eq!(s.cursor().expect("cursor"), Some(Cursor { offset: 12, received_at: 50 }));
+    // the whole batch again: what was refused stays refused, now that 8 is a customer
+    let before = plain(&s);
+    assert_eq!(intake_from(&s, 7, &ops), IntakeResult::default());
+    assert_eq!(plain(&s), before);
+    drop(s);
+    let s = p.open();
+    assert_eq!(intake_from(&s, 7, &ops), IntakeResult::default());
+    // the same id a week later is another update
+    let step = IntakeStep { update_id: 7, at: 700_000, ops: vec![from(8, 9, "again")] };
+    let r = s.commit_intake(Cursor { offset: 8, received_at: 700_000 }, &[step], CAP).expect("intake");
+    assert_eq!(r.added, 1);
 }
 
 #[test]
 fn intake_never_lifts_an_operators_block() {
     let s = Place::new().create();
     let id = TelegramId(CHAT);
+    let next = std::cell::Cell::new(1);
     let go = |op: IntakeOp| {
-        s.commit_intake(1, &[op], CAP).expect("intake");
+        intake_from(&s, next.replace(next.get() + 1), &[op]);
         state(&s, CHAT).expect("customer")
     };
     assert_eq!(go(IntakeOp::Left(id)), CustomerState::Left);
@@ -1091,11 +1107,10 @@ fn intake_never_lifts_an_operators_block() {
 fn intake_refreshes_a_profile_and_leaves_no_trace_of_strangers() {
     let s = Place::new().create();
     let who = |id| IntakeOp::Profile { user_id: TelegramId(id), profile: profile("Renamed") };
-    s.commit_intake(1, &[who(CHAT)], CAP).expect("intake");
+    intake_from(&s, 1, &[who(CHAT)]);
     let known = s.customer(TelegramId(CHAT)).expect("read").expect("customer");
     assert_eq!(known.profile, profile("Renamed"));
-    let rows = |s: &Store| Table::ALL.map(|t| raw_get(s, t).len());
-    let before = rows(&s);
+    let before = plain(&s);
     let bad = IntakeOp::Redeem {
         user_id: TelegramId(5),
         code: Private::new("guess"),
@@ -1103,8 +1118,58 @@ fn intake_refreshes_a_profile_and_leaves_no_trace_of_strangers() {
         profile: profile("X"),
     };
     let ops = [who(5), IntakeOp::Left(TelegramId(5)), IntakeOp::Returned(TelegramId(5)), bad, from(5, 1, "hi")];
-    assert_eq!(s.commit_intake(1, &ops, CAP).expect("intake"), IntakeResult { refused: 1, ..Default::default() });
-    assert_eq!(rows(&s), before);
+    assert_eq!(intake_from(&s, 2, &ops), IntakeResult { refused: 1, ..Default::default() });
+    let mut after = plain(&s);
+    let mut known = before;
+    // the two records every batch replaces hold numbers and times only
+    for key in [&b"cursor"[..], b"seen"] {
+        let key = (Table::Meta.name(), s.sealer.record_key(Table::Meta, key).to_vec());
+        known.remove(&key);
+        let text = String::from_utf8(after.remove(&key).expect("record")).expect("json");
+        let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "[]{},:\"_".contains(c);
+        assert!(text.chars().all(word) && !text.contains("chat") && !text.contains("user"), "{text}");
+    }
+    assert_eq!(after, known);
+}
+
+/// Every record, opened. Meta's schema entry is not sealed like the rest.
+fn plain(s: &Store) -> std::collections::BTreeMap<(&'static str, Vec<u8>), Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for t in Table::ALL {
+        for (k, v) in raw_get(s, t).into_iter().filter(|(k, _)| k != b"schema") {
+            let value = s.sealer.open(t, &k, &v).expect("open").to_vec();
+            out.insert((t.name(), k), value);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_blocked_customer_keeps_the_old_profile() {
+    let p = Place::new();
+    let s = p.create();
+    let id = TelegramId(CHAT);
+    s.set_customer_state(id, CustomerState::Blocked).expect("block");
+    let before = plain(&s);
+    let blocked = s.customer(id).expect("read");
+    let ops = [IntakeOp::Profile { user_id: id, profile: profile("Renamed") }, from(CHAT, 1, "hi")];
+    assert_eq!(intake_from(&s, 1, &ops).refused, 1);
+    let key = ("customers", s.sealer.record_key(Table::Customers, &CHAT.to_le_bytes()).to_vec());
+    assert_eq!(plain(&s)[&key], before[&key]);
+    drop(s);
+    assert_eq!(p.open().customer(id).expect("read"), blocked);
+}
+
+/// A record that does not open stands for a long history: reading it would fail.
+#[test]
+fn intake_never_reads_the_whole_inbox() {
+    let s = Place::new().create();
+    open_request(&s);
+    let (key, _) = raw_get(&s, Table::Inbox).remove(0);
+    raw_put(&s, Table::Inbox, &key, b"broken");
+    assert!(s.inbox().is_err());
+    let r = intake_from(&s, 100, &[from(5, 50, "stranger"), from(CHAT, 51, "customer")]);
+    assert_eq!((r.refused, r.added), (1, 1));
 }
 
 #[test]
@@ -1122,19 +1187,20 @@ fn the_cap_drops_and_counts_for_one_customer_only() {
         // known: neither added nor dropped
         from(CHAT, 3, "c"),
     ];
-    let r = s.commit_intake(9, &ops, CAP).expect("intake");
+    let r = intake_from(&s, 1, &ops);
     let two = vec![Dropped { user_id: TelegramId(CHAT), count: 2 }];
     assert_eq!(r, IntakeResult { added: 4, dropped: two.clone(), ..Default::default() });
     drop(s);
     let s = p.open();
     assert_eq!(s.dropped().expect("dropped"), two);
-    // the door took one: room again, also for the text that was dropped
+    assert_eq!(intake_from(&s, 1, &ops), IntakeResult::default(), "a replay drops nothing twice");
+    // the door took one: room again, also for an edit with the text that was dropped
     let key = s.inbox().expect("inbox")[0].key.clone();
     s.store_body(&key, &Private::new("{}"), 1).expect("body");
-    let r = s.commit_intake(9, &[from(CHAT, 4, "d")], CAP).expect("intake");
+    let r = intake_from(&s, 20, &[from(CHAT, 4, "d")]);
     assert_eq!((r.added, r.dropped.len()), (0, 1), "still waiting for the door's reply");
     s.store_request_id(&key, "r1").expect("request");
-    let r = s.commit_intake(9, &[from(CHAT, 4, "d")], CAP).expect("intake");
+    let r = intake_from(&s, 21, &[from(CHAT, 4, "d")]);
     assert_eq!((r.added, r.dropped.len()), (1, 0));
     assert_eq!(s.dropped().expect("dropped")[0].count, 3);
 }
@@ -1144,9 +1210,20 @@ fn the_cap_counts_bytes_and_goes_with_the_customer() {
     let s = Place::new().create();
     let sixty = "x".repeat(60);
     let ops = [from(CHAT, 1, &sixty), from(CHAT, 2, &sixty), from(CHAT, 3, &"y".repeat(40))];
-    let r = s.commit_intake(9, &ops, CAP).expect("intake");
+    let r = intake_from(&s, 1, &ops);
     assert_eq!((r.added, r.dropped), (2, vec![Dropped { user_id: TelegramId(CHAT), count: 1 }]));
     for m in s.inbox().expect("inbox") {
+        s.close_request(&m.key).expect("close");
+    }
+    // both closings freed their bytes, and only once
+    let r = intake_from(&s, 10, &[from(CHAT, 4, &sixty), from(CHAT, 5, &"y".repeat(40)), from(CHAT, 6, "z")]);
+    assert_eq!((r.added, r.dropped.len()), (2, 1));
+    // someone who left and came back by invitation still has the same waiting
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Left).expect("left");
+    let code = s.create_invite(1, 100).expect("invite");
+    s.redeem_invite(code.expose(), 5, TelegramId(CHAT), &profile("Back")).expect("redeem");
+    assert_eq!(intake_from(&s, 20, &[from(CHAT, 7, "z")]).dropped.len(), 1);
+    for m in s.inbox().expect("inbox").iter().filter(|m| m.state != InboxState::Closed) {
         s.close_request(&m.key).expect("close");
     }
     s.remove_customer(TelegramId(CHAT)).expect("remove");

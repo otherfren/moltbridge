@@ -36,9 +36,11 @@ of the Telegram URL: no URL is ever logged.
 
 **Intake.** Batch and new offset are one commit; Telegram is told only by the
 next poll. Offset = last received + 1, never a maximum: ids restart at random
-after a quiet week. Each update is parsed alone. Unknown senders and groups
-leave nothing on disk. A customer who blocks the bot is marked as gone until they
-unblock it or write again; an operator's block stays through both.
+after a quiet week. After six quiet days the poll carries no offset until something
+arrives, because one just above the new ids would discard them. Each update is parsed
+alone. Unknown senders and groups leave nothing on disk but the id and time of the
+update. A customer who blocks the bot is marked as gone until they unblock it or write
+again; an operator's block stays through both.
 
 **Request.** Idempotency key `tg1:` + HMAC-SHA256 over bot, chat, message, edit
 date, text digest and, for an edit, the update id, each length-prefixed. The body is built once, stored, and
