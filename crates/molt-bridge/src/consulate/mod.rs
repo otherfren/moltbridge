@@ -5,4 +5,4 @@ mod api;
 mod types;
 
 pub use api::{Api, Doubt, Error};
-pub use types::{Accepted, Entry, Queue, RequestStatus, Status};
+pub use types::{Accepted, Answer, DaoMessage, Entry, Queue, RequestResult, RequestStatus, Status};

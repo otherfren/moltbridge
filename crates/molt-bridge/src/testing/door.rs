@@ -1,6 +1,5 @@
 //! A Consulate door on loopback, after the "Client guide" in MoltRepublic's
-//! `docs_archive/consulate/consulate.md` and the code behind it. Withdrawing and reading
-//! results and messages are missing.
+//! `docs_archive/consulate/consulate.md` and the code behind it.
 
 use std::collections::{HashSet, VecDeque};
 use std::{fmt, io};
@@ -68,7 +67,10 @@ pub enum Mode {
 pub enum Route {
     Submit,
     Status,
+    Result,
+    Cancel,
     Queue,
+    Message,
     Confirm,
 }
 
@@ -166,8 +168,44 @@ impl fmt::Debug for Call {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Closed {
-    Answered { answer_id: String },
+    Answered { answer_id: String, content: Content },
     Discarded,
+    Withdrawn,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Content {
+    text: Option<String>,
+    json: Option<Value>,
+}
+
+/// Content is a customer's or the DAO's.
+impl std::fmt::Debug for Content {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Content(..)")
+    }
+}
+
+impl Content {
+    /// Adds the parts there are, as the door leaves out the others.
+    fn put(&self, v: &mut Value) {
+        if let Some(text) = &self.text {
+            v["text"] = json!(text);
+        }
+        if let Some(json) = &self.json {
+            v["json"] = json.clone();
+        }
+    }
+}
+
+impl Closed {
+    fn word(&self) -> &'static str {
+        match self {
+            Closed::Answered { .. } => "answered",
+            Closed::Discarded => "discarded",
+            Closed::Withdrawn => "withdrawn",
+        }
+    }
 }
 
 struct Root {
@@ -176,11 +214,15 @@ struct Root {
     about: Option<String>,
     digest: [u8; 32],
     closed: Option<(Closed, u64)>,
-    confirmed: bool,
+    cancel: bool,
+    /// Answers let out, the one that holds included.
+    released: Vec<String>,
+    confirmed: HashSet<String>,
 }
 
 struct Message {
     id: String,
+    content: Content,
     about: Option<String>,
     sent: u64,
     confirmed: bool,
@@ -346,23 +388,52 @@ impl FakeDoor {
 
     /// Returns the answer id.
     pub fn answer(&self, id: &str) -> String {
+        self.answer_with(id, Some("Five."), None)
+    }
+
+    pub fn answer_with(&self, id: &str, text: Option<&str>, json: Option<Value>) -> String {
         let answer_id = self.lock().mint("answer");
-        self.close(id, Closed::Answered { answer_id: answer_id.clone() });
+        self.answer_as(id, &answer_id, text, json);
         answer_id
+    }
+
+    /// The same version decided once more has the id it had.
+    pub fn answer_as(&self, id: &str, answer_id: &str, text: Option<&str>, json: Option<Value>) {
+        let content = Content { text: text.map(str::to_owned), json };
+        self.close(id, Closed::Answered { answer_id: answer_id.into(), content });
+        let mut s = self.lock();
+        let released = &mut s.root(id).released;
+        if !released.iter().any(|v| v == answer_id) {
+            released.push(answer_id.into());
+        }
+    }
+
+    /// The decision lost its block: the request is open again.
+    pub fn displace(&self, id: &str) {
+        self.lock().root(id).closed = None;
+    }
+
+    /// The members confirm a withdrawal.
+    pub fn withdraw(&self, id: &str) {
+        self.close(id, Closed::Withdrawn);
     }
 
     fn close(&self, id: &str, how: Closed) {
         let mut s = self.lock();
         let now = s.now();
-        let root = s.roots.iter_mut().find(|r| r.taken.id == id).expect("a request of this door");
-        root.closed = Some((how, now));
+        s.root(id).closed = Some((how, now));
     }
 
     /// A message of the DAO's own; returns its id.
     pub fn message(&self, about: Option<&str>) -> String {
+        self.message_with(about, Some("We are closed tomorrow."), None)
+    }
+
+    pub fn message_with(&self, about: Option<&str>, text: Option<&str>, json: Option<Value>) -> String {
+        let content = Content { text: text.map(str::to_owned), json };
         let mut s = self.lock();
         let (id, sent) = (s.mint("message"), s.now());
-        s.messages.push(Message { id: id.clone(), about: about.map(str::to_owned), sent, confirmed: false });
+        s.messages.push(Message { id: id.clone(), content, about: about.map(str::to_owned), sent, confirmed: false });
         id
     }
 
@@ -488,6 +559,10 @@ impl State {
         hex(&hash(&[what.as_bytes(), &self.minted.to_le_bytes()]))
     }
 
+    fn root(&mut self, id: &str) -> &mut Root {
+        self.roots.iter_mut().find(|r| r.taken.id == id).expect("a request of this door")
+    }
+
     /// Deletes what is past the retention period.
     fn expire(&mut self) {
         let (now, keep) = (self.now(), self.retention);
@@ -495,7 +570,7 @@ impl State {
         for r in self.roots.iter() {
             if let Some((how, at)) = &r.closed {
                 if over(*at) {
-                    let status = if matches!(how, Closed::Discarded) { "discarded" } else { "answered" };
+                    let status = how.word();
                     let (id, idempotency_key) = (r.taken.id.clone(), r.taken.idempotency_key.clone());
                     self.tombs.push(Tomb { id, idempotency_key, status });
                 }
@@ -531,12 +606,16 @@ impl State {
         match route {
             Route::Submit => admit(&mut self.submissions, polls.max(self.limits.per_minute), now)?,
             Route::Confirm => admit(&mut self.confirms, polls, now)?,
-            Route::Status | Route::Queue => admit(&mut self.polls, polls, now)?,
+            Route::Cancel => {}
+            Route::Status | Route::Result | Route::Queue | Route::Message => admit(&mut self.polls, polls, now)?,
         }
         match route {
             Route::Submit => self.submit(key, body),
             Route::Status => self.status(id).map(|v| (200, v)),
+            Route::Result => self.result(id).map(|v| (200, v)),
+            Route::Cancel => self.cancel(id).map(|v| (200, v)),
             Route::Queue => Ok((200, self.queue())),
+            Route::Message => self.read_message(id).map(|v| (200, v)),
             Route::Confirm => self.confirm(id).map(|v| (200, v)),
         }
     }
@@ -606,7 +685,7 @@ impl State {
         wait_for(times, self.limits.per_hour, HOUR, now)?;
         let taken = Taken { id, idempotency_key: idem, text, json, received_at: now, key: key.into() };
         let about = s.about;
-        self.roots.push(Root { taken, salt: fresh, about, digest, closed: None, confirmed: false });
+        self.roots.push(Root { taken, salt: fresh, about, digest, closed: None, cancel: false, released: Vec::new(), confirmed: HashSet::new() });
         let r = self.roots.last().expect("just added");
         self.held(r).map(|v| (201, v))
     }
@@ -617,15 +696,51 @@ impl State {
         }
         debug_assert_eq!(request_id(&r.taken.idempotency_key, r.about.as_deref(), &r.salt, &r.digest), r.taken.id);
         let status = match &r.closed {
+            None if r.cancel => "cancel_requested",
             None => "open",
-            Some((Closed::Answered { .. }, _)) => "answered",
-            Some((Closed::Discarded, _)) => "discarded",
+            Some((how, _)) => how.word(),
         };
         let mut v =
             json!({"id": r.taken.id, "intake": "stored", "received_at": r.taken.received_at, "status": status});
         if r.closed.is_none() {
-            v["poll_after_seconds"] = json!(60);
+            v["poll_after_seconds"] = json!(if r.cancel { 10 } else { 60 });
+            if !r.released.is_empty() {
+                v["revised"] = json!(true);
+            }
         }
+        Ok(v)
+    }
+
+    fn result(&self, id: &str) -> Done<Value> {
+        let mut v = self.status(id)?;
+        let Some(r) = self.roots.iter().find(|r| r.taken.id == id) else { return Ok(v) };
+        if let Some((Closed::Answered { answer_id, content }, at)) = &r.closed {
+            v["answer_id"] = json!(answer_id);
+            v["available_until"] = json!(at + self.retention);
+            content.put(&mut v);
+            let replaces: Vec<&String> = r.released.iter().filter(|v| *v != answer_id).collect();
+            if !replaces.is_empty() {
+                v["replaces"] = json!(replaces);
+            }
+        }
+        Ok(v)
+    }
+
+    fn cancel(&mut self, id: &str) -> Done<Value> {
+        self.status(id)?;
+        if let Some(r) = self.roots.iter_mut().find(|r| r.taken.id == id && r.closed.is_none()) {
+            r.cancel = true;
+        }
+        self.status(id)
+    }
+
+    fn read_message(&self, id: &str) -> Done<Value> {
+        let m = self.messages.iter().find(|m| m.id == id).ok_or_else(|| Refusal::new(404, "not_found"))?;
+        let mut v = json!({"id": m.id, "available_until": m.sent + self.retention});
+        if let Some(about) = &m.about {
+            v["about"] = json!(about);
+        }
+        m.content.put(&mut v);
         Ok(v)
     }
 
@@ -639,8 +754,11 @@ impl State {
 
     fn queue(&self) -> Value {
         let mut found: Vec<(u64, Value)> = Vec::new();
-        for r in self.roots.iter().filter(|r| !r.confirmed) {
-            if let Some((Closed::Answered { answer_id }, at)) = &r.closed {
+        for r in &self.roots {
+            if let Some((Closed::Answered { answer_id, .. }, at)) = &r.closed {
+                if r.confirmed.contains(answer_id) {
+                    continue;
+                }
                 let until = at + self.retention;
                 found.push((*at, json!({
                     "answer_id": answer_id, "available_until": until, "id": r.taken.id, "type": "answer",
@@ -660,9 +778,9 @@ impl State {
     }
 
     fn confirm(&mut self, id: &str) -> Done<Value> {
-        let answered = |r: &&mut Root| matches!(&r.closed, Some((Closed::Answered { answer_id }, _)) if answer_id == id);
+        let answered = |r: &&mut Root| matches!(&r.closed, Some((Closed::Answered { answer_id, .. }, _)) if answer_id == id);
         if let Some(r) = self.roots.iter_mut().find(answered) {
-            r.confirmed = true;
+            r.confirmed.insert(id.into());
         } else if let Some(m) = self.messages.iter_mut().find(|m| m.id == id) {
             m.confirmed = true;
         } else {
@@ -840,6 +958,9 @@ fn route(path: &str) -> Option<(Method, Route, String)> {
     Some(match path.split('/').collect::<Vec<_>>().as_slice() {
         ["", "v1", "requests"] => (Method::POST, Route::Submit, String::new()),
         ["", "v1", "requests", id, "status"] => (Method::GET, Route::Status, (*id).into()),
+        ["", "v1", "requests", id, "result"] => (Method::GET, Route::Result, (*id).into()),
+        ["", "v1", "requests", id, "cancel"] => (Method::POST, Route::Cancel, (*id).into()),
+        ["", "v1", "messages", id] => (Method::GET, Route::Message, (*id).into()),
         ["", "v1", "queue"] => (Method::GET, Route::Queue, String::new()),
         ["", "v1", "queue", id, "confirm"] => (Method::POST, Route::Confirm, (*id).into()),
         _ => return None,

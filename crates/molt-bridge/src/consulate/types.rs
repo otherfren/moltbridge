@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::json::{object, object_bytes};
+use crate::store::Private;
 
 /// Any status a later version adds is `Other`: not finished, ask again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -37,6 +38,34 @@ pub struct Accepted {
     pub created: bool,
 }
 
+/// Text of an answer or message. Its `json` is not for the customer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// Confirms it.
+    pub id: String,
+    pub text: Option<Private>,
+    pub has_json: bool,
+    /// Answers of the same request that no longer hold.
+    pub replaces: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestResult {
+    pub request: RequestStatus,
+    /// While the status is `Answered` and the content is not deleted.
+    pub answer: Option<Answer>,
+}
+
+/// A message of the DAO's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaoMessage {
+    pub id: String,
+    /// The request it follows up.
+    pub about: Option<String>,
+    pub text: Option<Private>,
+    pub has_json: bool,
+}
+
 /// An answer or message the client has not confirmed. Ids are checked for their form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -63,6 +92,25 @@ struct RawStatus {
     poll_after_seconds: Option<u64>,
     #[serde(default)]
     expired: bool,
+}
+
+#[derive(Deserialize)]
+struct RawAnswer<'a> {
+    answer_id: Option<String>,
+    text: Option<Private>,
+    #[serde(borrow)]
+    json: Option<&'a RawValue>,
+    #[serde(default)]
+    replaces: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawMessage<'a> {
+    id: String,
+    about: Option<String>,
+    text: Option<Private>,
+    #[serde(borrow)]
+    json: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +145,28 @@ impl RequestStatus {
             poll_after: r.poll_after_seconds.map(Duration::from_secs),
             expired: r.expired,
         })
+    }
+}
+
+impl RequestResult {
+    pub(super) fn read(body: &[u8]) -> Option<RequestResult> {
+        let a: RawAnswer = object_bytes(body)?;
+        let request = RequestStatus::read(body)?;
+        if request.status != Status::Answered || request.expired {
+            return Some(RequestResult { request, answer: None });
+        }
+        let id = a.answer_id.filter(|id| is_id(id))?;
+        let fits = (a.text.is_some() || a.json.is_some()) && a.replaces.iter().all(|id| is_id(id));
+        let answer = Answer { id, text: a.text, has_json: a.json.is_some(), replaces: a.replaces };
+        fits.then_some(RequestResult { request, answer: Some(answer) })
+    }
+}
+
+impl DaoMessage {
+    pub(super) fn read(body: &[u8]) -> Option<DaoMessage> {
+        let m: RawMessage = object_bytes(body)?;
+        let fits = (m.text.is_some() || m.json.is_some()) && [Some(&m.id), m.about.as_ref()].into_iter().flatten().all(|id| is_id(id));
+        fits.then_some(DaoMessage { id: m.id, about: m.about, text: m.text, has_json: m.json.is_some() })
     }
 }
 

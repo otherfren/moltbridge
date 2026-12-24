@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use molt_bridge::consulate::{Api, Doubt, Entry, Error, Status};
+use molt_bridge::consulate::{Answer, Api, DaoMessage, Doubt, Entry, Error, Status};
 use molt_bridge::net::{Client, Dialer, Kind, Outcome, Request};
 use molt_bridge::store::Private;
 use molt_bridge::testing::door::{key, Break, FakeDoor, Fault, Limits, Mode, Route};
@@ -427,4 +427,173 @@ async fn not_synced_and_busy() {
     let (a, b, c, e, f) = tokio::join!(q(), q(), q(), q(), q());
     let busy = [a, b, c, e, f].into_iter().filter(|r| *r == Err(Error::Busy(Duration::from_secs(10)))).count();
     assert_eq!(busy, 1);
+}
+
+// --- answers and messages ---
+
+/// A valid id nobody has.
+const NOBODY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn an_answer_is_read_once_released() {
+    let d = FakeDoor::start().await;
+    let (id, _) = submit(&d, "a", "x").await.expect("submit");
+    let api = api(&d);
+    let key = k(0);
+    let read = || api.result(&key, &id);
+    let r = read().await.expect("open");
+    assert_eq!((r.request.status, r.answer), (Status::Open, None));
+    let answer = d.answer_with(&id, Some("Five \u{1f69a}\n"), Some(json!({"cartons": 5})));
+    let r = read().await.expect("answered");
+    assert_eq!((r.request.id.as_str(), r.request.status), (id.as_str(), Status::Answered));
+    let want = Answer { id: answer.clone(), text: Some(Private::new("Five \u{1f69a}\n")), has_json: true, replaces: vec![] };
+    assert_eq!(r.answer, Some(want.clone()));
+    api.confirm(&k(0), &answer).await.expect("confirm");
+    assert_eq!(read().await.expect("still readable").answer, Some(want));
+    d.advance(3 * DAY);
+    let r = read().await.expect("expired");
+    assert_eq!((r.request.status, r.request.expired, r.answer), (Status::Answered, true, None));
+    assert_eq!(api.result(&k(0), NOBODY).await, Err(Error::NotFound));
+    assert_eq!(api.result(&k(0), &answer).await, Err(Error::NotFound), "not by the answer id");
+}
+
+#[tokio::test]
+async fn an_answer_can_lack_text_or_json() {
+    let d = FakeDoor::start().await;
+    let api = api(&d);
+    for (idem, text, json) in [("a", Some("Five."), None), ("b", None, Some(json!([5])))] {
+        let (id, _) = submit(&d, idem, "x").await.expect("submit");
+        d.answer_with(&id, text, json.clone());
+        let a = api.result(&k(0), &id).await.expect("result").answer.expect("answer");
+        assert_eq!((a.text.as_ref().map(Private::expose), a.has_json), (text, json.is_some()));
+    }
+}
+
+#[tokio::test]
+async fn a_displaced_answer_opens_the_request_until_the_next() {
+    let d = FakeDoor::start().await;
+    let (id, _) = submit(&d, "a", "x").await.expect("submit");
+    let api = api(&d);
+    let first = d.answer(&id);
+    api.confirm(&k(0), &first).await.expect("confirm");
+    d.displace(&id);
+    let r = api.result(&k(0), &id).await.expect("result");
+    assert_eq!((r.request.status, r.answer), (Status::Open, None));
+    assert!(api.queue(&k(0)).await.expect("queue").entries.is_empty());
+    assert_eq!(api.confirm(&k(0), &first).await, Err(Error::NotFound), "it no longer holds");
+    let second = d.answer_with(&id, Some("Six."), None);
+    let a = api.result(&k(0), &id).await.expect("result").answer.expect("answer");
+    assert_eq!((a.id.as_str(), a.replaces), (second.as_str(), vec![first.clone()]));
+    let q = api.queue(&k(0)).await.expect("queue");
+    assert!(matches!(&q.entries[..], [Entry::Answer { answer_id, .. }] if *answer_id == second));
+    d.displace(&id);
+    d.answer_as(&id, &first, Some("Five."), None);
+    let a = api.result(&k(0), &id).await.expect("result").answer.expect("answer");
+    assert_eq!((a.id, a.replaces), (first, vec![second]));
+}
+
+#[tokio::test]
+async fn a_withdrawal_waits_for_the_members_and_loses_to_an_answer() {
+    let d = FakeDoor::start().await;
+    let (a, _) = submit(&d, "a", "x").await.expect("submit");
+    let (b, _) = submit(&d, "b", "x").await.expect("submit");
+    let cancel = |id: &str| Request::post(format!("/v1/requests/{id}/cancel"), "");
+    let api = api(&d);
+    for id in [&a, &b] {
+        assert_eq!(raw(&d, cancel(id)).await.0, 200);
+        let s = api.status(&k(0), id).await.expect("status");
+        assert_eq!((s.status, s.poll_after), (Status::CancelRequested, Some(Duration::from_secs(10))));
+    }
+    d.withdraw(&a);
+    d.answer(&b);
+    assert_eq!(raw(&d, cancel(&a)).await.0, 200, "twice does no harm");
+    assert_eq!(api.status(&k(0), &a).await.expect("status").status, Status::Withdrawn);
+    assert_eq!(api.result(&k(0), &a).await.expect("result").answer, None);
+    assert_eq!(api.status(&k(0), &b).await.expect("status").status, Status::Answered);
+    assert_eq!(api.queue(&k(0)).await.expect("queue").entries.len(), 1);
+    d.advance(3 * DAY);
+    let s = api.status(&k(0), &a).await.expect("status");
+    assert_eq!((s.status, s.expired), (Status::Withdrawn, true));
+    assert_eq!(raw(&d, cancel(NOBODY)).await.0, 404);
+    assert_eq!(raw(&d, Request::get(format!("/v1/requests/{a}/cancel"))).await.0, 405);
+}
+
+#[tokio::test]
+async fn a_message_is_read_by_its_own_id() {
+    let d = FakeDoor::start().await;
+    let (id, _) = submit(&d, "a", "x").await.expect("submit");
+    let api = api(&d);
+    let named = d.message_with(Some(&id), Some("Tomorrow."), None);
+    let want = DaoMessage { id: named.clone(), about: Some(id.clone()), text: Some(Private::new("Tomorrow.")), has_json: false };
+    assert_eq!(api.message(&k(0), &named).await, Ok(want.clone()));
+    let free = d.message_with(None, None, Some(json!({"n": 1})));
+    let bare = DaoMessage { id: free.clone(), about: None, text: None, has_json: true };
+    assert_eq!(api.message(&k(0), &free).await, Ok(bare));
+    api.confirm(&k(0), &named).await.expect("confirm");
+    assert_eq!(api.message(&k(0), &named).await, Ok(want), "still readable");
+    for wrong in [id.as_str(), NOBODY, "../queue"] {
+        assert_eq!(api.message(&k(0), wrong).await, Err(Error::NotFound));
+    }
+    assert_eq!(api.result(&k(0), &named).await, Err(Error::NotFound), "a message is no request");
+    d.advance(3 * DAY);
+    assert_eq!(api.message(&k(0), &named).await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+async fn results_and_messages_count_as_polls_and_stop_with_the_rest() {
+    let d = FakeDoor::start().await;
+    let (id, _) = submit(&d, "a", "x").await.expect("submit");
+    let message = d.message(None);
+    let api = api(&d);
+    d.set_limits(Limits { polls_per_minute: 2, ..Limits::default() });
+    api.result(&k(0), &id).await.expect("one");
+    api.message(&k(0), &message).await.expect("two");
+    assert!(matches!(api.result(&k(0), &id).await, Err(Error::RateLimited(_))));
+    assert!(matches!(api.message(&k(0), &message).await, Err(Error::RateLimited(_))));
+    d.advance(Duration::from_secs(60));
+    d.set_mode(Mode::Paused);
+    api.result(&k(0), &id).await.expect("only submits are paused");
+    d.set_mode(Mode::Off);
+    assert!(matches!(api.message(&k(0), &message).await, Err(Error::Paused(_))));
+}
+
+#[tokio::test]
+async fn a_result_or_message_that_does_not_fit_is_a_doubt() {
+    let d = FakeDoor::start().await;
+    let (id, other) = ("a".repeat(64), "c".repeat(64));
+    let answered = |more: Value| {
+        let mut v = json!({"id": id, "status": "answered", "answer_id": other, "text": "Five."});
+        v.as_object_mut().expect("object").extend(more.as_object().expect("object").clone());
+        v
+    };
+    let results = [
+        answered(json!({"id": other})),
+        answered(json!({"answer_id": null})),
+        answered(json!({"answer_id": "../confirm"})),
+        answered(json!({"text": null})),
+        answered(json!({"text": 5})),
+        answered(json!({"replaces": ["x"]})),
+        json!([id, "answered", null, null, false]),
+    ];
+    let say = |route, body: &Value| {
+        d.fault(route, Fault::Before(Break::Reply { status: 200, retry_after: None, body: body.to_string() }));
+    };
+    let doubt = Error::MaybeSent(Doubt::Unreadable(200));
+    for body in results {
+        say(Route::Result, &body);
+        assert_eq!(api(&d).result(&k(0), &id).await, Err(doubt.clone()), "{body}");
+    }
+    say(Route::Result, &answered(json!({"mood": "good", "json": null})));
+    let a = api(&d).result(&k(0), &id).await.expect("fits").answer.expect("answer");
+    assert!(!a.has_json);
+    let messages = [
+        json!({"id": other, "text": "x"}),
+        json!({"id": id}),
+        json!({"id": id, "text": "x", "about": "x"}),
+        json!([id, null, "x", null]),
+    ];
+    for body in messages {
+        say(Route::Message, &body);
+        assert_eq!(api(&d).message(&k(0), &id).await, Err(doubt.clone()), "{body}");
+    }
 }

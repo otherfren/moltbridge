@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::types::{is_id, Accepted, Queue, RequestStatus};
+use super::types::{is_id, Accepted, DaoMessage, Queue, RequestResult, RequestStatus};
 use crate::json::object_bytes;
 use crate::net::{self, Client, Kind, Limits, Outcome, Reply, Request};
 use crate::store::Private;
@@ -94,6 +94,18 @@ impl Api {
         let reply = self.call(key, Request::get(format!("/v1/requests/{}/status", fit(request_id)?))).await?;
         let status = RequestStatus::read(&reply.body).filter(|s| reply.status == 200 && s.id == request_id);
         status.ok_or(unreadable(&reply))
+    }
+
+    pub async fn result(&self, key: &Private, request_id: &str) -> Result<RequestResult, Error> {
+        let reply = self.call(key, Request::get(format!("/v1/requests/{}/result", fit(request_id)?))).await?;
+        let result = RequestResult::read(&reply.body).filter(|r| reply.status == 200 && r.request.id == request_id);
+        result.ok_or(unreadable(&reply))
+    }
+
+    pub async fn message(&self, key: &Private, id: &str) -> Result<DaoMessage, Error> {
+        let reply = self.call(key, Request::get(format!("/v1/messages/{}", fit(id)?))).await?;
+        let message = DaoMessage::read(&reply.body).filter(|m| reply.status == 200 && m.id == id);
+        message.ok_or(unreadable(&reply))
     }
 
     pub async fn queue(&self, key: &Private) -> Result<Queue, Error> {
