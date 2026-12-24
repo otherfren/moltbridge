@@ -11,14 +11,15 @@ use super::{Call, Event, Pace};
 use crate::consulate::{DaoMessage, Entry, Error, Queue, RequestResult, Status};
 use crate::flow::gate::{Gate, Pass};
 use crate::store::{
-    self, is_full, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Shelved, Store, TelegramId,
-    Unclaimed, NOBODY,
+    self, is_full, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, RequestRecord, Shelved, Store,
+    TelegramId, Tx, Unclaimed, NOBODY,
 };
 use crate::telegram::{self, split::split};
 
 type Report<'a> = &'a dyn Fn(Event);
 type Stored<T> = Result<T, store::Error>;
 
+#[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub(super) enum Reply {
     Queue(Queue),
@@ -131,13 +132,6 @@ impl Desk {
         Ok(())
     }
 
-    fn unclaimed(&self, id: String, why: Unclaimed, about: Option<&str>, report: Report) -> Stored<()> {
-        if self.store.note(&id, why, about)? {
-            report(Event::Unclaimed { id, why });
-        }
-        Ok(())
-    }
-
     pub fn standing(&self, view: &View, now: Instant) -> Standing {
         self.fetch.standing(&view.works, &view.outgoing, &view.places, now)
     }
@@ -185,38 +179,60 @@ impl Desk {
             }
         };
         pass.accepted(pass.generation);
+        let fetch = &mut self.fetch;
+        let events = self.store.reply(|tx| {
+            let mut taken = Taken { tx, fetch, now, events: Vec::new() };
+            taken.take(reply, work)?;
+            Ok(taken.events)
+        })?;
+        events.into_iter().for_each(report);
+        Ok(())
+    }
+}
+
+/// One reply on its way into the store. All it means goes there in one commit, so a crash
+/// leaves all of it or nothing.
+struct Taken<'a> {
+    tx: &'a Tx<'a>,
+    fetch: &'a mut Fetch,
+    now: Instant,
+    events: Vec<Event>,
+}
+
+impl Taken<'_> {
+    fn take(&mut self, reply: Option<Reply>, work: Option<&Work>) -> Stored<()> {
         match (reply, work) {
-            (Some(Reply::Queue(q)), _) => self.listed(q, now, report),
+            (Some(Reply::Queue(q)), _) => self.listed(q),
             (_, None) => Ok(()),
-            (Some(Reply::Confirmed), Some(w)) => self.confirmed(&w.task, report),
-            (Some(Reply::Message(m)), Some(w)) => self.message(w, m, report),
-            (Some(Reply::Result(r)), Some(w)) => self.result(w, r, now, report),
+            (Some(Reply::Confirmed), Some(w)) => self.confirmed(&w.task),
+            (Some(Reply::Message(m)), Some(w)) => self.message(w, m),
+            (Some(Reply::Result(r)), Some(w)) => self.result(w, r),
             (None, Some(w)) => {
                 match w.task {
                     // only its text is deleted
                     Task::Check { .. } => self.holds(&w.task),
-                    _ => self.gone(w, now, report),
+                    _ => self.gone(w),
                 }
                 Ok(())
             }
         }
     }
 
-    fn listed(&mut self, q: Queue, now: Instant, report: Report) -> Stored<()> {
+    fn listed(&mut self, q: Queue) -> Stored<()> {
         let listed: Vec<&str> = q.entries.iter().map(entry_id).collect();
-        self.store.put_in_order(&listed)?;
+        self.tx.put_in_order(&listed)?;
         if q.entries.len() + q.unknown < LIST_MAX {
-            self.store.keep_notes(|id| listed.contains(&id))?;
+            self.tx.keep_notes(|id| listed.contains(&id))?;
         }
-        self.fetch.listed(q, &self.store.outgoing()?, &self.store.shelf()?, now).into_iter().for_each(report);
+        let news = self.fetch.listed(q, &self.tx.outgoing()?, &self.tx.shelf()?, self.now);
+        self.events.extend(news);
         Ok(())
     }
 
-    fn confirmed(&mut self, task: &Task, report: Report) -> Stored<()> {
+    fn confirmed(&mut self, task: &Task) -> Stored<()> {
         let id = task.id();
-        if self.store.answer(id)?.is_some_and(|o| !o.confirmed) {
-            self.store.set_confirmed(id)?;
-            report(Event::Confirmed { id: id.to_owned() });
+        if self.tx.set_confirmed(id)? {
+            self.events.push(Event::Confirmed { id: id.to_owned() });
         }
         self.fetch.done(task);
         self.fetch.confirmed(id);
@@ -228,173 +244,147 @@ impl Desk {
         self.fetch.checked(task.id());
     }
 
-    fn gone(&mut self, w: &Work, now: Instant, report: Report) {
-        let news = self.fetch.gone(&w.task, &w.of, now);
+    fn gone(&mut self, w: &Work) {
+        let news = self.fetch.gone(&w.task, &w.of, self.now);
         if news && !matches!(w.task, Task::Answered { .. }) {
-            report(Event::Gone { id: w.task.id().to_owned() });
+            self.events.push(Event::Gone { id: w.task.id().to_owned() });
         }
     }
 
-    fn message(&mut self, w: &Work, m: DaoMessage, report: Report) -> Stored<()> {
+    fn unclaimed(&mut self, id: String, why: Unclaimed, about: Option<&str>) -> Stored<()> {
+        if self.tx.note(&id, why, about)? {
+            self.events.push(Event::Unclaimed { id, why });
+        }
+        Ok(())
+    }
+
+    fn message(&mut self, w: &Work, m: DaoMessage) -> Stored<()> {
         self.fetch.done(&w.task);
-        if self.store.answer(&m.id)?.is_some() {
+        if self.tx.answer(&m.id)?.is_some() {
             self.fetch.checked(&m.id);
             return Ok(());
         }
-        let Some(about) = m.about else { return self.unclaimed(m.id, Unclaimed::NoRequest, None, report) };
+        let Some(about) = m.about else { return self.unclaimed(m.id, Unclaimed::NoRequest, None) };
         self.fetch.learned(&m.id, about.clone());
-        match self.store.request(&about)? {
-            Some(r) if r.chat_id == NOBODY => Ok(()),
-            Some(_) => self.keep(m.id, about, m.text.as_ref(), false, report),
-            None => self.shelve(m.id, about, m.text.as_ref(), false, report),
-        }
-    }
-
-    /// What is read and has no owner yet waits for one.
-    fn shelve(
-        &self,
-        id: String,
-        request_id: String,
-        text: Option<&Private>,
-        closes_request: bool,
-        report: Report,
-    ) -> Stored<()> {
-        let parts = parts(text);
-        if parts.is_empty() {
-            if !closes_request {
-                return self.unclaimed(id, Unclaimed::NoText, Some(&request_id), report);
-            }
-            // it still ends its request, so it is read again once that is known
-            if self.store.shelve_without_text(&id, &request_id)? {
-                report(Event::Unclaimed { id, why: Unclaimed::UnknownRequest });
-            }
+        let parts = parts(m.text.as_ref());
+        let request = self.tx.request(&about)?;
+        if request.as_ref().is_some_and(|r| r.chat_id == NOBODY) {
             return Ok(());
+        }
+        if parts.is_empty() {
+            return self.unclaimed(m.id, Unclaimed::NoText, Some(&about));
+        }
+        let new = NewAnswer { id: m.id, request_id: about, closes_request: false, parts };
+        if request.is_some() {
+            return self.store(new);
         }
         // only a message that did not say what it is about is read without room: it stays at the door
-        if !closes_request && is_full(&self.store.shelf()?) {
-            return Ok(());
-        }
-        self.store.shelve(&NewAnswer { id, request_id, closes_request, parts })
+        if is_full(&self.tx.shelf()?) { Ok(()) } else { self.tx.shelve(&new) }
     }
 
-    /// Whichever answer it names counts, not the one asked for. That a request ended without one
-    /// is left to the submitter, who asks until it does.
-    fn result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
+    fn store(&mut self, new: NewAnswer) -> Stored<()> {
+        if self.tx.store_answer(&new)? {
+            self.events.push(Event::Stored { id: new.id, request_id: new.request_id, parts: new.parts.len() });
+        }
+        Ok(())
+    }
+
+    /// Whichever answer it names counts, not the one asked for. What it means is decided from
+    /// it, the last list and the store as they are now: the request may have become known
+    /// during the call, or its customer been removed.
+    fn result(&mut self, w: &Work, r: RequestResult) -> Stored<()> {
         let task = &w.task;
         let Some(request_id) = task.request_id() else { return Ok(()) };
-        // if the request became known during the call, this may be about the one on the shelf
-        let told = r.answer.as_ref();
-        for s in self.store.shelf()?.into_iter().filter(|s| s.is_answer_to(request_id)) {
-            if told.is_none_or(|a| a.text.is_none() && a.id == s.answer.id) && self.store.request(request_id)?.is_some() {
-                self.claim(s.answer, report)?;
-            }
-        }
-        let Some(request) = self.store.request(request_id)? else { return self.unknown_result(w, r, now, report) };
-        if request.chat_id == NOBODY {
-            // to be confirmed: it became known during the call
+        let request = self.tx.request(request_id)?;
+        // the others are about stored answers, so the customer was removed meanwhile
+        let is_removed = request.is_none() && !matches!(task, Task::Read { .. });
+        if is_removed || request.as_ref().is_some_and(|r| r.chat_id == NOBODY) {
             self.fetch.done(task);
             return Ok(());
         }
-        let (request_id, status) = (request.request_id, r.request.status);
-        let mut stored = Vec::new();
-        for id in &request.answers {
-            stored.extend(self.store.answer(id)?.filter(|o| o.is_answer && o.holds));
+        let shelf = self.tx.shelf()?.into_iter().filter(|s| s.is_answer_to(request_id));
+        let mut current: Vec<String> = shelf.map(|s| s.answer.id).collect();
+        for id in request.iter().flat_map(|r| &r.answers) {
+            current.extend(self.tx.answer(id)?.filter(|o| o.is_answer && o.holds).map(|o| o.id));
         }
-        if r.answer.is_none() && status != Status::Answered {
-            let open = !matches!(status, Status::Discarded | Status::Withdrawn);
-            for o in &stored {
-                if known(self.store.withdraw_answer(&o.id, open))? && o.has_pending() {
-                    report(Event::Withdrawn { id: o.id.clone() });
-                }
+        // of a current one only the text is deleted
+        let still = match (&r.answer, r.request.status) {
+            (Some(a), _) => current.iter().find(|id| a.text.is_none() && **id == a.id),
+            // what it named since the last list is newer than what that list named
+            (None, Status::Answered) => {
+                let named = current.iter().find(|id| self.fetch.is_checked(id));
+                named.or_else(|| current.iter().find(|id| *id == task.id()))
             }
-            if self.store.message(&request.key)?.is_some_and(|m| m.state == InboxState::Open && (m.missing || m.answered)) {
-                known(self.store.looked_up(&request.key, false))?;
-            }
-            match task {
-                Task::Check { .. } => self.fetch.done(task),
-                _ => self.gone(w, now, report),
-            }
-            return Ok(());
-        }
-        let text = r.answer.as_ref().and_then(|a| a.text.as_ref());
-        // what it named since the last list is newer than what that list named
-        let checked = || stored.iter().find(|o| self.fetch.is_checked(&o.id)).map(|o| o.id.clone());
-        let id = match r.answer.as_ref().map(|a| a.id.clone()).or_else(checked) {
-            Some(id) => id,
-            None => task.id().to_owned(),
+            (None, _) => None,
         };
-        let is_stored = stored.iter().any(|o| o.id == id);
-        if text.is_none() && !is_stored && (r.request.expired || r.answer.is_none()) {
-            if r.request.expired {
-                known(self.store.answer_expired(&request_id).map(|_| ()))?;
+        let id = match (still, r.answer) {
+            (Some(id), _) => id.clone(),
+            (None, Some(a)) => {
+                self.take_answer(a.id.clone(), request_id, request.is_some(), a.text.as_ref())?;
+                a.id
             }
-            self.gone(w, now, report);
-            return Ok(());
-        }
-        // of a stored one only the text is deleted
-        if text.is_some() || !is_stored {
-            self.keep(id.clone(), request_id, text, true, report)?;
-        }
+            (None, None) => return self.no_answer(w, request.as_ref(), r.request.status),
+        };
         self.fetch.checked(&id);
         match task {
-            Task::Read { id: asked, .. } if *asked != id => self.fetch.replaced(task, &w.of, now),
+            Task::Read { id: asked, .. } if *asked != id => self.fetch.replaced(task, &w.of, self.now),
             _ => self.fetch.done(task),
         }
         Ok(())
     }
 
-    fn unknown_result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
-        // the others are about stored answers, so the customer was removed meanwhile
-        let Task::Read { request_id, id: asked } = &w.task else {
-            self.fetch.done(&w.task);
-            return Ok(());
-        };
-        let Some(answer) = r.answer.filter(|a| a.text.is_some() || !r.request.expired) else {
-            // expired: the one on the shelf, unless the queue has named another since
-            let holds = |s: &Shelved| r.request.expired && self.fetch.is_checked(&s.answer.id);
-            if !self.store.shelf()?.iter().any(|s| s.is_answer_to(request_id) && holds(s)) {
-                self.store.drop_shelved(request_id)?;
+    /// The newest answer of its request: none before it holds.
+    fn take_answer(&mut self, id: String, request_id: &str, is_known: bool, text: Option<&Private>) -> Stored<()> {
+        let parts = parts(text);
+        let is_empty = parts.is_empty();
+        let new = NewAnswer { id, request_id: request_id.to_owned(), closes_request: true, parts };
+        match (is_known, is_empty) {
+            (true, false) => self.store(new),
+            // it waits for its request
+            (false, false) => self.tx.shelve(&new),
+            (true, true) => {
+                self.tx.answer_without_text(request_id)?;
+                self.unclaimed(new.id, Unclaimed::NoText, None)
             }
-            self.gone(w, now, report);
-            return Ok(());
-        };
-        self.shelve(answer.id.clone(), request_id.clone(), answer.text.as_ref(), true, report)?;
-        self.fetch.checked(&answer.id);
-        if *asked == answer.id {
-            self.fetch.done(&w.task);
-        } else {
-            self.fetch.replaced(&w.task, &w.of, now);
+            // it still ends its request, so it is read again once that is known
+            (false, true) => {
+                self.tx.drop_shelved(request_id, "")?;
+                self.unclaimed(new.id, Unclaimed::UnknownRequest, Some(request_id))
+            }
         }
+    }
+
+    /// Nothing holds, or what does was deleted before it was read. That a request ended without
+    /// an answer is left to the submitter, who asks until it does.
+    fn no_answer(&mut self, w: &Work, request: Option<&RequestRecord>, status: Status) -> Stored<()> {
+        match request {
+            // the shelf holds nothing else to it
+            None => self.tx.drop_shelved(w.task.request_id().unwrap_or_default(), "")?,
+            Some(r) if status == Status::Answered => drop(self.tx.answer_expired(&r.request_id)?),
+            Some(r) => {
+                self.withdraw(r, !matches!(status, Status::Discarded | Status::Withdrawn))?;
+                if let Task::Check { .. } = w.task {
+                    self.fetch.done(&w.task);
+                    return Ok(());
+                }
+            }
+        }
+        self.gone(w);
         Ok(())
     }
 
-    /// Stores it with its parts.
-    fn keep(
-        &self,
-        id: String,
-        request_id: String,
-        text: Option<&Private>,
-        is_answer: bool,
-        report: Report,
-    ) -> Stored<()> {
-        let parts = parts(text);
-        if parts.is_empty() {
-            if is_answer && !known(self.store.answer_without_text(&request_id))? {
-                return Ok(());
+    /// `open`: the request waits for another answer.
+    fn withdraw(&mut self, r: &RequestRecord, open: bool) -> Stored<()> {
+        self.tx.drop_shelved(&r.request_id, "")?;
+        for id in &r.answers {
+            let Some(o) = self.tx.answer(id)?.filter(|o| o.is_answer && o.holds) else { continue };
+            self.tx.withdraw_answer(id, open)?;
+            if o.has_pending() {
+                self.events.push(Event::Withdrawn { id: o.id });
             }
-            let about = (!is_answer).then_some(request_id.as_str());
-            return self.unclaimed(id, Unclaimed::NoText, about, report);
         }
-        self.put(NewAnswer { id, request_id, closes_request: is_answer, parts }, report)
-    }
-
-    /// If the customer was removed just now, it is read again as nobody's.
-    fn put(&self, new: NewAnswer, report: Report) -> Stored<()> {
-        match self.store.store_answer(&new) {
-            Ok(true) => report(Event::Stored { id: new.id, request_id: new.request_id, parts: new.parts.len() }),
-            other => {
-                known(other.map(|_| ()))?;
-            }
+        if self.tx.message(&r.key)?.is_some_and(|m| m.state == InboxState::Open && (m.missing || m.answered)) {
+            self.tx.looked_up(&r.key, false)?;
         }
         Ok(())
     }

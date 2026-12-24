@@ -202,10 +202,7 @@ impl Submitter {
             },
             Act::NotTaken => self.store.not_taken(&m.key),
             Act::Undecided => self.store.leave_undecided(&m.key),
-            Act::Rekey => match self.store.not_taken(&m.key) {
-                Ok(None) => self.store.rekey_body(&m.key, generation).map(none),
-                closed => closed,
-            },
+            Act::Rekey => self.store.not_taken_with_old_key(&m.key, generation),
             Act::Reopen => self.store.reopen_request(&m.key).map(none),
             Act::Known { answered } => self.store.looked_up(&m.key, answered).map(none),
         };

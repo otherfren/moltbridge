@@ -41,7 +41,7 @@ impl Store {
             return Ok(());
         }
         self.write(|tx| {
-            for id in tx.outgoing()? {
+            for id in tx.outgoing_ids()? {
                 let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
                 let Some(part) = o.parts.iter_mut().find(|p| p.mark == PartMark::Sending) else { continue };
                 part.mark = PartMark::Uncertain;
@@ -78,67 +78,11 @@ impl Store {
         Ok(self.get(Table::Meta, PLACES)?.unwrap_or_default())
     }
 
-    /// Takes over the order of a new list. What it does not name keeps its place while there
-    /// is something to do for it.
-    pub fn put_in_order(&self, listed: &[&str]) -> Result<()> {
-        let places = self.places()?;
-        let open: Vec<String> = self.outgoing()?.into_iter().map(|o| o.id).chain(self.shelf()?.into_iter().map(|s| s.answer.id)).collect();
-        let in_order = listed.is_sorted_by_key(|id| places.get(*id)) && listed.iter().all(|id| places.contains_key(*id));
-        if in_order && places.keys().all(|id| listed.contains(&id.as_str()) || open.contains(id)) {
-            return Ok(());
-        }
-        self.write(|tx| {
-            let mut places = places;
-            places.retain(|id, _| listed.contains(&id.as_str()) || open.contains(id));
-            let mut last = 0;
-            for id in listed {
-                last = match places.get(*id) {
-                    Some(place) if *place > last => *place,
-                    _ => tx.next_seq()?,
-                };
-                places.insert((*id).to_owned(), last);
-            }
-            tx.put(Table::Meta, PLACES, &places)
-        })
-    }
-
     /// Keeps what was read until its request is known: of the answers to one request only this
     /// one. Read again it waits no longer, and once given up it is not kept again. Never
     /// refused: who reads asks [`is_full`] first.
     pub fn shelve(&self, answer: &NewAnswer) -> Result<()> {
-        self.write(|tx| {
-            let (id, request_id) = (answer.id.as_bytes(), answer.request_id.as_bytes());
-            if answer.closes_request {
-                tx.drop_shelved(&answer.request_id, &answer.id)?;
-            }
-            let is_known = tx.get::<RequestRecord>(Table::Requests, request_id)?.is_some();
-            let given_up = !is_known && tx.is_noted(&answer.id, Unclaimed::UnknownRequest)?;
-            if given_up || tx.get::<Shelved>(Table::Shelf, id)?.is_some() {
-                return Ok(());
-            }
-            tx.give_place(&answer.id)?;
-            tx.put(Table::Shelf, id, &Shelved { answer: answer.clone(), seq: tx.next_seq()?, read_at: unix_now() })
-        })
-    }
-
-    /// The newest answer to a request not known here has no text: noted, and none older waits
-    /// any more. False if that is noted.
-    pub fn shelve_without_text(&self, id: &str, request_id: &str) -> Result<bool> {
-        self.write(|tx| {
-            tx.drop_shelved(request_id, "")?;
-            if tx.is_noted(id, Unclaimed::UnknownRequest)? {
-                return Ok(false);
-            }
-            tx.note(id, Unclaimed::UnknownRequest, Some(request_id)).map(|()| true)
-        })
-    }
-
-    /// The door has no answer to this request any more.
-    pub fn drop_shelved(&self, request_id: &str) -> Result<()> {
-        if !self.shelf()?.iter().any(|s| s.is_answer_to(request_id)) {
-            return Ok(());
-        }
-        self.write(|tx| tx.drop_shelved(request_id, ""))
+        self.write(|tx| tx.shelve(answer))
     }
 
     /// Moves it to the outbox if it is still on the shelf and its request is a customer's.
@@ -227,25 +171,6 @@ impl Store {
         Ok(left)
     }
 
-    /// The text of the request's newest answer was deleted before it was read: ends the
-    /// request if it is open, and tells the DAO once. False if that is done.
-    pub fn answer_expired(&self, request_id: &str) -> Result<bool> {
-        self.write(|tx| {
-            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
-            let key = request.key.as_str().as_bytes();
-            let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
-            let news = if m.state == InboxState::Closed {
-                m.report.is_none() && tx.report_expired(request_id)?
-            } else {
-                tx.close(&mut m, Ended::Expired)?;
-                tx.put(Table::Inbox, key, &m)?;
-                m.report.is_none()
-            };
-            tx.drop_replaced(&request, "")?;
-            Ok(news)
-        })
-    }
-
     /// [`Store::resolve`] for whichever part is uncertain. Returns its index.
     #[cfg(feature = "testing")]
     pub fn resolve_part(&self, id: &str, arrived: bool) -> Result<usize> {
@@ -256,49 +181,6 @@ impl Store {
             Ok(())
         })?;
         Ok(resolved)
-    }
-
-    /// The door needs no confirmation any more.
-    pub fn set_confirmed(&self, id: &str) -> Result<()> {
-        self.write(|tx| match tx.get::<OutboxRecord>(Table::Outbox, id.as_bytes())? {
-            Some(o) if !o.confirmed => tx.put_answer(OutboxRecord { confirmed: true, ..o }),
-            _ => Ok(()),
-        })
-    }
-
-    /// The answer no longer holds and nothing took its place. `open`: its request waits for
-    /// another one.
-    pub fn withdraw_answer(&self, id: &str, open: bool) -> Result<()> {
-        self.change_answer(id, |tx, o| {
-            o.holds = false;
-            o.drop_unless_held();
-            if open {
-                let request: RequestRecord = tx.need(Table::Requests, o.request_id.as_bytes(), "request")?;
-                let key = request.key.as_str().as_bytes();
-                let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
-                // without its body it could not be sent once more
-                if m.state == InboxState::Closed && m.body.is_some() {
-                    (m.state, m.closed_at, m.answered) = (InboxState::Open, None, false);
-                    tx.put(Table::Inbox, key, &m)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// The newest answer of the request has no text: nothing older goes out any more.
-    pub fn answer_without_text(&self, request_id: &str) -> Result<()> {
-        self.write(|tx| {
-            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
-            tx.drop_replaced(&request, "")?;
-            let key = request.key.as_str().as_bytes();
-            let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
-            tx.stop_waiting(&m)?;
-            (m.state, m.ended, m.closed_at) = (InboxState::Closed, Some(Ended::NoText), Some(unix_now()));
-            (m.closing, m.missing, m.answered) = (None, false, false);
-            (m.text, m.body) = (None, None);
-            tx.put(Table::Inbox, key, &m)
-        })
     }
 
     /// The DAO answered a report. False if it did so before.
@@ -320,29 +202,8 @@ impl Store {
         })
     }
 
-    /// Remembers a queue entry without a recipient. False if it is known for this reason.
-    /// `about`: the request it names, if the queue did not.
-    pub fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<bool> {
-        if self.notes()?.iter().any(|n| n.id == id && n.why == why) {
-            return Ok(false);
-        }
-        self.write(|tx| tx.note(id, why, about))?;
-        Ok(true)
-    }
-
     pub fn notes(&self) -> Result<Vec<Note>> {
         Ok(self.get(Table::Meta, NOTES)?.unwrap_or_default())
-    }
-
-    /// Forgets every note the queue no longer lists.
-    pub fn keep_notes(&self, listed: impl Fn(&str) -> bool) -> Result<()> {
-        let mut notes = self.notes()?;
-        let before = notes.len();
-        notes.retain(|n| listed(&n.id));
-        if notes.len() == before {
-            return Ok(());
-        }
-        self.write(|tx| tx.put(Table::Meta, NOTES, &notes))
     }
 
     /// Looks at the next `rows` records and deletes what ended more than [`MAP_KEPT`]
@@ -464,13 +325,136 @@ pub fn is_full(shelf: &[Shelved]) -> bool {
     shelf.len() >= SHELF_MAX || bytes >= SHELF_BYTES
 }
 
+/// What a reply can read and change.
 impl Tx<'_> {
-    pub(super) fn shelf(&self) -> Result<Vec<Shelved>> {
+    pub(crate) fn shelf(&self) -> Result<Vec<Shelved>> {
         self.all(Table::Shelf).map(in_order)
     }
 
-    /// Only the newest answer of a request holds.
-    fn drop_shelved(&self, request_id: &str, by: &str) -> Result<()> {
+    /// Answers with something left to do, in no order.
+    pub(crate) fn outgoing(&self) -> Result<Vec<OutboxRecord>> {
+        let mut found = Vec::new();
+        for id in self.outgoing_ids()? {
+            found.extend(self.answer(&id)?);
+        }
+        Ok(found)
+    }
+
+    /// Takes over the order of a new list. What it does not name keeps its place while there
+    /// is something to do for it.
+    pub(crate) fn put_in_order(&self, listed: &[&str]) -> Result<()> {
+        let mut places: HashMap<String, u64> = self.get(Table::Meta, PLACES)?.unwrap_or_default();
+        let open: Vec<String> = self.outgoing_ids()?.into_iter().chain(self.shelf()?.into_iter().map(|s| s.answer.id)).collect();
+        let in_order = listed.is_sorted_by_key(|id| places.get(*id)) && listed.iter().all(|id| places.contains_key(*id));
+        let is_used = |id: &String| listed.contains(&id.as_str()) || open.contains(id);
+        if in_order && places.keys().all(is_used) {
+            return Ok(());
+        }
+        places.retain(|id, _| is_used(id));
+        let mut last = 0;
+        for id in listed {
+            last = match places.get(*id) {
+                Some(place) if *place > last => *place,
+                _ => self.next_seq()?,
+            };
+            places.insert((*id).to_owned(), last);
+        }
+        self.put(Table::Meta, PLACES, &places)
+    }
+
+    /// See `Store::shelve`.
+    pub(crate) fn shelve(&self, answer: &NewAnswer) -> Result<()> {
+        if answer.closes_request {
+            self.drop_shelved(&answer.request_id, &answer.id)?;
+        }
+        let id = answer.id.as_bytes();
+        let given_up = self.request(&answer.request_id)?.is_none() && self.is_noted(&answer.id, Unclaimed::UnknownRequest)?;
+        if given_up || self.get::<Shelved>(Table::Shelf, id)?.is_some() {
+            return Ok(());
+        }
+        self.give_place(&answer.id)?;
+        self.put(Table::Shelf, id, &Shelved { answer: answer.clone(), seq: self.next_seq()?, read_at: unix_now() })
+    }
+
+    /// The text of the request's newest answer was deleted before it was read: ends the
+    /// request if it is open, and tells the DAO once. False if that is done. Nothing older
+    /// holds.
+    pub(crate) fn answer_expired(&self, request_id: &str) -> Result<bool> {
+        let request: RequestRecord = self.need(Table::Requests, request_id.as_bytes(), "request")?;
+        let key = request.key.as_str().as_bytes();
+        let mut m: InboxRecord = self.need(Table::Inbox, key, "message")?;
+        let news = if m.state == InboxState::Closed {
+            m.report.is_none() && self.report_expired(request_id)?
+        } else {
+            self.close(&mut m, Ended::Expired)?;
+            self.put(Table::Inbox, key, &m)?;
+            m.report.is_none()
+        };
+        self.drop_replaced(&request, "").map(|()| news)
+    }
+
+    /// The door needs no confirmation any more. False if that is known.
+    pub(crate) fn set_confirmed(&self, id: &str) -> Result<bool> {
+        match self.answer(id)? {
+            Some(o) if !o.confirmed => self.put_answer(OutboxRecord { confirmed: true, ..o }).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// The answer no longer holds and nothing took its place. `open`: its request waits for
+    /// another one.
+    pub(crate) fn withdraw_answer(&self, id: &str, open: bool) -> Result<()> {
+        let mut o: OutboxRecord = self.need(Table::Outbox, id.as_bytes(), "answer")?;
+        o.holds = false;
+        o.drop_unless_held();
+        if open {
+            let request: RequestRecord = self.need(Table::Requests, o.request_id.as_bytes(), "request")?;
+            let key = request.key.as_str().as_bytes();
+            let mut m: InboxRecord = self.need(Table::Inbox, key, "message")?;
+            // without its body it could not be sent once more
+            if m.state == InboxState::Closed && m.body.is_some() {
+                (m.state, m.closed_at, m.answered) = (InboxState::Open, None, false);
+                self.put(Table::Inbox, key, &m)?;
+            }
+        }
+        self.put_answer(o)
+    }
+
+    /// The newest answer of the request has no text: nothing older goes out any more.
+    pub(crate) fn answer_without_text(&self, request_id: &str) -> Result<()> {
+        let request: RequestRecord = self.need(Table::Requests, request_id.as_bytes(), "request")?;
+        self.drop_replaced(&request, "")?;
+        let key = request.key.as_str().as_bytes();
+        let mut m: InboxRecord = self.need(Table::Inbox, key, "message")?;
+        self.stop_waiting(&m)?;
+        (m.state, m.ended, m.closed_at) = (InboxState::Closed, Some(Ended::NoText), Some(unix_now()));
+        (m.closing, m.missing, m.answered) = (None, false, false);
+        (m.text, m.body) = (None, None);
+        self.put(Table::Inbox, key, &m)
+    }
+
+    /// Remembers a queue entry without a recipient. False if it is known for this reason.
+    /// `about`: the request it names, if the queue did not.
+    pub(crate) fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<bool> {
+        if self.is_noted(id, why)? {
+            return Ok(false);
+        }
+        let mut notes: Vec<Note> = self.get(Table::Meta, NOTES)?.unwrap_or_default();
+        notes.retain(|n| n.id != id);
+        notes.push(Note { id: id.to_owned(), why, about: about.map(str::to_owned) });
+        self.put(Table::Meta, NOTES, &notes).map(|()| true)
+    }
+
+    /// Forgets every note the queue no longer lists.
+    pub(crate) fn keep_notes(&self, listed: impl Fn(&str) -> bool) -> Result<()> {
+        let mut notes: Vec<Note> = self.get(Table::Meta, NOTES)?.unwrap_or_default();
+        let before = notes.len();
+        notes.retain(|n| listed(&n.id));
+        if notes.len() == before { Ok(()) } else { self.put(Table::Meta, NOTES, &notes) }
+    }
+
+    /// Only the newest answer of a request holds. `by`: that one, "" if it is nowhere.
+    pub(crate) fn drop_shelved(&self, request_id: &str, by: &str) -> Result<()> {
         for s in self.shelf()?.iter().filter(|s| s.is_answer_to(request_id) && s.answer.id != by) {
             self.remove(Table::Shelf, s.answer.id.as_bytes())?;
         }
@@ -494,14 +478,7 @@ impl Tx<'_> {
         Ok(notes.iter().any(|n| n.id == id && n.why == why))
     }
 
-    fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<()> {
-        let mut notes: Vec<Note> = self.get(Table::Meta, NOTES)?.unwrap_or_default();
-        notes.retain(|n| n.id != id);
-        notes.push(Note { id: id.to_owned(), why, about: about.map(str::to_owned) });
-        self.put(Table::Meta, NOTES, &notes)
-    }
-
-    fn outgoing(&self) -> Result<Vec<String>> {
+    fn outgoing_ids(&self) -> Result<Vec<String>> {
         Ok(self.get(Table::Meta, OUTGOING)?.unwrap_or_default())
     }
 
@@ -517,7 +494,7 @@ impl Tx<'_> {
 
     /// Keeps the list of answers with something left to do.
     pub(super) fn track(&self, id: &str, open: bool) -> Result<()> {
-        let mut ids = self.outgoing()?;
+        let mut ids = self.outgoing_ids()?;
         match (ids.iter().position(|i| i == id), open) {
             (None, true) => ids.push(id.to_owned()),
             (Some(at), false) => drop(ids.remove(at)),
@@ -665,20 +642,38 @@ impl Tx<'_> {
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub(super) struct Crash {
-    /// Commits to go, and whether the last one still happens.
-    at: std::sync::Mutex<Option<(u64, bool)>>,
+    at: std::sync::Mutex<Option<CrashAt>>,
 }
 
 #[cfg(feature = "testing")]
+#[derive(Debug)]
+struct CrashAt {
+    /// Commits to go.
+    left: u64,
+    /// Whether the last one still happens.
+    after: bool,
+    unwinds: bool,
+}
+
+/// What [`Store::kill_at`] unwinds with.
+#[cfg(test)]
+pub(crate) struct Killed;
+
+#[cfg(feature = "testing")]
 impl Crash {
-    pub(super) fn commit(&self, done: bool) {
+    /// True if this thread is to unwind here.
+    pub(super) fn commit(&self, done: bool) -> bool {
         let mut at = self.at.lock().expect("crash");
-        if let Some((left, after)) = at.as_mut() {
-            *left -= u64::from(!done);
-            if *left == 0 && *after == done {
-                std::process::abort();
-            }
+        let Some(c) = at.as_mut() else { return false };
+        c.left -= u64::from(!done);
+        if c.left > 0 || c.after != done {
+            return false;
         }
+        if !c.unwinds {
+            std::process::abort();
+        }
+        *at = None;
+        true
     }
 }
 
@@ -686,6 +681,17 @@ impl Crash {
 impl Store {
     /// Aborts the process at the `n`th commit from here, just before it or just after.
     pub fn abort_at(&self, n: u64, after: bool) {
-        *self.crash.at.lock().expect("crash") = Some((n, after));
+        *self.crash.at.lock().expect("crash") = Some(CrashAt { left: n, after, unwinds: false });
+    }
+
+    /// The same for a bridge that is only a part of this process: unwinds with [`Killed`].
+    #[cfg(test)]
+    pub(crate) fn kill_at(&self, n: u64, after: bool) {
+        *self.crash.at.lock().expect("crash") = Some(CrashAt { left: n, after, unwinds: true });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare(&self) {
+        *self.crash.at.lock().expect("crash") = None;
     }
 }

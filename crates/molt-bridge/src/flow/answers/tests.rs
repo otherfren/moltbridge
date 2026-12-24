@@ -10,6 +10,7 @@ use crate::net::{self, Kind};
 use crate::store::{Note, OutboxRecord, Part, PartMark, Private, RequestRecord, TelegramId, Unclaimed, NOBODY};
 use crate::telegram;
 
+mod commits;
 mod oracle;
 mod simulation;
 

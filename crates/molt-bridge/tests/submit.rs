@@ -410,9 +410,11 @@ async fn a_body_refused_from_the_start_goes_on_with_the_new_key() {
     b.run(|e| e.contains(&Event::KeyRefused { generation: 1 })).await;
     b.restart();
     b.s().add_door_key(&Private::new(key(1))).expect("renew");
+    let commits = *b.s().commits().borrow();
     let events = b.run(|e| taken(e) == 1).await;
     assert_eq!(events[0], Event::Rekeyed { key: b.inbox()[0].key.clone(), generation: 2 });
     assert!(matches!(events[1], Event::Taken { created: true, .. }));
+    assert_eq!(*b.s().commits().borrow() - commits, 4, "one before each call, one for each reply");
     assert_eq!((b.door.requests().len(), b.door.submits().len()), (1, 3));
 }
 

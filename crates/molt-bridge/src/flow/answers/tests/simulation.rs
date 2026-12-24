@@ -1,9 +1,11 @@
 //! Random days at the door and at Telegram, lived through by the real [`Desk`], [`Post`] and
-//! store. Time passes during the calls, and things happen meanwhile. `oracle` judges each
-//! step, and `judge` whether all arrived and was confirmed. A failure names its seed.
+//! store. Time passes during the calls, and things happen meanwhile. On most days the bridge
+//! is killed at some commit. `oracle` judges each step, and `judge` whether all arrived and was
+//! confirmed. A failure names its seed.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::consulate::{Answer, DaoMessage, Entry, Error, Queue, RequestResult, R
 use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{
-    Bot, Customer, CustomerState, Ended, IdempotencyKey, InboxState, NewAnswer, NewMessage, OutboxRecord, PartMark, Private, Profile,
+    Bot, Customer, CustomerState, Ended, IdempotencyKey, InboxState, Killed, NewAnswer, NewMessage, OutboxRecord, PartMark, Private, Profile,
     Store, TelegramId, NOBODY, SHELF_MAX,
 };
 use crate::telegram;
@@ -135,6 +137,67 @@ enum Turn {
     TakeReport(IdempotencyKey),
 }
 
+/// When the bridge is killed. With luck of its own: the days stay what they were without it.
+struct Kills {
+    rng: Rng,
+    more: u64,
+    /// At so many commits from here, just before or just after.
+    next: Option<(u64, bool)>,
+    /// Between two commits of one step. So many such steps are let through.
+    between: Option<u64>,
+}
+
+impl Kills {
+    fn new(seed: u64) -> Kills {
+        let mut rng = Rng(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
+        let more = if rng.one_in(3) { 0 } else { 1 + rng.below(4) };
+        let mut kills = Kills { rng, more, next: None, between: None };
+        kills.draw();
+        kills
+    }
+
+    fn draw(&mut self) {
+        (self.next, self.between) = (None, None);
+        if self.more > 0 {
+            self.more -= 1;
+            let far = [5, 50, 300][self.rng.below(3) as usize];
+            self.next = Some((1 + self.rng.below(far), self.rng.one_in(2)));
+            self.between = Some(self.rng.below(3));
+        }
+    }
+
+    fn arm(&self, store: &Store) {
+        match (self.next, self.between) {
+            (Some((n, _)), Some(0)) if n > 1 => store.kill_at(2, false),
+            (Some((n, after)), _) => store.kill_at(n, after),
+            _ => {}
+        }
+    }
+
+    fn lived(&mut self, commits: u64) {
+        if let Some((n, _)) = &mut self.next {
+            *n -= commits;
+        }
+        if commits > 1 {
+            self.between = self.between.map(|skip| skip.saturating_sub(1));
+        }
+    }
+}
+
+/// What became of a step of the bridge.
+enum Fate<R> {
+    Done(R),
+    /// Killed, and whether anything of it is in the store.
+    Killed(bool),
+}
+
+impl<R> Fate<R> {
+    /// Whether it counts as done.
+    fn counts(&self) -> bool {
+        !matches!(self, Fate::Killed(false))
+    }
+}
+
 type LastShelf = (Option<(usize, u64)>, Vec<String>);
 
 struct Flight {
@@ -191,6 +254,11 @@ struct World {
     newest: HashMap<String, String>,
     /// When what is on the shelf came there.
     since: HashMap<String, u64>,
+    /// Answers a result said do not hold. Only another one brings them back.
+    out_of_date: HashSet<String>,
+    kills: Kills,
+    /// Killed, and not started again yet.
+    is_dead: bool,
     /// Requests the submitter saw answered while no answer was stored, and when.
     looks: HashMap<String, u64>,
     oracle: Oracle,
@@ -450,6 +518,9 @@ impl World {
             heard: HashSet::new(),
             newest: HashMap::new(),
             since: HashMap::new(),
+            out_of_date: HashSet::new(),
+            kills: Kills::new(seed),
+            is_dead: false,
             looks: HashMap::new(),
             oracle: Oracle::new(Pace::default(), budget),
             calm: 0,
@@ -470,6 +541,46 @@ impl World {
     fn later(&mut self, at: u64, turn: Turn) {
         let i = self.plan.partition_point(|(t, _)| *t <= at);
         self.plan.insert(i, (at, turn));
+    }
+
+    /// One step of the bridge, which may be its last.
+    fn live<R>(&mut self, f: impl FnOnce(&mut World) -> R) -> Fate<R> {
+        let store = self.store.clone();
+        let count = || *store.commits().borrow();
+        let before = count();
+        self.kills.arm(&store);
+        let done = catch_unwind(AssertUnwindSafe(|| f(self)));
+        store.spare();
+        let commits = count() - before;
+        match done {
+            Ok(done) => {
+                self.kills.lived(commits);
+                Fate::Done(done)
+            }
+            Err(e) if e.is::<Killed>() => {
+                self.kills.draw();
+                self.is_dead = true;
+                Fate::Killed(commits > 0)
+            }
+            Err(e) => resume_unwind(e),
+        }
+    }
+
+    /// One reply is one commit.
+    fn heard_out(&mut self, what: &str, f: impl FnOnce(&mut World)) -> bool {
+        let commits = self.store.commits();
+        let before = *commits.borrow();
+        let fate = self.live(f);
+        if *commits.borrow() - before > 1 {
+            self.oracle.breaks("two commits for one reply", what.to_owned());
+        }
+        fate.counts()
+    }
+
+    fn start_again_if_dead(&mut self) {
+        if self.is_dead {
+            self.restart();
+        }
     }
 
     fn item(&self, id: &str) -> &Item {
@@ -543,6 +654,15 @@ impl World {
     }
 
     fn turn(&mut self, turn: Turn) {
+        let again = turn.clone();
+        if !self.does(turn) {
+            self.plan.insert(0, (self.t(), again));
+        }
+        self.start_again_if_dead();
+    }
+
+    /// False if the bridge was killed before anything of it was stored.
+    fn does(&mut self, turn: Turn) -> bool {
         let t = self.t();
         match turn {
             Turn::Submit(r) if self.state(&r) != Some(InboxState::New) => {}
@@ -550,16 +670,21 @@ impl World {
             Turn::Undecide(r) if self.state(&r) != Some(InboxState::Submitting) => {}
             Turn::Decide(r, _) if self.state(&r) != Some(InboxState::Undecided) => {}
             Turn::Undecide(r) => {
-                assert_eq!(self.store.leave_undecided(&self.requests[&r].key).expect("undecided"), None);
+                let key = self.requests[&r].key.clone();
+                if !self.live(|w| assert_eq!(w.store.leave_undecided(&key).expect("undecided"), None)).counts() {
+                    return false;
+                }
                 self.asked(&r).submitting = false;
             }
             Turn::Decide(r, again) => {
                 let m = self.store.message(&self.requests[&r].key).expect("read").expect("message");
                 let keys = m.undecided_keys(1).expect("undecided");
-                self.store.decide(m.key.as_str(), keys, again).expect("decided");
+                if !self.live(|w| w.store.decide(m.key.as_str(), keys, again).expect("decided")).counts() {
+                    return false;
+                }
                 self.asked(&r).submitting = again;
             }
-            Turn::Remove(chat, discard) => self.remove(chat, discard),
+            Turn::Remove(chat, discard) => return self.remove(chat, discard),
             Turn::Save => self.saved = Some(self.store.copy().expect("copy")),
             Turn::Restore => self.restore(),
             Turn::Room(n) => {
@@ -570,14 +695,20 @@ impl World {
                 let (key, chat) = (self.requests[&r].key.clone(), self.requests[&r].chat);
                 let active = self.active(chat);
                 self.set_active(chat, true);
-                assert!(self.store.store_body(&key, &body(), 1).expect("body"));
+                let done = self.live(|w| assert!(w.store.store_body(&key, &body(), 1).expect("body"))).counts();
                 self.set_active(chat, active);
+                if !done {
+                    return false;
+                }
                 self.asked(&r).submitting = true;
             }
             Turn::Known(r) => {
                 let (key, status) = (self.requests[&r].key.clone(), self.requests[&r].status);
                 let (ended, reports) = (self.ended(&r), self.reports_of(&r));
-                self.store.accepted(&key, &r, 7, status == Status::Answered, ended).expect("request id");
+                let is_answered = status == Status::Answered;
+                if !self.live(|w| w.store.accepted(&key, &r, 7, is_answered, ended).expect("request id")).counts() {
+                    return false;
+                }
                 self.reported(&r, reports);
                 self.asked(&r).known = Some(t);
             }
@@ -617,15 +748,20 @@ impl World {
             Turn::Look(r) => {
                 let (key, status) = (self.requests[&r].key.clone(), self.requests[&r].status);
                 if self.state(&r) != Some(InboxState::Open) {
-                    return;
+                    return true;
                 }
                 if let Some(ended) = self.ended(&r) {
                     let reports = self.reports_of(&r);
-                    self.store.end_request(&key, ended).expect("ended");
+                    if !self.live(|w| w.store.end_request(&key, ended).expect("ended")).counts() {
+                        return false;
+                    }
                     self.reported(&r, reports);
-                    return self.after_a_send();
+                    self.after_a_send();
+                    return true;
                 }
-                self.store.looked_up(&key, status == Status::Answered).expect("looked up");
+                if !self.live(|w| w.store.looked_up(&key, status == Status::Answered).expect("looked up")).counts() {
+                    return false;
+                }
                 if status == Status::Answered {
                     self.looks.insert(r, t);
                 }
@@ -644,17 +780,25 @@ impl World {
             }
             Turn::Return(_) => {}
             Turn::Resolve(id, part, arrived) => {
-                let done = self.store.resolve(&id, part, arrived);
-                assert!(done.is_ok() || self.is_restored, "{done:?}");
+                let fate = self.live(|w| {
+                    let done = w.store.resolve(&id, part, arrived);
+                    assert!(done.is_ok() || w.is_restored, "{done:?}");
+                });
+                if !fate.counts() {
+                    return false;
+                }
                 self.after_a_send();
             }
             Turn::TakeReport(key) if self.store.message(&key).expect("read").is_none_or(|m| m.state != InboxState::New) => {}
             Turn::TakeReport(key) => {
-                assert!(self.store.store_body(&key, &body(), 1).expect("body"));
+                if !self.live(|w| assert!(w.store.store_body(&key, &body(), 1).expect("body"))).counts() {
+                    return false;
+                }
                 if let Some((r, asked)) = self.requests.iter_mut().find(|(_, asked)| asked.key == key) {
                     asked.submitting = true;
                     let r = r.clone();
-                    return self.later(t, Turn::Known(r));
+                    self.later(t, Turn::Known(r));
+                    return true;
                 }
                 let r = format!("p{}", self.requests.len());
                 let asked = Asked { chat: NOBODY, key, status: Status::Open, expired: false, answer: None, submitting: true, known: None };
@@ -686,6 +830,7 @@ impl World {
                 }
             }
         }
+        true
     }
 
     /// As the status tells it.
@@ -713,7 +858,8 @@ impl World {
     fn restart(&mut self) {
         self.runs += 1;
         self.flights.clear();
-        self.store.settle_interrupted_sends().expect("settle");
+        while !matches!(self.live(|w| w.store.settle_interrupted_sends().expect("settle")), Fate::Done(())) {}
+        self.is_dead = false;
         self.desk = Desk::new(self.store.clone(), Pace::default());
         self.post = Post::new(self.store.clone(), Pace::default());
         self.told = Standing::default();
@@ -724,11 +870,16 @@ impl World {
         self.after_a_send();
     }
 
-    fn remove(&mut self, chat: TelegramId, discard: bool) {
+    fn remove(&mut self, chat: TelegramId, discard: bool) -> bool {
         let shelf = self.shelf();
         let known = |i: &&Item| i.chat == chat && self.requests[&i.request].known.is_some();
         let theirs = self.items.iter().filter(known).find(|i| shelf.contains(&i.id)).map(|i| i.id.clone());
-        if self.store.remove(chat, discard).is_ok_and(|done| done.removed) {
+        let is_there = |w: &World| w.store.customer(chat).expect("read").is_some();
+        let was_there = is_there(self);
+        if !self.live(|w| drop(w.store.remove(chat, discard))).counts() {
+            return false;
+        }
+        if was_there && !is_there(self) {
             if let Some(id) = theirs {
                 self.oracle.breaks("removed with a text on the shelf", id);
             }
@@ -741,6 +892,7 @@ impl World {
             self.heard.retain(|id| shelf.contains(id) || items.iter().any(|i| i.id == *id && i.chat != chat));
         }
         self.after_a_send();
+        true
     }
 
     /// The store is as it was at [`Turn::Save`]; the door and the customers are not.
@@ -800,6 +952,7 @@ impl World {
         self.looks.clear();
         self.newest.clear();
         self.since.clear();
+        self.out_of_date.clear();
         self.restart();
     }
 
@@ -842,9 +995,14 @@ impl World {
 
     fn send(&mut self) {
         self.post_wakes = loop {
-            let letter = match self.post.next(&self.told, self.now).expect("store") {
-                Ok(letter) => letter,
-                Err(until) => break until,
+            let letter = match self.live(|w| w.post.next(&w.told, w.now).expect("store")) {
+                Fate::Done(Ok(letter)) => letter,
+                Fate::Done(Err(until)) => break until,
+                // it never went
+                Fate::Killed(_) => {
+                    self.restart();
+                    break None;
+                }
             };
             let outgoing = self.store.outgoing().expect("read");
             let at = outgoing.iter().position(|o| o.id == letter.id).expect("stored");
@@ -855,7 +1013,7 @@ impl World {
                 self.oracle.breaks("another text or customer", format!("{part:?}"));
             }
             let is_older = item.is_answer && self.newest.get(&item.request).is_some_and(|id| *id != item.id);
-            if is_older {
+            if is_older || self.out_of_date.contains(&item.id) {
                 self.oracle.breaks("an older answer sent", format!("{part:?}"));
             }
             if !self.out.insert(part.clone()) {
@@ -882,12 +1040,13 @@ impl World {
                 }
             }
         }
-        self.post.ended(f.chat, f.id, f.part, f.result, self.now, &|_| ()).expect("store");
+        self.heard_out("a send", |w| w.post.ended(f.chat, f.id, f.part, f.result, w.now, &|_| ()).expect("store"));
         if !self.active(f.chat) && t >= self.active_from[&f.chat] {
             let at = t + self.rng.below(900);
             self.calm = self.calm.max(at);
             self.later(at, Turn::Return(f.chat));
         }
+        self.start_again_if_dead();
         self.after_a_send();
     }
 
@@ -1034,9 +1193,18 @@ impl World {
             Step::Do(Task::Read { request_id, .. }) if self.requests[request_id].submitting => Some(request_id.clone()),
             _ => None,
         };
-        let early = early.filter(|_| self.rng.one_in(3));
-        if let Some(r) = early.clone().filter(|_| self.rng.one_in(4)) {
-            self.turn(Turn::Answer(r, None));
+        // more often with one on the shelf, which this may be about
+        let shelf = self.store.shelf().expect("read");
+        let waits = early.as_ref().is_some_and(|r| shelf.iter().any(|s| s.is_answer_to(r)));
+        let early = early.filter(|_| self.rng.one_in(if waits { 2 } else { 3 }));
+        if let Some(r) = early.clone() {
+            match self.rng.below(7) {
+                0 => self.turn(Turn::Answer(r, None)),
+                1 => self.turn(Turn::Expire(r)),
+                2 => self.turn(Turn::Withdraw(r, Status::Open)),
+                3 => self.turn(Turn::Withdraw(r, Status::Discarded)),
+                _ => {}
+            }
         }
         let reply = self.says(&step);
         if let Some(r) = early {
@@ -1057,9 +1225,6 @@ impl World {
             return;
         }
 
-        if let (Ok(Reply::Message(m)), Step::Do(Task::ReadMessage { .. })) = (&reply, &step) {
-            self.named.insert(m.id.clone());
-        }
         let text = match &reply {
             Ok(Reply::Message(m)) => Some((m.id.clone(), false)),
             Ok(Reply::Result(r)) => r.answer.as_ref().map(|a| (a.id.clone(), true)),
@@ -1068,23 +1233,33 @@ impl World {
         let outgoing = self.store.outgoing().expect("read");
         self.oracle.update(self.needs(&outgoing), &outgoing, self.now);
         let news = self.judged(&step, &reply, &outgoing);
-        if let Ok(Reply::Result(r)) = &reply {
-            self.shown(r);
-        }
         let gate = self.gate.clone();
         let pass = gate.enter(1, self.now).expect("free");
-        self.desk.replied(&step, reply, view, &pass, self.now, &|_| ()).expect("store");
+        let given = reply.clone();
+        let is_heard = self.heard_out(&format!("{step:?}: {reply:?}"), |w| {
+            w.desk.replied(&step, given, view, &pass, w.now, &|_| ()).expect("store");
+        });
+        drop(pass);
+        if !is_heard {
+            return self.restart();
+        }
+        match &reply {
+            Ok(Reply::Message(m)) if matches!(step, Step::Do(Task::ReadMessage { .. })) => drop(self.named.insert(m.id.clone())),
+            Ok(Reply::Result(r)) => self.shown(r, &step),
+            _ => {}
+        }
         if let Some((id, is_answer)) = text.filter(|(id, _)| self.item(id).chat != NOBODY) {
             self.kept(id, is_answer, &step);
         }
         news(self);
+        self.start_again_if_dead();
         if matches!(step, Step::Do(Task::Read { .. } | Task::Check { .. } | Task::Answered { .. })) {
             self.after_a_send();
         }
     }
 
     /// Of the answers to one request only the one the last result shows is kept.
-    fn shown(&mut self, r: &RequestResult) {
+    fn shown(&mut self, r: &RequestResult, step: &Step) {
         let (request, items) = (&r.request.id, &self.items);
         let of_it = |id: &str| items.iter().any(|i| i.id == id && i.is_answer && i.request == *request);
         let (oracle, expired) = (&self.oracle, r.request.status == Status::Answered);
@@ -1092,9 +1267,15 @@ impl World {
             Some(a) => a.id == id,
             None => expired && oracle.is_named(id),
         };
+        let is_checked = |id: &str| expired && matches!(step, Step::Do(Task::Check { id: asked, .. }) if asked == id);
+        let left = items.iter().filter(|i| of_it(&i.id) && !stays(&i.id) && !is_checked(&i.id));
+        self.out_of_date.extend(left.map(|i| i.id.clone()));
         self.heard.retain(|id| !of_it(id) || stays(id));
         match &r.answer {
-            Some(a) => drop(self.newest.insert(request.clone(), a.id.clone())),
+            Some(a) => {
+                self.out_of_date.remove(&a.id);
+                self.newest.insert(request.clone(), a.id.clone());
+            }
             None if self.newest.get(request).is_some_and(|id| !stays(id)) => drop(self.newest.remove(request)),
             None => {}
         }
@@ -1189,13 +1370,15 @@ impl World {
             Ok(Reply::Result(r)) => {
                 let stored = self.store.outbox().expect("read");
                 let of_it = |o: &&OutboxRecord| o.is_answer && o.holds && task.request_id() == Some(&o.request_id);
-                let named = stored.iter().filter(of_it).find(|o| self.oracle.is_named(&o.id)).cloned();
+                let on_shelf = self.store.shelf().expect("read").into_iter().filter(|s| s.is_answer_to(&r.request.id));
+                let mut last = stored.iter().filter(of_it).map(|o| o.id.clone()).chain(on_shelf.map(|s| s.answer.id));
+                let named = last.find(|id| self.oracle.is_named(id));
                 let expired = r.request.status == Status::Answered;
                 let holds = match &r.answer {
                     Some(a) => Some(a.id.clone()),
                     // only the text is deleted, of the one that held last
                     None if expired && is_check => Some(task.id().to_owned()),
-                    None if expired => named.map(|o| o.id.clone()),
+                    None if expired => named,
                     None => None,
                 };
                 // to a report: whichever it is goes to nobody
@@ -1224,7 +1407,10 @@ impl World {
             // nothing comes between a reply and this; what is taken from the shelf stays named
             self.named.extend(self.shelf());
             self.nothing_lost();
-            let view = self.desk.view(self.now, &|_| ()).expect("store");
+            let Fate::Done(view) = self.live(|w| w.desk.view(w.now, &|_| ()).expect("store")) else {
+                self.restart();
+                continue;
+            };
             self.oracle.look(self.needs(&view.outgoing), &view.outgoing, self.now);
             for o in view.outgoing.iter().filter(|o| o.to_confirm()) {
                 let t = self.t();
@@ -1232,7 +1418,11 @@ impl World {
             }
             self.told = self.desk.standing(&view, self.now);
             self.oracle.held(&self.told.good, &view.outgoing, self.now);
+            let run = self.runs;
             self.send();
+            if self.runs != run {
+                continue;
+            }
             // the submitter asks as well
             if self.rng.one_in(3) && self.gate.poll(Poll::Status, self.now).is_ok() {
                 self.oracle.polled(self.now);

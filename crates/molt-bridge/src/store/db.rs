@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -359,12 +360,17 @@ impl Store {
     /// The first submit, or the first since the last such refusal, was refused for certain.
     /// Returns the reason if this let the message be closed.
     pub(crate) fn not_taken(&self, key: &IdempotencyKey) -> Result<Option<Ended>> {
+        self.change_message(key, |tx, m| tx.not_taken(m))
+    }
+
+    /// The same for the key it went with; from now on it goes with this one.
+    pub(crate) fn not_taken_with_old_key(&self, key: &IdempotencyKey, generation: u32) -> Result<Option<Ended>> {
         self.change_message(key, |tx, m| {
-            if m.request_id.is_some() {
-                return Err(Error::Illegal("the door took it"));
+            let ended = tx.not_taken(m)?;
+            if ended.is_none() {
+                tx.rekey(m, generation)?;
             }
-            sent_body(m)?.maybe_taken = false;
-            tx.close_as_wished(m)
+            Ok(ended)
         })
     }
 
@@ -431,10 +437,7 @@ impl Store {
 
     /// The door knows the request, and says whether it is answered.
     pub(crate) fn looked_up(&self, key: &IdempotencyKey, answered: bool) -> Result<()> {
-        self.change_message(key, |_, m| {
-            (m.missing, m.answered) = (false, answered && m.state == InboxState::Open);
-            Ok(())
-        })
+        self.write(|tx| tx.looked_up(key, answered))
     }
 
     /// From now on the body goes with another key. Refused if the door may have taken it,
@@ -558,18 +561,43 @@ impl Store {
     }
 
     pub(super) fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
-        let tx = Tx { tx: begin_write(&self.db)?, sealer: &self.sealer };
+        let tx = self.begin()?;
         let out = f(&tx)?;
+        self.commit(tx).map(|()| out)
+    }
+
+    /// For all that follows from one reply: read, decided and stored in one commit, or in none
+    /// if nothing follows.
+    pub(crate) fn reply<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
+        let tx = self.begin()?;
+        let out = f(&tx)?;
+        if tx.has_news.get() {
+            self.commit(tx)?;
+        }
+        Ok(out)
+    }
+
+    fn begin(&self) -> Result<Tx<'_>> {
+        Ok(Tx { tx: begin_write(&self.db)?, sealer: &self.sealer, has_news: Cell::new(false) })
+    }
+
+    fn commit(&self, tx: Tx) -> Result<()> {
         if self.counting.load(Ordering::Relaxed) {
             tx.count_commit()?;
         }
         #[cfg(feature = "testing")]
-        self.crash.commit(false);
+        if self.crash.commit(false) {
+            // redb does not roll back while unwinding
+            drop(tx);
+            unwind();
+        }
         tx.tx.commit()?;
-        #[cfg(feature = "testing")]
-        self.crash.commit(true);
         self.commits.send_modify(|n| *n += 1);
-        Ok(out)
+        #[cfg(feature = "testing")]
+        if self.crash.commit(true) {
+            unwind();
+        }
+        Ok(())
     }
 
     pub(super) fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
@@ -581,6 +609,14 @@ impl Store {
     pub(super) fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
         read_all(&self.sealer, t, &self.db.begin_read()?.open_table(definition(t))?)
     }
+}
+
+#[cfg(feature = "testing")]
+fn unwind() -> ! {
+    #[cfg(test)]
+    std::panic::resume_unwind(Box::new(super::answers::Killed));
+    #[cfg(not(test))]
+    unreachable!("only unit tests arm it")
 }
 
 enum Added {
@@ -600,9 +636,33 @@ fn text_len(text: &Option<Private>) -> usize {
     text.as_ref().map_or(0, |t| t.expose().len())
 }
 
-pub(super) struct Tx<'a> {
+pub(crate) struct Tx<'a> {
     pub(super) tx: WriteTransaction,
     pub(super) sealer: &'a Sealer,
+    has_news: Cell<bool>,
+}
+
+/// What a reply can read and change.
+impl Tx<'_> {
+    pub(crate) fn request(&self, request_id: &str) -> Result<Option<RequestRecord>> {
+        self.get(Table::Requests, request_id.as_bytes())
+    }
+
+    pub(crate) fn message(&self, key: &IdempotencyKey) -> Result<Option<InboxRecord>> {
+        self.get(Table::Inbox, key.as_str().as_bytes())
+    }
+
+    pub(crate) fn answer(&self, id: &str) -> Result<Option<OutboxRecord>> {
+        self.get(Table::Outbox, id.as_bytes())
+    }
+
+    /// See `Store::looked_up`.
+    pub(crate) fn looked_up(&self, key: &IdempotencyKey, answered: bool) -> Result<()> {
+        let id = key.as_str().as_bytes();
+        let mut m: InboxRecord = self.need(Table::Inbox, id, "message")?;
+        (m.missing, m.answered) = (false, answered && m.state == InboxState::Open);
+        self.put(Table::Inbox, id, &m)
+    }
 }
 
 impl Tx<'_> {
@@ -694,12 +754,15 @@ impl Tx<'_> {
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Malformed(t.name()))?);
         let blob = self.sealer.seal(t, &k, &plain)?;
         self.tx.open_table(definition(t))?.insert(k.as_slice(), blob.as_slice())?;
+        self.has_news.set(true);
         Ok(())
     }
 
     pub(super) fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
         let k = self.sealer.record_key(t, id);
-        self.tx.open_table(definition(t))?.remove(k.as_slice())?;
+        if self.tx.open_table(definition(t))?.remove(k.as_slice())?.is_some() {
+            self.has_news.set(true);
+        }
         Ok(())
     }
 
@@ -714,6 +777,7 @@ impl Tx<'_> {
         }
         for k in gone {
             table.remove(k.as_slice())?;
+            self.has_news.set(true);
         }
         Ok(())
     }
@@ -817,7 +881,7 @@ impl Tx<'_> {
     }
 
     /// See `Store::store_answer`.
-    pub(super) fn store_answer(&self, answer: &NewAnswer) -> Result<bool> {
+    pub(crate) fn store_answer(&self, answer: &NewAnswer) -> Result<bool> {
         let old: Option<OutboxRecord> = self.get(Table::Outbox, answer.id.as_bytes())?;
         let to_send = old.as_ref().is_none_or(|o| o.parts.iter().any(|p| p.mark == PartMark::Dropped));
         if !to_send && !answer.closes_request {
@@ -870,6 +934,14 @@ impl Tx<'_> {
         (m.closing, m.missing, m.answered) = (None, false, false);
         (m.text, m.body) = (None, None);
         Ok(())
+    }
+
+    fn not_taken(&self, m: &mut InboxRecord) -> Result<Option<Ended>> {
+        if m.request_id.is_some() {
+            return Err(Error::Illegal("the door took it"));
+        }
+        sent_body(m)?.maybe_taken = false;
+        self.close_as_wished(m)
     }
 
     fn close_as_wished(&self, m: &mut InboxRecord) -> Result<Option<Ended>> {

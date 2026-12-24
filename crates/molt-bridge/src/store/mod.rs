@@ -9,9 +9,11 @@ mod seal;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use answers::Killed;
 pub use answers::{is_full, Sweep, MAP_KEPT, SHELF_BYTES, SHELF_KEPT, SHELF_MAX};
 pub use db::Store;
-pub(crate) use db::unix_now;
+pub(crate) use db::{unix_now, Tx};
 pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,

@@ -189,12 +189,12 @@ fn a_withdrawn_answer_opens_its_request_again() {
     let s = p.create();
     let key = open_request(&s);
     s.store_answer(&answer("a1", &["x", "y"])).expect("answer");
-    s.withdraw_answer("a1", true).expect("withdraw");
+    s.reply(|tx| tx.withdraw_answer("a1", true)).expect("withdraw");
     assert_eq!((marks(&s, "a1"), state_of(&s, &key)), (vec![DROPPED, DROPPED], InboxState::Open));
     let m = s.message(&key).expect("read").expect("message");
     assert!(m.body.is_some() && m.closed_at.is_none(), "it can be sent once more");
     s.store_answer(&answer("a2", &["x"])).expect("answer");
-    s.withdraw_answer("a2", false).expect("withdraw");
+    s.reply(|tx| tx.withdraw_answer("a2", false)).expect("withdraw");
     assert_eq!((marks(&s, "a2"), state_of(&s, &key)), (vec![DROPPED], InboxState::Closed));
     assert!(outgoing(&s).is_empty() && reports(&s).is_empty());
 }
@@ -208,9 +208,9 @@ fn what_is_done_leaves_the_outgoing_list() {
     assert_eq!(outgoing(&s), ["a1"]);
     send(&s, "a1", 0);
     assert_eq!(outgoing(&s), ["a1"], "to be confirmed");
-    s.set_confirmed("a1").expect("confirmed");
-    s.set_confirmed("a1").expect("twice");
-    s.set_confirmed("a9").expect("deleted meanwhile");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("twice");
+    s.reply(|tx| tx.set_confirmed("a9")).expect("deleted meanwhile");
     assert_eq!(outgoing(&s), Vec::<String>::new());
     // the list alone is read, not the history
     s.store_answer(&answer("a2", &["y"])).expect("answer");
@@ -229,7 +229,7 @@ fn a_removed_customer_leaves_nothing_outgoing() {
     s.store_answer(&answer("a1", &["x"])).expect("answer");
     send(&s, "a1", 0);
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))), "the door waits for a word");
-    s.set_confirmed("a1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(outgoing(&s), Vec::<String>::new());
 }
@@ -260,18 +260,18 @@ fn entries_without_a_recipient_are_noted_once() {
     let p = Place::new();
     let s = p.create();
     let mut commits = s.commits();
-    assert!(s.note("x", Unclaimed::NoText, None).expect("note"));
-    assert!(s.note("y", Unclaimed::UnknownRequest, None).expect("note"));
+    assert!(s.reply(|tx| tx.note("x", Unclaimed::NoText, None)).expect("note"));
+    assert!(s.reply(|tx| tx.note("y", Unclaimed::UnknownRequest, None)).expect("note"));
     commits.borrow_and_update();
-    assert!(!s.note("x", Unclaimed::NoText, None).expect("note"));
-    s.keep_notes(|_| true).expect("keep");
+    assert!(!s.reply(|tx| tx.note("x", Unclaimed::NoText, None)).expect("note"));
+    s.reply(|tx| tx.keep_notes(|_| true)).expect("keep");
     assert!(!commits.has_changed().expect("open"), "no write without news");
     drop(s);
     let s = p.open();
-    s.keep_notes(|id| id == "y").expect("keep");
+    s.reply(|tx| tx.keep_notes(|id| id == "y")).expect("keep");
     assert_eq!(s.notes().expect("notes"), [Note { id: "y".into(), why: Unclaimed::UnknownRequest, about: None }]);
-    assert!(s.note("x", Unclaimed::NoText, None).expect("note"), "listed again");
-    assert!(s.note("y", Unclaimed::NoText, None).expect("note"), "its request is known by now");
+    assert!(s.reply(|tx| tx.note("x", Unclaimed::NoText, None)).expect("note"), "listed again");
+    assert!(s.reply(|tx| tx.note("y", Unclaimed::NoText, None)).expect("note"), "its request is known by now");
     let y = Note { id: "y".into(), why: Unclaimed::NoText, about: None };
     assert_eq!(s.notes().expect("notes").into_iter().filter(|n| n.id == "y").collect::<Vec<_>>(), [y]);
 }
@@ -294,7 +294,7 @@ fn a_closed_request_is_forgotten_after_thirty_days() {
     assert_eq!(run(now + MAP_KEPT + 60), 1, "the answer is not sent");
     send(&s, "a1", 0);
     assert_eq!(run(now + MAP_KEPT + 60), 0, "nor confirmed");
-    s.set_confirmed("a1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
     assert_eq!(run(now + MAP_KEPT - 60), 0);
     assert_eq!(s.message(&key).expect("read").expect("message").closed_at.map(|t| (t - now).abs() < 60), Some(true));
     assert_eq!(run(now + MAP_KEPT + 60), 1);
@@ -343,14 +343,14 @@ fn an_answer_nobody_can_read_ends_its_request_until_one_with_text_comes() {
     let s = p.create();
     let key = open_request(&s);
     s.store_answer(&answer("a1", &["x"])).expect("answer");
-    s.answer_without_text("r1").expect("replaced");
+    s.reply(|tx| tx.answer_without_text("r1")).expect("replaced");
     assert_eq!((marks(&s, "a1"), outgoing(&s)), (vec![DROPPED], vec![]));
     let find = || s.message(&key).expect("read").expect("message");
     assert_eq!((find().ended, find().text), (Some(Ended::NoText), None));
-    s.answer_without_text("r1").expect("again");
+    s.reply(|tx| tx.answer_without_text("r1")).expect("again");
     s.store_answer(&answer("a2", &["y"])).expect("next");
     assert_eq!((find().ended, marks(&s, "a2")), (None, vec![PENDING]));
-    assert!(matches!(s.answer_without_text("r9"), Err(Error::Unknown("request"))));
+    assert!(matches!(s.reply(|tx| tx.answer_without_text("r9")), Err(Error::Unknown("request"))));
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn a_withdrawn_part_that_did_not_go_stays_withdrawn() {
         open_request(&s);
         s.store_answer(&answer("a1", &["x", "y"])).expect("answer");
         s.begin_part("a1", 0).expect("begin");
-        if textless { s.answer_without_text("r1") } else { s.withdraw_answer("a1", true) }.expect("no longer");
+        if textless { s.reply(|tx| tx.answer_without_text("r1")) } else { s.reply(|tx| tx.withdraw_answer("a1", true)) }.expect("no longer");
         s.mark_part("a1", 0, PENDING).expect("not sent");
         assert_eq!(marks(&s, "a1"), [DROPPED, DROPPED]);
         s.store_answer(&answer("a1", &["x", "y"])).expect("holds again");
@@ -376,7 +376,7 @@ fn an_answer_that_holds_again_while_on_its_way_is_sent() {
     open_request(&s);
     s.store_answer(&answer("a1", &["x"])).expect("answer");
     s.begin_part("a1", 0).expect("begin");
-    s.withdraw_answer("a1", true).expect("withdraw");
+    s.reply(|tx| tx.withdraw_answer("a1", true)).expect("withdraw");
     assert!(!s.answer("a1").expect("read").expect("answer").holds);
     assert!(!s.store_answer(&answer("a1", &["x"])).expect("holds again"), "nothing new to send");
     s.mark_part("a1", 0, PENDING).expect("not sent");
@@ -390,7 +390,7 @@ fn a_sent_answer_that_holds_again_drops_the_one_that_replaced_it() {
     let key = open_request(&s);
     s.store_answer(&answer("a1", &["x"])).expect("answer");
     send(&s, "a1", 0);
-    s.set_confirmed("a1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
     s.store_answer(&answer("a2", &["y"])).expect("next");
     assert!(!s.store_answer(&answer("a1", &["x"])).expect("again"), "it was sent");
     assert_eq!((marks(&s, "a1"), marks(&s, "a2")), (vec![SENT], vec![DROPPED]));
@@ -449,7 +449,7 @@ fn a_failed_answer_is_confirmed_once_its_report_is_taken() {
     s.fail_answer("a1").expect("fail");
     assert_eq!(outgoing(&s), ["a1"]);
     assert!(s.outgoing().expect("outgoing")[0].to_confirm());
-    s.set_confirmed("a1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
     assert!(outgoing(&s).is_empty());
 
     s.store_answer(&answer("a2", &["x"])).expect("answer");
@@ -469,26 +469,26 @@ fn an_answer_that_expired_unread_is_reported_once() {
     let key = open_request(&s);
     s.end_request(&key, Ended::Expired).expect("a status says so");
     assert_eq!(reports(&s), std::slice::from_ref(&want));
-    assert!(!s.answer_expired("r1").expect("a result as well"));
+    assert!(!s.reply(|tx| tx.answer_expired("r1")).expect("a result as well"));
     assert_eq!(reports(&s), std::slice::from_ref(&want));
     // expired itself, it is no reason for another one
     let report = s.inbox().expect("inbox").pop().expect("report").key;
     s.store_body(&report, &Private::new("{}"), 1).expect("body");
     s.store_request_id(&report, "r2", 9).expect("taken");
-    assert!(!s.answer_expired("r2").expect("expired"));
+    assert!(!s.reply(|tx| tx.answer_expired("r2")).expect("expired"));
     assert_eq!((s.inbox().expect("inbox").len(), state_of(&s, &report)), (2, InboxState::Closed));
 
     let p = Place::new();
     let s = p.create();
     let key = open_request(&s);
-    assert!(s.answer_expired("r1").expect("a result says so"));
+    assert!(s.reply(|tx| tx.answer_expired("r1")).expect("a result says so"));
     let m = s.message(&key).expect("read").expect("message");
     assert_eq!((m.ended, reports(&s)), (Some(Ended::Expired), vec![want.clone()]));
     let p = Place::new();
     let s = p.create();
     open_request(&s);
     s.store_answer(&answer("a1", &["x"])).expect("answer");
-    assert!(s.answer_expired("r1").expect("the next one was never read"));
+    assert!(s.reply(|tx| tx.answer_expired("r1")).expect("the next one was never read"));
     assert_eq!((reports(&s), marks(&s, "a1")), (vec![want], vec![DROPPED]));
 }
 
@@ -524,7 +524,7 @@ fn a_failure_the_dao_was_not_told_of_is_never_forgotten() {
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
     s.settle_untold("a1").expect("the operator told them");
     assert_eq!(run(), 0, "to be confirmed");
-    s.set_confirmed("a1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a1")).expect("confirmed");
     assert_eq!((run(), s.outbox().expect("outbox").len()), (1, 0));
 }
 
@@ -535,15 +535,15 @@ fn what_is_to_be_sent_keeps_the_order_of_the_queue() {
     open_request(&s);
     let dao = |id: &str| NewAnswer { closes_request: false, ..answer(id, &["x", "y"]) };
     let ids = |s: &Store| s.outgoing().expect("read").into_iter().map(|o| o.id).collect::<Vec<_>>();
-    s.put_in_order(&["m1", "m2", "m3"]).expect("order");
+    s.reply(|tx| tx.put_in_order(&["m1", "m2", "m3"])).expect("order");
     s.store_answer(&dao("m3")).expect("store");
     s.store_answer(&dao("m1")).expect("store");
     assert_eq!(ids(&s), ["m1", "m3"]);
     // off the queue, it keeps its place; listed anew it goes to the end
-    s.put_in_order(&["m2", "m3"]).expect("order");
+    s.reply(|tx| tx.put_in_order(&["m2", "m3"])).expect("order");
     s.store_answer(&dao("m2")).expect("store");
     assert_eq!(ids(&s), ["m1", "m2", "m3"]);
-    s.put_in_order(&["m2", "m3", "m1"]).expect("order");
+    s.reply(|tx| tx.put_in_order(&["m2", "m3", "m1"])).expect("order");
     assert_eq!(ids(&s), ["m2", "m3", "m1"]);
     drop(s);
     let s = p.open();
@@ -552,8 +552,8 @@ fn what_is_to_be_sent_keeps_the_order_of_the_queue() {
     assert!(s.begin_part("m1", 0).expect("begin").is_some());
     assert_eq!(ids(&s), ["m1", "m2", "m3"]);
     // the places of what is over go
-    s.put_in_order(&["m2", "m9"]).expect("order");
-    s.put_in_order(&["m2"]).expect("order");
+    s.reply(|tx| tx.put_in_order(&["m2", "m9"])).expect("order");
+    s.reply(|tx| tx.put_in_order(&["m2"])).expect("order");
     let mut places: Vec<String> = s.places().expect("read").into_keys().collect();
     places.sort();
     assert_eq!(places, ["m1", "m2", "m3"]);
@@ -599,13 +599,12 @@ fn on_the_shelf(s: &Store) -> Vec<String> {
 #[test]
 fn whatever_a_result_shows_takes_the_older_answer_off_the_shelf_in_one_commit() {
     type Shown = fn(&Store);
-    let shown: [(Shown, bool, &[&str]); 6] = [
+    let shown: [(Shown, bool, &[&str]); 5] = [
         (|s| s.shelve(&answer("a2", &["y"])).expect("shelve"), false, &["m1", "a2"]),
-        (|s| assert!(s.shelve_without_text("a2", "r1").expect("note")), false, &["m1"]),
-        (|s| s.drop_shelved("r1").expect("drop"), false, &["m1"]),
+        (|s| s.reply(|tx| tx.drop_shelved("r1", "")).expect("drop"), false, &["m1"]),
         (|s| assert!(s.store_answer(&answer("a2", &["y"])).expect("store")), true, &["m1"]),
-        (|s| s.answer_without_text("r1").expect("no text"), true, &["m1"]),
-        (|s| assert!(s.answer_expired("r1").expect("expired")), true, &["m1"]),
+        (|s| s.reply(|tx| tx.answer_without_text("r1")).expect("no text"), true, &["m1"]),
+        (|s| assert!(s.reply(|tx| tx.answer_expired("r1")).expect("expired")), true, &["m1"]),
     ];
     for (i, (show, is_known, want)) in shown.into_iter().enumerate() {
         let p = Place::new();

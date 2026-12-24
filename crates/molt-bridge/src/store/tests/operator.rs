@@ -58,7 +58,7 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     refused("does not know of yet");
     let inbox = s.inbox().expect("inbox");
     assert!(inbox.iter().all(|m| m.report.is_some() || (m.state == InboxState::Closed && m.text.is_none())));
-    s.set_confirmed("a").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a")).expect("confirmed");
     assert_eq!(s.remove(who, false).expect("done"), Removal { removed: true, messages: 0, answers: 0 });
     assert_eq!(s.customer(who).expect("read"), None);
     assert!(s.inbox().expect("inbox").iter().all(|m| m.report.is_some()), "the DAO is still told");
@@ -84,7 +84,7 @@ fn a_text_on_the_shelf_counts_for_a_removal_if_its_request_is_theirs() {
     assert_eq!(done, Removal { removed: false, messages: 0, answers: 1 }, "the DAO has to be told");
     let told: Vec<_> = s.inbox().expect("inbox").into_iter().filter_map(|m| m.report).map(|r| (r.outcome, r.answer_id)).collect();
     assert_eq!(told, [(Outcome::Failed, Some("m1".into()))]);
-    s.set_confirmed("m1").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("m1")).expect("confirmed");
     assert!(s.remove(who, false).expect("nobody's does not count").removed);
     let left: Vec<String> = s.shelf().expect("read").into_iter().map(|s| s.answer.id).collect();
     assert_eq!(left, ["m9"]);
@@ -171,7 +171,7 @@ fn a_removal_waits_for_the_confirmation() {
     s.mark_part("a", 0, PartMark::Sent { message_id: Some(1) }).expect("sent");
     let e = s.remove(TelegramId(CHAT), true).expect_err("unconfirmed").to_string();
     assert!(e.contains("does not know"), "{e}");
-    s.set_confirmed("a").expect("confirmed");
+    s.reply(|tx| tx.set_confirmed("a")).expect("confirmed");
     s.remove_customer(TelegramId(CHAT)).expect("removed");
 }
 
