@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, steps 1 (store) and 2 (net) built, the rest not. Implements the first part of
+Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net) and 3 (Telegram and intake) built, the rest not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -37,7 +37,8 @@ of the Telegram URL: no URL is ever logged.
 **Intake.** Batch and new offset are one commit; Telegram is told only by the
 next poll. Offset = last received + 1, never a maximum: ids restart at random
 after a quiet week. Each update is parsed alone. Unknown senders and groups
-leave nothing on disk.
+leave nothing on disk. A customer who blocks the bot is marked as gone until they
+unblock it or write again; an operator's block stays through both.
 
 **Request.** Idempotency key `tg1:` + HMAC-SHA256 over bot, chat, message, edit
 date, text digest and, for an edit, the update id, each length-prefixed. The body is built once, stored, and

@@ -1,0 +1,180 @@
+use std::fmt;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::value::RawValue;
+
+use super::types::{Batch, User};
+use crate::net::{self, Client, Limits, Outcome, Reply, Request};
+use crate::store::{Private, TelegramId};
+
+/// Telegram ends a long poll after 50 s by itself.
+const POLL_MAX: Duration = Duration::from_secs(49);
+const CONNECT: Duration = Duration::from_secs(30);
+const ANSWER: Duration = Duration::from_secs(20);
+const SMALL_REPLY: usize = 1 << 20;
+const BATCH_REPLY: usize = 8 << 20;
+/// When Telegram says 429 without a time.
+const RETRY_DEFAULT: Duration = Duration::from_secs(5);
+const DESCRIPTION_MAX: usize = 200;
+
+/// Never carries the token.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("telegram: too many requests, retry after {} s", .0.as_secs())]
+    RetryAfter(Duration),
+    #[error("telegram: blocked by the customer")]
+    Blocked,
+    #[error("telegram: another poller or a webhook is active")]
+    Conflict,
+    #[error("telegram: token refused")]
+    BadToken,
+    #[error("telegram: rejected with {status}: {description}")]
+    Rejected { status: u16, description: String },
+    #[error("telegram: not sent, {0}")]
+    NotSent(net::Error),
+    #[error("telegram: maybe sent, {0}")]
+    MaybeSent(Doubt),
+}
+
+/// Why it is not known whether Telegram acted.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Doubt {
+    #[error("{0}")]
+    Net(net::Error),
+    #[error("server error {0}")]
+    Server(u16),
+    #[error("unreadable reply with status {0}")]
+    Unreadable(u16),
+}
+
+pub struct Api {
+    http: Client,
+    token: Private,
+}
+
+impl fmt::Debug for Api {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Api({:?})", self.http)
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    ok: bool,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    description: Option<String>,
+    parameters: Option<Parameters>,
+}
+
+#[derive(Deserialize)]
+struct Parameters {
+    retry_after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SentMessage {
+    message_id: i64,
+}
+
+impl Api {
+    /// `BadToken` for a token that would not fit into a path.
+    pub fn new(http: Client, token: Private) -> Result<Api, Error> {
+        let fits = token.expose().split_once(':').is_some_and(|(id, secret)| {
+            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            !id.is_empty() && !secret.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && secret.bytes().all(word)
+        });
+        if !fits {
+            return Err(Error::BadToken);
+        }
+        Ok(Api { http, token })
+    }
+
+    pub async fn get_me(&self) -> Result<User, Error> {
+        self.call("getMe", None, limits(Duration::ZERO, SMALL_REPLY), |raw| serde_json::from_str(raw.get()).ok()).await
+    }
+
+    /// Confirms every update below `offset`.
+    pub async fn get_updates(&self, offset: Option<i64>, limit: u8, wait: Duration) -> Result<Batch, Error> {
+        let wait = wait.min(POLL_MAX);
+        let mut body = json!({
+            "limit": limit,
+            "timeout": wait.as_secs(),
+            "allowed_updates": ["message", "edited_message", "my_chat_member"],
+        });
+        if let Some(offset) = offset {
+            body["offset"] = json!(offset);
+        }
+        let read = |raw: &RawValue| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok().map(|v| Batch::read(&v));
+        self.call("getUpdates", Some(body), limits(wait, BATCH_REPLY), read).await
+    }
+
+    /// Plain text. Returns the message id.
+    pub async fn send_message(&self, chat: TelegramId, text: &str) -> Result<i64, Error> {
+        let body = json!({
+            "chat_id": chat.0,
+            "text": text,
+            "link_preview_options": {"is_disabled": true},
+        });
+        let read = |raw: &RawValue| serde_json::from_str::<SentMessage>(raw.get()).ok().map(|m| m.message_id);
+        let sent = self.call("sendMessage", Some(body), limits(Duration::ZERO, SMALL_REPLY), read).await;
+        sent.map_err(|e| match e {
+            Error::Rejected { status: 403, .. } => Error::Blocked,
+            e => e,
+        })
+    }
+
+    async fn call<T>(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        limits: Limits,
+        read: impl FnOnce(&RawValue) -> Option<T>,
+    ) -> Result<T, Error> {
+        let path = format!("/bot{}/{method}", self.token.expose());
+        let request = match body {
+            Some(body) => Request::post(path, body.to_string()),
+            None => Request::get(path),
+        };
+        match self.http.exchange(&request, limits).await {
+            Outcome::NotSent(e) => Err(Error::NotSent(e)),
+            Outcome::MaybeSent(e) => Err(Error::MaybeSent(Doubt::Net(e))),
+            Outcome::Reply(reply) => self.judge(&reply, read),
+        }
+    }
+
+    fn judge<T>(&self, reply: &Reply, read: impl FnOnce(&RawValue) -> Option<T>) -> Result<T, Error> {
+        let status = reply.status;
+        if status >= 500 {
+            return Err(Error::MaybeSent(Doubt::Server(status)));
+        }
+        let unreadable = Error::MaybeSent(Doubt::Unreadable(status));
+        let Ok(e) = serde_json::from_slice::<Envelope>(&reply.body) else { return Err(unreadable) };
+        Err(match (status, e.ok) {
+            (200..=299, true) => return e.result.and_then(read).ok_or(unreadable),
+            (429, false) => {
+                let told = e.parameters.and_then(|p| p.retry_after).map(Duration::from_secs);
+                Error::RetryAfter(told.or(reply.retry_after).unwrap_or(RETRY_DEFAULT))
+            }
+            (409, false) => Error::Conflict,
+            (401 | 404, false) => Error::BadToken,
+            (400..=499, false) => {
+                Error::Rejected { status, description: self.clean(&e.description.unwrap_or_default()) }
+            }
+            _ => unreadable,
+        })
+    }
+
+    /// Telegram's words, made fit for a log line.
+    fn clean(&self, text: &str) -> String {
+        let secret = self.token.expose().split_once(':').map_or("", |t| t.1);
+        let text = text.replace(secret, "<token>");
+        text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(DESCRIPTION_MAX).collect()
+    }
+}
+
+fn limits(wait: Duration, reply: usize) -> Limits {
+    Limits { connect: CONNECT, total: CONNECT + wait + ANSWER, reply }
+}

@@ -1,0 +1,459 @@
+//! A Bot API on loopback. Queue rules after TQueue.cpp and Client.cpp of
+//! tdlib/telegram-bot-api, `do_get_updates`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
+
+pub const TOKEN: &str = "110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+pub const BOT_ID: i64 = 110_201_543;
+const DAY: i64 = 24 * 60 * 60;
+
+/// What goes wrong with one call, before or after the server acted on it.
+#[derive(Debug, Clone)]
+pub enum Fault {
+    Before(Break),
+    After(Break),
+}
+
+#[derive(Debug, Clone)]
+pub enum Break {
+    /// The connection ends without a reply.
+    Cut,
+    Reply { status: u16, body: String },
+}
+
+impl Fault {
+    pub fn error(code: u16, description: &str) -> Fault {
+        let body = json!({"ok": false, "error_code": code, "description": description});
+        Fault::Before(Break::Reply { status: code, body: body.to_string() })
+    }
+
+    pub fn retry_after(seconds: u64) -> Fault {
+        let body = json!({
+            "ok": false,
+            "error_code": 429,
+            "description": format!("Too Many Requests: retry after {seconds}"),
+            "parameters": {"retry_after": seconds},
+        });
+        Fault::Before(Break::Reply { status: 429, body: body.to_string() })
+    }
+
+    pub fn blocked() -> Fault {
+        Fault::error(403, "Forbidden: bot was blocked by the user")
+    }
+
+    pub fn conflict() -> Fault {
+        Fault::error(409, "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running")
+    }
+
+    pub fn bad_token() -> Fault {
+        Fault::error(401, "Unauthorized")
+    }
+}
+
+/// One `getUpdates` call as it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poll {
+    pub offset: Option<i64>,
+    pub limit: i64,
+    pub timeout: i64,
+    pub allowed_updates: Vec<String>,
+}
+
+/// One message Telegram accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub text: String,
+    /// The whole request.
+    pub params: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct Person {
+    pub id: i64,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub username: Option<String>,
+}
+
+impl Person {
+    pub fn new(id: i64, first_name: &str) -> Person {
+        Person { id, first_name: first_name.into(), last_name: None, username: None }
+    }
+
+    fn json(&self, extra: Value) -> Value {
+        let mut v = json!({"id": self.id, "first_name": self.first_name});
+        for (key, value) in [("last_name", &self.last_name), ("username", &self.username)] {
+            if let Some(value) = value {
+                v[key] = json!(value);
+            }
+        }
+        merge(&mut v, extra);
+        v
+    }
+}
+
+struct Queued {
+    id: i64,
+    expires: i64,
+    update: Value,
+}
+
+struct State {
+    now: i64,
+    next_update: i64,
+    next_message: i64,
+    queue: VecDeque<Queued>,
+    /// Kept between calls, as Telegram does.
+    allowed: Option<Vec<String>>,
+    blocked: HashSet<i64>,
+    faults: HashMap<String, VecDeque<Fault>>,
+    polls: Vec<Poll>,
+    /// Number of the long poll that may still answer.
+    poller: u64,
+    sent: Vec<Sent>,
+}
+
+#[derive(Clone)]
+struct Shared {
+    state: Arc<Mutex<State>>,
+    news: Arc<Notify>,
+}
+
+pub struct FakeTelegram {
+    addr: SocketAddr,
+    shared: Shared,
+    server: JoinHandle<()>,
+}
+
+impl Drop for FakeTelegram {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl FakeTelegram {
+    pub async fn start() -> FakeTelegram {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state = State {
+            now: 1_790_000_000,
+            next_update: 870_000_001,
+            next_message: 1,
+            queue: VecDeque::new(),
+            allowed: None,
+            blocked: HashSet::new(),
+            faults: HashMap::new(),
+            polls: Vec::new(),
+            poller: 0,
+            sent: Vec::new(),
+        };
+        let shared = Shared { state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
+        let server = tokio::spawn(serve(listener, shared.clone()));
+        FakeTelegram { addr, shared, server }
+    }
+
+    pub fn origin(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Queues one more fault for the method; each call uses up one.
+    pub fn fault(&self, method: &str, fault: Fault) {
+        self.shared.lock().faults.entry(method.to_ascii_lowercase()).or_default().push_back(fault);
+    }
+
+    pub fn now(&self) -> i64 {
+        self.shared.lock().now
+    }
+
+    pub fn advance(&self, by: Duration) {
+        self.shared.lock().now += by.as_secs() as i64;
+    }
+
+    /// Everything unread expires and the ids start again at `next_id`.
+    pub fn quiet_week(&self, next_id: i64) {
+        self.advance(Duration::from_secs(8 * DAY as u64));
+        let mut s = self.shared.lock();
+        s.expire();
+        s.next_update = next_id;
+    }
+
+    pub fn polls(&self) -> Vec<Poll> {
+        self.shared.lock().polls.clone()
+    }
+
+    pub fn sent(&self) -> Vec<Sent> {
+        self.shared.lock().sent.clone()
+    }
+
+    /// Ids of the updates not yet confirmed or expired.
+    pub fn pending(&self) -> Vec<i64> {
+        let mut s = self.shared.lock();
+        s.expire();
+        s.queue.iter().map(|q| q.id).collect()
+    }
+
+    /// Queues an update as given, plus its id. Returns the id, also when the kind is not
+    /// among the allowed ones and nothing is queued.
+    pub fn push(&self, update: Value) -> i64 {
+        let id = self.shared.lock().push(update);
+        self.shared.news.notify_waiters();
+        id
+    }
+
+    /// A text message; returns its message id.
+    pub fn message(&self, from: &Person, text: &str) -> i64 {
+        self.post(from, json!({"text": text}))
+    }
+
+    /// A message with the given content fields; returns its message id.
+    pub fn post(&self, from: &Person, content: Value) -> i64 {
+        let (id, now) = {
+            let mut s = self.shared.lock();
+            (s.take_message_id(), s.now)
+        };
+        self.push(json!({"message": private(from, id, now, content)}));
+        id
+    }
+
+    /// An edit at the present second of the clock.
+    pub fn edit(&self, from: &Person, message_id: i64, content: Value) {
+        let now = self.now();
+        let mut edited = private(from, message_id, now - 60, content);
+        edited["edit_date"] = json!(now);
+        self.push(json!({"edited_message": edited}));
+    }
+
+    /// The person blocks the bot: sends fail from now on.
+    pub fn block(&self, who: &Person) {
+        self.shared.lock().blocked.insert(who.id);
+        self.standing(who, "member", "kicked");
+    }
+
+    pub fn unblock(&self, who: &Person) {
+        self.shared.lock().blocked.remove(&who.id);
+        self.standing(who, "kicked", "member");
+    }
+
+    fn standing(&self, who: &Person, old: &str, new: &str) {
+        let bot = |status| json!({"status": status, "user": {"id": BOT_ID, "is_bot": true, "first_name": "Bridge"}});
+        self.push(json!({"my_chat_member": {
+            "chat": who.json(json!({"type": "private"})),
+            "from": who.json(json!({"is_bot": false})),
+            "date": self.now(),
+            "old_chat_member": bot(old),
+            "new_chat_member": bot(new),
+        }}));
+    }
+}
+
+fn private(from: &Person, message_id: i64, date: i64, content: Value) -> Value {
+    let mut m = json!({
+        "message_id": message_id,
+        "from": from.json(json!({"is_bot": false, "language_code": "en"})),
+        "chat": from.json(json!({"type": "private"})),
+        "date": date,
+    });
+    merge(&mut m, content);
+    m
+}
+
+fn merge(into: &mut Value, extra: Value) {
+    let (Value::Object(into), Value::Object(extra)) = (into, extra) else { panic!("not an object") };
+    into.extend(extra);
+}
+
+impl State {
+    fn expire(&mut self) {
+        let now = self.now;
+        self.queue.retain(|q| q.expires > now);
+    }
+
+    fn push(&mut self, mut update: Value) -> i64 {
+        let id = self.next_update;
+        self.next_update += 1;
+        let wanted = |allowed: &Vec<String>| {
+            let fields = update.as_object().expect("update is an object");
+            fields.keys().any(|kind| allowed.contains(kind))
+        };
+        if self.allowed.as_ref().is_none_or(wanted) {
+            merge(&mut update, json!({"update_id": id}));
+            self.queue.push_back(Queued { id, expires: self.now + DAY, update });
+        }
+        id
+    }
+
+    fn take_message_id(&mut self) -> i64 {
+        self.next_message += 1;
+        self.next_message - 1
+    }
+
+    /// Forgets what the offset confirms and returns the rest.
+    fn take(&mut self, offset: i64, limit: usize) -> Vec<Value> {
+        self.expire();
+        // an offset far beyond the queue is ignored; that is how restarted ids get through
+        if offset > 0 && offset <= self.next_update + 10 {
+            self.queue.retain(|q| q.id >= offset);
+        }
+        self.queue.iter().take(limit).map(|q| q.update.clone()).collect()
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("fake state")
+    }
+}
+
+async fn serve(listener: TcpListener, shared: Shared) {
+    // dropped with this task, and every connection with it
+    let mut open = JoinSet::new();
+    while let Ok((stream, _)) = listener.accept().await {
+        let shared = shared.clone();
+        open.spawn(async move {
+            let service = service_fn(move |r| call(shared.clone(), r));
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+        });
+    }
+}
+
+type Reply = Result<Response<Full<Bytes>>, io::Error>;
+
+fn reply(status: u16, body: String) -> Reply {
+    let r = Response::builder().status(status).header("content-type", "application/json");
+    Ok(r.body(Full::from(body)).expect("reply"))
+}
+
+fn broken(b: Break) -> Reply {
+    match b {
+        // an error from the service closes the connection without a reply
+        Break::Cut => Err(io::ErrorKind::ConnectionAborted.into()),
+        Break::Reply { status, body } => reply(status, body),
+    }
+}
+
+fn error(code: u16, description: &str) -> Reply {
+    match Fault::error(code, description) {
+        Fault::Before(b) | Fault::After(b) => broken(b),
+    }
+}
+
+async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
+    let path = request.uri().path().to_owned();
+    let body = request.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    let Some((token, method)) = path.strip_prefix("/bot").and_then(|p| p.split_once('/')) else {
+        return error(404, "Not Found");
+    };
+    if token != TOKEN {
+        return error(401, "Unauthorized");
+    }
+    let method = method.to_ascii_lowercase();
+    let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
+    let fault = shared.lock().faults.get_mut(&method).and_then(VecDeque::pop_front);
+    let after = match fault {
+        Some(Fault::Before(b)) => {
+            if method == "getupdates" {
+                record_poll(&mut shared.lock(), &params);
+            }
+            return broken(b);
+        }
+        Some(Fault::After(b)) => Some(b),
+        None => None,
+    };
+    let done = match method.as_str() {
+        "getme" => reply(200, ok(json!({"id": BOT_ID, "is_bot": true, "first_name": "Bridge", "username": "bridge_bot"}))),
+        "getupdates" => get_updates(&shared, &params, after.is_some()).await,
+        "sendmessage" => send_message(&mut shared.lock(), params),
+        _ => error(404, "Not Found: method not found"),
+    };
+    after.map_or(done, broken)
+}
+
+fn ok(result: Value) -> String {
+    json!({"ok": true, "result": result}).to_string()
+}
+
+fn record_poll(s: &mut State, params: &Value) -> Poll {
+    let number = |key: &str, default| params[key].as_i64().unwrap_or(default);
+    if let Some(kinds) = params["allowed_updates"].as_array() {
+        s.allowed = Some(kinds.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect());
+    }
+    let poll = Poll {
+        offset: params["offset"].as_i64(),
+        limit: number("limit", 100).clamp(1, 100),
+        timeout: number("timeout", 0).clamp(0, 50),
+        allowed_updates: s.allowed.clone().unwrap_or_default(),
+    };
+    s.polls.push(poll.clone());
+    poll
+}
+
+async fn get_updates(shared: &Shared, params: &Value, at_once: bool) -> Reply {
+    let (poll, me) = {
+        let mut s = shared.lock();
+        s.poller += 1;
+        (record_poll(&mut s, params), s.poller)
+    };
+    shared.news.notify_waiters();
+    let end = tokio::time::Instant::now() + Duration::from_secs(poll.timeout as u64);
+    loop {
+        let news = shared.news.notified();
+        tokio::pin!(news);
+        // registered before the look at the queue, or a push in between is missed
+        news.as_mut().enable();
+        {
+            let mut s = shared.lock();
+            if s.poller != me {
+                return match Fault::conflict() {
+                    Fault::Before(b) | Fault::After(b) => broken(b),
+                };
+            }
+            let updates = s.take(poll.offset.unwrap_or(0), poll.limit as usize);
+            if !updates.is_empty() || at_once || tokio::time::Instant::now() >= end {
+                return reply(200, ok(Value::Array(updates)));
+            }
+        }
+        let _ = tokio::time::timeout_at(end, news).await;
+    }
+}
+
+fn send_message(s: &mut State, params: Value) -> Reply {
+    let (Some(chat_id), Some(text)) = (params["chat_id"].as_i64(), params["text"].as_str()) else {
+        return error(400, "Bad Request: chat_id or text is missing");
+    };
+    let text = text.to_owned();
+    if text.is_empty() {
+        return error(400, "Bad Request: message text is empty");
+    }
+    if text.encode_utf16().count() > 4096 {
+        return error(400, "Bad Request: message is too long");
+    }
+    if s.blocked.contains(&chat_id) {
+        return error(403, "Forbidden: bot was blocked by the user");
+    }
+    let message_id = s.take_message_id();
+    let message = json!({
+        "message_id": message_id,
+        "chat": {"id": chat_id, "type": "private"},
+        "date": s.now,
+        "text": text,
+    });
+    s.sent.push(Sent { chat_id, message_id, text, params });
+    reply(200, ok(message))
+}
