@@ -71,6 +71,7 @@ once the door has said what became of it. If it was taken, its request id is sto
 | `paused` | hold submits for `Retry-After`, at most 10 minutes; keep reading the queue |
 | `invalid_key` | stop door calls, alert, keep taking updates; one try every 5 minutes |
 | `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
+| `bad_request` to a repeat | the door says so of an incomplete body too. Maybe taken before: `undecided`, alert. Taken, then 404: same body, with backoff |
 | 404 to a status | repeat the stored body once and look before all else; 404 again is terminal, reported, also after a restart. The request id stays |
 | 404 or 403 to a submit | the door serves no REST here: all calls wait, with backoff |
 | anything unknown | same body, with backoff, reported |

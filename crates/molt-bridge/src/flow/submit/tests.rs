@@ -282,11 +282,25 @@ fn final_refusals_end_the_message() {
     let ends = [(Error::TooLarge, Ended::TooLarge), (Error::BadRequest, Ended::BadRequest), (Error::Conflict, Ended::Conflict)];
     for (error, why) in ends {
         let mut d = desk();
-        let mut inbox = [msg(1, 1, Submitting), msg(1, 2, New)];
+        let mut inbox = [msg(1, 1, New), msg(1, 2, New)];
         let key = inbox[0].key.clone();
         assert_eq!(d.submitted(&inbox, 0, Err(error)), (Act::End(why), Event::Ended { key, why }));
         inbox[0].state = InboxState::Closed;
         assert_eq!(d.next(&inbox), Step::Submit(1), "the later message is not blocked");
+    }
+}
+
+#[test]
+fn a_malformed_repeat_may_only_be_an_incomplete_one() {
+    let key = msg(1, 1, New).key;
+    let undecided = (Act::Undecided, Event::Undecided { key: key.clone() });
+    assert_eq!(desk().submitted(&[msg(1, 1, Submitting)], 0, Err(Error::BadRequest)), undecided);
+    // the door took these very bytes once
+    let again = Event::Failed { call: Call::Submit, error: Error::BadRequest, pause: SECOND };
+    assert_eq!(desk().submitted(&[missing(1, 1, Submitting)], 0, Err(Error::BadRequest)), (Act::None, again));
+    let ended = (Act::End(Ended::BadRequest), Event::Ended { key, why: Ended::BadRequest });
+    for m in [msg(1, 1, New), refused(1, 1)] {
+        assert_eq!(desk().submitted(&[m], 0, Err(Error::BadRequest)), ended);
     }
 }
 

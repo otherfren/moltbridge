@@ -60,7 +60,8 @@ pub enum Event {
     Rekeyed { key: IdempotencyKey, generation: u32 },
     /// The door does not know a request it took. Its body is sent once more.
     Missing { key: IdempotencyKey },
-    /// Alert: maybe taken, and the key it was sent with is dead. The operator decides.
+    /// Alert: maybe taken, and the key it was sent with is dead or the repeat was refused as
+    /// malformed. The operator decides.
     Undecided { key: IdempotencyKey },
 }
 
@@ -246,7 +247,9 @@ impl Submits {
         let end = |why| (Act::End(why), Event::Ended { key: key.clone(), why });
         let pause = match &error {
             Error::TooLarge => return end(Ended::TooLarge),
-            Error::BadRequest => return end(Ended::BadRequest),
+            Error::BadRequest if !before => return end(Ended::BadRequest),
+            // the door says so of an incomplete body as well
+            Error::BadRequest if m.request_id.is_none() => return (Act::Undecided, Event::Undecided { key }),
             Error::Conflict => return end(Ended::Conflict),
             // with another secret the door would not recognise what it once took
             Error::InvalidKey if sent_with != current && m.request_id.is_some() => return end(Ended::Lost),
@@ -269,7 +272,11 @@ impl Submits {
             }
             // nothing is served here: that says nothing about the message
             Error::NotSent(_) | Error::Forbidden | Error::NotFound => self.no_door(gate, now),
-            Error::NotSynced(_) | Error::Busy(_) | Error::Unknown { .. } | Error::MaybeSent(_) => {
+            Error::BadRequest
+            | Error::NotSynced(_)
+            | Error::Busy(_)
+            | Error::Unknown { .. }
+            | Error::MaybeSent(_) => {
                 let failures = self.pauses.get(&key).map_or(0, |p| p.failures) + 1;
                 let pause = self.told_or_backoff(&error, failures);
                 self.pauses.insert(key, Pause { failures, until: now.mono + pause });

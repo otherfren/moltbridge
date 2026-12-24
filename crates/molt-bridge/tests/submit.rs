@@ -596,6 +596,24 @@ async fn a_flooding_customer_does_not_stop_another() {
 }
 
 #[tokio::test]
+async fn a_repeat_refused_as_malformed_is_left_to_the_operator() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, TEXT);
+    b.door.fault(Route::Submit, Fault::After(Break::Cut));
+    b.door.fault(Route::Submit, Fault::refusal(400, "bad_request", None));
+    let undecided = Event::Undecided { key: b.inbox()[0].key.clone() };
+    let events = b.run(|e| e.contains(&undecided)).await;
+    assert_eq!((failed(&events), ended(&events)), (1, vec![]));
+    b.restart();
+    b.settle().await;
+    assert_eq!((b.states(), b.door.submits().len()), (vec![InboxState::Undecided], 2));
+    let key = b.inbox()[0].key.clone();
+    b.s().rekey_body(&key, 1).expect("the operator sends it again");
+    b.run(|e| taken(e) == 1).await;
+    assert_eq!(b.taken(), [TEXT], "the door knew it");
+}
+
+#[tokio::test]
 async fn nobody_is_sent_while_blocked() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, "one");
