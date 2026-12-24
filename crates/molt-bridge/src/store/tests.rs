@@ -43,8 +43,11 @@ fn msg(message_id: i64, text: &str) -> NewMessage {
     NewMessage {
         chat_id: TelegramId(CHAT),
         message_id,
+        date: 1_790_000_000,
         edit_date: None,
+        reply_to: None,
         text: Some(Private::new(text)),
+        omitted: None,
     }
 }
 
@@ -363,6 +366,31 @@ fn a_refetched_batch_adds_nothing() {
     assert_eq!(s.inbox().expect("inbox"), before);
     let edit = NewMessage { edit_date: Some(77), ..msg(1, "one, corrected") };
     assert_eq!(s.commit_batch(4, &[edit]).expect("edit"), 1);
+}
+
+#[test]
+fn a_message_keeps_all_that_its_body_needs() {
+    let p = Place::new();
+    let s = p.create();
+    let m = NewMessage {
+        edit_date: Some(1_790_000_060),
+        reply_to: Some(4),
+        omitted: Some("photo".into()),
+        ..msg(5, "caption")
+    };
+    s.commit_batch(2, std::slice::from_ref(&m)).expect("batch");
+    drop(s);
+    let r = p.open().inbox().expect("inbox").remove(0);
+    let stored = NewMessage {
+        chat_id: r.chat_id,
+        message_id: r.message_id,
+        date: r.date,
+        edit_date: r.edit_date,
+        reply_to: r.reply_to,
+        text: r.text,
+        omitted: r.omitted,
+    };
+    assert_eq!(stored, m);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, step 1 in work. Implements the first part of
+Status: PLAN, decided 2026-12-24, step 1 (store) built, the rest not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 

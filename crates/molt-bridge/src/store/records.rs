@@ -42,8 +42,15 @@ pub struct Customer {
 pub struct NewMessage {
     pub chat_id: TelegramId,
     pub message_id: i64,
+    /// Telegram's send time, Unix seconds.
+    pub date: i64,
     pub edit_date: Option<i64>,
+    /// Message id this one replies to.
+    pub reply_to: Option<i64>,
+    /// Text or caption.
     pub text: Option<Private>,
+    /// Kind of content that is not passed on, such as `photo`.
+    pub omitted: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +76,15 @@ pub struct InboxRecord {
     pub key: IdempotencyKey,
     pub chat_id: TelegramId,
     pub message_id: i64,
+    /// Telegram's send time, Unix seconds.
+    pub date: i64,
     pub edit_date: Option<i64>,
+    /// Message id this one replies to.
+    pub reply_to: Option<i64>,
+    /// Text or caption.
     pub text: Option<Private>,
+    /// Kind of content that is not passed on, such as `photo`.
+    pub omitted: Option<String>,
     pub body: Option<StoredBody>,
     pub request_id: Option<String>,
     pub state: InboxState,
