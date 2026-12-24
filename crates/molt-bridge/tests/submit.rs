@@ -90,7 +90,7 @@ impl Bridge {
             store.add_customer(&customer).expect("customer");
         }
         let door = FakeDoor::start().await;
-        let (store, gate) = (Some(Arc::new(store)), Arc::new(Gate::new(60)));
+        let (store, gate) = (Some(Arc::new(store)), Arc::new(Gate::new(60).expect("gate")));
         Bridge { _tmp: tmp, data, key: key_file, door, store, gate, limits: Limits::default(), updates: 0 }
     }
 
@@ -143,7 +143,7 @@ impl Bridge {
         let store = Arc::try_unwrap(self.store.take().expect("open")).expect("still in use");
         drop(store);
         self.store = Some(Arc::new(Store::open(&self.data, &self.key).expect("open")));
-        self.gate = Arc::new(Gate::new(60));
+        self.gate = Arc::new(Gate::new(60).expect("gate"));
     }
 
     fn inbox(&self) -> Vec<InboxRecord> {

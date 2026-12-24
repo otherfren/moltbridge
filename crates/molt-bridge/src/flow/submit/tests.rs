@@ -117,7 +117,7 @@ fn desk() -> Desk {
     let limits = Limits { open: 100, per_minute: 100, per_hour: 400, polls_per_minute: 60 };
     Desk {
         submits: Submits::new(limits, Pace::default()),
-        gate: Gate::new(60),
+        gate: Gate::new(60).expect("gate"),
         active: (1..100).map(TelegramId).collect(),
         now: Now { wall: WALL, mono: Instant::now() },
         current: 1,

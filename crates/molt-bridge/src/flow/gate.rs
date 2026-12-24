@@ -18,11 +18,20 @@ pub enum Poll {
     Queue,
 }
 
+/// With fewer no status call would be left below half.
+const POLLS_MIN: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("polls per minute: {0}, at least {POLLS_MIN} are needed")]
+pub struct TooFewPolls(pub usize);
+
 #[derive(Debug, Default)]
 struct State {
     /// The newest key the door refused.
     refused: Option<u32>,
     polls: VecDeque<(Instant, Poll)>,
+    /// When whoever was told to wait may ask again. A place is kept for one window from then.
+    claims: Vec<(Poll, Instant)>,
     until: Option<Instant>,
 }
 
@@ -34,15 +43,19 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub fn new(polls_per_minute: usize) -> Gate {
-        Gate { polls_per_minute: polls_per_minute.max(1), state: Mutex::default(), changes: watch::Sender::new(0) }
+    pub fn new(polls_per_minute: usize) -> Result<Gate, TooFewPolls> {
+        if polls_per_minute < POLLS_MIN {
+            return Err(TooFewPolls(polls_per_minute));
+        }
+        Ok(Gate { polls_per_minute, state: Mutex::default(), changes: watch::Sender::new(0) })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts one poll, or says when to ask again.
+    /// Counts one poll, or says when to ask again. While the other kind waits, the last
+    /// place is not given to the same kind twice in a row.
     pub fn poll(&self, what: Poll, now: Instant) -> Result<(), Instant> {
         let mut s = self.lock();
         if let Some(until) = s.until.filter(|t| now < *t) {
@@ -51,14 +64,20 @@ impl Gate {
         while s.polls.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= WINDOW) {
             s.polls.pop_front();
         }
-        let below_half = ((self.polls_per_minute - 1) / 2).max(1);
+        let below_half = (self.polls_per_minute - 1) / 2;
         let frees = |max: usize, of: &dyn Fn(Poll) -> bool| {
             let times: Vec<Instant> = s.polls.iter().filter(|(_, p)| of(*p)).map(|(at, _)| *at).collect();
             times.len().checked_sub(max).map(|over| times[over] + WINDOW)
         };
         let all = frees(self.polls_per_minute, &|_| true);
         let statuses = if what == Poll::Status { frees(below_half, &|p| p == Poll::Status) } else { None };
-        if let Some(at) = all.max(statuses) {
+        let kept = s.claims.iter().find(|(p, at)| *p != what && *at <= now && now < *at + WINDOW);
+        let kept = kept.filter(|_| s.polls.back().is_some_and(|(_, last)| *last == what));
+        let turn = kept.and_then(|(_, at)| frees(self.polls_per_minute - 1, &|_| true).map(|t| t.min(*at + WINDOW)));
+        let wait = all.max(statuses).max(turn);
+        s.claims.retain(|(p, _)| *p != what);
+        if let Some(at) = wait {
+            s.claims.push((what, at));
             return Err(at);
         }
         s.polls.push_back((now, what));
@@ -109,6 +128,10 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
+    fn gate(polls: usize) -> Gate {
+        Gate::new(polls).expect("enough")
+    }
+
     fn passed(g: &Gate, what: Poll, tries: usize, at: Instant) -> usize {
         (0..tries).filter(|_| g.poll(what, at).is_ok()).count()
     }
@@ -116,21 +139,89 @@ mod tests {
     #[test]
     fn status_calls_stay_below_half() {
         let now = Instant::now();
-        let g = Gate::new(60);
+        let g = gate(60);
         assert_eq!(passed(&g, Poll::Status, 100, now), 29);
         assert_eq!(passed(&g, Poll::Queue, 100, now), 31);
         assert_eq!(g.poll(Poll::Queue, now), Err(now + WINDOW));
         assert_eq!(passed(&g, Poll::Status, 100, now + 60 * SECOND), 0);
         assert_eq!(passed(&g, Poll::Status, 100, now + WINDOW), 29);
-        for (budget, most) in [(1, 1), (2, 1), (3, 1), (4, 1), (5, 2)] {
-            assert_eq!(passed(&Gate::new(budget), Poll::Status, 100, now), most, "of {budget}");
+        for (budget, most) in [(3, 1), (4, 1), (5, 2), (6, 2), (7, 3)] {
+            assert_eq!(passed(&gate(budget), Poll::Status, 100, now), most, "of {budget}");
         }
+    }
+
+    #[test]
+    fn a_budget_without_a_status_call_below_half_is_refused() {
+        for polls in 0..3 {
+            let e = Gate::new(polls).expect_err("too few");
+            assert_eq!(e.to_string(), format!("polls per minute: {polls}, at least 3 are needed"));
+        }
+    }
+
+    /// Whoever asks first: both get something in every window.
+    #[test]
+    fn neither_kind_can_use_up_what_the_other_waits_for() {
+        for budget in [3, 10, 60] {
+            for (greedy, meek) in [(Poll::Queue, Poll::Status), (Poll::Status, Poll::Queue)] {
+                let mut now = Instant::now();
+                let g = gate(budget);
+                passed(&g, greedy, 100, now);
+                passed(&g, Poll::Queue, 100, now);
+                assert!(g.poll(meek, now).is_err());
+                for window in 0..5 {
+                    now += WINDOW;
+                    passed(&g, greedy, 100, now);
+                    // it was busy with a call of its own when its time came
+                    let late = now + 20 * SECOND;
+                    passed(&g, greedy, 100, late);
+                    assert_eq!(g.poll(meek, late), Ok(()), "{meek:?} of {budget}, window {window}");
+                    assert!(g.poll(meek, late).is_err() || greedy == Poll::Status);
+                    now = late;
+                    passed(&g, Poll::Queue, 100, now);
+                    let _ = g.poll(meek, now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_places_go_by_turns() {
+        let start = Instant::now();
+        let g = gate(6);
+        // one place gets free every ten seconds
+        for i in 0..6 {
+            g.poll(if i % 3 == 0 { Poll::Status } else { Poll::Queue }, start + i * 10 * SECOND).expect("free");
+        }
+        let mut served = Vec::new();
+        for s in 55..180 {
+            let now = start + s * SECOND;
+            for what in [Poll::Queue, Poll::Status] {
+                if g.poll(what, now).is_ok() {
+                    served.push(what);
+                }
+            }
+        }
+        let statuses = served.iter().filter(|p| **p == Poll::Status).count();
+        assert!(served.len() >= 11, "{served:?}");
+        assert!(statuses >= 3 && served.len() - statuses >= 6, "{served:?}");
+    }
+
+    #[test]
+    fn a_place_kept_for_one_who_never_comes_is_given_back() {
+        let now = Instant::now();
+        let g = gate(3);
+        assert_eq!(passed(&g, Poll::Queue, 9, now), 3);
+        assert_eq!(g.poll(Poll::Status, now), Err(now + WINDOW));
+        assert_eq!(passed(&g, Poll::Queue, 9, now + WINDOW), 2);
+        let Err(again) = g.poll(Poll::Queue, now + WINDOW) else { panic!("the last one is kept") };
+        assert!(again <= now + 2 * WINDOW);
+        assert_eq!(passed(&g, Poll::Queue, 9, again), 3, "as if nobody waited");
     }
 
     #[test]
     fn the_queue_may_use_what_status_calls_leave() {
         let now = Instant::now();
-        let g = Gate::new(10);
+        let g = gate(10);
         assert_eq!(passed(&g, Poll::Queue, 8, now), 8);
         assert_eq!(passed(&g, Poll::Status, 100, now + SECOND), 2);
         assert_eq!(g.poll(Poll::Status, now + SECOND), Err(now + WINDOW));
@@ -139,7 +230,7 @@ mod tests {
     #[test]
     fn a_hold_stops_every_poll_and_is_never_shortened() {
         let now = Instant::now();
-        let g = Gate::new(60);
+        let g = gate(60);
         g.hold(now + 9 * SECOND);
         g.hold(now + 3 * SECOND);
         assert_eq!(g.poll(Poll::Queue, now + 8 * SECOND), Err(now + 9 * SECOND));
@@ -148,7 +239,7 @@ mod tests {
 
     #[test]
     fn a_refused_key_stays_refused_until_a_newer_one() {
-        let g = Gate::new(60);
+        let g = gate(60);
         let mut changes = g.changes();
         changes.borrow_and_update();
         assert!(!g.refuses(1));
