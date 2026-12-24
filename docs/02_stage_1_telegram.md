@@ -122,8 +122,8 @@ Every successful reply counts in full, whichever task asked for it:
 | | what a message is about; a report is answered | with the message; report closed |
 | | another answer to a request than the one verified | memory: the verified one is asked about again |
 | submit, status | request id, received, ended, answered or no longer | store, inbox, one commit |
-| result | which answer holds, and its text | store, one commit; the others of the request drop what is not sent. Verified: memory |
-| | nothing holds any more | store: withdrawn; the request is open again unless it ended |
+| result | which answer holds, and its text | store, one commit; the others of the request leave the shelf or drop what is not sent. Verified: memory |
+| | nothing holds any more | store: withdrawn, off the shelf; the request is open again unless it ended |
 | | text deleted | a stored answer still holds; otherwise the request ends as expired, reported |
 | | that the request ended without an answer | not kept: the status says it until the submitter stored it |
 | message | text and what it is about | store, one commit |
@@ -138,18 +138,25 @@ store. What is to be done is found anew from them before each step, never kept.
 
 **Shelf.** Whatever the queue lists is read, also if its request is not known here: the id may
 still come, from a repeated submit, a decision of the operator, or after a restore. Its text
-then waits on the shelf, whatever the state of any message. It leaves the shelf in two ways:
+then waits on the shelf, whatever the state of any message. It leaves the shelf in three ways:
 
 - its request becomes known: it goes to the outbox in one commit;
 - it is 7 days since it was read: it is deleted and noted as `unclaimed` in one commit, and not
   read again unless its request becomes known. The note stays while the door lists the
-  entry, which by default is less than 7 days; the log keeps the id.
+  entry, which by default is less than 7 days; the log keeps the id. Read again it waits no longer;
+- a later result shows another answer to its request, one without text, or none.
+
+**One answer per request.** The store holds at most one answer to a request that is current,
+on the shelf or in the outbox, and the last successful result call decides which. What it shows
+takes the older one away in the same commit, so an answer taken from the shelf never replaces
+one that was read later. A submit or a status that says "expired" ends the request only if no
+answer waits on the shelf; one in the outbox has ended it before. A result that says so ends it
+if the queue named a newer answer than the one stored, which then is dropped.
 
 The shelf holds 100 texts or 4 MiB. While it is full, nothing on it is dropped, an entry that
 names an unknown request is not read, and `status` says so; known requests go on. A message
 listed without `about` is read even then, because it may be for a known one. If it is not, it
-stays at the door and is read again once there is room. Of several answers to one request the
-one the queue listed last counts.
+stays at the door and is read again once there is room.
 
 Nothing on the shelf is confirmed, so the door keeps listing it until it expires there. The
 door lists at most 256 entries: more than that many nobody claims would hide newer ones. An
