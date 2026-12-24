@@ -144,7 +144,7 @@ after the commit.
 | result | the answer stored or shelved, older ones off the shelf and dropped, the request closed or open again, the expiry report, the note |
 | message | stored, shelved or noted |
 | confirm | `confirmed` |
-| submit, status | id, state, reason, expiry report; refused with an old key: that, and the new key |
+| submit, status | id, state, reason, expiry report; refused with an old key: that, and the key that is current by then |
 | Telegram's to a send | the part, the later parts, the report, the customer who is gone |
 | `getUpdates` | the batch and the offset |
 

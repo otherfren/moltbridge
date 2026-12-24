@@ -419,6 +419,29 @@ async fn a_body_refused_from_the_start_goes_on_with_the_new_key() {
 }
 
 #[tokio::test]
+async fn a_body_refused_during_two_renewals_goes_on_with_the_last_key() {
+    let mut b = Bridge::new().await;
+    b.say(ANNA, 1, TEXT);
+    b.door.fault(Route::Submit, Fault::refusal(401, "invalid_key", None));
+    b.run(|e| e.contains(&Event::KeyRefused { generation: 1 })).await;
+    b.restart();
+    b.door.renew(&key(1), DAY);
+    b.s().add_door_key(&Private::new(key(1))).expect("renew");
+    let mut refusal = b.door.barrier(Route::Submit, Point::Before);
+    let running = b.start();
+    refusal.reached().await;
+    for n in [2, 3] {
+        b.door.renew(&key(n), Duration::ZERO);
+        b.s().add_door_key(&Private::new(key(n))).expect("renew");
+    }
+    refusal.open();
+    running.until(|e| taken(e) == 1).await;
+    let events = running.stop().await;
+    assert_eq!(events[0], Event::Rekeyed { key: b.inbox()[0].key.clone(), generation: 4 });
+    assert_eq!((b.door.requests().len(), b.door.submits().len()), (1, 3));
+}
+
+#[tokio::test]
 async fn a_forgotten_request_whose_key_is_dead_is_lost_and_not_doubled() {
     let mut b = Bridge::new().await;
     b.say(ANNA, 1, TEXT);

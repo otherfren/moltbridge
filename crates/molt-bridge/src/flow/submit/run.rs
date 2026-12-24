@@ -91,7 +91,7 @@ impl Submitter {
                     let call = self.api.status(&key.secret, m.request_id.as_deref().unwrap_or_default());
                     let Some(result) = unless(&mut stop, call).await else { return Ok(()) };
                     let (act, event) = submits.asked(m, result, &pass, now());
-                    for event in self.carry_out(m, act, event, key.generation)? {
+                    for event in self.carry_out(m, act, event)? {
                         report(event);
                     }
                 }
@@ -159,7 +159,7 @@ impl Submitter {
             other => other,
         };
         let (act, event) = submits.submitted((m, body.key_generation), result, pass, &s.inbox, now());
-        self.carry_out(m, act, Some(event), pass.generation)?.into_iter().for_each(report);
+        self.carry_out(m, act, Some(event))?.into_iter().for_each(report);
         Ok(())
     }
 
@@ -181,13 +181,7 @@ impl Submitter {
     }
 
     /// Returns what there is to report: nothing if the message has ended elsewhere since.
-    fn carry_out(
-        &self,
-        m: &InboxRecord,
-        act: Act,
-        event: Option<Event>,
-        generation: u32,
-    ) -> Result<Vec<Event>, store::Error> {
+    fn carry_out(&self, m: &InboxRecord, act: Act, event: Option<Event>) -> Result<Vec<Event>, store::Error> {
         let none = |()| None;
         // what these report does not happen to a message that is closed instead
         let instead = matches!(act, Act::Undecided | Act::Rekey);
@@ -202,7 +196,11 @@ impl Submitter {
             },
             Act::NotTaken => self.store.not_taken(&m.key),
             Act::Undecided => self.store.leave_undecided(&m.key),
-            Act::Rekey => self.store.not_taken_with_old_key(&m.key, generation),
+            Act::Rekey => match self.store.not_taken_with_old_key(&m.key){
+                Ok(Ok(generation)) => return Ok(vec![Event::Rekeyed { key: m.key.clone(), generation }]),
+                Ok(Err(why)) => Ok(Some(why)),
+                Err(e) => Err(e),
+            },
             Act::Reopen => self.store.reopen_request(&m.key).map(none),
             Act::Known { answered } => self.store.looked_up(&m.key, answered).map(none),
         };

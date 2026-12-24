@@ -363,14 +363,15 @@ impl Store {
         self.change_message(key, |tx, m| tx.not_taken(m))
     }
 
-    /// The same for the key it went with; from now on it goes with this one.
-    pub(crate) fn not_taken_with_old_key(&self, key: &IdempotencyKey, generation: u32) -> Result<Option<Ended>> {
+    /// The same with a key that was replaced: from now on it goes with the current one, which
+    /// may have changed again during the call. Returns its number, or the reason as above.
+    pub(crate) fn not_taken_with_old_key(&self, key: &IdempotencyKey) -> Result<std::result::Result<u32, Ended>> {
         self.change_message(key, |tx, m| {
-            let ended = tx.not_taken(m)?;
-            if ended.is_none() {
-                tx.rekey(m, generation)?;
+            if let Some(why) = tx.not_taken(m)? {
+                return Ok(Err(why));
             }
-            Ok(ended)
+            let current = tx.door_keys()?.last().map(|k| k.generation).ok_or(Error::Unknown("door key"))?;
+            tx.rekey(m, current).map(|()| Ok(current))
         })
     }
 
