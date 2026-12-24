@@ -133,6 +133,26 @@ Every successful reply counts in full, whichever task asked for it:
 | confirm, also 404 | off the queue | store, `confirmed` |
 | send | sent with id, failed, uncertain, customer gone | store, part marks and customer |
 
+**One reply, one commit.** What a reply means is decided from it, the last list and the store
+inside one transaction, which then holds all that follows; a reply without news writes nothing.
+A crash leaves the store as if the reply had been lost, or with all of it. Events are logged
+after the commit.
+
+| Reply | In its one commit |
+|---|---|
+| queue | the order, notes that are no longer listed |
+| result | the answer stored or shelved, older ones off the shelf and dropped, the request closed or open again, the expiry report, the note |
+| message | stored, shelved or noted |
+| confirm | `confirmed` |
+| submit, status | id, state, reason, expiry report; refused with an old key: that, and the new key |
+| Telegram's to a send | the part, the later parts, the report, the customer who is gone |
+| `getUpdates` | the batch and the offset |
+
+More than one commit is made only where each stands alone and the next look at the store does
+the rest: taking from the shelf what has got its request, closing a report the queue shows as
+answered, deleting old records. `sending` and a body are committed before their call, not after
+a reply.
+
 The bridge keeps facts only: the last list, what reading showed, tries, pauses, clocks and the
 store. What is to be done is found anew from them before each step, never kept.
 
@@ -177,7 +197,9 @@ told of. It stops only when nothing waits
 for them any more. Past 10 minutes nothing holds back anything of theirs, so after a longer
 outage of the door their messages can arrive in another order.
 `flow/answers/tests/oracle.rs` judges random days by these rules; the days run the real
-store, scheduler and sending against a made-up door and Telegram.
+store, scheduler and sending against a made-up door and Telegram. On two days of three the
+bridge is killed up to four times, just before or after a random commit or between two of one
+step.
 Only the operator ends the hold of an uncertain part. The one exception to the order: a
 message listed without `about` holds nobody until it is read, because nobody knows whose
 it is.
@@ -269,6 +291,7 @@ DAO being told.
 | body stored, reply lost or not sent | same body, same request |
 | request id stored | polls |
 | answer released, not stored | the queue still lists it |
+| reply received, not committed | as if it had been lost: asked again. An answer that expired by then is not listed any more, so an older one on the shelf goes out if its request is known |
 | text read, its request id not stored | it is on the shelf, and goes out once the id is stored |
 | answer stored | sends once the door says it still holds |
 | `sending` committed | uncertain: reports, also to the DAO |
