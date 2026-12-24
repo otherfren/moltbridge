@@ -1134,6 +1134,63 @@ async fn an_answer_read_while_its_request_became_known_replaces_the_shelved_one(
 }
 
 #[tokio::test]
+async fn an_expired_result_leaves_the_answer_it_named_before() {
+    for known_meanwhile in [false, true] {
+        let mut b = Bridge::new().await;
+        let r = b.start();
+        let mut taken = b.door.barrier(Route::Submit, Point::After);
+        b.say(ANNA, "Where is my parcel?");
+        taken.reached().await;
+        let request = b.door.requests()[0].id.clone();
+        let mut read = b.door.barrier(Route::Result, Point::Before);
+        b.door.answer(&request);
+        read.reached().await;
+        // from now on the list names the older one
+        blind(&b);
+        b.door.displace(&request);
+        b.door.answer_with(&request, Some("Six."), None);
+        read.open();
+        r.until("shelved", || b.s().shelf().expect("read").len() == 1).await;
+        expire(&b);
+        let before = b.calls("/result");
+        r.until("expired", || b.calls("/result") >= before + 3).await;
+        if known_meanwhile {
+            let mut read = b.door.barrier(Route::Result, Point::After);
+            read.reached().await;
+            taken.open();
+            r.until("known", || b.s().request(&request).expect("read").is_some()).await;
+            read.open();
+        } else {
+            taken.open();
+        }
+        r.until("sent", || b.texts(ANNA) == ["Six."]).await;
+        r.stop().await;
+        assert!(b.reports().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_shelved_answer_goes_when_a_newer_one_expired_or_was_withdrawn() {
+    for expired in [true, false] {
+        let mut b = Bridge::new().await;
+        let r = b.start();
+        let (request, _taken) = five_on_the_shelf(&mut b, &r).await;
+        let mut read = b.door.barrier(Route::Result, Point::Before);
+        b.door.displace(&request);
+        b.door.answer_with(&request, Some("Six."), None);
+        read.reached().await;
+        if expired {
+            expire(&b);
+        } else {
+            b.door.displace(&request);
+        }
+        read.open();
+        r.until("off the shelf", || b.s().shelf().expect("read").is_empty()).await;
+        r.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn an_answer_without_text_replaces_the_shelved_one() {
     let mut b = Bridge::new().await;
     let r = b.start();
