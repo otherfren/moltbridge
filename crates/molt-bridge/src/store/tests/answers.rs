@@ -560,6 +560,38 @@ fn what_is_to_be_sent_keeps_the_order_of_the_queue() {
 }
 
 #[test]
+fn a_shelved_text_without_a_request_is_given_up_and_noted_after_seven_days() {
+    let p = Place::new();
+    let s = p.create();
+    let now = crate::store::unix_now();
+    let new = NewAnswer { closes_request: false, ..answer("m1", &["news"]) };
+    s.shelve(&NewAnswer { request_id: "r9".into(), ..new.clone() }).expect("shelve");
+    s.shelve(&NewAnswer { id: "m2".into(), ..new }).expect("shelve");
+    open_request(&s);
+    assert!(s.clear_shelf(now + SHELF_KEPT - 5).expect("clear").is_empty());
+    let commits = *s.commits().borrow();
+    assert_eq!(s.clear_shelf(now + SHELF_KEPT + 5).expect("clear"), ["m1"]);
+    assert_eq!(*s.commits().borrow(), commits + 1);
+    assert_eq!(s.notes().expect("notes"), [Note { id: "m1".into(), why: Unclaimed::UnknownRequest, about: Some("r9".into()) }]);
+    let left: Vec<String> = s.shelf().expect("read").into_iter().map(|s| s.answer.id).collect();
+    assert_eq!(left, ["m2"], "its request is known");
+}
+
+#[test]
+fn a_shelf_is_full_by_number_or_by_size() {
+    let p = Place::new();
+    let s = p.create();
+    let shelve = |i: usize, text: &str| s.shelve(&answer(&format!("m{i}"), &[text])).expect("shelve");
+    (1..SHELF_MAX).for_each(|i| shelve(i, "x"));
+    assert!(!is_full(&s.shelf().expect("read")));
+    shelve(0, "x");
+    assert!(is_full(&s.shelf().expect("read")));
+    (1..SHELF_MAX).for_each(|i| s.unshelve(&format!("m{i}")).expect("unshelve"));
+    shelve(0, &"x".repeat(SHELF_BYTES));
+    assert!(is_full(&s.shelf().expect("read")));
+}
+
+#[test]
 fn a_shelved_text_is_sealed_and_leaves_with_the_answer() {
     let p = Place::new();
     let s = p.create();
@@ -567,7 +599,7 @@ fn a_shelved_text_is_sealed_and_leaves_with_the_answer() {
     s.shelve(&new).expect("shelve");
     drop(s);
     let s = p.open();
-    assert_eq!(s.shelf().expect("read"), std::slice::from_ref(&new));
+    assert_eq!(s.shelf().expect("read").into_iter().map(|s| s.answer).collect::<Vec<_>>(), std::slice::from_ref(&new));
     assert!(!format!("{:?}", s.shelf()).contains("on the shelf"));
     assert!(raw_get(&s, Table::Shelf).iter().all(|(_, v)| !v.windows(5).any(|w| w == b"shelf")));
     open_request(&s);

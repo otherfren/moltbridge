@@ -9,14 +9,14 @@ mod seal;
 #[cfg(test)]
 mod tests;
 
-pub use answers::{Sweep, MAP_KEPT};
+pub use answers::{is_full, Sweep, MAP_KEPT, SHELF_BYTES, SHELF_KEPT, SHELF_MAX};
 pub use db::Store;
 pub(crate) use db::unix_now;
 pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
     IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, Note, Outcome, OutboxRecord, Part, PartMark, Profile,
-    Redeemed, Report, RequestRecord, StoredBody, Unclaimed, WaitingCap, NOBODY,
+    Redeemed, Report, RequestRecord, Shelved, StoredBody, Unclaimed, WaitingCap, NOBODY,
 };
 pub(crate) use seal::check_private;
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};

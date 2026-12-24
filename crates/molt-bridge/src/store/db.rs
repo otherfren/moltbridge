@@ -25,7 +25,7 @@ use crate::file::{open_lock, put_made};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 8;
+const SCHEMA: u32 = 9;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -101,6 +101,22 @@ impl Store {
         let db = builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         fill(&db, &sealer)?;
         Self::start(sealer, db, Lock(File::open("/dev/null")?))
+    }
+
+    /// Its state at this moment, as a backup has it.
+    #[cfg(test)]
+    pub(crate) fn copy(&self) -> Result<Self> {
+        let copy = Self::in_memory()?;
+        let (from, to) = (self.db.begin_read()?, begin_write(&copy.db)?);
+        for t in Table::ALL {
+            let mut table = to.open_table(definition(t))?;
+            for row in from.open_table(definition(t))?.iter()? {
+                let (k, v) = row?;
+                table.insert(k.value(), v.value())?;
+            }
+        }
+        to.commit()?;
+        Ok(copy)
     }
 
     /// Opens an existing store. Parts left in `sending` become uncertain.
@@ -466,38 +482,7 @@ impl Store {
         if answer.parts.is_empty() {
             return Err(Error::Illegal("answer without parts"));
         }
-        self.write(|tx| {
-            let old: Option<OutboxRecord> = tx.get(Table::Outbox, answer.id.as_bytes())?;
-            let to_send = old.as_ref().is_none_or(|o| o.parts.iter().any(|p| p.mark == PartMark::Dropped));
-            if !to_send && !answer.closes_request {
-                return Ok(false);
-            }
-            let request_id = answer.request_id.as_bytes();
-            let mut request: RequestRecord = tx.need(Table::Requests, request_id, "request")?;
-            if old.is_none() {
-                request.answers.push(answer.id.clone());
-                tx.put(Table::Requests, request_id, &request)?;
-            }
-            if answer.closes_request {
-                let id = request.key.as_str().as_bytes();
-                let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
-                tx.stop_waiting(&m)?;
-                m.state = InboxState::Closed;
-                (m.ended, m.closing, m.missing, m.answered) = (None, None, false, false);
-                m.closed_at = Some(unix_now());
-                tx.put(Table::Inbox, id, &m)?;
-            }
-            tx.remove(Table::Shelf, answer.id.as_bytes())?;
-            tx.give_place(&answer.id)?;
-            match old {
-                Some(o) if !to_send => tx.put_answer(OutboxRecord { holds: true, ..o })?,
-                old => tx.add_answer(answer, old, request.chat_id)?,
-            }
-            if answer.closes_request {
-                tx.drop_replaced(&request, &answer.id)?;
-            }
-            Ok(to_send)
-        })
+        self.write(|tx| tx.store_answer(answer))
     }
 
     pub fn answer(&self, id: &str) -> Result<Option<OutboxRecord>> {
@@ -828,6 +813,40 @@ impl Tx<'_> {
             Some(id) => self.report_taken(id),
             None => Ok(()),
         }
+    }
+
+    /// See `Store::store_answer`.
+    pub(super) fn store_answer(&self, answer: &NewAnswer) -> Result<bool> {
+        let old: Option<OutboxRecord> = self.get(Table::Outbox, answer.id.as_bytes())?;
+        let to_send = old.as_ref().is_none_or(|o| o.parts.iter().any(|p| p.mark == PartMark::Dropped));
+        if !to_send && !answer.closes_request {
+            return Ok(false);
+        }
+        let request_id = answer.request_id.as_bytes();
+        let mut request: RequestRecord = self.need(Table::Requests, request_id, "request")?;
+        if old.is_none() {
+            request.answers.push(answer.id.clone());
+            self.put(Table::Requests, request_id, &request)?;
+        }
+        if answer.closes_request {
+            let id = request.key.as_str().as_bytes();
+            let mut m: InboxRecord = self.need(Table::Inbox, id, "message")?;
+            self.stop_waiting(&m)?;
+            m.state = InboxState::Closed;
+            (m.ended, m.closing, m.missing, m.answered) = (None, None, false, false);
+            m.closed_at = Some(unix_now());
+            self.put(Table::Inbox, id, &m)?;
+        }
+        self.remove(Table::Shelf, answer.id.as_bytes())?;
+        self.give_place(&answer.id)?;
+        match old {
+            Some(o) if !to_send => self.put_answer(OutboxRecord { holds: true, ..o })?,
+            old => self.add_answer(answer, old, request.chat_id)?,
+        }
+        if answer.closes_request {
+            self.drop_replaced(&request, &answer.id)?;
+        }
+        Ok(to_send)
     }
 
     /// Not for a customer who is not active; a report is nobody's.

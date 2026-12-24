@@ -11,7 +11,7 @@ use super::{Call, Event, Pace};
 use crate::consulate::{DaoMessage, Entry, Error, Queue, RequestResult, Status};
 use crate::flow::gate::{Gate, Pass};
 use crate::store::{
-    self, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Store, TelegramId,
+    self, is_full, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Shelved, Store, TelegramId,
     Unclaimed, NOBODY,
 };
 use crate::telegram::{self, split::split};
@@ -48,30 +48,37 @@ impl Desk {
 
     /// Found anew each time from the store and what the door said.
     pub fn view(&mut self, now: Instant, report: Report) -> Stored<View> {
+        // first: an answer from there closes its request
+        let shelf = self.unpack(report)?;
         let inbox = self.store.inbox()?;
-        let submitting = submitting(&inbox);
-        self.unpack(&submitting, report)?;
+        // the id of a message in any other state comes later, if at all
+        let on_its_way = |m: &&InboxRecord| m.state == InboxState::Submitting && m.request_id.is_none();
+        let submitting: Vec<TelegramId> = inbox.iter().filter(on_its_way).map(|m| m.chat_id).collect();
         let (notes, places) = (self.store.notes()?, self.store.places()?);
         let place_of = |id: &str| places.get(id).copied().unwrap_or(u64::MAX);
-        let shelf = self.store.shelf()?;
+        let is_full = is_full(&shelf);
         let mut listed = Vec::new();
         for entry in self.fetch.entries() {
             let id = entry_id(entry).to_owned();
             let noted = notes.iter().find(|n| n.id == id);
+            let shelved = shelf.iter().map(|s| &s.answer).find(|a| a.id == id);
             let request_id = match entry {
                 Entry::Answer { request_id, .. } => Some(request_id.as_str()),
                 Entry::Message { about, .. } => {
-                    let read = || shelf.iter().find(|s| s.id == id).map(|s| s.request_id.as_str());
+                    let read = || shelved.map(|a| a.request_id.as_str());
                     about.as_deref().or(noted.and_then(|n| n.about.as_deref())).or_else(read).or(self.fetch.about(&id))
                 }
             };
             let request = request_id.map(|r| self.store.request(r)).transpose()?.flatten();
-            let of: Vec<TelegramId> = request.iter().map(|r| r.chat_id).collect();
+            let is_unknown = request_id.is_some() && request.is_none();
+            let of = if is_unknown { submitting.clone() } else { request.iter().map(|r| r.chat_id).collect() };
             let place_here = place_of(&id);
             let mut add = |task, of| listed.push(Work { task, of, place: place_here });
-            match place(entry, self.store.answer(&id)?.as_ref(), request_id, request.as_ref(), noted) {
+            match place(self.store.answer(&id)?.as_ref(), request.as_ref(), noted, shelved.is_some()) {
                 Place::Nothing => {}
                 Place::Confirm => add(Task::Confirm { id }, Vec::new()),
+                Place::Waits => add(Task::Unknown { id }, of),
+                Place::Read if is_unknown && is_full => add(Task::Unknown { id }, of),
                 Place::Read => match entry {
                     Entry::Answer { request_id, .. } => add(Task::Read { request_id: request_id.clone(), id }, of),
                     Entry::Message { .. } => add(Task::ReadMessage { id }, of),
@@ -86,18 +93,11 @@ impl Desk {
                     }
                     add(Task::Confirm { id }, Vec::new());
                 }
-                Place::Unclaimed(why) => {
-                    if why == Unclaimed::UnknownRequest && !submitting.is_empty() {
-                        add(Task::Unknown { id }, submitting.clone());
-                    } else if noted.is_none_or(|n| n.why != why) {
-                        self.unclaimed(id, why, request_id, report)?;
-                    }
-                }
             }
         }
         // read before, and no longer listed
-        for s in shelf.iter().filter(|s| !self.fetch.lists(&s.id)) {
-            listed.push(Work { task: Task::Unknown { id: s.id.clone() }, of: submitting.clone(), place: place_of(&s.id) });
+        for id in shelf.iter().map(|s| &s.answer.id).filter(|id| !self.fetch.lists(id)) {
+            listed.push(Work { task: Task::Unknown { id: id.clone() }, of: submitting.clone(), place: place_of(id) });
         }
         for m in inbox.iter().filter(|m| m.answered && m.state == InboxState::Open && m.chat_id != NOBODY) {
             if let Some(request_id) = m.request_id.clone().filter(|r| !self.fetch.lists(r)) {
@@ -108,23 +108,20 @@ impl Desk {
         Ok(View { works: self.fetch.works(listed, &outgoing, now), outgoing, places })
     }
 
-    /// Takes from the shelf what waits for its request no longer.
-    fn unpack(&mut self, submitting: &[TelegramId], report: Report) -> Stored<()> {
-        for new in self.store.shelf()? {
-            match self.store.request(&new.request_id)? {
-                Some(r) if r.chat_id != NOBODY => self.put(new, report)?,
+    /// Takes from the shelf what has got its request. Returns the rest.
+    fn unpack(&mut self, report: Report) -> Stored<Vec<Shelved>> {
+        let mut rest = Vec::new();
+        for s in self.store.shelf()? {
+            match self.store.request(&s.answer.request_id)? {
+                Some(r) if r.chat_id != NOBODY => self.put(s.answer, report)?,
                 Some(_) => {
-                    self.store.unshelve(&new.id)?;
-                    self.fetch.learned(&new.id, new.request_id);
+                    self.store.unshelve(&s.answer.id)?;
+                    self.fetch.learned(&s.answer.id, s.answer.request_id);
                 }
-                None if submitting.is_empty() => {
-                    self.store.unshelve(&new.id)?;
-                    self.unclaimed(new.id, Unclaimed::UnknownRequest, Some(&new.request_id), report)?;
-                }
-                None => {}
+                None => rest.push(s),
             }
         }
-        Ok(())
+        Ok(rest)
     }
 
     fn unclaimed(&self, id: String, why: Unclaimed, about: Option<&str>, report: Report) -> Stored<()> {
@@ -199,12 +196,13 @@ impl Desk {
     }
 
     fn listed(&mut self, q: Queue, now: Instant, report: Report) -> Stored<()> {
-        self.store.put_in_order(&q.entries.iter().map(entry_id).collect::<Vec<_>>())?;
+        let listed: Vec<&str> = q.entries.iter().map(entry_id).collect();
+        self.store.put_in_order(&listed)?;
+        self.store.hold_on_shelf(&listed)?;
         if q.entries.len() + q.unknown < LIST_MAX {
-            let listed: HashSet<&str> = q.entries.iter().map(entry_id).collect();
-            self.store.keep_notes(|id| listed.contains(id))?;
+            self.store.keep_notes(|id| listed.contains(&id))?;
         }
-        self.fetch.listed(q, &self.store.outgoing()?, now).into_iter().for_each(report);
+        self.fetch.listed(q, &self.store.outgoing()?, &self.store.shelf()?, now).into_iter().for_each(report);
         Ok(())
     }
 
@@ -239,27 +237,46 @@ impl Desk {
         }
         let Some(about) = m.about else { return self.unclaimed(m.id, Unclaimed::NoRequest, None, report) };
         self.fetch.learned(&m.id, about.clone());
-        // first, or a request stored just now would be in neither
-        let submitting = submitting(&self.store.inbox()?);
         match self.store.request(&about)? {
             Some(r) if r.chat_id == NOBODY => Ok(()),
             Some(_) => self.keep(m.id, about, m.text.as_ref(), false, report),
-            None if submitting.is_empty() => Ok(()),
-            None => match parts(m.text.as_ref()) {
-                parts if parts.is_empty() => self.unclaimed(m.id, Unclaimed::NoText, Some(&about), report),
-                parts => self.store.shelve(&NewAnswer { id: m.id, request_id: about, closes_request: false, parts }),
-            },
+            None => self.shelve(m.id, about, m.text.as_ref(), false, report),
         }
+    }
+
+    /// What is read and has no owner yet waits for one.
+    fn shelve(
+        &self,
+        id: String,
+        request_id: String,
+        text: Option<&Private>,
+        closes_request: bool,
+        report: Report,
+    ) -> Stored<()> {
+        let parts = parts(text);
+        if parts.is_empty() {
+            // an answer without one still ends its request, so it is then read again
+            let why = if closes_request { Unclaimed::UnknownRequest } else { Unclaimed::NoText };
+            return self.unclaimed(id, why, Some(&request_id), report);
+        }
+        // only a message that did not say what it is about is read without room: it stays at the door
+        if is_full(&self.store.shelf()?) {
+            return Ok(());
+        }
+        self.store.shelve(&NewAnswer { id, request_id, closes_request, parts })
     }
 
     /// Whichever answer it names counts, not the one asked for. That a request ended without one
     /// is left to the submitter, who asks until it does.
     fn result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
         let task = &w.task;
-        let Some(request) = task.request_id().map(|r| self.store.request(r)).transpose()?.flatten() else {
+        let Some(request_id) = task.request_id() else { return Ok(()) };
+        let Some(request) = self.store.request(request_id)? else { return self.unknown_result(w, r, now, report) };
+        if request.chat_id == NOBODY {
+            // to be confirmed: it became known during the call
             self.fetch.done(task);
             return Ok(());
-        };
+        }
         let (request_id, status) = (request.request_id, r.request.status);
         let mut stored = Vec::new();
         for id in &request.answers {
@@ -308,6 +325,26 @@ impl Desk {
         Ok(())
     }
 
+    fn unknown_result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
+        // the others are about stored answers, so the customer was removed meanwhile
+        let Task::Read { request_id, id: asked } = &w.task else {
+            self.fetch.done(&w.task);
+            return Ok(());
+        };
+        let Some(answer) = r.answer.filter(|a| a.text.is_some() || !r.request.expired) else {
+            self.gone(w, now, report);
+            return Ok(());
+        };
+        self.shelve(answer.id.clone(), request_id.clone(), answer.text.as_ref(), true, report)?;
+        self.fetch.checked(&answer.id);
+        if *asked == answer.id {
+            self.fetch.done(&w.task);
+        } else {
+            self.fetch.replaced(&w.task, &w.of, now);
+        }
+        Ok(())
+    }
+
     /// Stores it with its parts.
     fn keep(
         &self,
@@ -328,6 +365,7 @@ impl Desk {
         self.put(NewAnswer { id, request_id, closes_request: is_answer, parts }, report)
     }
 
+    /// If the customer was removed just now, it is read again as nobody's.
     fn put(&self, new: NewAnswer, report: Report) -> Stored<()> {
         match self.store.store_answer(&new) {
             Ok(true) => report(Event::Stored { id: new.id, request_id: new.request_id, parts: new.parts.len() }),
@@ -412,12 +450,6 @@ impl Post {
         });
         Ok(())
     }
-}
-
-/// Whose request id may be on its way to the store.
-fn submitting(inbox: &[InboxRecord]) -> Vec<TelegramId> {
-    let on_its_way = |m: &&InboxRecord| m.state == InboxState::Submitting && m.request_id.is_none();
-    inbox.iter().filter(on_its_way).map(|m| m.chat_id).collect()
 }
 
 fn parts(text: Option<&Private>) -> Vec<Private> {

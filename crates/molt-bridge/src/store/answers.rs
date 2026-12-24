@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use super::db::{decode, definition, unix_now, version_id, Store, Tx, BOT};
 use super::records::{
     Bot, CustomerState, Ended, InboxRecord, InboxState, NewAnswer, Note, Outcome, OutboxRecord, Part, PartMark, Report,
-    RequestRecord, Unclaimed, Version, NOBODY,
+    RequestRecord, Shelved, Unclaimed, Version, NOBODY,
 };
 use super::seal::{IdempotencyKey, Private, Table, TelegramId};
 use super::{Error, Result};
@@ -20,6 +20,12 @@ const PLACES: &[u8] = b"places";
 
 /// Seconds a closed request stays known.
 pub const MAP_KEPT: i64 = 30 * 24 * 60 * 60;
+
+/// Seconds a text waits for its request to become known.
+pub const SHELF_KEPT: i64 = 7 * 24 * 60 * 60;
+/// With so many texts, or bytes of them, nothing more is read for the shelf.
+pub const SHELF_MAX: usize = 100;
+pub const SHELF_BYTES: usize = 4 * 1024 * 1024;
 
 /// How far the deletion of old records has come. Starts over in each process.
 #[derive(Debug, Default)]
@@ -76,7 +82,7 @@ impl Store {
     /// is something to do for it.
     pub fn put_in_order(&self, listed: &[&str]) -> Result<()> {
         let places = self.places()?;
-        let open: Vec<String> = self.outgoing()?.into_iter().map(|o| o.id).chain(self.shelf()?.into_iter().map(|s| s.id)).collect();
+        let open: Vec<String> = self.outgoing()?.into_iter().map(|o| o.id).chain(self.shelf()?.into_iter().map(|s| s.answer.id)).collect();
         let in_order = listed.is_sorted_by_key(|id| places.get(*id)) && listed.iter().all(|id| places.contains_key(*id));
         if in_order && places.keys().all(|id| listed.contains(&id.as_str()) || open.contains(id)) {
             return Ok(());
@@ -96,23 +102,71 @@ impl Store {
         })
     }
 
-    /// Keeps what was read until its request is known.
-    pub fn shelve(&self, new: &NewAnswer) -> Result<()> {
+    /// Keeps what was read until its request is known. Never refused: who reads asks
+    /// [`is_full`] first.
+    pub fn shelve(&self, answer: &NewAnswer) -> Result<()> {
         self.write(|tx| {
-            tx.give_place(&new.id)?;
-            tx.put(Table::Shelf, new.id.as_bytes(), new)
+            tx.give_place(&answer.id)?;
+            let new = Shelved { answer: answer.clone(), seq: tx.next_seq()?, read_at: unix_now() };
+            tx.put(Table::Shelf, answer.id.as_bytes(), &new)
         })
     }
 
-    pub fn shelf(&self) -> Result<Vec<NewAnswer>> {
-        self.all(Table::Shelf)
+    /// In the order of reading.
+    pub fn shelf(&self) -> Result<Vec<Shelved>> {
+        Ok(in_order(self.all(Table::Shelf)?))
     }
 
-    pub fn unshelve(&self, id: &str) -> Result<()> {
-        if self.get::<NewAnswer>(Table::Shelf, id.as_bytes())?.is_none() {
+    /// `listed`: the answers that hold, by the queue. If another to the same request was read
+    /// since, it goes behind that one.
+    pub fn hold_on_shelf(&self, listed: &[&str]) -> Result<()> {
+        let mut last: HashMap<String, Shelved> = HashMap::new();
+        let mut held = Vec::new();
+        for s in self.shelf()?.into_iter().filter(|s| s.answer.closes_request) {
+            if listed.contains(&s.answer.id.as_str()) {
+                held.push(s.clone());
+            }
+            last.insert(s.answer.request_id.clone(), s);
+        }
+        held.retain(|s| last[&s.answer.request_id].answer.id != s.answer.id);
+        if held.is_empty() {
             return Ok(());
         }
+        self.write(|tx| {
+            for s in held {
+                let id = s.answer.id.clone();
+                tx.put(Table::Shelf, id.as_bytes(), &Shelved { seq: tx.next_seq()?, ..s })?;
+            }
+            Ok(())
+        })
+    }
+
+    /// It is about a report, so it is for nobody.
+    pub fn unshelve(&self, id: &str) -> Result<()> {
         self.write(|tx| tx.remove(Table::Shelf, id.as_bytes()))
+    }
+
+    /// Gives up what was read [`SHELF_KEPT`] before `now` and still has no request, and notes
+    /// it. Returns the ids.
+    pub fn clear_shelf(&self, now: i64) -> Result<Vec<String>> {
+        let before = now.saturating_sub(SHELF_KEPT);
+        let mut old = self.shelf()?;
+        old.retain(|s| s.read_at <= before);
+        if old.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write(|tx| {
+            let mut gone = Vec::new();
+            for NewAnswer { id, request_id, .. } in old.into_iter().map(|s| s.answer) {
+                if tx.get::<RequestRecord>(Table::Requests, request_id.as_bytes())?.is_some() {
+                    continue;
+                }
+                tx.remove(Table::Shelf, id.as_bytes())?;
+                tx.note(&id, Unclaimed::UnknownRequest, Some(&request_id))?;
+                gone.push(id);
+            }
+            Ok(gone)
+        })
     }
 
     /// Marks a part `sending` and returns its text. `None` if it cannot go now: something
@@ -251,13 +305,10 @@ impl Store {
     /// Remembers a queue entry without a recipient. False if it is known for this reason.
     /// `about`: the request it names, if the queue did not.
     pub fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<bool> {
-        let mut notes = self.notes()?;
-        if notes.iter().any(|n| n.id == id && n.why == why) {
+        if self.notes()?.iter().any(|n| n.id == id && n.why == why) {
             return Ok(false);
         }
-        notes.retain(|n| n.id != id);
-        notes.push(Note { id: id.to_owned(), why, about: about.map(str::to_owned) });
-        self.write(|tx| tx.put(Table::Meta, NOTES, &notes))?;
+        self.write(|tx| tx.note(id, why, about))?;
         Ok(true)
     }
 
@@ -378,7 +429,29 @@ impl OutboxRecord {
     }
 }
 
+fn in_order(mut shelf: Vec<Shelved>) -> Vec<Shelved> {
+    shelf.sort_by_key(|s| s.seq);
+    shelf
+}
+
+/// Whether nothing more is to be read for the shelf.
+pub fn is_full(shelf: &[Shelved]) -> bool {
+    let bytes = shelf.iter().flat_map(|s| &s.answer.parts).map(|t| t.expose().len()).sum::<usize>();
+    shelf.len() >= SHELF_MAX || bytes >= SHELF_BYTES
+}
+
 impl Tx<'_> {
+    pub(super) fn shelf(&self) -> Result<Vec<Shelved>> {
+        self.all(Table::Shelf).map(in_order)
+    }
+
+    fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<()> {
+        let mut notes: Vec<Note> = self.get(Table::Meta, NOTES)?.unwrap_or_default();
+        notes.retain(|n| n.id != id);
+        notes.push(Note { id: id.to_owned(), why, about: about.map(str::to_owned) });
+        self.put(Table::Meta, NOTES, &notes)
+    }
+
     fn outgoing(&self) -> Result<Vec<String>> {
         Ok(self.get(Table::Meta, OUTGOING)?.unwrap_or_default())
     }

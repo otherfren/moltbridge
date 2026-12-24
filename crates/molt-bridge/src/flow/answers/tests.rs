@@ -245,39 +245,30 @@ fn request(chat: TelegramId) -> RequestRecord {
 
 #[test]
 fn every_entry_has_its_place() {
-    let note = |why, about: Option<&str>| Note { id: "a".into(), why, about: about.map(str::to_owned) };
-    let r = request(TelegramId(5));
-    let report = request(NOBODY);
-    for entry in [answer("a"), message("a", Some("r"))] {
-        let known = |marks: &[PartMark]| place(&entry, Some(&out(5, "a", marks)), Some("r"), Some(&r), None);
-        assert_eq!(place(&entry, None, Some("r"), Some(&r), None), Place::Read);
-        assert_eq!(place(&entry, None, Some("r"), None, None), Place::Unclaimed(Unclaimed::UnknownRequest));
-        assert_eq!(place(&entry, None, Some("r"), Some(&r), Some(&note(Unclaimed::NoText, None))), Place::Nothing, "read once is enough");
-        // its request id was stored since
-        assert_eq!(place(&entry, None, Some("r"), Some(&r), Some(&note(Unclaimed::UnknownRequest, None))), Place::Read);
-        assert_eq!(place(&entry, None, Some("r"), Some(&report), None), Place::Report);
-        for marks in [[Pending, Pending], [SENT, Uncertain], [SENT, Failed], [SENT, SENT]] {
-            assert_eq!(known(&marks), Place::Nothing, "{marks:?}");
-        }
-        assert_eq!(known(&[SENT, Dropped]), Place::Read, "it holds again");
-        let mute = place(&entry, Some(&out(5, "a", &[Dropped])), Some("r"), Some(&r), Some(&note(Unclaimed::NoText, None)));
-        assert_eq!(mute, Place::Nothing, "read again, and no text any more");
-        let replaced = |confirmed| OutboxRecord { holds: false, confirmed, ..out(5, "a", &[SENT]) };
-        for confirmed in [false, true] {
-            assert_eq!(place(&entry, Some(&replaced(confirmed)), Some("r"), Some(&r), None), Place::Read, "nothing to send, but it holds");
-        }
-        let confirmed = OutboxRecord { confirmed: true, ..out(5, "a", &[SENT]) };
-        assert_eq!(place(&entry, Some(&confirmed), Some("r"), Some(&r), None), Place::Confirm, "the door forgot");
+    let note = |why| Note { id: "a".into(), why, about: None };
+    let (r, report) = (request(TelegramId(5)), request(NOBODY));
+    let known = |marks: &[PartMark]| place(Some(&out(5, "a", marks)), Some(&r), None, false);
+    assert_eq!(place(None, Some(&r), None, false), Place::Read);
+    assert_eq!(place(None, None, None, false), Place::Read, "whoever it is for");
+    assert_eq!(place(None, None, None, true), Place::Waits);
+    for why in [Unclaimed::NoText, Unclaimed::NoRequest, Unclaimed::UnknownRequest] {
+        assert_eq!(place(None, None, Some(&note(why)), false), Place::Nothing, "read once is enough");
     }
-    // the queue need not say what a message is about
-    let terse = |request, note: Option<Note>| {
-        place(&message("a", None), None, note.as_ref().and_then(|n| n.about.as_deref()), request, note.as_ref())
-    };
-    assert_eq!(terse(None, None), Place::Read);
-    assert_eq!(terse(None, Some(note(Unclaimed::NoRequest, None))), Place::Unclaimed(Unclaimed::NoRequest));
-    let unknown = || Some(note(Unclaimed::UnknownRequest, Some("r")));
-    assert_eq!(terse(None, unknown()), Place::Unclaimed(Unclaimed::UnknownRequest));
-    assert_eq!(terse(Some(&r), unknown()), Place::Read);
+    assert_eq!(place(None, Some(&r), Some(&note(Unclaimed::NoText)), false), Place::Nothing);
+    assert_eq!(place(None, Some(&r), Some(&note(Unclaimed::UnknownRequest)), false), Place::Read, "known since");
+    assert_eq!(place(None, Some(&report), None, false), Place::Report);
+    for marks in [[Pending, Pending], [SENT, Uncertain], [SENT, Failed], [SENT, SENT]] {
+        assert_eq!(known(&marks), Place::Nothing, "{marks:?}");
+    }
+    assert_eq!(known(&[SENT, Dropped]), Place::Read, "it holds again");
+    let mute = place(Some(&out(5, "a", &[Dropped])), Some(&r), Some(&note(Unclaimed::NoText)), false);
+    assert_eq!(mute, Place::Nothing, "read again, and no text any more");
+    let replaced = |confirmed| OutboxRecord { holds: false, confirmed, ..out(5, "a", &[SENT]) };
+    for confirmed in [false, true] {
+        assert_eq!(place(Some(&replaced(confirmed)), Some(&r), None, false), Place::Read, "nothing to send, but it holds");
+    }
+    let confirmed = OutboxRecord { confirmed: true, ..out(5, "a", &[SENT]) };
+    assert_eq!(place(Some(&confirmed), Some(&r), None, false), Place::Confirm, "the door forgot");
 }
 
 /// The facts, and what the store would say of the last list.
@@ -320,7 +311,7 @@ impl Desk {
     }
     fn listed_for(&mut self, q: Queue, works: Vec<Work>, outgoing: &[OutboxRecord]) -> Option<Event> {
         self.left = works;
-        self.fetch.listed(q, outgoing, self.now)
+        self.fetch.listed(q, outgoing, &[], self.now)
     }
     fn done(&mut self, task: &Task) {
         self.left.retain(|w| w.task != *task);

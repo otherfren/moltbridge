@@ -1,5 +1,6 @@
 //! From the door's queue to a fake Telegram, and what a crash at any commit leaves.
 
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,8 @@ use molt_bridge::flow::gate::Gate;
 use molt_bridge::flow::submit::{self, Submitter};
 use molt_bridge::net::{Client, Dialer};
 use molt_bridge::store::{
-    create_key_file, Bot, Customer, CustomerState, Ended, InboxState, NewMessage, OutboxRecord, PartMark, Private,
-    Profile, Store, TelegramId, Unclaimed,
+    create_key_file, Bot, Customer, CustomerState, Ended, InboxState, NewAnswer, NewMessage, OutboxRecord, PartMark, Private,
+    Profile, Store, TelegramId, Unclaimed, SHELF_MAX,
 };
 use molt_bridge::testing::door::{self, key, FakeDoor, Point, Route};
 use molt_bridge::testing::telegram::{self, FakeTelegram};
@@ -159,6 +160,10 @@ impl Bridge {
     fn restart(&mut self) {
         let store = Arc::try_unwrap(self.store.take().expect("open")).expect("still in use");
         drop(store);
+        self.reopen();
+    }
+
+    fn reopen(&mut self) {
         let (data, key_file) = paths(self.tmp.path());
         self.store = Some(Arc::new(Store::open(&data, &key_file).expect("open")));
     }
@@ -615,7 +620,7 @@ async fn an_answer_to_an_undecided_message_waits_unconfirmed_until_the_operator_
     let first = |b: &Bridge| b.s().inbox().expect("inbox").remove(0);
     r.until("undecided", || first(&b).state == InboxState::Undecided).await;
     let id = b.door.answer(&b.door.requests()[0].id);
-    r.event(|e| *e == Event::Unclaimed { id: id.clone(), why: Unclaimed::UnknownRequest }).await;
+    r.until("on the shelf", || !b.s().shelf().expect("read").is_empty()).await;
     b.quiet(&r).await;
     assert_eq!((b.calls("/confirm"), b.texts(ANNA).len()), (0, 0));
     b.s().rekey_body(&first(&b).key, 1).expect("the operator sends it again");
@@ -641,16 +646,22 @@ async fn what_has_no_recipient_is_said_once_and_left() {
         found.sort_by_key(|(_, why)| *why as u8);
         found
     };
-    r.until("all said", || unclaimed(r.events()).len() == 3).await;
+    r.until("all read", || b.calls(&strange) > 0 && unclaimed(r.events()).len() == 2).await;
     b.quiet(&r).await;
-    let want = [(data, Unclaimed::NoText), (general, Unclaimed::NoRequest), (strange, Unclaimed::UnknownRequest)];
-    assert_eq!(unclaimed(r.stop().await), want);
+    assert_eq!(unclaimed(r.stop().await), [(data, Unclaimed::NoText), (general, Unclaimed::NoRequest)]);
     assert_eq!(b.s().inbox().expect("inbox")[0].ended, Some(Ended::NoText));
     b.restart();
     let r = b.start();
     b.quiet(&r).await;
     assert_eq!(unclaimed(r.stop().await), []);
-    assert_eq!((b.calls("/result"), b.calls("/confirm"), b.telegram.sent().len()), (1, 0, 0));
+    b.ahead = 8 * 86_400;
+    b.restart();
+    let r = b.start();
+    b.quiet(&r).await;
+    b.quiet(&r).await;
+    assert_eq!(unclaimed(r.stop().await), [(strange.clone(), Unclaimed::UnknownRequest)]);
+    assert!(b.s().shelf().expect("read").is_empty());
+    assert_eq!((b.calls("/result"), b.calls("/confirm"), b.calls(&strange), b.telegram.sent().len()), (1, 0, 1, 0));
 }
 
 #[tokio::test]
@@ -665,9 +676,8 @@ async fn a_message_listed_without_its_request_is_read_to_find_it() {
     // about nothing, about something unknown, and about a report of ours
     let general = b.door.message(None);
     let strange = b.door.message(Some(&"f".repeat(64)));
-    for (id, why) in [(general, Unclaimed::NoRequest), (strange, Unclaimed::UnknownRequest)] {
-        r.event(|e| *e == Event::Unclaimed { id: id.clone(), why }).await;
-    }
+    r.event(|e| *e == Event::Unclaimed { id: general.clone(), why: Unclaimed::NoRequest }).await;
+    r.until("read", || b.calls(&strange) > 0).await;
     b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
     b.door.answer(&request);
     r.until("reported", || b.reports().len() == 1).await;
@@ -909,6 +919,229 @@ async fn an_answer_that_only_a_status_tells_of_is_read() {
     r.stop().await;
 }
 
+// --- the shelf ---
+
+#[tokio::test]
+async fn a_text_of_an_undecided_message_waits_for_the_decision() {
+    for early in [true, false] {
+        let mut b = Bridge::new().await;
+        b.door.set_terse(true);
+        let r = b.start();
+        let mut lost = b.door.barrier(Route::Submit, Point::After);
+        b.say(ANNA, "Where is my parcel?");
+        lost.reached().await;
+        let request = b.door.requests()[0].id.clone();
+        let say = || b.door.message_with(Some(&request), Some("Wait."), None);
+        if early {
+            let id = say();
+            r.until("read", || b.calls(&id) > 0).await;
+        }
+        b.door.fault(Route::Submit, door::Fault::refusal(400, "bad_request", None));
+        drop(lost);
+        let message = || b.s().inbox().expect("inbox")[0].clone();
+        r.until("undecided", || message().state == InboxState::Undecided).await;
+        if !early {
+            let id = say();
+            r.until("read", || b.calls(&id) > 0).await;
+        }
+        b.quiet(&r).await;
+        expire(&b);
+        b.quiet(&r).await;
+        let m = message();
+        b.s().decide(m.key.as_str(), m.undecided_keys(1).expect("undecided"), true).expect("decide");
+        r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+        r.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn whatever_is_listed_is_read_before_its_request_is_known() {
+    for is_answer in [true, false] {
+        let mut b = Bridge::new().await;
+        let r = b.start();
+        let mut taken = b.door.barrier(Route::Submit, Point::After);
+        b.say(ANNA, "Where is my parcel?");
+        taken.reached().await;
+        let request = b.door.requests()[0].id.clone();
+        if is_answer {
+            b.door.answer_with(&request, Some("Wait."), None);
+        } else {
+            b.door.message_with(Some(&request), Some("Wait."), None);
+        }
+        b.quiet(&r).await;
+        b.quiet(&r).await;
+        expire(&b);
+        b.quiet(&r).await;
+        taken.open();
+        r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+        r.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_customer_with_a_text_on_the_shelf_is_not_removed() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let mut lost = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    lost.reached().await;
+    let request = b.door.requests()[0].id.clone();
+    let id = b.door.message_with(Some(&request), Some("Wait."), None);
+    r.until("read", || b.calls(&id) > 0).await;
+    b.quiet(&r).await;
+    b.door.discard(&request);
+    let mut slow = b.door.barrier(Route::Queue, Point::After);
+    slow.reached().await;
+    drop(lost);
+    r.until("ended", || b.s().inbox().expect("inbox")[0].ended == Some(Ended::Discarded)).await;
+    let refused = b.s().remove(TelegramId(ANNA), false).expect_err("not delivered");
+    assert!(refused.to_string().contains("--discard"), "{refused}");
+    let done = b.s().remove(TelegramId(ANNA), true).expect("discard");
+    assert_eq!((done.removed, done.answers), (false, 1), "the DAO is told first");
+    slow.open();
+    r.until("reported", || b.reports().len() == 1).await;
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    r.stop().await;
+    assert_eq!((b.reports()[0]["outcome"].clone(), b.reports()[0]["message"].clone()), (json!("failed"), json!(id)));
+    assert!(b.s().remove(TelegramId(ANNA), false).expect("remove").removed);
+    assert!(b.texts(ANNA).is_empty());
+}
+
+#[tokio::test]
+async fn a_text_read_after_a_restore_waits_for_its_message() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    b.say(ANNA, "Where is my parcel?");
+    b.restart();
+    let (data, _) = paths(b.tmp.path());
+    let backup = b.tmp.path().join("backup");
+    drop(b.store.take());
+    copy(&data, &backup);
+    b.reopen();
+    let r = b.start();
+    r.until("taken", || b.door.requests().len() == 1).await;
+    r.stop().await;
+    drop(b.store.take());
+    std::fs::remove_dir_all(&data).expect("remove");
+    copy(&backup, &data);
+    b.reopen();
+    b.set_state(ANNA, CustomerState::Blocked);
+    let id = b.door.message_with(Some(&b.door.requests()[0].id), Some("Wait."), None);
+    let r = b.start();
+    r.until("read", || b.calls(&id) > 0).await;
+    b.quiet(&r).await;
+    expire(&b);
+    b.quiet(&r).await;
+    b.set_state(ANNA, CustomerState::Active);
+    r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_full_shelf_keeps_no_known_request_waiting() {
+    let mut b = Bridge::new().await;
+    let foreign = |i: usize| "f".repeat(60) + &format!("{i:04}");
+    for i in 0..SHELF_MAX {
+        let parts = vec![Private::new("Hi.")];
+        b.s().shelve(&NewAnswer { id: format!("s{i}"), request_id: foreign(i), closes_request: false, parts }).expect("shelve");
+    }
+    let r = b.start();
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    let request = b.door.requests()[0].id.clone();
+    let early = b.door.message_with(Some(&request), Some("Wait."), None);
+    b.quiet(&r).await;
+    b.quiet(&r).await;
+    assert_eq!(b.calls(&early), 0);
+    taken.open();
+    r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+    // these say what they are about only when read
+    b.door.set_terse(true);
+    let strange = b.door.message(Some(&foreign(1)));
+    b.door.message_with(Some(&request), Some("Still."), None);
+    r.until("sent as well", || b.texts(ANNA) == ["Wait.", "Still."]).await;
+    b.quiet(&r).await;
+    assert_eq!(b.calls(&strange), 1);
+    assert_eq!(b.s().shelf().expect("read").len(), SHELF_MAX);
+    b.s().unshelve("s0").expect("room");
+    r.until("read again", || b.s().shelf().expect("read").len() == SHELF_MAX).await;
+    r.stop().await;
+    assert_eq!(b.s().shelf().expect("read").len(), SHELF_MAX);
+}
+
+#[tokio::test]
+async fn of_two_answers_on_the_shelf_the_one_listed_last_counts() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    let request = b.door.requests()[0].id.clone();
+    let first = b.door.answer(&request);
+    r.until("the first", || b.s().shelf().expect("read").len() == 1).await;
+    b.door.displace(&request);
+    b.door.answer_with(&request, Some("Six."), None);
+    r.until("the second", || b.s().shelf().expect("read").len() == 2).await;
+    b.door.displace(&request);
+    b.door.answer_as(&request, &first, Some("Five."), None);
+    b.quiet(&r).await;
+    expire(&b);
+    r.stop().await;
+    b.restart();
+    let r = b.start();
+    taken.open();
+    r.until("sent", || b.texts(ANNA) == ["Five."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_without_text_that_came_before_its_request_ends_it() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    b.door.answer_with(&b.door.requests()[0].id, None, Some(json!({"n": 5})));
+    r.event(|e| matches!(e, Event::Unclaimed { why: Unclaimed::UnknownRequest, .. })).await;
+    taken.open();
+    r.until("ended", || b.s().inbox().expect("inbox")[0].ended == Some(Ended::NoText)).await;
+    r.stop().await;
+    assert_eq!(b.calls("/result"), 2);
+}
+
+#[tokio::test]
+async fn an_answer_to_a_report_that_became_known_during_the_read_goes_to_nobody() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.door.answer(&request);
+    taken.reached().await;
+    let mut read = b.door.barrier(Route::Result, Point::After);
+    let id = b.door.answer(&b.door.requests()[1].id);
+    read.reached().await;
+    taken.open();
+    r.until("known", || b.s().inbox().expect("inbox").iter().all(|m| m.request_id.is_some())).await;
+    read.open();
+    r.event(|e| *e == Event::Confirmed { id: id.clone() } || matches!(e, Event::ReportAnswered { id: i, .. } if *i == id)).await;
+    r.until("confirmed", || b.door.confirmed().contains(&id)).await;
+    r.stop().await;
+    assert!(b.s().answer(&id).expect("read").is_none());
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::DirBuilder::new().mode(0o700).create(to).expect("dir");
+    for f in std::fs::read_dir(from).expect("read") {
+        let f = f.expect("entry");
+        if f.file_type().expect("type").is_file() {
+            std::fs::copy(f.path(), to.join(f.file_name())).expect("copy");
+        }
+    }
+}
+
 // --- the door ---
 
 #[tokio::test]
@@ -1009,6 +1242,10 @@ async fn an_answer_for_a_removed_customer_has_no_recipient() {
     let r = b.start();
     b.door.answer(&ben);
     r.until("Ben", || b.texts(BEN) == ["Five."]).await;
+    r.until("on the shelf", || !b.s().shelf().expect("read").is_empty()).await;
+    r.stop().await;
+    b.ahead = 8 * 86_400;
+    let r = b.start();
     r.event(|e| *e == Event::Unclaimed { id: id.clone(), why: Unclaimed::UnknownRequest }).await;
     r.stop().await;
     assert_eq!(b.texts(ANNA), ["Five."]);

@@ -107,11 +107,19 @@ impl Store {
     /// about them is not finished.
     ///
     /// `discard` gives up what is not sent yet: messages the door never got, and answers. The
-    /// DAO has to be told of such an answer first, so the customer then stays for now.
+    /// DAO has to be told of such an answer first, so the customer then stays for now. A text
+    /// on the shelf whose request is theirs is one as well.
     pub fn remove(&self, user_id: TelegramId, discard: bool) -> Result<Removal> {
         let id = user_id.0.to_le_bytes();
         self.write(|tx| {
             tx.customer(user_id)?.ok_or(Error::Unknown("customer"))?;
+            let mut requests: Vec<RequestRecord> = tx.all(Table::Requests)?;
+            requests.retain(|r| r.chat_id == user_id);
+            for new in tx.shelf()?.into_iter().map(|s| s.answer) {
+                if requests.iter().any(|r| r.request_id == new.request_id) {
+                    tx.store_answer(&new)?;
+                }
+            }
             let mut messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
             messages.retain(|m| m.chat_id == user_id);
             let mut answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
@@ -140,7 +148,7 @@ impl Store {
                 tx.remove(Table::Outbox, o.id.as_bytes())?;
                 tx.track(&o.id, false)?;
             }
-            for r in tx.all::<RequestRecord>(Table::Requests)?.iter().filter(|r| r.chat_id == user_id) {
+            for r in &requests {
                 tx.remove(Table::Requests, r.request_id.as_bytes())?;
             }
             for v in tx.all::<Version>(Table::Versions)?.iter().filter(|v| v.chat_id == user_id) {

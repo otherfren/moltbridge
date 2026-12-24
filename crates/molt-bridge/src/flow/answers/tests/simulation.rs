@@ -2,6 +2,7 @@
 //! store. Time passes during the calls, and things happen meanwhile. `oracle` judges each
 //! step, and `judge` whether all arrived and was confirmed. A failure names its seed.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,8 +16,8 @@ use crate::consulate::{Answer, DaoMessage, Entry, Error, Queue, RequestResult, R
 use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{
-    Bot, Customer, CustomerState, Ended, IdempotencyKey, InboxState, NewMessage, OutboxRecord, PartMark, Private, Profile,
-    Store, TelegramId, NOBODY,
+    Bot, Customer, CustomerState, Ended, IdempotencyKey, InboxState, NewAnswer, NewMessage, OutboxRecord, PartMark, Private, Profile,
+    Store, TelegramId, NOBODY, SHELF_MAX,
 };
 use crate::telegram;
 
@@ -97,7 +98,7 @@ struct Asked {
     expired: bool,
     /// The answer that holds.
     answer: Option<String>,
-    /// Its body is stored, and when its id is.
+    /// Its id may come any moment, and when it is stored.
     submitting: bool,
     known: Option<u64>,
 }
@@ -106,6 +107,15 @@ struct Asked {
 enum Turn {
     Submit(String),
     Known(String),
+    /// A repeat of it is refused.
+    Undecide(String),
+    Decide(String, bool),
+    Remove(TelegramId, bool),
+    /// A backup, and the return to it.
+    Save,
+    Restore,
+    /// So many of the strange texts leave the shelf.
+    Room(usize),
     Add(Item),
     /// A new answer, in place of the old one if there is one.
     Answer(String, Illness),
@@ -124,6 +134,8 @@ enum Turn {
     Resolve(String, usize, bool),
     TakeReport(IdempotencyKey),
 }
+
+type LastShelf = (Option<(usize, u64)>, Vec<String>);
 
 struct Flight {
     ends: Instant,
@@ -164,11 +176,16 @@ struct World {
     settled: HashMap<String, u64>,
     to_confirm: HashMap<String, u64>,
     confirmed: HashMap<String, u64>,
+    /// With the run and commit it is from.
+    last_shelf: RefCell<LastShelf>,
+    removed: HashMap<TelegramId, u64>,
+    saved: Option<Store>,
+    is_restored: bool,
     /// So far. A call of an earlier one ends unheard.
     runs: usize,
     /// What reading a terse message told in this run.
     named: HashSet<String>,
-    /// Whose text the bridge has got.
+    /// Whose text the bridge has got and has to keep.
     heard: HashSet<String>,
     /// Requests the submitter saw answered while no answer was stored, and when.
     looks: HashMap<String, u64>,
@@ -212,6 +229,18 @@ fn text(id: &str, parts: usize) -> Private {
     Private::new((0..parts).map(|i| format!("{id}/{i} {long}")).collect::<Vec<_>>().join("\n\n"))
 }
 
+/// The customer of another program with the same key.
+const STRANGER: TelegramId = TelegramId(99);
+
+fn foreign(i: u64) -> Asked {
+    let key = serde_json::from_value(serde_json::json!(format!("foreign{i}"))).expect("key");
+    Asked { chat: STRANGER, key, status: Status::Open, expired: false, answer: None, submitting: false, known: None }
+}
+
+fn asked_as_report(request: &str) -> bool {
+    request.starts_with('p')
+}
+
 fn body() -> Private {
     Private::new("{}")
 }
@@ -245,14 +274,32 @@ impl World {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut plan = Vec::new();
         let chats = [1, 2, 3].map(TelegramId);
-        let messages = 4 + rng.below(10) as usize;
+        let messages = if rng.one_in(6) { 1 + rng.below(3) } else { 4 + rng.below(10) } as usize;
         let (store, keys) = new_store(&chats, messages, &mut rng);
         let mut requests = HashMap::new();
         for (i, (chat, key)) in keys.into_iter().enumerate() {
             let at = rng.below(DAY / 2);
             let r = format!("r{i}");
             plan.push((at, Turn::Submit(r.clone())));
-            plan.push((if rng.one_in(4) { at + rng.below(1200) } else { at }, Turn::Known(r.clone())));
+            let known = if rng.one_in(5) {
+                let undecided = at + rng.below(600);
+                let decided = undecided + rng.below(7200);
+                plan.push((undecided, Turn::Undecide(r.clone())));
+                plan.push((decided, Turn::Decide(r.clone(), !rng.one_in(4))));
+                decided + rng.below(120)
+            } else if rng.one_in(4) {
+                at + rng.below(1200)
+            } else {
+                at
+            };
+            plan.push((known, Turn::Known(r.clone())));
+            // during the call in which it becomes known
+            if rng.one_in(4) {
+                plan.push((known + rng.below(3), Turn::Remove(chat, rng.one_in(2))));
+            }
+            if rng.one_in(6) {
+                plan.push((known.saturating_sub(1), Turn::Withdraw(r.clone(), Status::Discarded)));
+            }
             let asked = Asked { chat, key, status: Status::Open, expired: false, answer: None, submitting: false, known: None };
             requests.insert(r.clone(), asked);
             if rng.one_in(2) {
@@ -304,6 +351,38 @@ impl World {
                 let long = if rng.one_in(3) { rng.below(3600) } else { rng.below(600) };
                 plan.push((at + rng.below(3600), Turn::Hide(r.clone(), long)));
             }
+        }
+        for i in 0..rng.below(4) {
+            let (at, r) = (rng.below(DAY / 2), format!("f{i}"));
+            requests.insert(r.clone(), foreign(i));
+            if rng.one_in(2) {
+                plan.push((at, Turn::Answer(r.clone(), illness(&mut rng, 3))));
+                plan.push((at + rng.below(3600), Turn::Answer(r, None)));
+                continue;
+            }
+            let (terse, parts, ill) = (rng.one_in(2), parts(&mut rng), illness(&mut rng, 3));
+            let id = format!("m{r}");
+            let item = Item { id, request: r, chat: STRANGER, is_answer: false, terse, parts, ill, ill_confirm: None, placed: at, left: None, hidden: 0, deleted: false };
+            plan.push((at, Turn::Add(item)));
+        }
+        if rng.one_in(20) {
+            for i in 0..SHELF_MAX - rng.below(3) as usize {
+                let (id, request_id, parts) = (format!("s{i}"), format!("q{i}"), vec![Private::new("?")]);
+                store.shelve(&NewAnswer { id, request_id, closes_request: false, parts }).expect("shelve");
+            }
+            for _ in 0..rng.below(3) {
+                plan.push((rng.below(DAY), Turn::Room(1 + rng.below(3) as usize)));
+            }
+        }
+        if rng.one_in(3) {
+            let chat = chats[rng.below(3) as usize];
+            for _ in 0..3 + rng.below(6) {
+                plan.push((rng.below(DAY), Turn::Remove(chat, rng.one_in(2))));
+            }
+        }
+        if rng.one_in(4) {
+            let saved = rng.below(DAY / 3);
+            plan.extend([(saved, Turn::Save), (saved + rng.below(DAY / 3), Turn::Restore)]);
         }
         if rng.one_in(2) {
             plan.push((rng.below(DAY / 2), Turn::Restart));
@@ -358,6 +437,10 @@ impl World {
             settled: HashMap::new(),
             to_confirm: HashMap::new(),
             confirmed: HashMap::new(),
+            last_shelf: RefCell::default(),
+            removed: HashMap::new(),
+            saved: None,
+            is_restored: false,
             runs: 0,
             named: HashSet::new(),
             heard: HashSet::new(),
@@ -396,12 +479,35 @@ impl World {
     }
 
     fn active(&self, chat: TelegramId) -> bool {
-        self.store.customer(chat).expect("read").expect("customer").state == CustomerState::Active
+        self.store.customer(chat).expect("read").is_some_and(|c| c.state == CustomerState::Active)
     }
 
     fn set_active(&self, chat: TelegramId, active: bool) {
+        if self.store.customer(chat).expect("read").is_none() {
+            return;
+        }
         let state = if active { CustomerState::Active } else { CustomerState::Left };
         self.store.set_customer_state(chat, state).expect("customer");
+    }
+
+    /// Where the message is, unless it went with its customer.
+    fn state(&self, request: &str) -> Option<InboxState> {
+        self.store.message(&self.requests[request].key).expect("read").map(|m| m.state)
+    }
+
+    fn shelf(&self) -> Vec<String> {
+        let at = (self.runs, *self.store.commits().borrow());
+        let mut last = self.last_shelf.borrow_mut();
+        if last.0 != Some(at) {
+            let shelf = self.store.shelf().expect("read").into_iter().map(|s| s.answer.id).collect();
+            *last = (Some(at), shelf);
+        }
+        last.1.clone()
+    }
+
+    /// The texts are too short to fill it.
+    fn is_full(&self) -> bool {
+        self.shelf().len() >= SHELF_MAX
     }
 
     // --- elsewhere ---
@@ -433,6 +539,27 @@ impl World {
     fn turn(&mut self, turn: Turn) {
         let t = self.t();
         match turn {
+            Turn::Submit(r) if self.state(&r) != Some(InboxState::New) => {}
+            Turn::Known(r) if self.state(&r) != Some(InboxState::Submitting) => {}
+            Turn::Undecide(r) if self.state(&r) != Some(InboxState::Submitting) => {}
+            Turn::Decide(r, _) if self.state(&r) != Some(InboxState::Undecided) => {}
+            Turn::Undecide(r) => {
+                assert_eq!(self.store.leave_undecided(&self.requests[&r].key).expect("undecided"), None);
+                self.asked(&r).submitting = false;
+            }
+            Turn::Decide(r, again) => {
+                let m = self.store.message(&self.requests[&r].key).expect("read").expect("message");
+                let keys = m.undecided_keys(1).expect("undecided");
+                self.store.decide(m.key.as_str(), keys, again).expect("decided");
+                self.asked(&r).submitting = again;
+            }
+            Turn::Remove(chat, discard) => self.remove(chat, discard),
+            Turn::Save => self.saved = Some(self.store.copy().expect("copy")),
+            Turn::Restore => self.restore(),
+            Turn::Room(n) => {
+                let strange: Vec<String> = self.shelf().into_iter().filter(|id| id.starts_with('s')).take(n).collect();
+                strange.iter().for_each(|id| self.store.unshelve(id).expect("room"));
+            }
             Turn::Submit(r) => {
                 let (key, chat) = (self.requests[&r].key.clone(), self.requests[&r].chat);
                 let active = self.active(chat);
@@ -442,7 +569,9 @@ impl World {
                 self.asked(&r).submitting = true;
             }
             Turn::Known(r) => {
-                self.store.store_request_id(&self.requests[&r].key, &r, 7).expect("request id");
+                let (key, status) = (&self.requests[&r].key, self.requests[&r].status);
+                let ended = matches!(status, Status::Withdrawn | Status::Discarded).then_some(Ended::Withdrawn);
+                self.store.accepted(key, &r, 7, status == Status::Answered, ended).expect("request id");
                 self.asked(&r).known = Some(t);
             }
             Turn::Add(item) => self.place(Item { placed: t, ..item }),
@@ -480,8 +609,7 @@ impl World {
             }
             Turn::Look(r) => {
                 let (key, status) = (self.requests[&r].key.clone(), self.requests[&r].status);
-                let m = self.store.message(&key).expect("read").expect("message");
-                if m.state != InboxState::Open {
+                if self.state(&r) != Some(InboxState::Open) {
                     return;
                 }
                 if matches!(status, Status::Withdrawn | Status::Discarded) {
@@ -497,19 +625,7 @@ impl World {
                     self.change(&id, |i| i.hidden = t + long);
                 }
             }
-            Turn::Restart => {
-                self.runs += 1;
-                self.flights.clear();
-                self.store.settle_interrupted_sends().expect("settle");
-                self.desk = Desk::new(self.store.clone(), Pace::default());
-                self.post = Post::new(self.store.clone(), Pace::default());
-                self.told = Standing::default();
-                self.oracle.restart();
-                self.named.clear();
-                self.listing.clear();
-                self.calm = self.calm.max(t);
-                self.after_a_send();
-            }
+            Turn::Restart => self.restart(),
             Turn::Leave(chat) => self.set_active(chat, false),
             Turn::Return(chat) if t >= self.active_from[&chat] => {
                 // even one who never seemed gone
@@ -518,13 +634,19 @@ impl World {
             }
             Turn::Return(_) => {}
             Turn::Resolve(id, part, arrived) => {
-                self.store.resolve(&id, part, arrived).expect("uncertain");
+                let done = self.store.resolve(&id, part, arrived);
+                assert!(done.is_ok() || self.is_restored, "{done:?}");
                 self.after_a_send();
             }
+            Turn::TakeReport(key) if self.store.message(&key).expect("read").is_none_or(|m| m.state != InboxState::New) => {}
             Turn::TakeReport(key) => {
                 assert!(self.store.store_body(&key, &body(), 1).expect("body"));
-                let r = format!("p{}", self.reports.len());
-                self.reports.insert(r.clone());
+                if let Some((r, asked)) = self.requests.iter_mut().find(|(_, asked)| asked.key == key) {
+                    asked.submitting = true;
+                    let r = r.clone();
+                    return self.later(t, Turn::Known(r));
+                }
+                let r = format!("p{}", self.requests.len());
                 let asked = Asked { chat: NOBODY, key, status: Status::Open, expired: false, answer: None, submitting: true, known: None };
                 self.requests.insert(r.clone(), asked);
                 let at = t + self.rng.below(300);
@@ -554,6 +676,95 @@ impl World {
                 }
             }
         }
+    }
+
+    fn restart(&mut self) {
+        self.runs += 1;
+        self.flights.clear();
+        self.store.settle_interrupted_sends().expect("settle");
+        self.desk = Desk::new(self.store.clone(), Pace::default());
+        self.post = Post::new(self.store.clone(), Pace::default());
+        self.told = Standing::default();
+        self.oracle.restart();
+        self.named.clear();
+        self.listing.clear();
+        self.calm = self.calm.max(self.t());
+        self.after_a_send();
+    }
+
+    fn remove(&mut self, chat: TelegramId, discard: bool) {
+        let shelf = self.shelf();
+        let known = |i: &&Item| i.chat == chat && self.requests[&i.request].known.is_some();
+        let theirs = self.items.iter().filter(known).find(|i| shelf.contains(&i.id)).map(|i| i.id.clone());
+        if self.store.remove(chat, discard).is_ok_and(|done| done.removed) {
+            if let Some(id) = theirs {
+                self.oracle.breaks("removed with a text on the shelf", id);
+            }
+            self.requests.values_mut().filter(|r| r.chat == chat).for_each(|r| (r.known, r.submitting) = (None, false));
+            // from now on what is listed for them is read as nobody's
+            self.removed.insert(chat, self.t());
+            let items = &self.items;
+            self.heard.retain(|id| shelf.contains(id) || items.iter().any(|i| i.id == *id && i.chat != chat));
+        }
+        self.after_a_send();
+    }
+
+    /// The store is as it was at [`Turn::Save`]; the door and the customers are not.
+    fn restore(&mut self) {
+        let t = self.t();
+        self.store = Arc::new(self.saved.take().expect("saved"));
+        (self.is_restored, self.last_shelf) = (true, RefCell::default());
+        let inbox = self.store.inbox().expect("read");
+        let is_planned = |w: &World, is: &dyn Fn(&Turn) -> bool| w.plan.iter().any(|(_, turn)| is(turn));
+        let mut names: Vec<String> = self.requests.keys().cloned().collect();
+        names.sort();
+        for r in names {
+            let m = inbox.iter().find(|m| m.key == self.requests[&r].key);
+            let state = m.map(|m| m.state);
+            let asked = self.requests.get_mut(&r).expect("request");
+            asked.known = m.and_then(|m| m.request_id.as_ref()).map(|_| t);
+            asked.submitting = state == Some(InboxState::Submitting) && asked.known.is_none();
+            let mut at = t + self.rng.below(900);
+            if asked_as_report(&r) && state == Some(InboxState::New) {
+                continue;
+            }
+            match state {
+                Some(InboxState::New) if !is_planned(self, &|turn| matches!(turn, Turn::Submit(s) if *s == r)) => {
+                    self.later(at, Turn::Submit(r.clone()));
+                }
+                Some(InboxState::Undecided) if !is_planned(self, &|turn| matches!(turn, Turn::Decide(s, _) if *s == r)) => {
+                    self.later(at, Turn::Decide(r.clone(), true));
+                }
+                Some(InboxState::New | InboxState::Undecided | InboxState::Submitting) => {}
+                _ => continue,
+            }
+            if !is_planned(self, &|turn| matches!(turn, Turn::Known(s) if *s == r)) {
+                at += self.rng.below(600);
+                self.later(at, Turn::Known(r));
+            }
+        }
+        let new: Vec<&str> = inbox.iter().filter(|m| m.state == InboxState::New).map(|m| m.key.as_str()).collect();
+        self.plan.retain(|(_, turn)| !matches!(turn, Turn::TakeReport(_)));
+        self.reports.retain(|key| !new.contains(&key.as_str()) && inbox.iter().any(|m| m.key.as_str() == key));
+        for chat in [1, 2, 3].map(TelegramId) {
+            let at = (t + self.rng.below(900)).max(self.active_from[&chat]);
+            self.calm = self.calm.max(at);
+            self.later(at, Turn::Return(chat));
+        }
+        let outbox = self.store.outbox().expect("read");
+        let went = |p: &PartMark| matches!(p, PartMark::Sending | PartMark::Uncertain | PartMark::Sent { .. });
+        self.out = outbox
+            .iter()
+            .flat_map(|o| o.parts.iter().enumerate().filter(|(_, p)| went(&p.mark)).map(|(i, _)| (o.id.clone(), i)))
+            .collect();
+        let shelf = self.shelf();
+        let has = |o: &OutboxRecord| o.parts.iter().all(|p| p.mark != PartMark::Dropped);
+        self.heard.retain(|id| shelf.contains(id) || outbox.iter().any(|o| o.id == *id && has(o)));
+        self.resolving.clear();
+        self.settled.clear();
+        self.to_confirm.clear();
+        self.looks.clear();
+        self.restart();
     }
 
     /// What the operator, the submitter and the calendar make of the store.
@@ -644,10 +855,13 @@ impl World {
 
     /// `wake`: only until something is stored.
     fn pass(&mut self, to: Instant, wake: bool) {
-        let commits = self.store.commits();
+        let (run, commits) = (self.runs, self.store.commits());
         let before = *commits.borrow();
         let mut sent = 0;
         loop {
+            if self.runs != run {
+                return;
+            }
             // nothing else changes what can be sent
             let is_time = self.post_wakes.is_some_and(|t| t <= self.now);
             if is_time || sent != *commits.borrow() {
@@ -739,7 +953,7 @@ impl World {
     fn needs(&self, outgoing: &[OutboxRecord]) -> Vec<Seen> {
         let submitting: Vec<TelegramId> =
             self.requests.values().filter(|r| r.submitting && r.known.is_none()).map(|r| r.chat).collect();
-        let shelf: Vec<String> = self.store.shelf().expect("read").into_iter().map(|s| s.id).collect();
+        let shelf = self.shelf();
         let mut seen = Vec::new();
         for id in shelf.iter().filter(|id| !self.listing.contains(id)) {
             seen.push(Seen { id: id.clone(), subject: id.clone(), of: submitting.clone(), need: Need::Unknown });
@@ -760,7 +974,8 @@ impl World {
                 Some(o) if o.confirmed => (Need::Confirm, vec![]),
                 Some(_) => continue,
                 None if !is_named => (Need::Read, vec![]),
-                None if !is_known => (Need::Unknown, submitting.clone()),
+                None if !is_known && (self.is_full() || shelf.contains(id)) => (Need::Unknown, submitting.clone()),
+                None if !is_known => (Need::Read, submitting.clone()),
                 None if i.chat == NOBODY => (Need::Confirm, vec![]),
                 None => (Need::Read, vec![i.chat]),
             };
@@ -797,7 +1012,7 @@ impl World {
         let pass = gate.enter(1, self.now).expect("free");
         self.desk.replied(&step, reply, view, &pass, self.now, &|_| ()).expect("store");
         if let Some((id, is_answer)) = text.filter(|(id, _)| self.item(id).chat != NOBODY) {
-            self.kept(id, is_answer);
+            self.kept(id, is_answer, &step);
         }
         news(self);
         if matches!(step, Step::Do(Task::Read { .. } | Task::Check { .. } | Task::Answered { .. })) {
@@ -806,15 +1021,23 @@ impl World {
     }
 
     /// What was read is stored by now, whatever it was asked for.
-    fn kept(&mut self, id: String, is_answer: bool) {
+    fn kept(&mut self, id: String, is_answer: bool, step: &Step) {
+        if self.shelf().len() > SHELF_MAX {
+            self.oracle.breaks("more than the shelf holds", id.clone());
+        }
         let is_there = match self.store.answer(&id).expect("read") {
             Some(o) => !is_answer || (o.holds && o.parts.iter().all(|p| p.mark != PartMark::Dropped)),
-            None => !is_answer && self.store.shelf().expect("read").iter().any(|s| s.id == id),
+            None => self.shelf().contains(&id),
         };
-        if !is_there {
-            self.oracle.breaks("read and not kept", id.clone());
+        let is_known = self.requests[&self.item(&id).request].known.is_some();
+        // its customer was removed during the call, or it said only now whose it is
+        let is_checked = matches!(step, Step::Do(Task::Check { .. } | Task::Answered { .. }));
+        let may_miss = !is_known && (is_checked || self.is_full());
+        if is_there {
+            self.heard.insert(id);
+        } else if !may_miss {
+            self.oracle.breaks("read and not kept", id);
         }
-        self.heard.insert(id);
     }
 
     /// Tells the oracle what the reply means, once the bridge has acted on it.
@@ -862,15 +1085,21 @@ impl World {
                 let news: Vec<String> = all.iter().filter(|id| !self.listing.contains(id)).map(subject).collect();
                 let requests: HashSet<String> =
                     all.iter().map(|id| self.item(id)).filter(|i| i.is_answer).map(|i| i.request.clone()).collect();
-                let stored = self.store.outbox().expect("read");
-                let again: HashSet<String> = stored
+                let shelf = self.shelf();
+                let read = |i: &&Item| shelf.contains(&i.id) || self.store.answer(&i.id).expect("read").is_some();
+                let again: HashSet<String> = self
+                    .items
                     .iter()
-                    .filter(|o| o.is_answer && requests.contains(&o.request_id))
-                    .map(|o| o.id.clone())
+                    .filter(|i| i.is_answer && requests.contains(&i.request))
+                    .filter(read)
+                    .map(|i| i.id.clone())
                     .collect();
                 let mut still: HashSet<String> = all.iter().flat_map(|id| [subject(id), id.clone()]).collect();
                 still.extend(outgoing.iter().flat_map(|o| [o.id.clone(), o.request_id.clone()]));
+                still.extend(self.store.shelf().expect("read").into_iter().flat_map(|s| [s.answer.id, s.answer.request_id]));
                 Box::new(move |w| {
+                    // what holds again and is on the shelf still is not read once more
+                    w.heard.extend(shelf.into_iter().filter(|id| all.contains(id) && !id.starts_with('s')));
                     w.listing = all.clone();
                     let listed = w.listing.clone();
                     w.named.retain(|id| listed.contains(id));
@@ -909,7 +1138,8 @@ impl World {
             steps += 1;
             assert!(steps < 50_000, "busy without end at {}", self.t());
             // nothing comes between a reply and this; what is taken from the shelf stays named
-            self.named.extend(self.store.shelf().expect("read").into_iter().map(|s| s.id));
+            self.named.extend(self.shelf());
+            self.nothing_lost();
             let view = self.desk.view(self.now, &|_| ()).expect("store");
             self.oracle.look(self.needs(&view.outgoing), &view.outgoing, self.now);
             for o in view.outgoing.iter().filter(|o| o.to_confirm()) {
@@ -937,6 +1167,15 @@ impl World {
         }
     }
 
+    /// What was read for a request that is not known waits on the shelf.
+    fn nothing_lost(&mut self) {
+        let shelf = self.shelf();
+        let waits = |id: &&String| self.requests[&self.item(id).request].known.is_none();
+        if let Some(id) = self.heard.iter().filter(waits).find(|id| !shelf.contains(id)).cloned() {
+            self.oracle.breaks("lost from the shelf", id);
+        }
+    }
+
     /// Whether all arrived in time and was confirmed.
     fn judge(&mut self) {
         let is_blind = self.blind.1 == u64::MAX;
@@ -945,6 +1184,7 @@ impl World {
         let bound = bound(self.budget);
         let healed = |ill: Illness| ill.map_or(0, |(_, (_, to))| to);
         let mut late = Vec::new();
+        let shelf = self.shelf();
         for i in &self.items {
             let known = self.requests[&i.request].known.unwrap_or(u64::MAX);
             let stored = self.store.answer(&i.id).expect("read");
@@ -969,6 +1209,14 @@ impl World {
                 let stays = has_it || i.left.is_none_or(|left| left >= until(ready));
                 if until(ready) <= DAY && stays && end.is_none_or(|end| *end > until(ready)) {
                     late.push(("late", format!("{i:?}: ready {ready}, settled {end:?}")));
+                }
+            }
+            if known == u64::MAX && of_customer && i.left.is_none() && !self.heard.contains(&i.id) && !shelf.contains(&i.id) {
+                let removed = self.removed.get(&i.chat).copied().unwrap_or(0);
+                let ready = [i.placed, i.hidden, quiet, removed, healed(i.ill)].into_iter().max().unwrap_or(0);
+                let is_full = shelf.iter().any(|id| id.starts_with('s'));
+                if until(ready) <= DAY && !is_full && (!is_blind || self.listing.contains(&i.id)) {
+                    late.push(("unread", format!("{i:?}: ready {ready}")));
                 }
             }
             if let Some(from) = self.to_confirm.get(&i.id) {

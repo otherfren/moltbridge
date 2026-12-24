@@ -14,7 +14,7 @@ use super::waits::{Replied, Waits};
 use super::check;
 use crate::flow::gate::{Gate, Poll};
 use crate::store::{
-    self, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
+    self, is_full, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
 };
 use crate::{consulate, telegram};
 
@@ -144,6 +144,7 @@ impl Bridge {
             m.state == InboxState::Submitting && m.body.as_ref().is_some_and(|b| b.maybe_taken)
                 && states.get(&m.chat_id) == Some(&CustomerState::Blocked)
         };
+        let shelf = self.store.shelf()?;
         let last_hour = unix_now() - 3600;
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -178,6 +179,7 @@ impl Bridge {
             "undecided": inbox.iter()
                 .filter_map(|m| Some(json!({"message": m.key.as_str(), "keys": m.undecided_keys(key)?})))
                 .take(LISTED).collect::<Vec<_>>(),
+            "shelf": {"waiting": shelf.len(), "full": is_full(&shelf)},
             "unclaimed": self.store.notes()?.iter()
                 .take(LISTED).map(|n| json!({"id": n.id, "why": word(n.why)})).collect::<Vec<_>>(),
             "dropped": all.customers.iter().map(|(_, dropped)| dropped).sum::<u64>(),

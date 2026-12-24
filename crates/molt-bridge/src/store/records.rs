@@ -295,6 +295,16 @@ pub struct NewAnswer {
     pub parts: Vec<Private>,
 }
 
+/// Read, but its request is not stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shelved {
+    pub answer: NewAnswer,
+    /// In the order of reading.
+    pub seq: u64,
+    /// Unix seconds.
+    pub read_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartMark {
@@ -402,6 +412,7 @@ pub enum Unclaimed {
     NoText,
     /// A DAO message that names no request.
     NoRequest,
+    /// Its request did not become known while the shelf kept it.
     UnknownRequest,
 }
 

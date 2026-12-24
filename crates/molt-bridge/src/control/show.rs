@@ -83,6 +83,10 @@ fn status(s: &Value) -> String {
     rows.extend(list(&s["undecided"]).map(|u| ("undecided", format!("{} {}", plain(&u["message"]), plain(&u["keys"])))));
     rows.extend(list(&s["untold"]).map(|id| ("untold", format!("{} failed, and the DAO does not know", plain(id)))));
     rows.extend(list(&s["failed"]).map(|id| ("failed", plain(id))));
+    if let Some(n) = s["shelf"]["waiting"].as_u64().filter(|n| *n > 0) {
+        let full = if s["shelf"]["full"] == true { ". Full: others wait at the DAO, unread" } else { "" };
+        rows.push(("shelf", format!("{n} from the DAO to an unknown request{full}")));
+    }
     rows.extend(list(&s["unclaimed"]).map(|n| ("unclaimed", format!("{} {}", plain(&n["id"]), plain(&n["why"]).replace('_', " ")))));
     rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
 }
@@ -111,6 +115,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_full_shelf_is_said() {
+        let row = |full| status(&json!({"shelf": {"waiting": 100, "full": full}}));
+        assert!(row(true).ends_with("100 from the DAO to an unknown request. Full: others wait at the DAO, unread"));
+        assert!(row(false).ends_with("100 from the DAO to an unknown request"));
+    }
 
     #[test]
     fn a_name_cannot_steer_the_terminal() {

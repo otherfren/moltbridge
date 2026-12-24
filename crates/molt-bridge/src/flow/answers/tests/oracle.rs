@@ -51,11 +51,15 @@ pub(super) struct Oracle {
     waits: Vec<Seen>,
     /// Asked for since it was listed, and the door had nothing.
     gone: HashSet<String>,
+    /// For whom the last call was, as it began.
+    asked_for: Vec<TelegramId>,
     /// For whom the stored ones are.
     whose: HashMap<String, TelegramId>,
     /// In its order.
     listed: Vec<String>,
     told: HashSet<String>,
+    /// Sent in their turn, or tried.
+    went: HashSet<String>,
     checked: HashSet<String>,
     queue_due: Option<Instant>,
     /// The first failure since something waits for the customer without a break.
@@ -100,9 +104,11 @@ impl Oracle {
             broken: BTreeMap::new(),
             waits: Vec::new(),
             gone: HashSet::new(),
+            asked_for: Vec::new(),
             whose: HashMap::new(),
             listed: Vec::new(),
             told: HashSet::new(),
+            went: HashSet::new(),
             checked: HashSet::new(),
             queue_due: None,
             clocks: HashMap::new(),
@@ -241,6 +247,11 @@ impl Oracle {
             Step::Do(task) => (Kind::Read, key(task)),
             _ => (Kind::Queue, QUEUE.to_owned()),
         };
+        self.asked_for.clear();
+        if let Step::Do(task) = step {
+            self.asked_for.extend(self.whose.get(task.id()));
+            self.waits.iter().filter(|w| w.id == task.id()).for_each(|w| self.asked_for.extend(&w.of));
+        }
         let before = |until: Option<Instant>| until.is_some_and(|t| now < t);
         let own = if kind == Kind::Confirm { self.no_confirm } else { self.no_poll };
         if before(self.closed) || before(own) {
@@ -253,6 +264,9 @@ impl Oracle {
         let too_early = |w: &&Seen| w.need == Need::Told && w.subject == subject && !w.of.iter().all(|c| self.over(*c, now));
         if self.waits.iter().any(|w| too_early(&w)) {
             self.breaks("asked before the queue could tell the order", format!("{step:?}"));
+        }
+        if matches!(step, Step::Do(t) if self.waits.iter().any(|w| w.need == Need::Unknown && w.id == t.id())) {
+            self.breaks("asked for what is read or has no room", format!("{step:?}"));
         }
         let last = self.tried.insert(subject.clone(), self.turn);
         let (polls, confirms) = (self.may_poll(now), !before(self.no_confirm));
@@ -367,7 +381,7 @@ impl Oracle {
             self.rest(key(task), pause, now);
         }
         if kind == Kind::Read {
-            self.failed_for(task, now);
+            self.failed_for(now);
         }
     }
 
@@ -378,9 +392,8 @@ impl Oracle {
         r.until = r.from + self.pace.first;
     }
 
-    fn failed_for(&mut self, task: &Task, now: Instant) {
-        let mut of: Vec<TelegramId> = self.whose.get(task.id()).copied().into_iter().collect();
-        self.waits.iter().filter(|w| w.id == task.id()).for_each(|w| of.extend(&w.of));
+    fn failed_for(&mut self, now: Instant) {
+        let of = std::mem::take(&mut self.asked_for);
         self.start(&of, now);
     }
 
@@ -388,7 +401,7 @@ impl Oracle {
     pub fn nothing(&mut self, task: &Task, now: Instant) {
         self.down = (0, None);
         self.rest(key(task), self.pace.first, now);
-        self.failed_for(task, now);
+        self.failed_for(now);
         self.gone.insert(task.id().to_owned());
     }
 
@@ -443,8 +456,9 @@ impl Oracle {
             let example = format!("{} before {}, clock {since:?}", o.id, before.id);
             self.breaks("sent out of order", example);
         }
-        // the first part decided that
-        if o.parts.iter().any(|p| matches!(p.mark, PartMark::Sent { .. } | PartMark::Failed)) {
+        // the first part decided that, or an earlier try of it
+        let had_its_turn = !self.went.insert(o.id.clone());
+        if had_its_turn || o.parts.iter().any(|p| matches!(p.mark, PartMark::Sent { .. } | PartMark::Failed)) {
             return;
         }
         if let Some(before) = self.holder(&o.id, o.chat_id) {

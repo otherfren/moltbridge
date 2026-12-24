@@ -11,7 +11,7 @@ use super::{Event, Pace};
 use crate::consulate::{self, Error};
 use crate::flow::gate::{Access, Gate};
 use crate::flow::{at, unless};
-use crate::store::{self, DoorKey, OutboxRecord, PartMark, Store, Sweep, TelegramId};
+use crate::store::{self, DoorKey, OutboxRecord, PartMark, Store, Sweep, TelegramId, Unclaimed};
 use crate::telegram;
 
 /// Records the deletion looks at in one go.
@@ -60,7 +60,7 @@ impl Answers {
         tokio::try_join!(
             self.fetch(stop.clone(), tell, &report),
             self.send(stop.clone(), standing, &report),
-            self.clean(stop),
+            self.clean(stop, &report),
         )?;
         Ok(())
     }
@@ -76,10 +76,14 @@ impl Answers {
         Ok(())
     }
 
-    async fn clean(&self, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    async fn clean(&self, mut stop: watch::Receiver<bool>, report: &impl Fn(Event)) -> Result<(), store::Error> {
         let mut sweep = Sweep::default();
         while unless(&mut stop, tokio::time::sleep(self.pace.clean)).await.is_some() {
-            self.store.clean_up((self.clock)(), &mut sweep, CLEAN_ROWS)?;
+            let now = (self.clock)();
+            for id in self.store.clear_shelf(now)? {
+                report(Event::Unclaimed { id, why: Unclaimed::UnknownRequest });
+            }
+            self.store.clean_up(now, &mut sweep, CLEAN_ROWS)?;
         }
         Ok(())
     }

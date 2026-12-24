@@ -15,6 +15,7 @@
 //!    stops only when nothing waits any more. Once it shows `Pace::hold`, nothing holds back
 //!    anything of theirs.
 //! 4. A reply counts in full, whichever task asked for it.
+//! 5. An unknown request prevents no read but one for which the full shelf has no room.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use super::{Call, Event, Pace};
 use crate::consulate::{Entry, Error, Queue};
 use crate::flow::gate::{Gate, Pass, Poll, PAUSED_MAX};
-use crate::store::{Note, OutboxRecord, PartMark, RequestRecord, TelegramId, Unclaimed, NOBODY};
+use crate::store::{Note, OutboxRecord, PartMark, RequestRecord, Shelved, TelegramId, Unclaimed, NOBODY};
 
 /// The door lists no more, so a full list may be cut off.
 pub(super) const LIST_MAX: usize = 256;
@@ -37,7 +38,8 @@ pub(super) enum Task {
     Check { request_id: Option<String>, id: String },
     /// Sent, about a report of ours, or confirmed before and listed again.
     Confirm { id: String },
-    /// Nothing to ask: its request id may be on its way to the store.
+    /// Nothing to ask: on the shelf, or no room there. Its request id may be on its way to the
+    /// store.
     Unknown { id: String },
     /// The status says so, but the queue does not list the answer.
     Answered { request_id: String },
@@ -75,16 +77,16 @@ pub(super) enum Place {
     Confirm,
     Report,
     Nothing,
-    Unclaimed(Unclaimed),
+    /// On the shelf.
+    Waits,
 }
 
-/// `about`: the request it names, or was found to name.
+/// `request`: the one it is about, if that is known here. An unknown one prevents no read.
 pub(super) fn place(
-    entry: &Entry,
     known: Option<&OutboxRecord>,
-    about: Option<&str>,
     request: Option<&RequestRecord>,
     noted: Option<&Note>,
+    shelved: bool,
 ) -> Place {
     if let Some(o) = known {
         return match () {
@@ -95,18 +97,13 @@ pub(super) fn place(
             () => Place::Nothing,
         };
     }
-    let noted = noted.map(|n| n.why);
-    if matches!(entry, Entry::Message { .. }) && about.is_none() {
-        return match noted {
-            Some(Unclaimed::NoRequest) => Place::Unclaimed(Unclaimed::NoRequest),
-            _ => Place::Read,
-        };
-    }
     match request {
-        None => Place::Unclaimed(Unclaimed::UnknownRequest),
         Some(r) if r.chat_id == NOBODY => Place::Report,
-        Some(_) if noted == Some(Unclaimed::NoText) => Place::Nothing,
-        Some(_) => Place::Read,
+        _ if shelved => Place::Waits,
+        // without a text or waited for in vain, but for a request that is known by now
+        Some(_) if noted.is_some_and(|n| n.why == Unclaimed::NoText) => Place::Nothing,
+        None if noted.is_some() => Place::Nothing,
+        _ => Place::Read,
     }
 }
 
@@ -338,7 +335,13 @@ impl Fetch {
         self.about.get(id).map(String::as_str)
     }
 
-    pub fn listed(&mut self, q: Queue, outgoing: &[OutboxRecord], now: Instant) -> Option<Event> {
+    pub fn listed(
+        &mut self,
+        q: Queue,
+        outgoing: &[OutboxRecord],
+        shelf: &[Shelved],
+        now: Instant,
+    ) -> Option<Event> {
         (self.queue_failures, self.down) = (0, 0);
         let is_in = |all: &[Entry], id: &str| all.iter().any(|e| entry_id(e) == id);
         // an entry that was not there before is tried at once, whatever its request went through
@@ -347,12 +350,15 @@ impl Fetch {
                 (t.until, t.gone) = (now, false);
             }
         }
+        let read = shelf.iter().map(|s| (&s.answer.id, &s.answer.request_id, s.answer.closes_request));
+        let kept: Vec<_> = outgoing.iter().map(|o| (&o.id, &o.request_id, o.is_answer)).chain(read).collect();
         // another answer to its request is news
-        let again = |o: &OutboxRecord| o.is_answer && q.entries.iter().any(|e| entry_subject(e) == o.request_id);
-        self.checked.retain(|id| outgoing.iter().any(|o| o.id == *id && !again(o)) && !is_in(&q.entries, id));
+        let again = |request: &str| q.entries.iter().any(|e| entry_subject(e) == request);
+        let stands = |id: &str| kept.iter().any(|(k, r, is_answer)| *k == id && !(*is_answer && again(r)));
+        self.checked.retain(|id| stands(id) && !is_in(&q.entries, id));
         self.trouble.retain(|s, _| {
             let listed = |e: &Entry| entry_id(e) == s || entry_subject(e) == s;
-            q.entries.iter().any(listed) || self.answered.contains(s) || outgoing.iter().any(|o| o.id == *s || o.request_id == *s)
+            q.entries.iter().any(listed) || self.answered.contains(s) || kept.iter().any(|(id, r, _)| *id == s || *r == s)
         });
         self.about.retain(|id, _| is_in(&q.entries, id));
         self.due = Some(now + q.poll_after.unwrap_or(self.pace.queue).clamp(self.pace.first, WAIT_MAX));

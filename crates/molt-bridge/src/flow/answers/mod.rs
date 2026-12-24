@@ -73,7 +73,7 @@ pub enum Event {
     Uncertain { id: String, request_id: String, part: usize },
     /// Alert: refused for good, with all that was not sent yet.
     Failed { id: String, request_id: String, error: telegram::Error },
-    /// It stays on the queue unconfirmed.
+    /// Nobody gets it. It stays on the queue unconfirmed.
     Unclaimed { id: String, why: Unclaimed },
     /// The door listed it but no longer has its text.
     Gone { id: String },

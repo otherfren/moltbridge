@@ -923,6 +923,20 @@ async fn a_block_says_what_it_does_not_hold() {
 }
 
 #[tokio::test]
+async fn status_counts_what_waits_for_an_unknown_request() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    assert_eq!(b.status().await["shelf"], json!({"waiting": 0, "full": false}));
+    assert!(!b.good(&["status"]).await.contains("shelf"));
+    b.door.message(Some(&"f".repeat(64)));
+    let s = b.until_status("on the shelf", |s| s["shelf"]["waiting"] == 1).await;
+    assert_eq!((&s["shelf"]["full"], &s["unclaimed"]), (&json!(false), &json!([])));
+    assert!(b.good(&["status"]).await.contains("shelf      1 from the DAO to an unknown request"));
+    run.stop().await;
+}
+
+#[tokio::test]
 async fn paths_that_fall_together_are_refused_before_anything_is_written() {
     let mut b = Bench::new().await;
     let good = fs::read_to_string(b.path("config.toml")).expect("config");

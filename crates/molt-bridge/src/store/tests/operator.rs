@@ -65,6 +65,32 @@ fn what_a_removal_drops_and_what_it_waits_for() {
 }
 
 #[test]
+fn a_text_on_the_shelf_counts_for_a_removal_if_its_request_is_theirs() {
+    let p = Place::new();
+    let s = p.create();
+    let news = |id: &str, request: &str| {
+        s.shelve(&NewAnswer { request_id: request.into(), closes_request: false, ..answer(id, &["news"]) }).expect("shelve");
+    };
+    news("m1", "r1");
+    news("m9", "r9");
+    let key = open_request(&s);
+    s.close_request(&key, Ended::Discarded).expect("closed");
+    let before = s.shelf().expect("read");
+    let who = TelegramId(CHAT);
+    let e = s.remove(who, false).expect_err("not sent").to_string();
+    assert!(e.contains("--discard"), "{e}");
+    assert_eq!((s.shelf().expect("read"), s.outbox().expect("read")), (before, vec![]));
+    let done = s.remove(who, true).expect("discarded");
+    assert_eq!(done, Removal { removed: false, messages: 0, answers: 1 }, "the DAO has to be told");
+    let told: Vec<_> = s.inbox().expect("inbox").into_iter().filter_map(|m| m.report).map(|r| (r.outcome, r.answer_id)).collect();
+    assert_eq!(told, [(Outcome::Failed, Some("m1".into()))]);
+    s.set_confirmed("m1").expect("confirmed");
+    assert!(s.remove(who, false).expect("nobody's does not count").removed);
+    let left: Vec<String> = s.shelf().expect("read").into_iter().map(|s| s.answer.id).collect();
+    assert_eq!(left, ["m9"]);
+}
+
+#[test]
 fn messages_alone_go_with_the_customer() {
     let p = Place::new();
     let s = p.create();
