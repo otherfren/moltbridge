@@ -21,6 +21,9 @@ pub struct Pace {
     pub longest: Duration,
     /// Between two looks at the queue when the door names no time.
     pub queue: Duration,
+    /// How long an entry that cannot be read holds back the later ones of its customer, from
+    /// its first failure on.
+    pub hold: Duration,
     /// Between two messages to one customer.
     pub chat: Duration,
     /// How long a stop waits for messages on their way. What is still out then is uncertain.
@@ -35,6 +38,7 @@ impl Default for Pace {
             first: Duration::from_secs(1),
             longest: Duration::from_secs(60),
             queue: Duration::from_secs(60),
+            hold: Duration::from_secs(600),
             chat: Duration::from_secs(1),
             grace: Duration::from_secs(20),
             clean: Duration::from_secs(60),
@@ -63,8 +67,8 @@ pub enum Event {
     Confirmed { id: String },
     /// It no longer holds, so what was not sent yet is not sent.
     Withdrawn { id: String },
-    /// Alert: the part may have arrived. It is never repeated; later parts wait for
-    /// `Store::resolve_part`. Said again at each start until then.
+    /// Alert: the part may have arrived. It is never repeated; later parts and answers
+    /// wait for `Store::resolve_part`. Said again at each start until then.
     Uncertain { id: String, request_id: String, part: usize },
     /// Alert: refused for good, with all that was not sent yet.
     Failed { id: String, request_id: String, error: telegram::Error },

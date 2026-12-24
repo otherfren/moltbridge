@@ -15,7 +15,7 @@ fn reports(s: &Store) -> Vec<Report> {
 }
 
 fn report_of(outcome: Outcome, answer: &str) -> Report {
-    Report { outcome, request_id: "r1".into(), answer_id: answer.into(), is_answer: true }
+    Report { outcome, request_id: "r1".into(), answer_id: Some(answer.into()), is_answer: true }
 }
 
 fn outgoing(s: &Store) -> Vec<String> {
@@ -62,7 +62,7 @@ fn an_uncertain_part_is_reported_once_and_holds_the_later_ones() {
     assert_eq!(marks(&s, "a1"), [SENT, FAILED, PENDING]);
     assert!(matches!(s.resolve_part("a1", true), Err(Error::Illegal(_))), "nothing uncertain");
     assert!(s.begin_part("a1", 2).expect("goes on").is_some());
-    s.fail_answer("a1", false).expect("fail");
+    s.fail_answer("a1").expect("fail");
     assert_eq!(reports(&s), want, "one per answer");
 }
 
@@ -110,7 +110,7 @@ fn a_refusal_fails_the_rest_and_may_mark_the_customer() {
         send(&s, "a1", 0);
         s.begin_part("a1", 1).expect("begin");
         s.set_customer_state(TelegramId(CHAT), before).expect("state");
-        s.fail_answer("a1", left).expect("fail");
+        if left { assert!(s.customer_left("a1", 1).expect("left")) } else { s.fail_answer("a1").expect("fail") }
         assert_eq!(marks(&s, "a1"), [SENT, FAILED, FAILED]);
         assert_eq!((state(&s), reports(&s)), (after, vec![report_of(Outcome::Failed, "a1")]));
         assert_eq!(outgoing(&s), Vec::<String>::new(), "never confirmed");
@@ -124,7 +124,7 @@ fn a_report_is_a_message_of_nobody() {
     open_request(&s);
     let m1 = NewAnswer { closes_request: false, ..answer("m1", &["wait"]) };
     s.store_answer(&m1).expect("message");
-    s.fail_answer("m1", false).expect("fail");
+    s.fail_answer("m1").expect("fail");
     let find = || s.inbox().expect("inbox").into_iter().find(|m| m.report.is_some()).expect("report");
     let m = find();
     assert_eq!((m.chat_id, m.state, m.text.is_none(), m.seq), (NOBODY, InboxState::New, true, 3));
@@ -228,6 +228,8 @@ fn a_removed_customer_leaves_nothing_outgoing() {
     open_request(&s);
     s.store_answer(&answer("a1", &["x"])).expect("answer");
     send(&s, "a1", 0);
+    assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))), "the door waits for a word");
+    s.set_confirmed("a1").expect("confirmed");
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(outgoing(&s), Vec::<String>::new());
 }
@@ -248,7 +250,7 @@ fn texts_go_with_the_commit_that_settles_the_last_answer() {
     assert_eq!(texts("a1"), 2, "an uncertain one has to be shown");
     send(&s, "a1", 1);
     assert!(texts("a1") == 0 && asked(), "m2 is not settled");
-    s.fail_answer("m2", false).expect("fail");
+    s.fail_answer("m2").expect("fail");
     assert!(!asked());
     assert_eq!(s.message(&key).expect("read").expect("message").body, None);
 }
@@ -258,19 +260,19 @@ fn entries_without_a_recipient_are_noted_once() {
     let p = Place::new();
     let s = p.create();
     let mut commits = s.commits();
-    assert!(s.note("x", Unclaimed::NoText).expect("note"));
-    assert!(s.note("y", Unclaimed::UnknownRequest).expect("note"));
+    assert!(s.note("x", Unclaimed::NoText, None).expect("note"));
+    assert!(s.note("y", Unclaimed::UnknownRequest, None).expect("note"));
     commits.borrow_and_update();
-    assert!(!s.note("x", Unclaimed::NoText).expect("note"));
+    assert!(!s.note("x", Unclaimed::NoText, None).expect("note"));
     s.keep_notes(|_| true).expect("keep");
     assert!(!commits.has_changed().expect("open"), "no write without news");
     drop(s);
     let s = p.open();
     s.keep_notes(|id| id == "y").expect("keep");
-    assert_eq!(s.notes().expect("notes"), [Note { id: "y".into(), why: Unclaimed::UnknownRequest }]);
-    assert!(s.note("x", Unclaimed::NoText).expect("note"), "listed again");
-    assert!(s.note("y", Unclaimed::NoText).expect("note"), "its request is known by now");
-    let y = Note { id: "y".into(), why: Unclaimed::NoText };
+    assert_eq!(s.notes().expect("notes"), [Note { id: "y".into(), why: Unclaimed::UnknownRequest, about: None }]);
+    assert!(s.note("x", Unclaimed::NoText, None).expect("note"), "listed again");
+    assert!(s.note("y", Unclaimed::NoText, None).expect("note"), "its request is known by now");
+    let y = Note { id: "y".into(), why: Unclaimed::NoText, about: None };
     assert_eq!(s.notes().expect("notes").into_iter().filter(|n| n.id == "y").collect::<Vec<_>>(), [y]);
 }
 
@@ -349,4 +351,152 @@ fn an_answer_nobody_can_read_ends_its_request_until_one_with_text_comes() {
     s.store_answer(&answer("a2", &["y"])).expect("next");
     assert_eq!((find().ended, marks(&s, "a2")), (None, vec![PENDING]));
     assert!(matches!(s.answer_without_text("r9"), Err(Error::Unknown("request"))));
+}
+
+#[test]
+fn a_withdrawn_part_that_did_not_go_stays_withdrawn() {
+    for textless in [false, true] {
+        let p = Place::new();
+        let s = p.create();
+        open_request(&s);
+        s.store_answer(&answer("a1", &["x", "y"])).expect("answer");
+        s.begin_part("a1", 0).expect("begin");
+        if textless { s.answer_without_text("r1") } else { s.withdraw_answer("a1", true) }.expect("no longer");
+        s.mark_part("a1", 0, PENDING).expect("not sent");
+        assert_eq!(marks(&s, "a1"), [DROPPED, DROPPED]);
+        s.store_answer(&answer("a1", &["x", "y"])).expect("holds again");
+        assert_eq!(marks(&s, "a1"), [PENDING, PENDING]);
+    }
+}
+
+#[test]
+fn an_answer_that_holds_again_while_on_its_way_is_sent() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    s.begin_part("a1", 0).expect("begin");
+    s.withdraw_answer("a1", true).expect("withdraw");
+    assert!(!s.answer("a1").expect("read").expect("answer").holds);
+    assert!(!s.store_answer(&answer("a1", &["x"])).expect("holds again"), "nothing new to send");
+    s.mark_part("a1", 0, PENDING).expect("not sent");
+    assert_eq!(marks(&s, "a1"), [PENDING]);
+}
+
+#[test]
+fn a_sent_answer_that_holds_again_drops_the_one_that_replaced_it() {
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    send(&s, "a1", 0);
+    s.set_confirmed("a1").expect("confirmed");
+    s.store_answer(&answer("a2", &["y"])).expect("next");
+    assert!(!s.store_answer(&answer("a1", &["x"])).expect("again"), "it was sent");
+    assert_eq!((marks(&s, "a1"), marks(&s, "a2")), (vec![SENT], vec![DROPPED]));
+    let holds = |id: &str| s.answer(id).expect("read").expect("answer").holds;
+    assert!(holds("a1") && !holds("a2"));
+    assert_eq!((state_of(&s, &key), outgoing(&s)), (InboxState::Closed, vec![]));
+}
+
+#[test]
+fn a_block_that_the_customer_lifted_since_is_not_believed() {
+    let state = |s: &Store| s.customer(TelegramId(CHAT)).expect("read").expect("customer").state;
+    let ops = |s: &Store, ops: Vec<IntakeOp>| {
+        let step = IntakeStep { update_id: 77, at: 9, ops };
+        let cap = WaitingCap { messages: 9, bytes: 999 };
+        s.commit_intake(Cursor { offset: 78, received_at: 9 }, &[step], cap).expect("intake");
+    };
+    let id = TelegramId(CHAT);
+    for signs in [
+        vec![IntakeOp::Left(id), IntakeOp::Returned(id)],
+        vec![IntakeOp::Message(msg(5, "are you there?"))],
+        vec![],
+    ] {
+        let p = Place::new();
+        let s = p.create();
+        open_request(&s);
+        s.store_answer(&answer("a1", &["x", "y"])).expect("answer");
+        s.begin_part("a1", 0).expect("begin");
+        let back = !signs.is_empty();
+        ops(&s, signs);
+        assert_eq!(s.customer_left("a1", 0).expect("403"), !back);
+        if back {
+            assert_eq!((state(&s), marks(&s, "a1")), (CustomerState::Active, vec![PENDING, PENDING]));
+            assert!(reports(&s).is_empty());
+            s.begin_part("a1", 0).expect("begin");
+            assert!(s.customer_left("a1", 0).expect("403"), "no sign since");
+        }
+        assert_eq!((state(&s), marks(&s, "a1")), (CustomerState::Left, vec![FAILED, FAILED]));
+    }
+}
+
+#[test]
+fn a_failed_answer_is_confirmed_once_its_report_is_taken() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["x", "y"])).expect("answer");
+    s.begin_part("a1", 0).expect("begin");
+    s.mark_part("a1", 0, UNCERTAIN).expect("uncertain");
+    let key = s.inbox().expect("inbox").into_iter().find(|m| m.report.is_some()).expect("report").key;
+    s.store_body(&key, &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&key, "r2", 9).expect("taken");
+    assert!(!s.outgoing().expect("outgoing")[0].to_confirm(), "not settled");
+    s.resolve_part("a1", false).expect("resolve");
+    s.fail_answer("a1").expect("fail");
+    assert_eq!(outgoing(&s), ["a1"]);
+    assert!(s.outgoing().expect("outgoing")[0].to_confirm());
+    s.set_confirmed("a1").expect("confirmed");
+    assert!(outgoing(&s).is_empty());
+
+    s.store_answer(&answer("a2", &["x"])).expect("answer");
+    s.fail_answer("a2").expect("fail");
+    assert!(outgoing(&s).is_empty(), "not reported yet");
+    let key = s.inbox().expect("inbox").pop().expect("report").key;
+    s.store_body(&key, &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&key, "r3", 9).expect("taken");
+    assert_eq!(outgoing(&s), ["a2"]);
+}
+
+#[test]
+fn an_answer_that_expired_unread_is_reported_once() {
+    let want = Report { outcome: Outcome::Expired, request_id: "r1".into(), answer_id: None, is_answer: true };
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    s.end_request(&key, Ended::Expired).expect("a status says so");
+    assert_eq!(reports(&s), std::slice::from_ref(&want));
+    assert!(!s.answer_expired("r1").expect("a result as well"));
+    assert_eq!(reports(&s), std::slice::from_ref(&want));
+    // expired itself, it is no reason for another one
+    let report = s.inbox().expect("inbox").pop().expect("report").key;
+    s.store_body(&report, &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&report, "r2", 9).expect("taken");
+    assert!(!s.answer_expired("r2").expect("expired"));
+    assert_eq!((s.inbox().expect("inbox").len(), state_of(&s, &report)), (2, InboxState::Closed));
+
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    assert!(s.answer_expired("r1").expect("a result says so"));
+    let m = s.message(&key).expect("read").expect("message");
+    assert_eq!((m.ended, reports(&s)), (Some(Ended::Expired), vec![want.clone()]));
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    assert!(s.answer_expired("r1").expect("the next one was never read"));
+    assert_eq!((reports(&s), marks(&s, "a1")), (vec![want], vec![DROPPED]));
+}
+
+#[test]
+fn the_deletion_spares_a_version_renewed_meanwhile() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(2, &[msg(1, "x"), msg(2, "y")]).expect("batch");
+    let versions = || -> Vec<Version> { s.all(Table::Versions).expect("versions") };
+    let mut old = versions();
+    old.iter_mut().for_each(|v| v.at -= MAP_KEPT);
+    assert_eq!((s.delete_versions(&old, crate::store::db::unix_now() - MAP_KEPT).expect("delete"), versions().len()), ((), 2));
 }

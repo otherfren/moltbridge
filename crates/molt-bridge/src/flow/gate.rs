@@ -22,6 +22,33 @@ pub enum Poll {
     Queue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Free,
+    /// Until then, or until something changes.
+    Wait(Option<Instant>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Refused {
+    generation: u32,
+    until: Instant,
+    /// Of the refusals so far.
+    number: u64,
+    /// One call is trying again.
+    probed: bool,
+}
+
+/// Leave to make one call; its answer tells what the door thinks of the key.
+#[derive(Debug)]
+pub struct Pass<'a> {
+    pub gate: &'a Gate,
+    pub generation: u32,
+    /// Refusals before the call.
+    call: u64,
+    probe: bool,
+}
+
 /// With fewer no status call would be left below half.
 const POLLS_MIN: usize = 3;
 
@@ -32,11 +59,24 @@ pub struct TooFewPolls(pub usize);
 #[derive(Debug, Default)]
 struct State {
     /// The newest key the door refused, and when to try it again.
-    refused: Option<(u32, Instant)>,
+    refused: Option<Refused>,
+    refusals: u64,
+    /// The key of the last refusal.
+    newest: u32,
     polls: VecDeque<(Instant, Poll)>,
     /// When whoever was told to wait may ask again. A place is kept for one window from then.
     claims: Vec<(Poll, Instant)>,
     until: Option<Instant>,
+}
+
+impl State {
+    fn access(&self, generation: u32, now: Instant) -> Access {
+        match self.refused.filter(|r| r.generation >= generation) {
+            Some(r) if now < r.until => Access::Wait(Some(r.until)),
+            Some(r) if r.probed => Access::Wait(None),
+            _ => Access::Free,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -45,6 +85,48 @@ pub struct Gate {
     key_retry: Duration,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+}
+
+impl Pass<'_> {
+    /// The door refused the key: no call with it or an older one for some minutes. True if
+    /// that is news.
+    pub fn refused(&self, now: Instant) -> bool {
+        let mut s = self.gate.lock();
+        // a call from before says no more than the refusal does
+        if s.refusals > self.call && s.newest >= self.generation {
+            return false;
+        }
+        let news = s.refused.is_none_or(|r| r.generation < self.generation);
+        s.refusals += 1;
+        s.newest = self.generation;
+        let until = now + self.gate.key_retry;
+        s.refused = Some(Refused { generation: self.generation, until, number: s.refusals, probed: false });
+        drop(s);
+        self.gate.changes.send_modify(|n| *n += 1);
+        news
+    }
+
+    /// The door took a call with the key of this generation.
+    pub fn accepted(&self, generation: u32) {
+        let mut s = self.gate.lock();
+        if s.refused.is_some_and(|r| r.generation <= generation && r.number <= self.call) {
+            s.refused = None;
+            drop(s);
+            self.gate.changes.send_modify(|n| *n += 1);
+        }
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.lock();
+        let mine = s.refused.as_mut().filter(|r| self.probe && r.probed && r.number == self.call);
+        if let Some(r) = mine {
+            r.probed = false;
+            drop(s);
+            self.gate.changes.send_modify(|n| *n += 1);
+        }
+    }
 }
 
 impl Gate {
@@ -95,28 +177,27 @@ impl Gate {
         s.until = s.until.max(Some(until));
     }
 
-    /// The door refused the key of this generation: no call until a newer one is stored
-    /// or some minutes have passed. True if that is news.
-    pub fn refuse(&self, generation: u32, now: Instant) -> bool {
-        let news = {
-            let mut s = self.lock();
-            let news = s.refused.is_none_or(|(g, _)| g < generation);
-            s.refused = s.refused.max(Some((generation, now + self.key_retry)));
-            news
-        };
-        self.changes.send_modify(|n| *n += 1);
-        news
+    pub fn access(&self, generation: u32, now: Instant) -> Access {
+        self.lock().access(generation, now)
     }
 
-    /// While calls with this key are pointless: when to try again.
+    /// For the operator: the door refused the key and is not asked before then.
     pub fn refused_until(&self, generation: u32, now: Instant) -> Option<Instant> {
-        self.lock().refused.filter(|(g, until)| *g >= generation && now < *until).map(|(_, until)| until)
+        self.lock().refused.filter(|r| r.generation >= generation && now < r.until).map(|r| r.until)
     }
 
-    /// The door took the key of this generation.
-    pub fn accepted(&self, generation: u32) {
+    /// Before each call with the newest key. `None` as long as `access` says to wait. After
+    /// a refusal one pass at a time is given, until a call with it is taken.
+    pub fn enter(&self, generation: u32, now: Instant) -> Option<Pass<'_>> {
         let mut s = self.lock();
-        s.refused = s.refused.filter(|(g, _)| *g > generation);
+        if s.access(generation, now) != Access::Free {
+            return None;
+        }
+        let call = s.refusals;
+        // not reached with a newer key than the refused one
+        let tried = s.refused.as_mut().filter(|r| r.generation >= generation);
+        let probe = tried.map(|r| r.probed = true).is_some();
+        Some(Pass { gate: self, generation, call, probe })
     }
 
     /// Another pause after a refusal.
@@ -271,22 +352,57 @@ mod tests {
         let g = gate(60);
         let mut changes = g.changes();
         changes.borrow_and_update();
-        assert_eq!(g.refused_until(1, now), None);
-        assert!(g.refuse(2, now));
+        let enter = |generation, now| g.enter(generation, now).expect("free");
+        assert_eq!(g.access(1, now), Access::Free);
+        assert!(enter(2, now).refused(now));
         assert!(changes.has_changed().expect("open"));
         let again = now + 300 * SECOND;
-        assert_eq!((g.refused_until(1, now), g.refused_until(2, now)), (Some(again), Some(again)));
-        assert_eq!(g.refused_until(3, now), None, "a newer one is tried at once");
-        assert_eq!(g.refused_until(2, again), None);
-        assert!(!g.refuse(2, again) && !g.refuse(1, again), "said once");
-        assert_eq!(g.refused_until(2, again), Some(again + 300 * SECOND));
+        for generation in [1, 2] {
+            assert_eq!(g.access(generation, now), Access::Wait(Some(again)));
+            assert!(g.enter(generation, now).is_none());
+        }
+        assert_eq!(g.access(3, now), Access::Free, "a newer one is tried at once");
+        assert_eq!(g.access(2, again), Access::Free);
+        assert!(!enter(2, again).refused(again), "said once");
+        assert_eq!(g.access(2, again), Access::Wait(Some(again + 300 * SECOND)));
         g.resume();
-        assert_eq!(g.refused_until(2, now), None);
-        assert!(g.refuse(2, now), "said again");
-        g.accepted(1);
-        assert!(g.refused_until(2, now).is_some());
-        g.accepted(2);
-        assert_eq!(g.refused_until(2, now), None);
-        assert!(g.refuse(2, now), "it was good in between");
+        assert_eq!(g.access(2, now), Access::Free);
+        assert!(enter(2, now).refused(now), "said again");
+        enter(3, now).accepted(1);
+        assert!(g.enter(2, now).is_none(), "an older one says nothing");
+        enter(3, now).accepted(3);
+        assert!(enter(2, now).refused(now), "it was good in between");
+    }
+
+    #[test]
+    fn one_call_alone_tries_a_refused_key() {
+        let now = Instant::now();
+        let g = gate(60);
+        g.enter(1, now).expect("free").refused(now);
+        let again = now + KEY_RETRY;
+        let mut changes = g.changes();
+        let probe = g.enter(1, again).expect("the first");
+        assert!(g.enter(1, again).is_none(), "the second");
+        assert_eq!(g.access(1, again), Access::Wait(None));
+        changes.borrow_and_update();
+        drop(probe);
+        assert!(changes.has_changed().expect("open"), "it said nothing about the key");
+        let probe = g.enter(1, again).expect("so another may");
+        changes.borrow_and_update();
+        probe.accepted(1);
+        assert!(changes.has_changed().expect("open"));
+        assert!(g.enter(1, again).is_some() && g.enter(1, again).is_some());
+    }
+
+    #[test]
+    fn a_late_answer_says_nothing_about_a_newer_refusal() {
+        let now = Instant::now();
+        let g = gate(60);
+        let (early, late, other) = (g.enter(1, now), g.enter(1, now), g.enter(1, now));
+        assert!(early.expect("free").refused(now));
+        late.expect("free").accepted(1);
+        assert_eq!(g.access(1, now), Access::Wait(Some(now + KEY_RETRY)));
+        assert!(!other.expect("free").refused(now + 9 * SECOND));
+        assert_eq!(g.access(1, now), Access::Wait(Some(now + KEY_RETRY)), "nor prolongs it");
     }
 }

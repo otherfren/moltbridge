@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::consulate::{Accepted, Error, RequestStatus, Status};
 use crate::flow::fair::{self, Item, Limits, Next, Place, Turns};
-use crate::flow::gate::{Gate, Poll, PAUSED_MAX};
+use crate::flow::gate::{Gate, Pass, Poll, PAUSED_MAX};
 use crate::store::{Ended, IdempotencyKey, InboxRecord, InboxState, TelegramId};
 
 /// Longer waits than the door ever asks for are cut to this.
@@ -149,7 +149,8 @@ impl Submits {
     }
 
     /// `inbox` in arrival order; new messages of customers outside `active` are held.
-    /// Submits and due polls take turns; a request that was missing is looked at first.
+    /// Submits and due polls take turns; a request that was missing is looked at first, until that
+    /// fails.
     pub fn next(&mut self, inbox: &[InboxRecord], active: &HashSet<TelegramId>, gate: &Gate, now: Now) -> Step {
         self.forget(inbox);
         let mut wake: Option<Instant> = None;
@@ -173,9 +174,11 @@ impl Submits {
         let due = |m: &InboxRecord| self.looks.get(&m.key).map(|l| l.due);
         let open = || inbox.iter().enumerate().filter(|(_, m)| m.state == InboxState::Open);
         open().filter_map(|(_, m)| due(m)).filter(|t| *t > now.mono).for_each(&mut at);
+        // one that cannot be read must not use up the polls of all others
+        let first = |m: &InboxRecord| m.missing && self.looks.get(&m.key).is_none_or(|l| l.failures == 0);
         // never looked at comes before the one waiting longest
-        let ask = open().filter(|(_, m)| due(m).is_none_or(|t| t <= now.mono)).min_by_key(|(_, m)| (!m.missing, due(m)));
-        if let Some((i, _)) = ask.filter(|(_, m)| m.missing || self.asks_turn || submit.is_none()) {
+        let ask = open().filter(|(_, m)| due(m).is_none_or(|t| t <= now.mono)).min_by_key(|(_, m)| (!first(m), due(m)));
+        if let Some((i, _)) = ask.filter(|(_, m)| first(m) || self.asks_turn || submit.is_none()) {
             match gate.poll(Poll::Status, now.mono) {
                 Ok(()) => return Step::Ask(i),
                 Err(until) => at(until),
@@ -217,16 +220,17 @@ impl Submits {
         self.looks.retain(|k, _| open.contains(k));
     }
 
-    /// `m` as it was before it went out with the key of `sent_with`, while `current` is the
+    /// `m` as it was before it went out with the key of `sent_with`; the pass is for the
     /// newest one.
     pub fn submitted(
         &mut self,
         (m, sent_with): (&InboxRecord, u32),
         result: Result<Accepted, Error>,
-        (gate, current): (&Gate, u32),
+        pass: &Pass,
         inbox: &[InboxRecord],
         now: Now,
     ) -> (Act, Event) {
+        let current = pass.generation;
         self.turns.served(m.chat_id);
         self.asks_turn = true;
         let key = m.key.clone();
@@ -234,7 +238,7 @@ impl Submits {
         let error = match result {
             Ok(Accepted { request, created }) => {
                 self.down = 0;
-                gate.accepted(sent_with);
+                pass.accepted(sent_with);
                 // one that was missing is looked at right away
                 let wait = if m.missing { Duration::ZERO } else { self.wait(&request) };
                 self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered: false });
@@ -258,7 +262,7 @@ impl Submits {
                 return (Act::Rekey, Event::Rekeyed { key, generation: current });
             }
             Error::InvalidKey => {
-                gate.refuse(current, now.mono);
+                pass.refused(now.mono);
                 return (if before { Act::None } else { Act::NotTaken }, Event::KeyRefused { generation: current });
             }
             Error::LimitOpen => {
@@ -271,7 +275,7 @@ impl Submits {
                 pause
             }
             // nothing is served here: that says nothing about the message
-            Error::NotSent(_) | Error::Forbidden | Error::NotFound => self.no_door(gate, now),
+            Error::NotSent(_) | Error::Forbidden | Error::NotFound => self.no_door(pass.gate, now),
             Error::BadRequest
             | Error::NotSynced(_)
             | Error::Busy(_)
@@ -295,7 +299,7 @@ impl Submits {
         &mut self,
         m: &InboxRecord,
         result: Result<RequestStatus, Error>,
-        (gate, current): (&Gate, u32),
+        pass: &Pass,
         now: Now,
     ) -> (Act, Option<Event>) {
         self.asks_turn = false;
@@ -304,7 +308,7 @@ impl Submits {
         let error = match result {
             Ok(request) => {
                 self.down = 0;
-                gate.accepted(current);
+                pass.accepted(pass.generation);
                 if let Some(why) = ended(&request) {
                     return (Act::End(why), Some(Event::Ended { key, why }));
                 }
@@ -322,19 +326,20 @@ impl Submits {
             }
             Error::NotFound => return (Act::Reopen, Some(Event::Missing { key })),
             Error::InvalidKey => {
-                gate.refuse(current, now.mono);
-                return (Act::None, Some(Event::KeyRefused { generation: current }));
+                pass.refused(now.mono);
+                return (Act::None, Some(Event::KeyRefused { generation: pass.generation }));
             }
             Error::RateLimited(told) | Error::Busy(told) | Error::Paused(told) => {
                 let pause = self.told(&error, *told);
-                gate.hold(now.mono + pause);
+                pass.gate.hold(now.mono + pause);
                 // said of a status, the Consulate is off, and submits are refused as well
                 if matches!(error, Error::Paused(_)) {
                     self.until = self.until.max(Some(now.mono + pause));
                 }
+                self.looks.insert(key, Look { due: now.mono, failures: look.failures.max(1), ..look });
                 pause
             }
-            Error::NotSent(_) | Error::Forbidden => self.no_door(gate, now),
+            Error::NotSent(_) | Error::Forbidden => self.no_door(pass.gate, now),
             _ => {
                 let failures = look.failures + 1;
                 let pause = self.told_or_backoff(&error, failures);

@@ -245,6 +245,8 @@ struct State {
     rest: bool,
     synced: bool,
     behind: HashSet<String>,
+    broken: HashSet<String>,
+    terse: bool,
     retention: u64,
     slow: Duration,
     /// What the queue says.
@@ -288,6 +290,8 @@ impl FakeDoor {
             rest: true,
             synced: true,
             behind: HashSet::new(),
+            broken: HashSet::new(),
+            terse: false,
             retention: 3 * 24 * HOUR,
             slow: Duration::ZERO,
             poll_after: 60,
@@ -374,6 +378,28 @@ impl FakeDoor {
         } else {
             s.behind.remove(id);
         }
+    }
+
+    /// Nothing about this request can be read.
+    pub fn set_broken(&self, id: &str, broken: bool) {
+        let mut s = self.lock();
+        if broken {
+            s.broken.insert(id.into());
+        } else {
+            s.broken.remove(id);
+        }
+    }
+
+    /// The queue lists messages without the request they are about, as it is allowed to.
+    pub fn set_terse(&self, terse: bool) {
+        self.lock().terse = terse;
+    }
+
+    /// The answers and messages that were confirmed.
+    pub fn confirmed(&self) -> Vec<String> {
+        let s = self.lock();
+        let answers = s.roots.iter().flat_map(|r| r.confirmed.iter());
+        answers.chain(s.messages.iter().filter(|m| m.confirmed).map(|m| &m.id)).cloned().collect()
     }
 
     /// Every call takes this long.
@@ -701,6 +727,9 @@ impl State {
         if self.behind.contains(&r.taken.id) {
             return Err(Refusal::not_synced());
         }
+        if self.broken.contains(&r.taken.id) {
+            return Err(Refusal::new(500, "internal"));
+        }
         debug_assert_eq!(request_id(&r.taken.idempotency_key, r.about.as_deref(), &r.salt, &r.digest), r.taken.id);
         let status = match &r.closed {
             None if r.cancel => "cancel_requested",
@@ -774,7 +803,7 @@ impl State {
         }
         for m in self.messages.iter().filter(|m| !m.confirmed) {
             let mut v = json!({"available_until": m.sent + self.retention, "id": m.id, "type": "message"});
-            if let Some(about) = &m.about {
+            if let Some(about) = m.about.as_ref().filter(|_| !self.terse) {
                 v["about"] = json!(about);
             }
             found.push((m.sent, v));

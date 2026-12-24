@@ -1,14 +1,14 @@
 //! What to ask the door next, and what follows from its words. No I/O.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::{Call, Event, Pace};
 use crate::consulate::{Entry, Error, Queue, RequestResult, Status};
-use crate::flow::gate::{Gate, Poll, PAUSED_MAX};
-use crate::store::{OutboxRecord, PartMark, RequestRecord, Unclaimed, NOBODY};
+use crate::flow::gate::{Gate, Pass, Poll, PAUSED_MAX};
+use crate::store::{Note, OutboxRecord, PartMark, RequestRecord, TelegramId, Unclaimed, NOBODY};
 
-/// The door lists no more; what is missing from a full list may only be cut off.
+/// The door lists no more, so a full list may be cut off.
 pub(super) const LIST_MAX: usize = 256;
 const WAIT_MAX: Duration = Duration::from_secs(3600);
 
@@ -20,6 +20,24 @@ pub(super) enum Task {
     Check { request_id: String, id: String },
     /// Answers a report of ours, or was sent before and is listed again.
     Confirm { id: String },
+    /// Nothing to ask: its request id may be on its way to the store.
+    Unknown { id: String },
+}
+
+/// What an entry of the queue needs, and whom it may be for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Work {
+    pub task: Task,
+    pub of: Vec<TelegramId>,
+}
+
+/// What the sending has to know of the door's words in this run. By answer id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Standing {
+    /// The door confirmed that they hold.
+    pub good: HashSet<String>,
+    /// It could not be asked for so long that later ones go ahead.
+    pub passed: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,22 +61,29 @@ pub(super) fn place(
     entry: &Entry,
     known: Option<&OutboxRecord>,
     request: Option<&RequestRecord>,
-    noted: Option<Unclaimed>,
+    noted: Option<&Note>,
 ) -> Place {
     if let Some(o) = known {
         return match () {
+            // it is listed, so it holds again
+            () if !o.holds || o.parts.iter().any(|p| p.mark == PartMark::Dropped) => Place::Read,
             () if o.confirmed => Place::Confirm,
-            () if o.parts.iter().any(|p| p.mark == PartMark::Dropped) => Place::Read,
             () => Place::Nothing,
         };
     }
+    let noted = noted.map(|n| (n.why, n.about.is_some()));
     if matches!(entry, Entry::Message { about: None, .. }) {
-        return Place::Unclaimed(Unclaimed::NoRequest);
+        match noted {
+            Some((Unclaimed::NoRequest, _)) => return Place::Unclaimed(Unclaimed::NoRequest),
+            // read before
+            Some((_, true)) => {}
+            _ => return Place::Read,
+        }
     }
     match request {
         None => Place::Unclaimed(Unclaimed::UnknownRequest),
         Some(r) if r.chat_id == NOBODY => Place::Report,
-        Some(_) if noted == Some(Unclaimed::NoText) => Place::Nothing,
+        Some(_) if noted.is_some_and(|(why, _)| why == Unclaimed::NoText) => Place::Nothing,
         Some(_) => Place::Read,
     }
 }
@@ -82,6 +107,17 @@ pub(super) fn holds(id: &str, r: &RequestResult) -> Holds {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Trouble {
+    /// In a row.
+    failures: u32,
+    since: Instant,
+    /// No further try before.
+    until: Instant,
+    /// The door no longer has it, so nobody waits for it.
+    gone: bool,
+}
+
 /// All of it may be forgotten: after a restart the queue is read again.
 #[derive(Debug)]
 pub(super) struct Fetch {
@@ -94,12 +130,21 @@ pub(super) struct Fetch {
     no_confirm: Option<Instant>,
     /// Calls in a row that found no door.
     down: u32,
-    tasks: VecDeque<Task>,
-    /// Per id: failures in a row, and no further try before then.
-    pauses: HashMap<String, (u32, Instant)>,
+    /// In the order of the queue.
+    tasks: Vec<Work>,
+    /// Per id.
+    trouble: HashMap<String, Trouble>,
     queue_failures: u32,
+    /// The queue was read in this run.
+    seen: bool,
+    /// The last call was a look at it: a due task goes first now.
+    looked: bool,
+    /// Customers whose request ids unknown entries may be waiting for.
+    awaited: HashSet<TelegramId>,
+    /// Since the last look the door named these, or gave them.
+    listed: HashSet<String>,
     /// Stored answers that hold although the queue does not list them.
-    held: HashSet<String>,
+    checked: HashSet<String>,
     unreadable: usize,
 }
 
@@ -111,10 +156,14 @@ impl Fetch {
             until: None,
             no_confirm: None,
             down: 0,
-            tasks: VecDeque::new(),
-            pauses: HashMap::new(),
+            tasks: Vec::new(),
+            trouble: HashMap::new(),
             queue_failures: 0,
-            held: HashSet::new(),
+            seen: false,
+            looked: false,
+            awaited: HashSet::new(),
+            listed: HashSet::new(),
+            checked: HashSet::new(),
             unreadable: 0,
         }
     }
@@ -127,36 +176,94 @@ impl Fetch {
         let mut wait: Option<Instant> = None;
         let mut later = |t: Instant| wait = Some(wait.map_or(t, |w| w.min(t)));
         // confirmations are no polls
-        let listed = self.tasks.iter().find(|t| matches!(t, Task::Confirm { .. })).cloned();
-        let mut sent = outgoing.iter().filter(|o| o.to_confirm()).peekable();
-        match self.no_confirm.filter(|t| now < *t) {
-            Some(until) if listed.is_some() || sent.peek().is_some() => later(until),
-            Some(_) => {}
-            None => {
-                for o in sent {
-                    match self.paused(&o.id, now) {
-                        Some(until) => later(until),
-                        None => return Step::Do(Task::Confirm { id: o.id.clone() }),
-                    }
-                }
-                if let Some(task) = listed {
-                    return Step::Do(task);
-                }
+        let sent = outgoing.iter().filter(|o| o.to_confirm()).map(|o| Task::Confirm { id: o.id.clone() });
+        let listed = self.tasks.iter().map(|w| &w.task).filter(|t| matches!(t, Task::Confirm { .. })).cloned();
+        for task in sent.chain(listed) {
+            match self.no_confirm.filter(|t| now < *t).max(self.paused(task.id(), now)) {
+                Some(until) => later(until),
+                None => return Step::Do(task),
             }
         }
-        let task = self.tasks.iter().find(|t| !matches!(t, Task::Confirm { .. })).cloned();
-        match self.due.filter(|t| task.is_none() && now < *t) {
-            Some(due) => later(due),
-            None => match gate.poll(Poll::Queue, now) {
+        let task = self.task(now, &mut later);
+        let step = match self.due.filter(|t| now < *t) {
+            None if !self.looked || task.is_none() => Some(Step::Queue),
+            due => {
+                due.into_iter().for_each(&mut later);
+                task.map(Step::Do)
+            }
+        };
+        if let Some(step) = step {
+            match gate.poll(Poll::Queue, now) {
                 Err(until) => later(until),
-                Ok(()) => return task.map_or(Step::Queue, Step::Do),
-            },
+                Ok(()) => {
+                    self.looked = false;
+                    return step;
+                }
+            }
         }
         Step::Wait(wait)
     }
 
+    /// The first one that need not wait, be it for an earlier one of the same customer.
+    fn task(&self, now: Instant, later: &mut impl FnMut(Instant)) -> Option<Task> {
+        let mut held: HashSet<TelegramId> = HashSet::new();
+        for Work { task, of } in &self.tasks {
+            let reads = matches!(task, Task::Read { .. } | Task::ReadMessage { .. });
+            if matches!(task, Task::Check { .. }) || (reads && !of.iter().any(|c| held.contains(c))) {
+                match self.paused(task.id(), now) {
+                    Some(until) => later(until),
+                    None => return Some(task.clone()),
+                }
+            }
+            let trouble = self.trouble.get(task.id());
+            let waited_for = !trouble.is_some_and(|t| t.gone) && !self.is_overdue(task.id(), now);
+            if waited_for && (reads || matches!(task, Task::Unknown { .. })) {
+                held.extend(of);
+                trouble.into_iter().for_each(|t| later(t.since + self.pace.hold));
+            }
+        }
+        None
+    }
+
     fn paused(&self, id: &str, now: Instant) -> Option<Instant> {
-        self.pauses.get(id).map(|(_, until)| *until).filter(|until| now < *until)
+        self.trouble.get(id).map(|t| t.until).filter(|until| now < *until)
+    }
+
+    fn is_overdue(&self, id: &str, now: Instant) -> bool {
+        self.trouble.get(id).is_some_and(|t| now >= t.since + self.pace.hold)
+    }
+
+    pub fn standing(&self, outgoing: &[OutboxRecord], now: Instant) -> Standing {
+        let mut s = Standing::default();
+        for o in outgoing.iter().filter(|o| o.has_pending()) {
+            // the door has no word for a withdrawn message, only for being there at all
+            let good = if o.is_answer { self.holds(&o.id) } else { self.seen };
+            let next = || self.tasks.iter().filter(|w| w.task.request_id() == Some(&o.request_id));
+            if good {
+                s.good.insert(o.id.clone());
+            } else if self.is_overdue(&o.id, now) || next().any(|w| self.is_overdue(w.task.id(), now)) {
+                s.passed.insert(o.id.clone());
+            }
+        }
+        s
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        self.listed.contains(id) || self.checked.contains(id)
+    }
+
+    /// `submitting`: customers with a request whose id is not stored yet. Once one of them
+    /// has none, the queue is read again: an unknown entry may be known now.
+    pub fn submitting(&mut self, submitting: &[TelegramId]) {
+        let before = self.awaited.len();
+        self.awaited.retain(|c| submitting.contains(c));
+        if self.awaited.len() < before {
+            (self.due, self.looked) = (None, false);
+        }
+    }
+
+    pub fn waits_for_a_request(&self) -> bool {
+        !self.awaited.is_empty()
     }
 
     #[cfg(test)]
@@ -165,61 +272,69 @@ impl Fetch {
     }
 
     /// Takes a new list. `tasks`: what its entries need.
-    pub fn listed(&mut self, q: &Queue, tasks: Vec<Task>, outgoing: &[OutboxRecord], now: Instant) -> Option<Event> {
-        (self.down, self.queue_failures) = (0, 0);
-        let on_it: HashSet<&str> = q.entries.iter().map(entry_id).collect();
-        self.held.retain(|id| !on_it.contains(id.as_str()) && outgoing.iter().any(|o| o.id == *id));
-        self.pauses.retain(|id, _| on_it.contains(id.as_str()) || outgoing.iter().any(|o| o.id == *id));
-        let wait = q.poll_after.unwrap_or(self.pace.queue).clamp(self.pace.first, WAIT_MAX);
-        let mut due = now + wait;
-        let read: HashSet<String> = tasks.iter().filter_map(Task::request_id).map(str::to_owned).collect();
-        let mut tasks = tasks;
-        if q.entries.len() + q.unknown < LIST_MAX {
-            let left = |o: &&OutboxRecord| {
-                o.is_answer
-                    && o.has_pending()
-                    && !on_it.contains(o.id.as_str())
-                    && !self.held.contains(&o.id)
-                    && !read.contains(&o.request_id)
-            };
-            let check = |o: &OutboxRecord| Task::Check { request_id: o.request_id.clone(), id: o.id.clone() };
-            tasks.extend(outgoing.iter().filter(left).map(check));
-        }
-        tasks.retain(|t| match self.paused(t.id(), now) {
-            Some(until) => {
-                due = due.min(until);
-                false
+    pub fn listed(&mut self, q: &Queue, tasks: Vec<Work>, outgoing: &[OutboxRecord], now: Instant) -> Option<Event> {
+        (self.down, self.queue_failures, self.seen, self.looked) = (0, 0, true, true);
+        self.listed = q.entries.iter().map(|e| entry_id(e).to_owned()).collect();
+        let is_out = |id: &str| outgoing.iter().any(|o| o.id == id);
+        self.checked.retain(|id| !self.listed.contains(id) && is_out(id));
+        self.trouble.retain(|id, _| self.listed.contains(id) || is_out(id));
+        self.due = Some(now + q.poll_after.unwrap_or(self.pace.queue).clamp(self.pace.first, WAIT_MAX));
+        self.tasks = tasks;
+        for o in outgoing.iter().filter(|o| o.is_answer && o.has_pending()) {
+            // reading the one that took its place tells as much
+            if !self.holds(&o.id) && !self.tasks.iter().any(|w| w.task.request_id() == Some(&o.request_id)) {
+                let task = Task::Check { request_id: o.request_id.clone(), id: o.id.clone() };
+                self.tasks.push(Work { task, of: vec![o.chat_id] });
             }
-            None => true,
-        });
-        (self.tasks, self.due) = (tasks.into(), Some(due));
+        }
+        self.awaited.clear();
+        for w in self.tasks.iter().filter(|w| matches!(w.task, Task::Unknown { .. })) {
+            self.awaited.extend(&w.of);
+            let new = Trouble { failures: 0, since: now, until: now, gone: false };
+            self.trouble.entry(w.task.id().to_owned()).or_insert(new);
+        }
         let news = q.unknown > 0 && q.unknown != self.unreadable;
         self.unreadable = q.unknown;
         news.then_some(Event::Unreadable { entries: q.unknown })
     }
 
-    /// The task went well. `holds`: need not be asked about again.
-    pub fn done(&mut self, task: &Task, holds: bool) {
+    /// The task went well.
+    pub fn done(&mut self, task: &Task) {
         self.down = 0;
-        self.tasks.retain(|t| t != task);
-        self.pauses.remove(task.id());
-        if holds {
-            self.held.insert(task.id().to_owned());
-        }
+        self.tasks.retain(|w| w.task != *task);
+        self.trouble.remove(task.id());
     }
 
-    /// Asks about it later, together with the queue. True the first time.
-    pub fn put_off(&mut self, id: &str, at_least: Duration, now: Instant) -> (bool, Duration) {
-        let failures = self.pauses.get(id).map_or(0, |(n, _)| *n) + 1;
-        let pause = self.pace.backoff(failures).max(at_least);
-        let until = now + pause;
-        self.pauses.insert(id.to_owned(), (failures, until));
-        let before = self.tasks.len();
-        self.tasks.retain(|t| t.id() != id);
-        if self.tasks.len() < before {
-            self.due = self.due.map(|due| due.min(until));
-        }
-        (failures == 1, pause)
+    /// The door gave this answer as the one that holds.
+    pub fn read(&mut self, id: &str) {
+        self.listed.insert(id.to_owned());
+    }
+
+    /// It holds and need not be asked about again.
+    pub fn checked(&mut self, id: &str) {
+        self.checked.insert(id.to_owned());
+    }
+
+    /// What was read turned out to need no more than this.
+    pub fn confirm(&mut self, id: &str) {
+        self.tasks.push(Work { task: Task::Confirm { id: id.to_owned() }, of: Vec::new() });
+    }
+
+    /// The door no longer has it; asked again later. True the first time.
+    pub fn gone(&mut self, id: &str, now: Instant) -> bool {
+        self.down = 0;
+        self.put_off(id, self.pace.first, now);
+        self.trouble.get_mut(id).is_some_and(|t| !std::mem::replace(&mut t.gone, true))
+    }
+
+    /// Tries it again after the pause, which this returns.
+    pub fn put_off(&mut self, id: &str, at_least: Duration, now: Instant) -> Duration {
+        let new = Trouble { failures: 0, since: now, until: now, gone: false };
+        let t = self.trouble.entry(id.to_owned()).or_insert(new);
+        t.failures += 1;
+        let pause = self.pace.backoff(t.failures).max(at_least);
+        t.until = now + pause;
+        pause
     }
 
     /// `id`: what the call was about, if not the queue. `None`: said before.
@@ -228,7 +343,7 @@ impl Fetch {
         call: Call,
         id: Option<&str>,
         error: Error,
-        (gate, key): (&Gate, u32),
+        pass: &Pass,
         now: Instant,
     ) -> Option<Event> {
         if !matches!(error, Error::NotSent(_) | Error::Forbidden | Error::NotFound) {
@@ -236,7 +351,7 @@ impl Fetch {
         }
         let told = |told: Duration, most| told.clamp(self.pace.first, most);
         let pause = match &error {
-            Error::InvalidKey => return gate.refuse(key, now).then_some(Event::KeyRefused { generation: key }),
+            Error::InvalidKey => return pass.refused(now).then_some(Event::KeyRefused { generation: pass.generation }),
             Error::RateLimited(t) if call == Call::Confirm => {
                 let pause = told(*t, WAIT_MAX);
                 self.no_confirm = Some(now + pause);
@@ -244,15 +359,15 @@ impl Fetch {
             }
             Error::RateLimited(t) => {
                 let pause = told(*t, WAIT_MAX);
-                gate.hold(now + pause);
+                pass.gate.hold(now + pause);
                 pause
             }
-            Error::Busy(t) => self.hold(told(*t, WAIT_MAX), gate, now),
-            Error::Paused(t) => self.hold(told(*t, PAUSED_MAX), gate, now),
+            Error::Busy(t) => self.hold(told(*t, WAIT_MAX), pass.gate, now),
+            Error::Paused(t) => self.hold(told(*t, PAUSED_MAX), pass.gate, now),
             // nothing is served here: that says nothing about the entry
             Error::NotSent(_) | Error::Forbidden | Error::NotFound => {
                 self.down += 1;
-                self.hold(self.pace.backoff(self.down), gate, now)
+                self.hold(self.pace.backoff(self.down), pass.gate, now)
             }
             _ => {
                 let at_least = match &error {
@@ -260,7 +375,7 @@ impl Fetch {
                     _ => Duration::ZERO,
                 };
                 match id {
-                    Some(id) => self.put_off(id, at_least, now).1,
+                    Some(id) => self.put_off(id, at_least, now),
                     None => {
                         self.queue_failures += 1;
                         let pause = self.pace.backoff(self.queue_failures).max(at_least);
@@ -283,14 +398,18 @@ impl Fetch {
 impl Task {
     pub fn id(&self) -> &str {
         match self {
-            Task::Read { id, .. } | Task::ReadMessage { id } | Task::Check { id, .. } | Task::Confirm { id } => id,
+            Task::Read { id, .. }
+            | Task::ReadMessage { id }
+            | Task::Check { id, .. }
+            | Task::Confirm { id }
+            | Task::Unknown { id } => id,
         }
     }
 
     fn request_id(&self) -> Option<&str> {
         match self {
             Task::Read { request_id, .. } | Task::Check { request_id, .. } => Some(request_id),
-            Task::ReadMessage { .. } | Task::Confirm { .. } => None,
+            Task::ReadMessage { .. } | Task::Confirm { .. } | Task::Unknown { .. } => None,
         }
     }
 }

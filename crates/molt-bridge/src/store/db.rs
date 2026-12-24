@@ -23,7 +23,7 @@ use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -198,7 +198,9 @@ impl Store {
         let id = id.0.to_le_bytes();
         self.write(|tx| {
             let mut r: CustomerRecord = tx.need(Table::Customers, &id, "customer")?;
+            let before = r.customer.state;
             f(&mut r.customer);
+            r.signs += u64::from(before != CustomerState::Active && r.customer.state == CustomerState::Active);
             tx.put(Table::Customers, &id, &r)
         })
     }
@@ -214,7 +216,7 @@ impl Store {
     }
 
     /// Removes everything about a customer. Refused while a message of theirs is not
-    /// closed or an answer is not settled.
+    /// closed, or an answer not settled or still to be confirmed.
     pub fn remove_customer(&self, user_id: TelegramId) -> Result<()> {
         let id = user_id.0.to_le_bytes();
         self.write(|tx| {
@@ -226,8 +228,8 @@ impl Store {
                 tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
             }
             for o in tx.all::<OutboxRecord>(Table::Outbox)?.iter().filter(|o| o.chat_id == user_id) {
-                if !o.is_settled() {
-                    return Err(Error::Illegal("customer with an unsettled answer"));
+                if !o.is_settled() || o.to_confirm() {
+                    return Err(Error::Illegal("customer with an unsettled or unconfirmed answer"));
                 }
                 tx.remove(Table::Outbox, o.id.as_bytes())?;
                 tx.track(&o.id, false)?;
@@ -422,6 +424,9 @@ impl Store {
             m.request_id = Some(request_id.to_owned());
             m.received_at = Some(received_at);
             m.state = InboxState::Open;
+            if let Some(id) = m.report.as_ref().and_then(|r| r.answer_id.as_deref()) {
+                tx.report_taken(id)?;
+            }
             tx.close_as_wished(m)
         })
     }
@@ -460,7 +465,9 @@ impl Store {
             let body = m.body.as_mut().filter(|b| undecided || (free && !b.maybe_taken));
             let body = body.ok_or(Error::Illegal("another key on a message the door may have taken"))?;
             tx.need_door_key(key_generation)?;
-            (body.key_generation, body.maybe_taken) = (key_generation, false);
+            // for the door the same key is only another repeat
+            body.maybe_taken &= body.key_generation == key_generation;
+            body.key_generation = key_generation;
             m.state = InboxState::Submitting;
             Ok(())
         })
@@ -500,14 +507,16 @@ impl Store {
 
     // --- answers ---
 
-    /// False if the answer is already stored; its parts and marks then stay.
+    /// The answer holds now, and no other of its request. False if there is nothing new to
+    /// send: its parts and marks then stay.
     pub fn store_answer(&self, answer: &NewAnswer) -> Result<bool> {
         if answer.parts.is_empty() {
             return Err(Error::Illegal("answer without parts"));
         }
         self.write(|tx| {
             let old: Option<OutboxRecord> = tx.get(Table::Outbox, answer.id.as_bytes())?;
-            if old.as_ref().is_some_and(|o| !o.parts.iter().any(|p| p.mark == PartMark::Dropped)) {
+            let to_send = old.as_ref().is_none_or(|o| o.parts.iter().any(|p| p.mark == PartMark::Dropped));
+            if !to_send && !answer.closes_request {
                 return Ok(false);
             }
             let request_id = answer.request_id.as_bytes();
@@ -525,11 +534,14 @@ impl Store {
                 m.closed_at = Some(unix_now());
                 tx.put(Table::Inbox, id, &m)?;
             }
-            tx.add_answer(answer, old, request.chat_id)?;
+            match old {
+                Some(o) if !to_send => tx.put_answer(OutboxRecord { holds: true, ..o })?,
+                old => tx.add_answer(answer, old, request.chat_id)?,
+            }
             if answer.closes_request {
                 tx.drop_replaced(&request, &answer.id)?;
             }
-            Ok(true)
+            Ok(to_send)
         })
     }
 
@@ -558,9 +570,8 @@ impl Store {
             let resolved = o.parts[index].mark == PartMark::Uncertain;
             o.parts[index].mark = next;
             match next {
-                // its answer was replaced while it was on its way
-                PartMark::Pending if tx.is_replaced(o)? => {
-                    o.parts[index].mark = PartMark::Dropped;
+                PartMark::Pending => {
+                    o.drop_unless_held();
                     Ok(())
                 }
                 PartMark::Uncertain => tx.report(o, Outcome::Uncertain),
@@ -623,7 +634,7 @@ impl Store {
         read_one(&self.sealer, t, &table, &k)
     }
 
-    fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
+    pub(super) fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
         read_all(&self.sealer, t, &self.db.begin_read()?.open_table(definition(t))?)
     }
 }
@@ -720,7 +731,7 @@ impl Tx<'_> {
         self.remove(Table::Invites, code.as_bytes())?;
         let customer = Customer { user_id, profile: profile.clone(), state: CustomerState::Active };
         let new = match old {
-            Some(old) => CustomerRecord { customer, ..old },
+            Some(old) => CustomerRecord { customer, signs: old.signs + 1, ..old },
             None => CustomerRecord::new(customer),
         };
         self.put(Table::Customers, &id, &new)?;
@@ -758,6 +769,7 @@ impl Tx<'_> {
         let Some(old) = self.customer(id)?.filter(|r| r.customer.state == when) else { return Ok(()) };
         let mut new = old.clone();
         f(&mut new.customer);
+        new.signs += u64::from(when != CustomerState::Active && new.customer.state == CustomerState::Active);
         if new != old {
             self.put(Table::Customers, &id.0.to_le_bytes(), &new)?;
         }
@@ -770,7 +782,7 @@ impl Tx<'_> {
         Ok(m.report.is_some() || self.customer(m.chat_id)?.is_some_and(active))
     }
 
-    fn close(&self, m: &mut InboxRecord, ended: Ended) -> Result<()> {
+    pub(super) fn close(&self, m: &mut InboxRecord, ended: Ended) -> Result<()> {
         if m.state == InboxState::Closed {
             return Err(Error::Illegal("message already closed"));
         }
@@ -778,6 +790,9 @@ impl Tx<'_> {
         m.state = InboxState::Closed;
         m.ended = Some(ended);
         m.closed_at = Some(unix_now());
+        if let (Ended::Expired, None, Some(request_id)) = (ended, &m.report, &m.request_id) {
+            self.report_expired(request_id)?;
+        }
         (m.closing, m.missing) = (None, false);
         (m.text, m.body) = (None, None);
         Ok(())
@@ -835,6 +850,7 @@ impl Tx<'_> {
             Added::Full => sender.dropped += 1,
             Added::Known | Added::Refused => return Ok(added),
         }
+        sender.signs += 1;
         self.put(Table::Customers, &m.chat_id.0.to_le_bytes(), &sender)?;
         if matches!(added, Added::Full) {
             return Ok(added);

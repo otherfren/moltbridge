@@ -9,7 +9,7 @@ use super::decide::{Act, Event, Now, Pace, Step, Submits};
 use crate::consulate::{Api, Doubt, Error};
 use crate::flow::{at, unless};
 use crate::flow::fair::Limits;
-use crate::flow::gate::Gate;
+use crate::flow::gate::{Access, Gate, Pass};
 use crate::store::{self, CustomerState, DoorKey, InboxRecord, InboxState, Store, TelegramId};
 
 /// Sends what is stored and follows it until it ends or is answered.
@@ -54,13 +54,14 @@ impl Submitter {
                 }
             };
             changes.borrow_and_update();
-            let refused = s.key.as_ref().and_then(|k| self.gate.refused_until(k.generation, Instant::now()));
+            let access = s.key.as_ref().map(|k| self.gate.access(k.generation, Instant::now()));
             let step = match &s.key {
-                Some(key) if refused.is_none() => {
+                Some(key) if access == Some(Access::Free) => {
                     (submits.next(&s.inbox, &s.active, &self.gate, now()), key)
                 }
                 // without a key there is nothing to do but wait
                 _ => {
+                    let refused = if let Some(Access::Wait(until)) = access { until } else { None };
                     let woken = unless(&mut stop, async {
                         tokio::select! { _ = commits.changed() => {}, _ = changes.changed() => {}, _ = at(refused) => {} }
                     });
@@ -72,15 +73,24 @@ impl Submitter {
             };
             match step {
                 (Step::Submit(i), key) => {
-                    let work = self.submit(&s, &s.inbox[i], key, &mut submits, &mut report);
+                    // the other loop may be trying the key just now
+                    let Some(pass) = self.gate.enter(key.generation, Instant::now()) else {
+                        snapshot = Some(s);
+                        continue;
+                    };
+                    let work = self.submit(&s, &s.inbox[i], &pass, &mut submits, &mut report);
                     let Some(done) = unless(&mut stop, work).await else { return Ok(()) };
                     done?;
                 }
                 (Step::Ask(i), key) => {
+                    let Some(pass) = self.gate.enter(key.generation, Instant::now()) else {
+                        snapshot = Some(s);
+                        continue;
+                    };
                     let m = &s.inbox[i];
                     let call = self.api.status(&key.secret, m.request_id.as_deref().unwrap_or_default());
                     let Some(result) = unless(&mut stop, call).await else { return Ok(()) };
-                    let (act, event) = submits.asked(m, result, (&self.gate, key.generation), now());
+                    let (act, event) = submits.asked(m, result, &pass, now());
                     for event in self.carry_out(m, act, event, key.generation)? {
                         report(event);
                     }
@@ -114,7 +124,7 @@ impl Submitter {
         &self,
         s: &Snapshot,
         m: &InboxRecord,
-        current: &DoorKey,
+        pass: &Pass<'_>,
         submits: &mut Submits,
         report: &mut impl FnMut(Event),
     ) -> Result<(), store::Error> {
@@ -124,7 +134,7 @@ impl Submitter {
             refused => {
                 let ready = match refused {
                     Some(_) => self.store.send_again(&m.key),
-                    None => self.build(s, m, current.generation),
+                    None => self.build(s, m, pass.generation),
                 };
                 match ready {
                     Ok(true) => {}
@@ -148,9 +158,8 @@ impl Submitter {
             }
             other => other,
         };
-        let gate = (&*self.gate, current.generation);
-        let (act, event) = submits.submitted((m, body.key_generation), result, gate, &s.inbox, now());
-        self.carry_out(m, act, Some(event), current.generation)?.into_iter().for_each(report);
+        let (act, event) = submits.submitted((m, body.key_generation), result, pass, &s.inbox, now());
+        self.carry_out(m, act, Some(event), pass.generation)?.into_iter().for_each(report);
         Ok(())
     }
 

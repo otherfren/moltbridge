@@ -101,8 +101,11 @@ fn an_edit_and_a_reply_name_the_newest_request_before_them() {
         chat_id: TelegramId(chat),
         is_answer: true,
         parts: vec![part(76), part(77)],
+        holds: true,
+        signs: 0,
         confirmed: false,
         reported: false,
+        told: false,
     };
     let outbox = [answer(6, "of another customer"), answer(5, "answered")];
     assert_eq!(details(&reply(77), &inbox, &outbox)["reply_to"], "answered");
@@ -110,7 +113,7 @@ fn an_edit_and_a_reply_name_the_newest_request_before_them() {
 
 #[test]
 fn a_report_names_the_answer_and_no_customer() {
-    let report = |outcome, is_answer| Report { outcome, request_id: "r7".into(), answer_id: "a7".into(), is_answer };
+    let report = |outcome, is_answer| Report { outcome, request_id: "r7".into(), answer_id: Some("a7".into()), is_answer };
     let m = InboxRecord { chat_id: NOBODY, text: None, report: Some(report(Outcome::Uncertain, true)), ..msg(0, 1, InboxState::New) };
     let body = |m: &InboxRecord| -> Value { serde_json::from_str(report_body(m).expect("a report").expose()).expect("json") };
     let want = json!({"idempotency_key": "tg1:0-1", "json": {
@@ -122,6 +125,11 @@ fn a_report_names_the_answer_and_no_customer() {
         "v": 1, "source": "telegram", "kind": "delivery", "outcome": "failed", "request": "r7", "message": "a7",
     }});
     assert_eq!(body(&m), want);
+    let expired = Report { answer_id: None, ..report(Outcome::Expired, true) };
+    let want = json!({"idempotency_key": "tg1:0-1", "json": {
+        "v": 1, "source": "telegram", "kind": "delivery", "outcome": "expired", "request": "r7",
+    }});
+    assert_eq!(body(&InboxRecord { report: Some(expired), ..m }), want);
     assert_eq!(report_body(&msg(5, 1, InboxState::New)), None);
 }
 
@@ -153,10 +161,12 @@ impl Desk {
         self.submits.next(inbox, &self.active, &self.gate, self.now)
     }
     fn submitted(&mut self, inbox: &[InboxRecord], i: usize, result: Result<Accepted, Error>) -> (Act, Event) {
-        self.submits.submitted((&inbox[i], 1), result, (&self.gate, self.current), inbox, self.now)
+        let pass = self.gate.enter(self.current, self.now.mono).expect("free");
+        self.submits.submitted((&inbox[i], 1), result, &pass, inbox, self.now)
     }
     fn asked(&mut self, m: &InboxRecord, result: Result<RequestStatus, Error>) -> (Act, Option<Event>) {
-        self.submits.asked(m, result, (&self.gate, self.current), self.now)
+        let pass = self.gate.enter(self.current, self.now.mono).expect("free");
+        self.submits.asked(m, result, &pass, self.now)
     }
     fn pass(&mut self, by: Duration) {
         self.now.mono += by;
@@ -379,7 +389,7 @@ fn what_was_refused_for_certain_waits_like_a_new_message() {
 #[test]
 fn an_undecided_message_holds_back_its_customer_only() {
     let mut d = desk();
-    d.submits = Submits::new(Limits { open: 1, ..Limits::default() }, Pace::default());
+    d.submits = Submits::new(Limits { open: 2, ..Limits::default() }, Pace::default());
     let inbox = [msg(1, 1, InboxState::Undecided), msg(1, 2, New), msg(2, 3, New)];
     assert_eq!(d.next(&inbox), Step::Submit(2));
     assert_eq!(d.waits(&inbox[..2]), None);
@@ -516,6 +526,29 @@ fn a_repeated_request_is_looked_at_before_all_else() {
     assert_eq!(d.next(&inbox), Step::Submit(0), "but nobody waits for it");
 }
 
+#[test]
+fn a_missing_request_that_cannot_be_read_takes_its_turn_with_the_others() {
+    let mut d = desk();
+    let inbox = [missing(1, 1, Open), msg(2, 2, Open), msg(3, 3, Open), msg(4, 4, New)];
+    let mut steps = Vec::new();
+    for _ in 0..6 {
+        d.pass(SECOND);
+        match d.next(&inbox) {
+            Step::Ask(i) => {
+                let result = if i == 0 { Err(Error::NotSynced(Duration::ZERO)) } else { Ok(is(Status::Open)) };
+                d.asked(&inbox[i], result);
+                steps.push(i);
+            }
+            Step::Submit(i) => {
+                d.submitted(&inbox, i, Err(Error::LimitOpen));
+                steps.push(i);
+            }
+            Step::Wait(_) => {}
+        }
+    }
+    assert_eq!(steps[..4], [0, 3, 1, 2]);
+}
+
 /// What changes between the choice of a message and its submit.
 #[cfg(feature = "testing")]
 mod in_between {
@@ -554,13 +587,13 @@ mod in_between {
         let door = FakeDoor::start().await;
         let api = Api::new(Client::new(&door.origin(), Dialer::loopback()).expect("client"));
         let gate = Arc::new(Gate::new(60).expect("gate"));
-        let submitter = Submitter::new(Arc::new(api), store.clone(), gate, Limits::default(), Pace::default());
+        let submitter = Submitter::new(Arc::new(api), store.clone(), gate.clone(), Limits::default(), Pace::default());
         before(&store, &id);
         let seen = submitter.read().expect("read");
         change(&store, &id);
         let mut submits = Submits::new(Limits::default(), Pace::default());
-        let current = seen.key.as_ref().expect("key");
-        submitter.submit(&seen, &seen.inbox[0], current, &mut submits, &mut |_| {}).await.expect("store");
+        let pass = gate.enter(seen.key.as_ref().expect("key").generation, Instant::now()).expect("free");
+        submitter.submit(&seen, &seen.inbox[0], &pass, &mut submits, &mut |_| {}).await.expect("store");
         (door.calls().len(), store.inbox().expect("inbox")[0].state)
     }
 

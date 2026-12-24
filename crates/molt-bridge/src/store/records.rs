@@ -167,11 +167,13 @@ pub(super) struct CustomerRecord {
     pub waiting_bytes: usize,
     /// Messages dropped over the cap.
     pub dropped: u64,
+    /// Counts what shows that the customer can be reached.
+    pub signs: u64,
 }
 
 impl CustomerRecord {
     pub fn new(customer: Customer) -> Self {
-        Self { customer, waiting: 0, waiting_bytes: 0, dropped: 0 }
+        Self { customer, waiting: 0, waiting_bytes: 0, dropped: 0, signs: 0 }
     }
 }
 
@@ -223,6 +225,8 @@ pub const NOBODY: TelegramId = TelegramId(0);
 pub enum Outcome {
     Uncertain,
     Failed,
+    /// The door deleted it before the bridge read it.
+    Expired,
 }
 
 /// Tells the DAO that an answer may not have reached its customer.
@@ -230,8 +234,8 @@ pub enum Outcome {
 pub struct Report {
     pub outcome: Outcome,
     pub request_id: String,
-    /// Answer or DAO message id.
-    pub answer_id: String,
+    /// Answer or DAO message id. The door does not name an expired one.
+    pub answer_id: Option<String>,
     /// False for a DAO message.
     pub is_answer: bool,
 }
@@ -336,9 +340,15 @@ pub struct OutboxRecord {
     /// False for a DAO message.
     pub is_answer: bool,
     pub parts: Vec<Part>,
+    /// False once the door showed that it was withdrawn or replaced.
+    pub holds: bool,
+    /// The customer's `signs` when the last part began.
+    pub signs: u64,
     /// The door took it off the queue, or no longer has it.
     pub confirmed: bool,
     pub reported: bool,
+    /// The door took its report.
+    pub told: bool,
 }
 
 impl OutboxRecord {
@@ -346,8 +356,10 @@ impl OutboxRecord {
         self.parts.iter().all(|p| p.mark.is_settled())
     }
 
+    /// Sent whole, or failed and reported.
     pub fn to_confirm(&self) -> bool {
-        !self.confirmed && self.parts.iter().all(|p| matches!(p.mark, PartMark::Sent { .. }))
+        let failed = || self.is_settled() && self.parts.iter().any(|p| p.mark == PartMark::Failed);
+        !self.confirmed && (self.parts.iter().all(|p| matches!(p.mark, PartMark::Sent { .. })) || (self.told && failed()))
     }
 
     /// The next part to send. `None` while an earlier one is not settled.
@@ -381,4 +393,6 @@ pub enum Unclaimed {
 pub struct Note {
     pub id: String,
     pub why: Unclaimed,
+    /// The request it names, if the queue did not.
+    pub about: Option<String>,
 }

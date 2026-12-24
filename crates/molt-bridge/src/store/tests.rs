@@ -6,7 +6,7 @@ use std::process::Command;
 use redb::ReadableTable;
 
 use super::db::{begin_write, check_data_dir, create_dirs, definition, DB_FILE, SEEN_MAX};
-use super::records::{CustomerRecord, Seen};
+use super::records::{CustomerRecord, Seen, Version};
 use super::seal::{load_key_file, Sealer, Table};
 use super::*;
 
@@ -354,12 +354,12 @@ fn another_schema_version_is_refused() {
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
     drop(s);
-    for version in [5u32, 7] {
+    for version in [6u32, 8] {
         let s = p.open();
         raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
         drop(s);
         let opened = Store::open(&p.data, &p.key);
-        assert!(matches!(opened, Err(Error::Schema { found, known: 6 }) if found == version));
+        assert!(matches!(opened, Err(Error::Schema { found, known: 7 }) if found == version));
         let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
         let tx = begin_write(&db).expect("tx");
         tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
@@ -1095,6 +1095,10 @@ fn a_dead_key_leaves_the_decision_to_the_operator() {
     assert_eq!(record(&s, &key).state, InboxState::Undecided);
     assert!(record(&s, &key).text.is_some());
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
+    s.rekey_body(&key, 1).expect("the same key once more");
+    let m = record(&s, &key);
+    assert_eq!((m.state, m.body.map(|b| b.maybe_taken)), (InboxState::Submitting, Some(true)), "as before");
+    s.leave_undecided(&key).expect("undecided");
     s.rekey_body(&key, 2).expect("sent again on request");
     let m = record(&s, &key);
     let body = m.body.expect("body");

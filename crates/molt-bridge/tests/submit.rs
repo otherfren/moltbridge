@@ -493,7 +493,7 @@ fn fail_an_answer(b: &Bridge, message: usize) {
     let id = b.door.answer(&request_id);
     let parts = vec![Private::new("Five.")];
     b.s().store_answer(&NewAnswer { id: id.clone(), request_id, closes_request: true, parts }).expect("answer");
-    b.s().fail_answer(&id, false).expect("fail");
+    b.s().fail_answer(&id).expect("fail");
 }
 
 fn kinds(b: &Bridge) -> Vec<String> {
@@ -608,7 +608,11 @@ async fn a_repeat_refused_as_malformed_is_left_to_the_operator() {
     b.settle().await;
     assert_eq!((b.states(), b.door.submits().len()), (vec![InboxState::Undecided], 2));
     let key = b.inbox()[0].key.clone();
+    b.door.fault(Route::Submit, Fault::refusal(400, "bad_request", None));
     b.s().rekey_body(&key, 1).expect("the operator sends it again");
+    let events = b.run(|e| e.contains(&undecided)).await;
+    assert_eq!((ended(&events), b.states()), (vec![], vec![InboxState::Undecided]), "it still may have been taken");
+    b.s().rekey_body(&key, 1).expect("and again");
     b.run(|e| taken(e) == 1).await;
     assert_eq!(b.taken(), [TEXT], "the door knew it");
 }

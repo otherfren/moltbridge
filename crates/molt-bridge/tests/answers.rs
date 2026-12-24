@@ -28,6 +28,7 @@ const PACE: answers::Pace = answers::Pace {
     first: Duration::from_millis(5),
     longest: Duration::from_millis(20),
     queue: Duration::from_millis(5),
+    hold: Duration::from_secs(600),
     chat: Duration::from_millis(5),
     grace: Duration::from_millis(100),
     clean: Duration::from_millis(5),
@@ -333,7 +334,7 @@ async fn an_uncertain_middle_part_is_never_repeated_and_holds_the_last() {
         b.quiet(&r).await;
         r.stop().await;
         assert_eq!(b.texts(ANNA), parts);
-        assert_eq!(b.calls("/confirm"), usize::from(arrived), "confirmed only if all arrived");
+        assert_eq!(b.door.confirmed(), std::slice::from_ref(&id), "all arrived, or the members know of it");
         let want = json!({"v": 1, "source": "telegram", "kind": "delivery", "outcome": "uncertain", "request": request, "answer": id});
         assert_eq!(b.reports(), [want], "one per answer");
     }
@@ -377,9 +378,8 @@ async fn a_refused_answer_fails_whole_and_is_reported_without_a_word_of_it() {
     b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
     let id = b.door.answer_with(&request, Some(&three_parts().0), None);
     r.event(|e| matches!(e, Event::Failed { .. })).await;
-    r.until("reported", || b.reports().len() == 1).await;
-    b.quiet(&r).await;
-    assert_eq!((b.marks(&id), b.calls("/confirm")), (vec![PartMark::Failed; 3], 0));
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    assert_eq!((b.marks(&id), b.reports().len()), (vec![PartMark::Failed; 3], 1), "confirmed once it was reported");
     assert_eq!((b.texts(ANNA).len(), b.state(ANNA)), (0, CustomerState::Active));
     let report = b.door.requests()[1].clone();
     assert_eq!((report.text, &report.json.expect("json")["outcome"]), (None, &json!("failed")));
@@ -387,10 +387,10 @@ async fn a_refused_answer_fails_whole_and_is_reported_without_a_word_of_it() {
     // the members answer the report: nobody gets it, and it is no news to them
     b.door.answer(&report.id);
     r.event(|e| matches!(e, Event::ReportAnswered { .. })).await;
-    r.until("confirmed", || b.calls("/confirm") == 1).await;
+    r.until("confirmed", || b.calls("/confirm") == 2).await;
     b.quiet(&r).await;
     r.stop().await;
-    assert_eq!((b.telegram.sent().len(), b.door.requests().len(), b.calls("/confirm")), (0, 2, 1));
+    assert_eq!((b.telegram.sent().len(), b.door.requests().len(), b.calls("/confirm")), (0, 2, 2));
 }
 
 #[tokio::test]
@@ -495,6 +495,70 @@ async fn an_answer_replaced_after_the_queue_was_read_is_taken_as_it_is_now() {
     assert_eq!(b.texts(ANNA), ["two"]);
 }
 
+#[tokio::test]
+async fn after_a_restart_an_answer_waits_until_the_door_says_that_it_still_holds() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (one, two, ben) = (b.ask(&r, ANNA).await, b.ask(&r, ANNA).await, b.ask(&r, BEN).await);
+    b.set_state(ANNA, CustomerState::Left);
+    b.set_state(BEN, CustomerState::Left);
+    let ids = [b.door.answer_with(&one, Some("one"), None), b.door.answer_with(&two, Some("two"), None), b.door.answer(&ben)];
+    r.until("stored", || ids.iter().all(|id| b.s().answer(id).expect("read").is_some())).await;
+    r.stop().await;
+    b.restart();
+    b.set_state(ANNA, CustomerState::Active);
+    b.set_state(BEN, CustomerState::Active);
+    b.door.displace(&one);
+    b.door.set_broken(&one, true);
+    let mut look = b.door.barrier(Route::Queue, Point::Before);
+    let r = b.start();
+    look.reached().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(b.telegram.sent().len(), 0, "the door has not said anything yet");
+    look.open();
+    r.until("Ben", || b.texts(BEN) == ["Five."]).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty(), "the first one is in doubt and the second one behind it");
+    b.door.set_broken(&one, false);
+    r.until("Anna", || b.texts(ANNA) == ["two"]).await;
+    assert_eq!(b.marks(&ids[0]), [PartMark::Dropped]);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_holds_only_its_customers_later_ones() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let (one, two, ben) = (b.ask(&r, ANNA).await, b.ask(&r, ANNA).await, b.ask(&r, BEN).await);
+    b.door.set_broken(&one, true);
+    b.door.answer_with(&one, Some("one"), None);
+    b.door.answer_with(&two, Some("two"), None);
+    b.door.answer(&ben);
+    r.until("Ben", || b.texts(BEN) == ["Five."]).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty());
+    b.door.set_broken(&one, false);
+    r.until("Anna", || b.texts(ANNA) == ["one", "two"]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_block_lifted_while_the_message_was_on_its_way_fails_nothing() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    b.telegram.stall(ANNA, true);
+    b.telegram.fault("sendMessage", telegram::Fault::blocked());
+    let id = b.door.answer(&request);
+    r.until("on its way", || b.s().answer(&id).expect("read").is_some_and(|o| o.parts[0].mark == PartMark::Sending)).await;
+    b.say(ANNA, "I am back.");
+    b.telegram.stall(ANNA, false);
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    assert_eq!((b.texts(ANNA), b.state(ANNA)), (vec!["Five.".to_owned()], CustomerState::Active));
+    let events = r.stop().await;
+    assert!(events.iter().any(|e| matches!(e, Event::NotSent { error: tg::Error::Blocked, .. })), "{events:?}");
+}
+
 // --- entries without a recipient ---
 
 #[tokio::test]
@@ -545,6 +609,33 @@ async fn what_has_no_recipient_is_said_once_and_left() {
     assert_eq!((b.calls("/result"), b.calls("/confirm"), b.telegram.sent().len()), (1, 0, 0));
 }
 
+#[tokio::test]
+async fn a_message_listed_without_its_request_is_read_to_find_it() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let request = b.ask(&r, ANNA).await;
+    let id = b.door.message(Some(&request));
+    r.event(|e| *e == Event::Confirmed { id: id.clone() }).await;
+    assert_eq!(b.texts(ANNA), ["We are closed tomorrow."]);
+    // about nothing, about something unknown, and about a report of ours
+    let general = b.door.message(None);
+    let strange = b.door.message(Some(&"f".repeat(64)));
+    for (id, why) in [(general, Unclaimed::NoRequest), (strange, Unclaimed::UnknownRequest)] {
+        r.event(|e| *e == Event::Unclaimed { id: id.clone(), why }).await;
+    }
+    b.telegram.fault("sendMessage", telegram::Fault::error(400, "Bad Request: chat not found"));
+    b.door.answer(&request);
+    r.until("reported", || b.reports().len() == 1).await;
+    let about_report = b.door.message(Some(&b.door.requests()[1].id));
+    r.until("confirmed", || b.door.confirmed().contains(&about_report)).await;
+    let read = |b: &Bridge| b.door.calls().iter().filter(|c| c.path.contains("/v1/messages/") && !c.path.ends_with("/confirm")).count();
+    let before = read(&b);
+    b.quiet(&r).await;
+    r.stop().await;
+    assert_eq!((read(&b), b.telegram.sent().len()), (before, 1), "each is read once");
+}
+
 // --- the door ---
 
 #[tokio::test]
@@ -564,8 +655,11 @@ async fn a_text_gone_before_it_was_read_is_told_and_ends_the_request() {
     b.door.advance(4 * DAY);
     let r = b.start();
     r.until("ended", || b.s().inbox().expect("inbox")[1].ended == Some(Ended::Expired)).await;
+    r.until("reported", || b.reports().len() == 1).await;
     b.quiet(&r).await;
     r.stop().await;
+    let want = json!({"v": 1, "source": "telegram", "kind": "delivery", "outcome": "expired", "request": request});
+    assert_eq!(b.reports(), [want]);
     assert_eq!(b.texts(ANNA), ["Five."]);
 }
 
@@ -694,7 +788,7 @@ async fn child() {
 #[tokio::test]
 async fn a_crash_at_any_commit_repeats_nothing() {
     let (text, parts) = three_parts();
-    let mut uncertain = 0;
+    let (mut arrived_all, mut lost_all) = (0, 0);
     // with a doubt, a delivery report is among the commits
     for (doubt, after) in [(false, false), (false, true), (true, false), (true, true)] {
         for at in 1.. {
@@ -716,15 +810,14 @@ async fn a_crash_at_any_commit_repeats_nothing() {
                 .spawn();
             let mut child = child.expect("child");
             // the members answer whatever comes, reports as well
-            let answer_all = |answered: &mut usize| {
-                for r in &b.door.requests()[*answered..] {
-                    b.door.answer_with(&r.id, Some(&text), None);
-                    *answered += 1;
+            let answer_all = |answers: &mut Vec<String>| {
+                for r in &b.door.requests()[answers.len()..] {
+                    answers.push(b.door.answer_with(&r.id, Some(&text), None));
                 }
             };
-            let mut answered = 0;
+            let mut answers = Vec::new();
             let status = loop {
-                answer_all(&mut answered);
+                answer_all(&mut answers);
                 if let Some(status) = child.try_wait().expect("wait") {
                     break status;
                 }
@@ -734,36 +827,49 @@ async fn a_crash_at_any_commit_repeats_nothing() {
             let store = Arc::new(Store::open(&data, &key_file).expect("open"));
             if status.success() {
                 assert!(at > 10 && done(&store), "it ended before commit {at}");
-                assert_eq!(b.reports().len(), usize::from(doubt));
+                assert_eq!((b.reports().len(), b.texts(ANNA)), (usize::from(doubt), parts.clone()));
+                assert!(b.door.confirmed().contains(&answers[0]));
                 break;
             }
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(status.signal(), Some(6), "commit {at}: not the crash");
             let r = start(&store, &b.door.origin(), &b.telegram.origin(), 0);
             let from = Instant::now();
-            while !done(&store) {
+            // parts in doubt after the crash, and whether they had arrived
+            let mut doubts: Vec<(usize, bool)> = Vec::new();
+            while !(done(&store) && b.door.confirmed().len() == answers.len()) {
                 assert!(from.elapsed() < Duration::from_secs(10), "commit {at}, after {after}: {:?}", r.events());
-                answer_all(&mut answered);
+                answer_all(&mut answers);
                 // the operator looks into the chat
                 for o in store.outgoing().expect("outgoing") {
                     let Some(part) = o.uncertain_part() else { continue };
                     let arrived = b.texts(ANNA).contains(&parts[part]);
                     store.resolve_part(&o.id, arrived).expect("resolve");
-                    uncertain += 1;
+                    doubts.push((part, arrived));
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             r.stop().await;
-            let kinds: Vec<Value> = b.door.requests().iter().map(|r| r.json.as_ref().expect("json")["kind"].clone()).collect();
-            assert_eq!(kinds.iter().filter(|k| *k == "message").count(), 1, "commit {at}, after {after}");
-            assert!(kinds.len() <= 2, "one report at most");
-            let texts = b.texts(ANNA);
-            let mut once = texts.clone();
-            once.dedup();
-            assert!(texts == once, "commit {at}, after {after}: a part came twice");
-            assert!(parts.iter().filter(|p| texts.contains(p)).eq(&texts), "in order");
-            assert!(texts.len() >= 2, "only the part in doubt may be missing");
+            let at = format!("commit {at}, after {after}, {doubts:?}");
+            let lost: Vec<usize> = doubts.iter().filter(|(_, arrived)| !arrived).map(|(part, _)| *part).collect();
+            let kept = parts.iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, p)| p);
+            assert!(kept.eq(&b.texts(ANNA)), "{at}: all but the lost, once and in order");
+            assert!(doubts.len() <= 1 + usize::from(doubt), "{at}: of the crash, and as scripted");
+            let requests = b.door.requests();
+            let report = json!({
+                "v": 1, "source": "telegram", "kind": "delivery", "outcome": "uncertain",
+                "request": requests[0].id, "answer": answers[0],
+            });
+            let reports = usize::from(doubt || !doubts.is_empty());
+            assert_eq!(b.reports(), vec![report; reports], "{at}");
+            assert_eq!(requests.len(), 1 + reports, "{at}: the message is there once");
+            let (mut confirmed, mut want) = (b.door.confirmed(), answers.clone());
+            confirmed.sort();
+            want.sort();
+            assert_eq!(confirmed, want, "{at}");
+            lost_all += lost.len();
+            arrived_all += doubts.len() - lost.len();
         }
     }
-    assert!(uncertain > 0, "no crash hit a send");
+    assert!(lost_all > 0 && arrived_all > 0, "a crash before a send and one after: {lost_all}, {arrived_all}");
 }

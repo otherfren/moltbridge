@@ -99,15 +99,15 @@ struct Delivery<'a> {
 /// `None` for a customer's message.
 pub(super) fn report_body(m: &InboxRecord) -> Option<Private> {
     let r = m.report.as_ref()?;
-    let id = r.answer_id.as_str();
+    let id = r.answer_id.as_deref();
     let json = Delivery {
         v: 1,
         source: "telegram",
         kind: "delivery",
         outcome: r.outcome,
         request: &r.request_id,
-        answer: r.is_answer.then_some(id),
-        message: (!r.is_answer).then_some(id),
+        answer: id.filter(|_| r.is_answer),
+        message: id.filter(|_| !r.is_answer),
     };
     let body = ReportBody { idempotency_key: m.key.as_str(), json };
     Some(Private::new(serde_json::to_string(&body).expect("strings and numbers")))

@@ -175,6 +175,11 @@ impl Sealer {
         IdempotencyKey(format!("tg1:{}", hex(&mac)))
     }
 
+    pub(super) fn expiry_key(&self, bot: i64, request_id: &str) -> IdempotencyKey {
+        let mac = hmac(&self.idempotency, &[b"expiry report", &bot.to_le_bytes(), request_id.as_bytes()]);
+        IdempotencyKey(format!("tg1:{}", hex(&mac)))
+    }
+
     /// Bound to the message, so equal texts of two messages do not look equal.
     pub(super) fn fingerprint(&self, chat: TelegramId, message: i64, text: Option<&str>) -> [u8; 32] {
         let digest = text.map(Sha256::digest);

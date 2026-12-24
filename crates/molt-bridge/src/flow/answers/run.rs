@@ -5,15 +5,15 @@ use std::time::Instant;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 
-use super::fetch::{entry_id, holds, place, Fetch, Holds, Place, Step, Task, LIST_MAX};
+use super::fetch::{entry_id, holds, place, Fetch, Holds, Place, Standing, Step, Task, Work, LIST_MAX};
 use super::send::{Mark, Next, Sends};
 use super::{Call, Event, Pace};
-use crate::consulate::{Entry, Error, Queue};
-use crate::flow::gate::Gate;
+use crate::consulate::{Entry, Error, Queue, Status};
+use crate::flow::gate::{Access, Gate, Pass};
 use crate::flow::{at, unless};
 use crate::store::{
     self, CustomerState, DoorKey, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Store, Sweep, TelegramId,
-    Unclaimed,
+    Unclaimed, NOBODY,
 };
 use crate::telegram::split::split;
 use crate::{consulate, telegram};
@@ -53,7 +53,12 @@ impl Answers {
         let report = Mutex::new(report);
         let report = |e: Event| (*report.lock().unwrap_or_else(PoisonError::into_inner))(e);
         self.settle(&report, |_| true)?;
-        tokio::try_join!(self.fetch(stop.clone(), &report), self.send(stop.clone(), &report), self.clean(stop))?;
+        let (tell, standing) = watch::channel(Standing::default());
+        tokio::try_join!(
+            self.fetch(stop.clone(), tell, &report),
+            self.send(stop.clone(), standing, &report),
+            self.clean(stop),
+        )?;
         Ok(())
     }
 
@@ -78,7 +83,12 @@ impl Answers {
 
     // --- from the door ---
 
-    async fn fetch(&self, mut stop: watch::Receiver<bool>, report: &impl Fn(Event)) -> Result<(), store::Error> {
+    async fn fetch(
+        &self,
+        mut stop: watch::Receiver<bool>,
+        tell: watch::Sender<Standing>,
+        report: &impl Fn(Event),
+    ) -> Result<(), store::Error> {
         let (mut commits, mut changes) = (self.store.commits(), self.gate.changes());
         let mut fetch = Fetch::new(self.pace);
         loop {
@@ -86,21 +96,35 @@ impl Answers {
             changes.borrow_and_update();
             let now = Instant::now();
             let key = self.store.current_door_key()?;
-            let refused = key.as_ref().and_then(|k| self.gate.refused_until(k.generation, now));
+            if fetch.waits_for_a_request() {
+                fetch.submitting(&self.submitting()?);
+            }
+            let outgoing = self.store.outgoing()?;
+            let standing = fetch.standing(&outgoing, now);
+            tell.send_if_modified(|old| {
+                let news = *old != standing;
+                *old = standing;
+                news
+            });
+            let access = key.as_ref().map(|k| self.gate.access(k.generation, now));
             let step = match key {
-                Some(key) if refused.is_none() => {
-                    let step = fetch.next(&self.store.outgoing()?, &self.gate, now);
+                Some(key) if access == Some(Access::Free) => {
+                    let step = fetch.next(&outgoing, &self.gate, now);
                     match step {
                         Step::Wait(until) => Err(until),
-                        step => Ok((step, key)),
+                        step => match self.gate.enter(key.generation, now) {
+                            Some(pass) => Ok((step, key, pass)),
+                            // the other loop is trying the key just now
+                            None => continue,
+                        },
                     }
                 }
                 // without a key there is nothing to do but wait
-                _ => Err(refused),
+                _ => Err(if let Some(Access::Wait(until)) = access { until } else { None }),
             };
             let done = match step {
-                Ok((Step::Do(task), key)) => unless(&mut stop, self.work(&task, &key, &mut fetch, report)).await,
-                Ok((_, key)) => unless(&mut stop, self.look(&key, &mut fetch, report)).await,
+                Ok((Step::Do(task), key, pass)) => unless(&mut stop, self.work(&task, &key, &pass, &mut fetch, report)).await,
+                Ok((_, key, pass)) => unless(&mut stop, self.look(&key, &pass, &mut fetch, report)).await,
                 Err(until) => {
                     let woken = async {
                         tokio::select! { _ = commits.changed() => {}, _ = changes.changed() => {}, _ = at(until) => {} }
@@ -116,16 +140,22 @@ impl Answers {
     }
 
     /// Reads the queue and sorts what it lists.
-    async fn look(&self, key: &DoorKey, fetch: &mut Fetch, report: &impl Fn(Event)) -> Result<(), store::Error> {
+    async fn look(
+        &self,
+        key: &DoorKey,
+        pass: &Pass<'_>,
+        fetch: &mut Fetch,
+        report: &impl Fn(Event),
+    ) -> Result<(), store::Error> {
         let q = match self.door.queue(&key.secret).await {
             Ok(q) => q,
             Err(e) => {
-                let event = fetch.failed(Call::Queue, None, e, (&self.gate, key.generation), Instant::now());
+                let event = fetch.failed(Call::Queue, None, e, pass, Instant::now());
                 event.into_iter().for_each(report);
                 return Ok(());
             }
         };
-        self.gate.accepted(key.generation);
+        pass.accepted(key.generation);
         let tasks = self.sort(&q, report)?;
         if q.entries.len() + q.unknown < LIST_MAX {
             let listed: HashSet<&str> = q.entries.iter().map(entry_id).collect();
@@ -135,50 +165,62 @@ impl Answers {
         Ok(())
     }
 
-    fn sort(&self, q: &Queue, report: &impl Fn(Event)) -> Result<Vec<Task>, store::Error> {
-        let notes = self.store.notes()?;
+    fn sort(&self, q: &Queue, report: &impl Fn(Event)) -> Result<Vec<Work>, store::Error> {
+        let (notes, submitting) = (self.store.notes()?, self.submitting()?);
         let mut tasks = Vec::new();
         for entry in &q.entries {
             let id = entry_id(entry);
+            let noted = notes.iter().find(|n| n.id == id);
             let request_id = match entry {
                 Entry::Answer { request_id, .. } => Some(request_id.as_str()),
-                Entry::Message { about, .. } => about.as_deref(),
+                Entry::Message { about, .. } => about.as_deref().or(noted.and_then(|n| n.about.as_deref())),
             };
             let request = match request_id {
                 Some(about) => self.store.request(about)?,
                 None => None,
             };
-            let noted = notes.iter().find(|n| n.id == id).map(|n| n.why);
+            let of: Vec<TelegramId> = request.iter().map(|r| r.chat_id).collect();
+            let mut add = |task, of| tasks.push(Work { task, of });
             let id = id.to_owned();
             match place(entry, self.store.answer(&id)?.as_ref(), request.as_ref(), noted) {
                 Place::Nothing => {}
-                Place::Confirm => tasks.push(Task::Confirm { id }),
-                Place::Read => tasks.push(match entry {
-                    Entry::Answer { request_id, .. } => Task::Read { request_id: request_id.clone(), id },
-                    Entry::Message { .. } => Task::ReadMessage { id },
-                }),
+                Place::Confirm => add(Task::Confirm { id }, of),
+                Place::Read => match entry {
+                    Entry::Answer { request_id, .. } => add(Task::Read { request_id: request_id.clone(), id }, of),
+                    Entry::Message { .. } => add(Task::ReadMessage { id }, of),
+                },
                 Place::Report => {
                     let about = request_id.unwrap_or_default();
                     // a message about it is no answer yet
                     if matches!(entry, Entry::Answer { .. }) && self.store.close_report(about)? {
                         report(Event::ReportAnswered { id: id.clone(), request_id: about.to_owned() });
                     }
-                    tasks.push(Task::Confirm { id });
+                    add(Task::Confirm { id }, of);
                 }
-                // its request id may be on its way to the store
-                Place::Unclaimed(Unclaimed::UnknownRequest) if self.is_submitting()? => {}
-                Place::Unclaimed(why) => self.unclaimed(id, why, report)?,
+                Place::Unclaimed(Unclaimed::UnknownRequest) if !submitting.is_empty() => {
+                    add(Task::Unknown { id }, submitting.clone());
+                }
+                Place::Unclaimed(why) => self.unclaimed(id, why, None, report)?,
             }
         }
         Ok(tasks)
     }
 
-    fn is_submitting(&self) -> Result<bool, store::Error> {
-        Ok(self.store.inbox()?.iter().any(|m| m.state == InboxState::Submitting && m.request_id.is_none()))
+    /// Whose request id may be on its way to the store.
+    fn submitting(&self) -> Result<Vec<TelegramId>, store::Error> {
+        let mut inbox = self.store.inbox()?;
+        inbox.retain(|m| m.state == InboxState::Submitting && m.request_id.is_none());
+        Ok(inbox.into_iter().map(|m| m.chat_id).collect())
     }
 
-    fn unclaimed(&self, id: String, why: Unclaimed, report: &impl Fn(Event)) -> Result<(), store::Error> {
-        if self.store.note(&id, why)? {
+    fn unclaimed(
+        &self,
+        id: String,
+        why: Unclaimed,
+        about: Option<&str>,
+        report: &impl Fn(Event),
+    ) -> Result<(), store::Error> {
+        if self.store.note(&id, why, about)? {
             report(Event::Unclaimed { id, why });
         }
         Ok(())
@@ -188,10 +230,12 @@ impl Answers {
         &self,
         task: &Task,
         key: &DoorKey,
+        pass: &Pass<'_>,
         fetch: &mut Fetch,
         report: &impl Fn(Event),
     ) -> Result<(), store::Error> {
         let (call, result) = match task {
+            Task::Unknown { .. } => return Ok(()),
             Task::Confirm { id } => (Call::Confirm, self.confirm(id, key, report).await?),
             Task::ReadMessage { id } => (Call::Read, self.read_message(id, key, report).await?),
             Task::Read { request_id, id } | Task::Check { request_id, id } => {
@@ -200,19 +244,33 @@ impl Answers {
         };
         match result {
             Ok(done) => {
-                self.gate.accepted(key.generation);
+                pass.accepted(key.generation);
                 match done {
-                    Done::Yes => fetch.done(task, false),
-                    Done::Holds => fetch.done(task, true),
+                    Done::Yes => fetch.done(task),
+                    Done::Kept(id) => {
+                        fetch.done(task);
+                        fetch.read(&id);
+                    }
+                    Done::Holds => {
+                        fetch.done(task);
+                        fetch.checked(task.id());
+                    }
+                    Done::OfReport => {
+                        fetch.done(task);
+                        fetch.confirm(task.id());
+                    }
                     Done::Gone => {
-                        if fetch.put_off(task.id(), self.pace.first, Instant::now()).0 {
+                        if fetch.gone(task.id(), Instant::now()) {
                             report(Event::Gone { id: task.id().to_owned() });
                         }
+                    }
+                    Done::NotYet => {
+                        fetch.put_off(task.id(), self.pace.first, Instant::now());
                     }
                 }
             }
             Err(e) => {
-                let event = fetch.failed(call, Some(task.id()), e, (&self.gate, key.generation), Instant::now());
+                let event = fetch.failed(call, Some(task.id()), e, pass, Instant::now());
                 event.into_iter().for_each(report);
             }
         }
@@ -239,11 +297,19 @@ impl Answers {
             Err(e) => return Ok(Err(e)),
         };
         let Some(about) = m.about else {
-            self.unclaimed(m.id, Unclaimed::NoRequest, report)?;
+            self.unclaimed(m.id, Unclaimed::NoRequest, None, report)?;
             return Ok(Ok(Done::Yes));
         };
-        self.keep(m.id, about, m.text.as_ref(), false, report)?;
-        Ok(Ok(Done::Yes))
+        match self.store.request(&about)? {
+            Some(r) if r.chat_id == NOBODY => return Ok(Ok(Done::OfReport)),
+            Some(_) => {}
+            None if !self.submitting()?.is_empty() => return Ok(Ok(Done::NotYet)),
+            None => {
+                self.unclaimed(m.id, Unclaimed::UnknownRequest, Some(&about), report)?;
+                return Ok(Ok(Done::Yes));
+            }
+        }
+        Ok(Ok(self.keep(m.id, about, m.text.as_ref(), false, report)?))
     }
 
     /// `check`: `id` is stored and has left the queue.
@@ -265,10 +331,14 @@ impl Answers {
                 }
             }
         }
+        let expired = r.request.expired && r.request.status == Status::Answered;
+        if expired && r.answer.as_ref().is_none_or(|a| a.text.is_none()) {
+            known(self.store.answer_expired(request_id).map(|_| ()))?;
+            return Ok(Ok(Done::Gone));
+        }
         // possibly a newer one than the queue named
         let Some(a) = r.answer else { return Ok(Ok(Done::Gone)) };
-        self.keep(a.id, request_id.to_owned(), a.text.as_ref(), true, report)?;
-        Ok(Ok(Done::Yes))
+        Ok(Ok(self.keep(a.id, request_id.to_owned(), a.text.as_ref(), true, report)?))
     }
 
     /// Stores it with its parts.
@@ -279,34 +349,42 @@ impl Answers {
         text: Option<&Private>,
         is_answer: bool,
         report: &impl Fn(Event),
-    ) -> Result<(), store::Error> {
+    ) -> Result<Done, store::Error> {
         let parts: Vec<Private> = split(text.map_or("", |t| t.expose())).into_iter().map(Private::new).collect();
         if parts.is_empty() {
             if is_answer && !known(self.store.answer_without_text(&request_id))? {
-                return Ok(());
+                return Ok(Done::Yes);
             }
-            return self.unclaimed(id, Unclaimed::NoText, report);
+            return self.unclaimed(id, Unclaimed::NoText, None, report).map(|()| Done::Yes);
         }
         let new = NewAnswer { id, request_id, closes_request: is_answer, parts };
         match self.store.store_answer(&new) {
             Ok(true) => {
-                report(Event::Stored { id: new.id, request_id: new.request_id, parts: new.parts.len() });
-                Ok(())
+                report(Event::Stored { id: new.id.clone(), request_id: new.request_id, parts: new.parts.len() });
             }
-            other => known(other.map(|_| ())).map(|_| ()),
+            other => {
+                known(other.map(|_| ()))?;
+            }
         }
+        Ok(Done::Kept(new.id))
     }
 
     // --- to Telegram ---
 
-    async fn send(&self, mut stop: watch::Receiver<bool>, report: &impl Fn(Event)) -> Result<(), store::Error> {
+    async fn send(
+        &self,
+        mut stop: watch::Receiver<bool>,
+        mut told: watch::Receiver<Standing>,
+        report: &impl Fn(Event),
+    ) -> Result<(), store::Error> {
         let mut commits = self.store.commits();
         let mut sends = Sends::new(self.pace);
         let mut flying = JoinSet::new();
         while !*stop.borrow() {
             commits.borrow_and_update();
+            let standing = told.borrow_and_update().clone();
             let (outgoing, active) = (self.store.outgoing()?, self.active()?);
-            let until = match sends.next(&outgoing, &active, Instant::now()) {
+            let until = match sends.next(&outgoing, &standing, &active, Instant::now()) {
                 Next::Go { id, index, chat } => {
                     // `None`: changed since it was read, so read it again
                     if let Some(text) = self.store.begin_part(&id, index)? {
@@ -322,6 +400,7 @@ impl Answers {
                 tokio::select! {
                     Some(sent) = flying.join_next() => Some(sent),
                     _ = commits.changed() => None,
+                    Ok(()) = told.changed() => None,
                     _ = at(until) => None,
                 }
             });
@@ -353,12 +432,17 @@ impl Answers {
             Ok(sent) => sent,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
         };
-        let mark = sends.ended(chat, &result, Instant::now());
+        let mut mark = sends.ended(chat, &result, Instant::now());
         let stored = match mark {
             Mark::Sent(id_there) => self.store.mark_part(&id, part, PartMark::Sent { message_id: Some(id_there) }),
             Mark::Again(_) => self.store.mark_part(&id, part, PartMark::Pending),
             Mark::Uncertain => self.store.mark_part(&id, part, PartMark::Uncertain),
-            Mark::Fail { left } => self.store.fail_answer(&id, left),
+            Mark::Fail { left: true } => self.store.customer_left(&id, part).map(|left| {
+                if !left {
+                    mark = Mark::Again(self.pace.chat);
+                }
+            }),
+            Mark::Fail { left: false } => self.store.fail_answer(&id),
         };
         if !known(stored)? {
             return Ok(());
@@ -378,8 +462,14 @@ type Flown = (TelegramId, String, usize, Result<i64, telegram::Error>);
 
 enum Done {
     Yes,
+    /// This answer is stored and holds.
+    Kept(String),
     /// The stored answer stands.
     Holds,
+    /// It is about a delivery report of ours.
+    OfReport,
+    /// Its request id may be on its way to the store.
+    NotYet,
     Gone,
 }
 

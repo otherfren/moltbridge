@@ -19,6 +19,20 @@ pub struct Limits {
     pub polls_per_minute: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("open requests: {0}, at least 2 are needed")]
+pub struct TooFewOpen(pub usize);
+
+impl Limits {
+    /// For the setup: with a single open place no delivery report could ever go.
+    pub fn check(&self) -> Result<(), TooFewOpen> {
+        if self.open < 2 {
+            return Err(TooFewOpen(self.open));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Limits {
     fn default() -> Limits {
         Limits { open: 5, per_minute: 5, per_hour: 20, polls_per_minute: 60 }
@@ -99,7 +113,7 @@ fn room(items: &[Item], customer: TelegramId, limits: &Limits, now: i64) -> Resu
     let theirs = || items.iter().filter(move |i| i.customer == customer);
     let open = |i: &&Item| matches!(i.place, Place::Open | Place::Submitting { .. });
     // members may take days to close a report, so it never takes the last place
-    let (most, each) = if customer == NOBODY { (limits.open.saturating_sub(1).max(1), 1) } else { (limits.open, OPEN_EACH) };
+    let (most, each) = if customer == NOBODY { (limits.open.saturating_sub(1), 1) } else { (limits.open, OPEN_EACH) };
     if items.iter().filter(open).count() >= most || theirs().filter(open).count() >= each {
         return Err(None);
     }
@@ -251,7 +265,11 @@ mod tests {
         assert_eq!(pick(&[open(1), open(2), open(3), item(REPORT, NEW)], &limits), Next::Go(3));
         let four = [open(1), open(2), open(3), open(4), item(REPORT, NEW)];
         assert_eq!(pick(&four, &limits), Next::Wait(None), "the last place is a customer's");
-        assert_eq!(pick(&[item(REPORT, NEW)], &Limits { open: 1, ..limits }), Next::Go(0), "but one there must be");
+        assert_eq!(pick(&[item(REPORT, NEW)], &Limits { open: 1, ..limits }), Next::Wait(None), "whatever it costs");
+        assert_eq!((limits.check(), Limits { open: 2, ..limits }.check()), (Ok(()), Ok(())));
+        for open in [0, 1] {
+            assert_eq!(Limits { open, ..limits }.check(), Err(TooFewOpen(open)));
+        }
         let hour: Vec<Item> = (0..5).map(|i| taken(REPORT, Place::Done, 600 + i)).chain([item(REPORT, NEW)]).collect();
         assert_eq!(pick(&hour, &limits), wait(2996), "a quarter of the hour");
     }

@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::fetch::Standing;
 use super::Pace;
-use crate::store::{OutboxRecord, PartMark, TelegramId};
+use crate::store::{OutboxRecord, TelegramId};
 use crate::telegram::Error;
 
 /// Telegram takes about 30 messages a second from one bot.
@@ -43,7 +44,7 @@ pub(super) struct Sends {
     recent: VecDeque<Instant>,
     until: Option<Instant>,
     /// Waves in a row that Telegram did not get, take or answer. While there are any, one
-    /// send at a time tries.
+    /// send at a time tries, and only its success ends them.
     failures: u32,
     wave: u64,
 }
@@ -62,8 +63,16 @@ impl Sends {
     }
 
     /// `outgoing` oldest first. Nothing goes to a customer outside `active`.
-    pub fn next(&mut self, outgoing: &[OutboxRecord], active: &HashSet<TelegramId>, now: Instant) -> Next {
-        if self.flying.len() >= EACH_SECOND || (self.failures > 0 && !self.flying.is_empty()) {
+    pub fn next(
+        &mut self,
+        outgoing: &[OutboxRecord],
+        standing: &Standing,
+        active: &HashSet<TelegramId>,
+        now: Instant,
+    ) -> Next {
+        // what is still out from before a failure says nothing about now
+        let tries = self.failures > 0 && self.flying.values().any(|wave| *wave == self.wave);
+        if self.flying.len() >= EACH_SECOND || tries {
             return Next::Wait(None);
         }
         while self.recent.front().is_some_and(|at| now.saturating_duration_since(*at) >= SECOND) {
@@ -71,7 +80,7 @@ impl Sends {
         }
         let full = self.recent.len().checked_sub(EACH_SECOND).map(|over| self.recent[over] + SECOND);
         let all = self.until.max(full);
-        let mut heads = heads(outgoing);
+        let mut heads = heads(outgoing, standing);
         heads.retain(|(o, _)| active.contains(&o.chat_id) && !self.flying.contains_key(&o.chat_id));
         // stable: the oldest answer first among those never served
         heads.sort_by_key(|(o, _)| self.chats.get(&o.chat_id));
@@ -96,6 +105,8 @@ impl Sends {
             Err(Error::Rejected { .. }) => Mark::Fail { left: false },
             Err(Error::Blocked) => Mark::Fail { left: true },
             Err(Error::RetryAfter(told)) => {
+                // one customer or all of them: Telegram does not say
+                self.failed(wave, now);
                 pause = pause.max((*told).min(WAIT_MAX));
                 Mark::Again(pause)
             }
@@ -106,7 +117,8 @@ impl Sends {
             }
             Err(Error::NotSent(_) | Error::BadToken | Error::Conflict) => Mark::Again(self.failed(wave, now)),
         };
-        if !matches!(result, Err(Error::MaybeSent(_) | Error::NotSent(_) | Error::BadToken | Error::Conflict)) {
+        let taken = matches!(result, Ok(_) | Err(Error::Rejected { .. } | Error::Blocked));
+        if taken && wave == self.wave {
             (self.failures, self.until) = (0, None);
         }
         self.chats.insert(chat, now + pause);
@@ -124,8 +136,8 @@ impl Sends {
     }
 }
 
-/// The part each customer gets next.
-fn heads(outgoing: &[OutboxRecord]) -> Vec<(&OutboxRecord, usize)> {
+/// The part each customer gets next. An answer that is not settled holds the later ones.
+fn heads<'a>(outgoing: &'a [OutboxRecord], standing: &Standing) -> Vec<(&'a OutboxRecord, usize)> {
     let mut held = HashSet::new();
     let mut heads = Vec::new();
     for o in outgoing {
@@ -133,9 +145,11 @@ fn heads(outgoing: &[OutboxRecord]) -> Vec<(&OutboxRecord, usize)> {
             continue;
         }
         let next = o.next_part();
-        heads.extend(next.map(|i| (o, i)));
-        // a last part in doubt has nothing behind it that a later answer could overtake
-        if next.is_some() || o.has_pending() || o.parts.iter().any(|p| p.mark == PartMark::Sending) {
+        if next.is_some() && standing.passed.contains(&o.id) {
+            continue;
+        }
+        heads.extend(next.filter(|_| standing.good.contains(&o.id)).map(|i| (o, i)));
+        if !o.is_settled() {
             held.insert(o.chat_id);
         }
     }

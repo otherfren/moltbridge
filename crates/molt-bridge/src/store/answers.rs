@@ -10,7 +10,7 @@ use super::records::{
     Bot, CustomerState, Ended, InboxRecord, InboxState, NewAnswer, Note, Outcome, OutboxRecord, Part, PartMark, Report,
     RequestRecord, Unclaimed, Version, NOBODY,
 };
-use super::seal::{Private, Table, TelegramId};
+use super::seal::{IdempotencyKey, Private, Table, TelegramId};
 use super::{Error, Result};
 
 const OUTGOING: &[u8] = b"outgoing";
@@ -69,27 +69,56 @@ impl Store {
         self.write(|tx| {
             let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
             let customer = tx.customer(o.chat_id)?;
-            if o.next_part() != Some(index) || customer.is_none_or(|c| c.customer.state != CustomerState::Active) {
+            if o.next_part() != Some(index) || customer.as_ref().is_none_or(|c| c.customer.state != CustomerState::Active) {
                 return Ok(None);
             }
             o.parts[index].mark = PartMark::Sending;
+            o.signs = customer.map_or(0, |c| c.signs);
             let text = o.parts[index].text.clone();
             tx.put_answer(o)?;
             Ok(text)
         })
     }
 
-    /// Certainly refused: what is not sent yet fails with it. `left`: the customer blocked
-    /// the bot.
-    pub fn fail_answer(&self, id: &str, left: bool) -> Result<()> {
+    /// Certainly refused: what is not sent yet fails with it.
+    pub fn fail_answer(&self, id: &str) -> Result<()> {
+        self.change_answer(id, |tx, o| tx.fail(o))
+    }
+
+    /// The customer blocked the bot, says the answer to this part. False if they have shown
+    /// up since the part began: it is then to be sent again.
+    pub fn customer_left(&self, id: &str, index: usize) -> Result<bool> {
+        let mut left = true;
         self.change_answer(id, |tx, o| {
-            for part in o.parts.iter_mut().filter(|p| matches!(p.mark, PartMark::Pending | PartMark::Sending)) {
-                part.mark = PartMark::Failed;
+            if tx.customer(o.chat_id)?.is_some_and(|c| c.customer.state == CustomerState::Active && c.signs != o.signs) {
+                left = false;
+                let part = o.parts.get_mut(index).filter(|p| p.mark == PartMark::Sending);
+                part.ok_or(Error::Illegal("part mark"))?.mark = PartMark::Pending;
+                o.drop_unless_held();
+                return Ok(());
             }
-            if left {
-                tx.update_customer(o.chat_id, CustomerState::Active, |c| c.state = CustomerState::Left)?;
-            }
-            tx.report(o, Outcome::Failed)
+            tx.update_customer(o.chat_id, CustomerState::Active, |c| c.state = CustomerState::Left)?;
+            tx.fail(o)
+        })?;
+        Ok(left)
+    }
+
+    /// The text of the request's newest answer was deleted before it was read: ends the
+    /// request if it is open, and tells the DAO once. False if that is done.
+    pub fn answer_expired(&self, request_id: &str) -> Result<bool> {
+        self.write(|tx| {
+            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
+            let key = request.key.as_str().as_bytes();
+            let mut m: InboxRecord = tx.need(Table::Inbox, key, "message")?;
+            let news = if m.state == InboxState::Closed {
+                m.report.is_none() && tx.report_expired(request_id)?
+            } else {
+                tx.close(&mut m, Ended::Expired)?;
+                tx.put(Table::Inbox, key, &m)?;
+                m.report.is_none()
+            };
+            tx.drop_replaced(&request, "")?;
+            Ok(news)
         })
     }
 
@@ -116,7 +145,8 @@ impl Store {
     /// another one.
     pub fn withdraw_answer(&self, id: &str, open: bool) -> Result<()> {
         self.change_answer(id, |tx, o| {
-            drop_pending(o);
+            o.holds = false;
+            o.drop_unless_held();
             if open {
                 let request: RequestRecord = tx.need(Table::Requests, o.request_id.as_bytes(), "request")?;
                 let key = request.key.as_str().as_bytes();
@@ -166,13 +196,14 @@ impl Store {
     }
 
     /// Remembers a queue entry without a recipient. False if it is known for this reason.
-    pub fn note(&self, id: &str, why: Unclaimed) -> Result<bool> {
+    /// `about`: the request it names, if the queue did not.
+    pub fn note(&self, id: &str, why: Unclaimed, about: Option<&str>) -> Result<bool> {
         let mut notes = self.notes()?;
         if notes.iter().any(|n| n.id == id && n.why == why) {
             return Ok(false);
         }
         notes.retain(|n| n.id != id);
-        notes.push(Note { id: id.to_owned(), why });
+        notes.push(Note { id: id.to_owned(), why, about: about.map(str::to_owned) });
         self.write(|tx| tx.put(Table::Meta, NOTES, &notes))?;
         Ok(true)
     }
@@ -200,7 +231,7 @@ impl Store {
             let old: Vec<Version> = self.page(Table::Versions, sweep, rows)?;
             let old: Vec<_> = old.into_iter().filter(|v| v.at <= before).collect();
             if !old.is_empty() {
-                self.write(|tx| old.iter().try_for_each(|v| tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))))?;
+                self.delete_versions(&old, before)?;
             }
             return Ok(0);
         }
@@ -233,6 +264,20 @@ impl Store {
                 removed += 1;
             }
             Ok(removed)
+        })
+    }
+
+    /// Deletes those of the versions that are still from `before` or older.
+    pub(super) fn delete_versions(&self, old: &[Version], before: i64) -> Result<()> {
+        self.write(|tx| {
+            for v in old {
+                let id = version_id(v.chat_id, v.message_id);
+                // an edit may have renewed it since it was read
+                if tx.get::<Version>(Table::Versions, &id)?.is_some_and(|v| v.at <= before) {
+                    tx.remove(Table::Versions, &id)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -275,8 +320,13 @@ fn is_done(o: &OutboxRecord) -> bool {
     o.is_settled() && !o.to_confirm()
 }
 
-fn drop_pending(o: &mut OutboxRecord) {
-    o.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Dropped);
+impl OutboxRecord {
+    /// What is not sent of an answer that no longer holds never is.
+    pub(super) fn drop_unless_held(&mut self) {
+        if !self.holds {
+            self.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Dropped);
+        }
+    }
 }
 
 impl Tx<'_> {
@@ -297,7 +347,7 @@ impl Tx<'_> {
 
     /// Stores the answer. Its texts go once it is settled, the customer's once the request
     /// is closed and all its answers are.
-    fn put_answer(&self, mut o: OutboxRecord) -> Result<()> {
+    pub(super) fn put_answer(&self, mut o: OutboxRecord) -> Result<()> {
         let settled = o.is_settled();
         if settled {
             o.parts.iter_mut().for_each(|p| p.text = None);
@@ -333,11 +383,14 @@ impl Tx<'_> {
                 chat_id,
                 is_answer: a.closes_request,
                 parts: a.parts.iter().map(part).collect(),
+                holds: true,
+                signs: 0,
                 confirmed: false,
                 reported: false,
+                told: false,
             });
         };
-        o.seq = self.next_seq()?;
+        (o.seq, o.holds, o.confirmed) = (self.next_seq()?, true, false);
         let same_cuts = o.parts.len() == a.parts.len();
         for (i, p) in o.parts.iter_mut().enumerate().filter(|(_, p)| p.mark == PartMark::Dropped) {
             *p = if same_cuts { part(&a.parts[i]) } else { Part { text: None, mark: PartMark::Failed } };
@@ -352,23 +405,28 @@ impl Tx<'_> {
     pub(super) fn drop_replaced(&self, request: &RequestRecord, by: &str) -> Result<()> {
         for id in request.answers.iter().filter(|id| *id != by) {
             let o: Option<OutboxRecord> = self.get(Table::Outbox, id.as_bytes())?;
-            if let Some(mut o) = o.filter(|o| o.is_answer && o.has_pending()) {
-                drop_pending(&mut o);
+            if let Some(mut o) = o.filter(|o| o.is_answer && o.holds) {
+                o.holds = false;
+                o.drop_unless_held();
                 self.put_answer(o)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn is_replaced(&self, o: &OutboxRecord) -> Result<bool> {
-        let request: Option<RequestRecord> = self.get(Table::Requests, o.request_id.as_bytes())?;
-        for id in request.iter().flat_map(|r| &r.answers) {
-            let other: Option<OutboxRecord> = self.get(Table::Outbox, id.as_bytes())?;
-            if other.is_some_and(|other| o.is_answer && other.is_answer && other.seq > o.seq) {
-                return Ok(true);
-            }
+    fn fail(&self, o: &mut OutboxRecord) -> Result<()> {
+        for part in o.parts.iter_mut().filter(|p| matches!(p.mark, PartMark::Pending | PartMark::Sending)) {
+            part.mark = PartMark::Failed;
         }
-        Ok(false)
+        self.report(o, Outcome::Failed)
+    }
+
+    /// The members know of it now, so the door need not list it any longer.
+    pub(super) fn report_taken(&self, answer_id: &str) -> Result<()> {
+        match self.get::<OutboxRecord>(Table::Outbox, answer_id.as_bytes())? {
+            Some(o) if !o.told => self.put_answer(OutboxRecord { told: true, ..o }),
+            _ => Ok(()),
+        }
     }
 
     /// Queues the one report of this answer. The caller stores `o`.
@@ -377,11 +435,27 @@ impl Tx<'_> {
             return Ok(());
         }
         let bot: Bot = self.need(Table::Meta, BOT, "bot")?;
-        let key = self.sealer.report_key(bot.id, &o.id);
-        let (request_id, answer_id) = (o.request_id.clone(), o.id.clone());
+        let (request_id, answer_id) = (o.request_id.clone(), Some(o.id.clone()));
+        let report = Report { outcome, request_id, answer_id, is_answer: o.is_answer };
+        self.queue_report(self.sealer.report_key(bot.id, &o.id), report)
+    }
+
+    /// False if that was done before.
+    pub(super) fn report_expired(&self, request_id: &str) -> Result<bool> {
+        let bot: Bot = self.need(Table::Meta, BOT, "bot")?;
+        let key = self.sealer.expiry_key(bot.id, request_id);
+        if self.get::<InboxRecord>(Table::Inbox, key.as_str().as_bytes())?.is_some() {
+            return Ok(false);
+        }
+        let report =
+            Report { outcome: Outcome::Expired, request_id: request_id.to_owned(), answer_id: None, is_answer: true };
+        self.queue_report(key, report).map(|()| true)
+    }
+
+    fn queue_report(&self, key: IdempotencyKey, report: Report) -> Result<()> {
         let record = InboxRecord {
             seq: self.next_seq()?,
-            key: key.clone(),
+            key,
             chat_id: NOBODY,
             message_id: 0,
             date: unix_now(),
@@ -397,9 +471,9 @@ impl Tx<'_> {
             closing: None,
             ended: None,
             closed_at: None,
-            report: Some(Report { outcome, request_id, answer_id, is_answer: o.is_answer }),
+            report: Some(report),
         };
-        self.put(Table::Inbox, key.as_str().as_bytes(), &record)
+        self.put(Table::Inbox, record.key.as_str().as_bytes(), &record)
     }
 }
 

@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use super::fetch::{holds, place, Fetch, Holds, Place, Step, Task};
+use super::fetch::{holds, place, Fetch, Holds, Place, Standing, Step, Task, Work};
 use super::send::{Mark, Next, Sends};
 use super::{Call, Event, Pace};
 use crate::consulate::{Answer, Doubt, Entry, Error, Queue, RequestResult, RequestStatus, Status};
 use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
-use crate::store::{OutboxRecord, Part, PartMark, Private, RequestRecord, TelegramId, Unclaimed, NOBODY};
+use crate::store::{Note, OutboxRecord, Part, PartMark, Private, RequestRecord, TelegramId, Unclaimed, NOBODY};
 use crate::telegram;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -22,8 +22,11 @@ fn out(chat: i64, id: &str, marks: &[PartMark]) -> OutboxRecord {
         chat_id: TelegramId(chat),
         is_answer: true,
         parts: marks.iter().map(|m| Part { text: Some(Private::new("x")), mark: *m }).collect(),
+        holds: true,
+        signs: 0,
         confirmed: false,
         reported: false,
+        told: false,
     }
 }
 
@@ -45,7 +48,11 @@ fn go(chat: i64, id: &str, index: usize) -> Next {
 
 impl Post {
     fn next(&mut self, outgoing: &[OutboxRecord]) -> Next {
-        self.sends.next(outgoing, &self.active, self.now)
+        let good = outgoing.iter().map(|o| o.id.clone()).collect();
+        self.next_of(outgoing, &Standing { good, ..Standing::default() })
+    }
+    fn next_of(&mut self, outgoing: &[OutboxRecord], standing: &Standing) -> Next {
+        self.sends.next(outgoing, standing, &self.active, self.now)
     }
     fn begin(&mut self, chat: i64) {
         self.sends.begun(TelegramId(chat), self.now);
@@ -73,14 +80,29 @@ fn the_first_part_not_settled_goes_and_each_customer_keeps_the_order() {
     assert_eq!(p.next(&[out(1, "a", &[SENT, Pending, Pending]), out(1, "b", &[Pending])]), go(1, "a", 1));
     assert_eq!(p.next(&[out(1, "a", &[Failed, Pending])]), go(1, "a", 1), "an operator resolved the first");
     assert_eq!(p.next(&[out(1, "a", &[SENT, Dropped]), out(1, "b", &[Pending])]), go(1, "b", 0));
-    for on_its_way in [vec![Sending], vec![Uncertain, Pending]] {
+    // a last part in doubt as well: only the operator knows whether it arrived
+    for on_its_way in [vec![Sending], vec![Uncertain, Pending], vec![SENT, Uncertain]] {
         let mut all = vec![out(1, "a", &on_its_way), out(1, "b", &[Pending])];
         assert_eq!(p.next(&all), Next::Wait(None), "{on_its_way:?}");
         all.push(out(2, "c", &[Pending]));
         assert_eq!(p.next(&all), go(2, "c", 0));
     }
-    // nothing of it is still to come, so nothing can overtake
-    assert_eq!(p.next(&[out(1, "a", &[SENT, Uncertain]), out(1, "b", &[Pending])]), go(1, "b", 0));
+}
+
+#[test]
+fn nothing_goes_before_the_door_confirmed_it() {
+    let mut p = post();
+    let all = [out(1, "a", &[SENT, Pending]), out(1, "b", &[Pending]), out(2, "c", &[Pending])];
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+    let mut next = |good: &[&str], passed: &[&str]| p.next_of(&all, &Standing { good: ids(good), passed: ids(passed) });
+    assert_eq!(next(&[], &[]), Next::Wait(None));
+    assert_eq!(next(&["b", "c"], &[]), go(2, "c", 0), "b waits for a");
+    assert_eq!(next(&["a", "b", "c"], &[]), go(1, "a", 1));
+    assert_eq!(next(&["b", "c"], &["a"]), go(1, "b", 0), "but not for ever");
+    assert_eq!(next(&[], &["a", "b", "c"]), Next::Wait(None));
+    let doubt = [out(1, "a", &[Uncertain, Pending]), out(1, "b", &[Pending])];
+    let standing = Standing { good: ids(&["b"]), passed: ids(&["a"]) };
+    assert_eq!(p.next_of(&doubt, &standing), Next::Wait(None), "a doubt is the operator's");
 }
 
 #[test]
@@ -130,8 +152,6 @@ fn every_outcome_of_a_send() {
         (Ok(5), Mark::Sent(5), 1),
         (Err(rejected), Mark::Fail { left: false }, 1),
         (Err(T::Blocked), Mark::Fail { left: true }, 1),
-        (Err(T::RetryAfter(37 * SECOND)), Mark::Again(37 * SECOND), 37),
-        (Err(T::RetryAfter(Duration::ZERO)), Mark::Again(SECOND), 1),
     ] {
         let mut p = post();
         p.begin(1);
@@ -139,10 +159,32 @@ fn every_outcome_of_a_send() {
         assert_eq!(p.waits(&[out(1, "a", &[Pending])]), Some(wait), "{result:?}");
         assert_eq!(p.next(&[out(2, "b", &[Pending])]), go(2, "b", 0), "{result:?}: only this customer");
     }
+}
+
+#[test]
+fn too_many_messages_hold_the_chat_as_told_and_all_for_a_moment() {
+    let many = |secs| Err(telegram::Error::RetryAfter(Duration::from_secs(secs)));
+    let one = |chat: i64| [out(chat, "a", &[Pending])];
+    for (told, mark) in [(37, 37), (0, 1), (u64::MAX, 86_400)] {
+        let mut p = post();
+        p.begin(1);
+        assert_eq!(p.end(1, many(told)), Mark::Again(mark * SECOND));
+        assert_eq!((p.waits(&one(1)), p.waits(&one(2))), (Some(mark.into()), Some(1)));
+    }
+    // sent before the pause: that says nothing about now
     let mut p = post();
-    p.begin(1);
-    p.end(1, Err(T::RetryAfter(Duration::MAX)));
-    assert_eq!(p.waits(&[out(1, "a", &[Pending])]), Some(86_400));
+    (1..=3).for_each(|chat| p.begin(chat));
+    p.end(1, many(37));
+    p.end(2, Ok(5));
+    assert_eq!(p.waits(&one(4)), Some(1));
+    p.now += SECOND;
+    assert_eq!(p.next(&one(4)), go(4, "a", 0), "though an old one is still out");
+    p.begin(4);
+    assert_eq!(p.next(&one(5)), Next::Wait(None), "one alone tries");
+    p.end(3, Ok(6));
+    assert_eq!(p.next(&one(5)), Next::Wait(None), "whatever the old ones say");
+    p.end(4, Ok(7));
+    assert_eq!(p.next(&one(5)), go(5, "a", 0));
 }
 
 #[test]
@@ -200,24 +242,35 @@ fn request(chat: TelegramId) -> RequestRecord {
 
 #[test]
 fn every_entry_has_its_place() {
+    let note = |why, about: Option<&str>| Note { id: "a".into(), why, about: about.map(str::to_owned) };
     let r = request(TelegramId(5));
     let report = request(NOBODY);
     for entry in [answer("a"), message("a", Some("r"))] {
         let known = |marks: &[PartMark]| place(&entry, Some(&out(5, "a", marks)), Some(&r), None);
         assert_eq!(place(&entry, None, Some(&r), None), Place::Read);
         assert_eq!(place(&entry, None, None, None), Place::Unclaimed(Unclaimed::UnknownRequest));
-        assert_eq!(place(&entry, None, Some(&r), Some(Unclaimed::NoText)), Place::Nothing, "read once is enough");
+        assert_eq!(place(&entry, None, Some(&r), Some(&note(Unclaimed::NoText, None))), Place::Nothing, "read once is enough");
         // its request id was stored since
-        assert_eq!(place(&entry, None, Some(&r), Some(Unclaimed::UnknownRequest)), Place::Read);
+        assert_eq!(place(&entry, None, Some(&r), Some(&note(Unclaimed::UnknownRequest, None))), Place::Read);
         assert_eq!(place(&entry, None, Some(&report), None), Place::Report);
         for marks in [[Pending, Pending], [SENT, Uncertain], [SENT, Failed], [SENT, SENT]] {
             assert_eq!(known(&marks), Place::Nothing, "{marks:?}");
         }
         assert_eq!(known(&[SENT, Dropped]), Place::Read, "it holds again");
+        let replaced = |confirmed| OutboxRecord { holds: false, confirmed, ..out(5, "a", &[SENT]) };
+        for confirmed in [false, true] {
+            assert_eq!(place(&entry, Some(&replaced(confirmed)), Some(&r), None), Place::Read, "nothing to send, but it holds");
+        }
         let confirmed = OutboxRecord { confirmed: true, ..out(5, "a", &[SENT]) };
         assert_eq!(place(&entry, Some(&confirmed), Some(&r), None), Place::Confirm, "the door forgot");
     }
-    assert_eq!(place(&message("a", None), None, None, None), Place::Unclaimed(Unclaimed::NoRequest));
+    // the queue need not say what a message is about
+    let terse = |request, note: Option<Note>| place(&message("a", None), None, request, note.as_ref());
+    assert_eq!(terse(None, None), Place::Read);
+    assert_eq!(terse(None, Some(note(Unclaimed::NoRequest, None))), Place::Unclaimed(Unclaimed::NoRequest));
+    let unknown = || Some(note(Unclaimed::UnknownRequest, Some("r")));
+    assert_eq!(terse(None, unknown()), Place::Unclaimed(Unclaimed::UnknownRequest));
+    assert_eq!(terse(Some(&r), unknown()), Place::Read);
 }
 
 fn status(status: Status, expired: bool) -> RequestStatus {
@@ -268,11 +321,19 @@ impl Desk {
     fn next(&mut self, outgoing: &[OutboxRecord]) -> Step {
         self.fetch.next(outgoing, &self.gate, self.now)
     }
+    /// Every task is of another customer.
     fn listed(&mut self, q: Queue, tasks: Vec<Task>, outgoing: &[OutboxRecord]) -> Option<Event> {
-        self.fetch.listed(&q, tasks, outgoing, self.now)
+        let of = |(i, task)| Work { task, of: vec![TelegramId(100 + i as i64)] };
+        self.fetch.listed(&q, tasks.into_iter().enumerate().map(of).collect(), outgoing, self.now)
+    }
+    fn good(&self, outgoing: &[OutboxRecord]) -> Vec<String> {
+        let mut good: Vec<String> = self.fetch.standing(outgoing, self.now).good.into_iter().collect();
+        good.sort();
+        good
     }
     fn failed(&mut self, call: Call, id: Option<&str>, error: Error) -> Option<Event> {
-        self.fetch.failed(call, id, error, (&self.gate, 1), self.now)
+        let pass = self.gate.enter(1, self.now).expect("free");
+        self.fetch.failed(call, id, error, &pass, self.now)
     }
     fn waits(&mut self, outgoing: &[OutboxRecord]) -> Option<u64> {
         match self.next(outgoing) {
@@ -290,7 +351,7 @@ fn the_queue_is_read_then_worked_off_then_waited_for() {
     assert!(!d.fetch.is_done());
     for id in ["a", "b"] {
         assert_eq!(d.next(&[]), Step::Do(read(id)));
-        d.fetch.done(&read(id), false);
+        d.fetch.done(&read(id));
     }
     assert!(d.fetch.is_done());
     assert_eq!(d.waits(&[]), Some(60));
@@ -326,9 +387,13 @@ fn a_stored_answer_that_left_the_queue_is_checked() {
     d.listed(list(vec![]), vec![], &waiting);
     let Step::Do(task) = d.next(&waiting) else { panic!("no check") };
     assert_eq!(Step::Do(task.clone()), check("a"));
-    d.fetch.done(&task, true);
+    assert!(d.good(&waiting).is_empty(), "nobody knows");
+    d.fetch.done(&task);
+    d.fetch.checked("a");
+    assert_eq!(d.good(&waiting), ["a"]);
     d.listed(list(vec![]), vec![], &waiting);
     assert_eq!(d.waits(&waiting), Some(60), "it holds, once is enough");
+    assert_eq!(d.good(&waiting), ["a"]);
     // no check: nothing left to stop, a DAO message, one whose successor is read anyway
     for o in [out(1, "b", &[SENT]), out(1, "b", &[Uncertain]), OutboxRecord { is_answer: false, ..out(1, "b", &[Pending]) }] {
         let mut d = desk();
@@ -338,11 +403,11 @@ fn a_stored_answer_that_left_the_queue_is_checked() {
     let next = Task::Read { request_id: "r-a".into(), id: "a2".into() };
     d = desk();
     d.listed(list(vec![answer("a2")]), vec![next.clone()], &waiting);
-    d.fetch.done(&next, false);
+    d.fetch.done(&next);
     assert!(d.fetch.is_done());
-    // a full list may leave it out
+    // a full list may only have cut it off, so it is asked for as well
     d.listed(list((0..256).map(|i| answer(&i.to_string())).collect()), vec![], &waiting);
-    assert!(d.fetch.is_done());
+    assert_eq!(d.next(&waiting), check("a"));
 }
 
 #[test]
@@ -355,13 +420,11 @@ fn a_doubt_about_one_entry_holds_no_other() {
             let want = Event::DoorFailed { call: Call::Read, error: error.clone(), pause: pause * SECOND };
             assert_eq!(d.failed(Call::Read, Some("a"), error.clone()), Some(want));
             assert_eq!(d.next(&[]), Step::Do(read("b")));
-            d.fetch.done(&read("b"), false);
+            d.fetch.done(&read("b"));
             assert_eq!(d.waits(&[]), Some(pause.into()));
-            d.listed(q(), vec![read("a")], &[]);
-            assert_eq!(d.waits(&[]), Some(pause.into()), "listed again, still paused");
-            d.now += pause * SECOND;
-            assert_eq!(d.next(&[]), Step::Queue);
             d.listed(q(), vec![read("a"), read("b")], &[]);
+            assert_eq!(d.next(&[]), Step::Do(read("b")), "listed again, still paused");
+            d.now += pause * SECOND;
             assert_eq!(d.next(&[]), Step::Do(read("a")));
         }
     }
@@ -371,6 +434,95 @@ fn a_doubt_about_one_entry_holds_no_other() {
     d.failed(Call::Confirm, Some("a"), Error::NotSynced(5 * SECOND));
     assert_eq!(d.next(&sent), Step::Do(confirm("b")));
     assert_eq!(d.waits(&sent[..1]), Some(5));
+}
+
+#[test]
+fn an_entry_that_cannot_be_read_holds_the_later_ones_of_its_customer_for_ten_minutes() {
+    let work = |chats: &[i64], task: Task| Work { task, of: chats.iter().map(|c| TelegramId(*c)).collect() };
+    let q = || list(vec![answer("a"), answer("b"), answer("c")]);
+    let tasks = || vec![work(&[1], read("a")), work(&[1], read("b")), work(&[2], read("c"))];
+    let failing = || {
+        let mut d = desk();
+        d.fetch.listed(&q(), tasks(), &[], d.now);
+        assert_eq!(d.next(&[]), Step::Do(read("a")));
+        d.failed(Call::Read, Some("a"), Error::BadRequest);
+        assert_eq!(d.next(&[]), Step::Do(read("c")));
+        d.fetch.done(&read("c"));
+        assert_eq!(d.waits(&[]), Some(1), "not b");
+        d
+    };
+    // read after all, or gone at the door
+    let mut d = failing();
+    d.fetch.done(&read("a"));
+    assert_eq!(d.next(&[]), Step::Do(read("b")));
+    let mut d = failing();
+    assert!(d.fetch.gone("a", d.now) && !d.fetch.gone("a", d.now), "said once");
+    assert_eq!(d.next(&[]), Step::Do(read("b")));
+    // off the queue
+    let mut d = failing();
+    d.fetch.listed(&list(vec![answer("b")]), vec![work(&[1], read("b"))], &[], d.now);
+    assert_eq!(d.next(&[]), Step::Do(read("b")));
+    // or for too long
+    let mut d = failing();
+    let from = d.now;
+    let first = loop {
+        d.now += SECOND;
+        match d.next(&[]) {
+            Step::Queue => drop(d.fetch.listed(&q(), tasks()[..2].to_vec(), &[], d.now)),
+            Step::Do(task) if task == read("a") => drop(d.failed(Call::Read, Some("a"), Error::BadRequest)),
+            Step::Do(task) => break task,
+            Step::Wait(until) => assert!(until.is_some_and(|t| t > d.now)),
+        }
+    };
+    assert_eq!(first, read("b"));
+    assert!((600..603).contains(&(d.now - from).as_secs()), "{:?}", d.now - from);
+
+    // whose it is will be known once the requests on their way are stored
+    let unknown = || Task::Unknown { id: "u".into() };
+    let mut d = desk();
+    let tasks = || vec![work(&[1, 2], unknown()), work(&[1], read("a")), work(&[2], read("b")), work(&[3], read("c"))];
+    d.fetch.listed(&q(), tasks(), &[], d.now);
+    assert!(d.fetch.waits_for_a_request());
+    assert_eq!(d.next(&[]), Step::Do(read("c")));
+    d.fetch.done(&read("c"));
+    assert_eq!(d.waits(&[]), Some(60));
+    d.fetch.submitting(&[TelegramId(1), TelegramId(2)]);
+    assert_eq!(d.waits(&[]), Some(60));
+    d.fetch.submitting(&[TelegramId(1)]);
+    assert_eq!(d.next(&[]), Step::Queue, "it may be known now, and go before b");
+    d.failed(Call::Queue, None, Error::BadRequest);
+    d.fetch.submitting(&[TelegramId(1)]);
+    assert_eq!(d.waits(&[]), Some(1));
+}
+
+#[test]
+fn a_stored_answer_stands_once_the_door_named_it() {
+    let dao = OutboxRecord { is_answer: false, ..out(1, "m", &[Pending]) };
+    let stored = [out(1, "a", &[Pending]), out(2, "b", &[Pending]), dao];
+    let mut d = desk();
+    assert!(d.good(&stored).is_empty());
+    d.failed(Call::Queue, None, Error::BadRequest);
+    assert!(d.good(&stored).is_empty());
+    d.listed(list(vec![answer("a")]), vec![], &stored);
+    assert_eq!(d.good(&stored), ["a", "m"], "a message is never withdrawn");
+    let Step::Do(check) = d.next(&stored) else { panic!("no check") };
+    assert_eq!(check.id(), "b");
+    let from = d.now;
+    while d.fetch.standing(&stored, d.now).passed.is_empty() {
+        d.failed(Call::Read, Some("b"), Error::BadRequest);
+        d.now += 60 * SECOND;
+    }
+    assert_eq!((d.now - from, d.good(&stored).len()), (600 * SECOND, 2));
+    // its successor cannot be read
+    let next = Task::Read { request_id: "r-b".into(), id: "b2".into() };
+    let mut d = desk();
+    d.listed(list(vec![answer("b2")]), vec![next], &stored);
+    d.failed(Call::Read, Some("b2"), Error::BadRequest);
+    assert!(d.fetch.standing(&stored, d.now).passed.is_empty());
+    d.now += 600 * SECOND;
+    assert_eq!(d.fetch.standing(&stored, d.now).passed, HashSet::from(["b".to_owned()]));
+    d.fetch.read("b2");
+    assert_eq!(d.good(&[out(2, "b2", &[Pending])]), ["b2"]);
 }
 
 #[test]
@@ -401,7 +553,7 @@ fn a_refusal_that_concerns_the_key_holds_the_calls_it_names() {
     assert_eq!(d.waits(&[]), Some(20));
     let mut d = held(Error::RateLimited(20 * SECOND), Call::Confirm);
     assert_eq!(d.next(&sent), Step::Do(read("a")));
-    d.fetch.done(&read("a"), false);
+    d.fetch.done(&read("a"));
     assert_eq!(d.waits(&sent), Some(20));
     for (error, wait) in [(Error::Busy(10 * SECOND), 10), (Error::Paused(3600 * SECOND), 600)] {
         let mut d = held(error, Call::Read);
@@ -426,5 +578,6 @@ fn a_door_that_is_not_there_holds_all_and_a_refused_key_is_said_once() {
     let mut d = desk();
     assert_eq!(d.failed(Call::Queue, None, Error::InvalidKey), Some(Event::KeyRefused { generation: 1 }));
     assert!(d.gate.refused_until(1, d.now).is_some());
+    d.now += 300 * SECOND;
     assert_eq!(d.failed(Call::Queue, None, Error::InvalidKey), None);
 }
