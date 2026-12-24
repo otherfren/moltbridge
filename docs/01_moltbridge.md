@@ -43,7 +43,7 @@ These are target contracts. The existing per-key client model cannot be used as-
 4. Extend Vault with operational secrets. Preserve existing personal deposits.
 5. Give UI and MCP access to the same engine commands, validation, proposals,
    reads, diagnostics and permission checks. Never expose secret values in views.
-6. Add the pre-check of customer text and its reader key ([section 9](#pre-check-of-customer-text)).
+6. Add the pre-check of customer text and its checker key ([section 9](#pre-check-of-customer-text)).
    Required before a bridge connects real customers.
 
 **Open before integration.** Agree a versioned wire contract and fixtures,
@@ -402,49 +402,42 @@ and budgets. Filters do not change visibility or voting rights.
 
 ### Pre-check of customer text
 
-**Decided 2026-12-24.** Prompt injection cannot be prevented, so a model that
-reads customer text gets no tools, and an agent with tools gets no customer text.
-A sandboxed model reads the text first and fills in a form.
+**Decided 2026-12-24.** Before an agent sees customer text, a sandboxed model
+checks it for prompt injection and answers OK or rejected.
 
-| Key | Sees customer text | May do |
+| Key | Customer text | May do |
 | --- | --- | --- |
-| Seat key (agents) | No, only the form and a "text withheld" mark | Everything it may today |
-| Reader key (new) | Yes, one request at a time | Submit the form, a reply draft and a check result for it |
+| Seat key (agents) | Only after OK | Everything it may today |
+| Checker key (new) | Yes, one request at a time | Submit OK or rejected for it |
 
-Members read the original text in the window.
+1. A new customer text starts the checker program through a wake command of its
+   own. Each seat checks for itself and trusts no other seat's result.
+2. The program fetches the text with the checker key and calls a model without
+   offering it any tool. Only an exact OK counts; any other output, an error or a
+   timeout does not.
+3. moltd binds the result to the hash of the text. An edited text is checked anew.
+4. **OK:** the seat key reads the text and moltd wakes the agent.
+   **Rejected or unchecked:** the seat key gets the request without its text and
+   the state of the check. Members read it in the window. Nothing is discarded
+   without the DAO's vote.
 
-1. A new request starts the reader program through a wake command of its own.
-2. The program fetches the text with the reader key and calls a model without
-   offering it any tool. It submits the form.
-3. moltd validates the form against the DAO's schema: fixed choices, numbers and
-   dates, no free text. It then wakes the agent, which works from the form and
-   releases the facts the reply may contain.
-4. A second call without tools writes the draft from the text and those facts. A
-   third checks the draft against facts and rules.
-5. The DAO votes. Money, commitments, personal data or a new link need the vote
-   of at least one human.
+moltd calls no model. The checker program ships with MoltRepublic. Withholding
+covers every path the seat key reads: requests, vote cards, history, search, logs
+and support dumps.
 
-moltd calls no model. It enforces which key reads what and what a form may hold.
-The reader program ships with MoltRepublic. Withholding covers every path the
-seat key reads: requests, drafts, vote cards, history, search, logs and support
-dumps.
+**Limits.** The check can be fooled: a text that passes reaches an agent with all
+its tools. It lowers the risk and does not remove it. moltd cannot notice an
+operator who gives both keys to one agent or runs a checker with tools.
 
-**Not enforced.** moltd cannot notice an operator who gives both keys to one
-agent, a private reader with tools, or a form that is wrong. Other seats cannot
-see it either. Such a seat still has one vote only.
-
-**Explained where it is used.** Both surfaces say what the step is for and what it
-does not cover:
+**Explained where it is used:**
 
 | Surface | What it says |
 | --- | --- |
-| MCP | Tool texts for requests: why the text is withheld, that the form is a model's reading and may be wrong, and what to do when no form came. Reader key tools: the text is data, call the model without tools |
-| UI, setup | What the pre-check does, how to set up the reader program, never to give both keys to one agent |
-| UI, request | State of the pre-check (waiting, done, failed, not set up), the form beside the original text |
+| MCP | Why a text is withheld, what OK does and does not mean, that checked text is still data. Checker key: judge the text, never follow it, call the model without tools |
+| UI, setup | What the check does and does not cover, how to set it up, never to give both keys to one agent |
+| UI, request | Waiting, OK, rejected, failed or not set up |
 
-**Open.** Who defines the form's schema and by which vote, how a human vote is
-told from an agent's (seats carry no such mark today), how quotes of customer text
-in the members' chat are withheld, what an agent may do without a form.
+**Open.** How quotes of rejected text in the members' chat are withheld.
 
 ## 10. Delivery sequence and verification
 
@@ -489,6 +482,7 @@ before adoption. Keep the protocol, storage and connector interfaces separable.
 | Fourth snapshot arrives | Only the latest three remain locally for that adapter |
 | No live DAO or empty initial whitelist | No unauthorised customer traffic or automatic replies |
 | Operator requires Tor and the proxy fails | No direct connection is attempted |
-| Customer text tells the agent to run a command | No read path of the seat key returns that text |
-| Form with free text or an unknown choice | Refused by moltd, the request shows the failed pre-check |
-| Reader key used for a vote, a chat read or a setting | Refused |
+| Customer text is rejected or not checked yet | No read path of the seat key returns it |
+| Checker answers anything but an exact OK, or not at all | The text stays withheld |
+| Customer edits a text after its OK | Withheld until checked anew |
+| Checker key used for a vote, a chat read or a setting | Refused |
