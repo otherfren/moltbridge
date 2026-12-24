@@ -480,48 +480,78 @@ fn a_repeated_request_is_looked_at_before_all_else() {
     assert_eq!(d.next(&inbox), Step::Submit(0), "but nobody waits for it");
 }
 
-/// Blocked between the choice of the message and its first submit.
+/// What changes between the choice of a message and its submit.
 #[cfg(feature = "testing")]
-#[tokio::test]
-async fn a_customer_blocked_in_the_meantime_is_not_sent() {
+mod in_between {
     use std::sync::Arc;
 
-    use super::Submitter;
+    use super::super::Submitter;
+    use super::*;
     use crate::consulate::Api;
     use crate::net::{Client, Dialer};
     use crate::store::{create_key_file, Bot, Customer, CustomerState, NewMessage, Store};
     use crate::testing::door::{key, FakeDoor};
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let key_file = tmp.path().join("bridge.key");
-    create_key_file(&key_file).expect("key file");
-    let store = Arc::new(Store::create(&tmp.path().join("data"), &key_file).expect("create"));
-    store.set_bot(&Bot { id: 42, token: Private::new("42:x") }).expect("bot");
-    store.add_door_key(&Private::new(key(0))).expect("key");
-    let id = TelegramId(1);
-    store.add_customer(&Customer { user_id: id, profile: who(), state: CustomerState::Active }).expect("customer");
-    let m = NewMessage {
-        update_id: 1,
-        chat_id: id,
-        message_id: 1,
-        date: WALL,
-        edit_date: None,
-        reply_to: None,
-        text: Some(Private::new("hi")),
-        omitted: None,
-    };
-    store.commit_batch(2, &[m]).expect("batch");
-    let door = FakeDoor::start().await;
-    let api = Api::new(Client::new(&door.origin(), Dialer::loopback()).expect("client"));
-    let gate = Arc::new(Gate::new(60).expect("gate"));
-    let submitter = Submitter::new(Arc::new(api), store.clone(), gate, Limits::default(), Pace::default());
-    let seen = submitter.read().expect("read");
-    store.set_customer_state(id, CustomerState::Blocked).expect("block");
-    let mut submits = Submits::new(Limits::default(), Pace::default());
-    let current = seen.key.as_ref().expect("key");
-    submitter.submit(&seen, &seen.inbox[0], current, &mut submits, &mut |e| panic!("{e:?}")).await.expect("store");
-    assert!(door.calls().is_empty());
-    assert_eq!(store.inbox().expect("inbox")[0].state, New);
+    const WHO: TelegramId = TelegramId(1);
+
+    /// Submits the only message as it was before `change`. Returns the calls and the state.
+    async fn submit(before: impl Fn(&Store, &IdempotencyKey), change: impl Fn(&Store, &IdempotencyKey)) -> (usize, InboxState) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key_file = tmp.path().join("bridge.key");
+        create_key_file(&key_file).expect("key file");
+        let store = Arc::new(Store::create(&tmp.path().join("data"), &key_file).expect("create"));
+        store.set_bot(&Bot { id: 42, token: Private::new("42:x") }).expect("bot");
+        store.add_door_key(&Private::new(key(0))).expect("key");
+        store.add_customer(&Customer { user_id: WHO, profile: who(), state: CustomerState::Active }).expect("customer");
+        let m = NewMessage {
+            update_id: 1,
+            chat_id: WHO,
+            message_id: 1,
+            date: WALL,
+            edit_date: None,
+            reply_to: None,
+            text: Some(Private::new("hi")),
+            omitted: None,
+        };
+        store.commit_batch(2, &[m]).expect("batch");
+        let id = store.inbox().expect("inbox")[0].key.clone();
+        let door = FakeDoor::start().await;
+        let api = Api::new(Client::new(&door.origin(), Dialer::loopback()).expect("client"));
+        let gate = Arc::new(Gate::new(60).expect("gate"));
+        let submitter = Submitter::new(Arc::new(api), store.clone(), gate, Limits::default(), Pace::default());
+        before(&store, &id);
+        let seen = submitter.read().expect("read");
+        change(&store, &id);
+        let mut submits = Submits::new(Limits::default(), Pace::default());
+        let current = seen.key.as_ref().expect("key");
+        submitter.submit(&seen, &seen.inbox[0], current, &mut submits, &mut |_| {}).await.expect("store");
+        (door.calls().len(), store.inbox().expect("inbox")[0].state)
+    }
+
+    fn refused(s: &Store, id: &IdempotencyKey) {
+        assert!(s.store_body(id, &Private::new("{}"), 1).expect("body"));
+        s.not_taken(id).expect("refused");
+    }
+
+    fn block(s: &Store, _: &IdempotencyKey) {
+        s.set_customer_state(WHO, CustomerState::Blocked).expect("block");
+    }
+
+    fn close(s: &Store, id: &IdempotencyKey) {
+        assert!(s.close_request(id, Ended::Withdrawn).expect("close"));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_customer_is_not_sent() {
+        assert_eq!(submit(|_, _| {}, block).await, (0, New));
+        assert_eq!(submit(refused, block).await, (0, Submitting));
+    }
+
+    #[tokio::test]
+    async fn a_closed_message_is_not_sent() {
+        assert_eq!(submit(|_, _| {}, close).await, (0, InboxState::Closed));
+        assert_eq!(submit(refused, close).await, (0, InboxState::Closed));
+    }
 }
 
 #[test]

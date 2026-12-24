@@ -126,15 +126,15 @@ impl Submitter {
         let stored;
         let body = match &m.body {
             Some(body) if body.maybe_taken => body,
-            Some(body) => {
-                if !self.store.send_again(&m.key)? {
-                    return Ok(());
-                }
-                body
-            }
-            None => {
-                if !self.build(s, m, current.generation)? {
-                    return Ok(());
+            refused => {
+                let ready = match refused {
+                    Some(_) => self.store.send_again(&m.key),
+                    None => self.build(s, m, current.generation),
+                };
+                match ready {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(e) => return self.unless_ended(m, e),
                 }
                 // what is sent is what a restart would find
                 stored = self.store.message(&m.key)?.and_then(|m| m.body);
@@ -165,15 +165,12 @@ impl Submitter {
         Ok(other || m.request_id.as_deref().is_some_and(|known| known != id))
     }
 
-    /// Commits the body. False if the message is gone or its customer no longer active.
+    /// Commits the body. False if the customer is no longer active.
     fn build(&self, s: &Snapshot, m: &InboxRecord, generation: u32) -> Result<bool, store::Error> {
         let Some(customer) = self.store.customer(m.chat_id)? else { return Ok(false) };
         let outbox = if m.reply_to.is_some() { self.store.outbox()? } else { Vec::new() };
         let json = body::build(m, &customer.profile, &s.inbox, &outbox);
-        match self.store.store_body(&m.key, &json, generation) {
-            Err(e) => self.unless_ended(m, e).map(|()| false),
-            stored => stored,
-        }
+        self.store.store_body(&m.key, &json, generation)
     }
 
     /// Returns what there is to report: nothing if the message has ended elsewhere since.
