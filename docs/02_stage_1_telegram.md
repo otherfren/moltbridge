@@ -113,6 +113,26 @@ points, U+2800. One message a second to each customer, 30 in all.
 The door's word counts per run: a stored answer or DAO message goes once the queue, or
 reading it, showed in this run that it still holds. The others go on.
 
+Every successful reply counts in full, whichever task asked for it:
+
+| Reply | Teaches | Kept in |
+|---|---|---|
+| queue | the entries and that each holds | memory; read again after a restart |
+| | their order | store, `places` |
+| | what a message is about; a report is answered | with the message; report closed |
+| | another answer to a request than the one verified | memory: the verified one is asked about again |
+| submit, status | request id, received, ended | store, inbox |
+| | answered, or no longer | store, inbox `answered` |
+| result | which answer holds, and its text | store, one commit; the others of the request drop what is not sent. Verified: memory |
+| | nothing holds any more | store: withdrawn; the request is open again unless it ended |
+| | text deleted | a stored answer still holds; otherwise the request ends as expired, reported |
+| | that the request ended without an answer | not kept: the status says it until the submitter stored it |
+| message | text and what it is about | store, one commit; if its request is not stored yet, on the `shelf` |
+| | about nothing, unknown request, or no text | store, notes |
+| | about a report | memory until it is confirmed |
+| confirm, also 404 | off the queue | store, `confirmed` |
+| send | sent with id, failed, uncertain, customer gone | store, part marks and customer |
+
 The bridge keeps facts only: the last list, what reading showed, tries, pauses, clocks and the
 store. What is to be done is found anew from them before each step, never kept.
 
@@ -120,20 +140,24 @@ The queue, all entries to be read and all confirmations stand in one line, and e
 moves to the end. So nothing is tried twice while something else that is ready has not been
 tried once. When the door refuses a call for all, all wait as long as it says.
 
-The order of the queue holds per customer. An entry that cannot be read yet, or a stored
-answer that cannot be asked about, holds back only the later ones of its customer. This
-ends when it is read, the door no longer has it, it leaves the queue, or the customer's
+What is read is stored at once, even if its turn to be sent has not come, because the door
+may delete it. Only the sending keeps an order, that of the queue, per customer. An entry that
+is not read yet, or a stored answer that cannot be asked about, holds back only the later ones
+of its customer. An answer sent in part is ended first. The hold ends when it is read, the door no longer has it, it leaves the queue, or the customer's
 clock shows 10 minutes. The clock starts with the first failure in what waits for them,
 whatever failed: a refusal, a 404, a replaced answer, no door, or an unknown request (which
-concerns all customers whose request id is not stored yet). It stops only when nothing waits
+concerns all customers whose request id is not stored yet), or an answer that only the status
+told of. It stops only when nothing waits
 for them any more. Past 10 minutes nothing holds back anything of theirs, so after a longer
 outage of the door their messages can arrive in another order.
 `flow/answers/tests/oracle.rs` judges random days by these rules; the days run the real
 store, scheduler and sending against a made-up door and Telegram.
 Only the operator ends the hold of an uncertain part. The one exception to the order: a
 message listed without `about` holds nobody until it is read, because nobody knows whose
-it is. What reading it told is kept, and if an earlier entry holds that customer it waits
-as well.
+it is.
+
+An answer that only the status told of has no place in the queue. The queue is read at once;
+if it does not list the answer within the 10 minutes, the result is read and the answer goes last.
 
 | Telegram | Bridge |
 |---|---|
@@ -152,7 +176,7 @@ after the pause ends this.
 | message listed without `about` | read once to find it |
 | message about nothing, unknown request | reported once, unconfirmed |
 | answer to a delivery report | confirmed, goes to nobody |
-| newer answer to a request | drops what is not sent of the older one, follows what is. If only a result names it, it waits for its place in the queue |
+| newer answer to a request | drops what is not sent of the older one, follows what is. If only a result names it, it is stored at once, behind all that is listed |
 
 A stored answer or message that is unsent and not in the queue is looked up once, also when
 the queue cannot be read: it is sent if it still holds, also after its text expired at the
@@ -215,6 +239,7 @@ DAO being told.
 | body stored, reply lost or not sent | same body, same request |
 | request id stored | polls |
 | answer released, not stored | the queue still lists it |
+| message read, its request id not stored | the text is on the shelf; stored as a message once the id is |
 | answer stored | sends once the door says it still holds |
 | `sending` committed | uncertain: reports, also to the DAO |
 | report stored | submits it like a message |
