@@ -451,7 +451,9 @@ fn a_status_ends_a_request_only_when_no_answer_can_come() {
     ] {
         let m = msg(1, 1, Open);
         let want = (Act::End(why), Some(Event::Ended { key: m.key.clone(), why }));
-        assert_eq!(desk().asked(&m, Ok(status)), want);
+        let mut d = desk();
+        assert_eq!(d.asked(&m, Ok(status)), want);
+        assert_eq!(d.waits(&[m]), Some(600), "an answer on the shelf may keep it open");
     }
     for (status, secs) in [(Status::Open, 60), (Status::CancelRequested, 60), (Status::Other, 60), (Status::Answered, 600)] {
         let mut d = desk();

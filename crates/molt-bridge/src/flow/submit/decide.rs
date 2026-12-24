@@ -311,12 +311,12 @@ impl Submits {
             Ok(request) => {
                 self.down = 0;
                 pass.accepted(pass.generation);
-                if let Some(why) = ended(&request) {
+                let (answered, over) = (request.status == Status::Answered, ended(&request));
+                let wait = if answered || over.is_some() { self.pace.answered } else { self.wait(&request) };
+                self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered });
+                if let Some(why) = over {
                     return (Act::End(why), Some(Event::Ended { key, why }));
                 }
-                let answered = request.status == Status::Answered;
-                let wait = if answered { self.pace.answered } else { self.wait(&request) };
-                self.looks.insert(key.clone(), Look { due: now.mono + wait, failures: 0, answered });
                 let act = if m.missing || m.answered != answered { Act::Known { answered } } else { Act::None };
                 return (act, (answered && !look.answered).then_some(Event::Answered { key }));
             }
