@@ -218,6 +218,8 @@ impl World {
                     self.sends = Sends::new(Pace::default());
                     (self.restarted, self.seen) = (self.t(), Vec::new());
                     self.first_trouble.clear();
+                    // what reading a terse one told is forgotten too
+                    self.items.iter_mut().for_each(|i| i.read = false);
                 }
             }
         }
@@ -488,7 +490,7 @@ fn bound(budget: u64) -> u64 {
     }
 }
 
-const FOUND: [u64; 11] = [1511, 1996, 2364, 2514, 2743, 3551, 3663, 3756, 3934, 4884, 5115];
+const FOUND: [u64; 12] = [1511, 1996, 2364, 2514, 2743, 3551, 3663, 3756, 3934, 4884, 5115, 14077];
 
 #[test]
 fn everyone_has_a_turn_whatever_happens_to_the_others() {
