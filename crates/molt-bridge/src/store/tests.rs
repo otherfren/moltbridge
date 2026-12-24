@@ -229,6 +229,17 @@ fn key_file_is_random_private_and_never_overwritten() {
 }
 
 #[test]
+fn a_crash_while_the_key_file_is_made_leaves_none() {
+    let p = Place::new();
+    fs::remove_file(&p.key).expect("remove");
+    let signal = std::os::unix::process::ExitStatusExt::signal(&run_child(&p, "short key"));
+    assert_eq!(signal, Some(rustix::process::Signal::XFSZ.as_raw()));
+    assert!(!p.key.exists(), "{:?}", fs::read(&p.key).map(|k| k.len()));
+    create_key_file(&p.key).expect("again");
+    p.create();
+}
+
+#[test]
 fn key_file_with_wider_permissions_or_wrong_length_is_refused() {
     let p = Place::new();
     drop(p.create());
@@ -379,6 +390,12 @@ fn child() {
             Err(_) => std::process::exit(8),
             Ok(_) => std::process::exit(0),
         },
+        "short key" => {
+            use rustix::process::{setrlimit, Resource, Rlimit};
+            // the write past it kills, as a crash in the middle
+            setrlimit(Resource::Fsize, Rlimit { current: Some(16), maximum: Some(16) }).expect("limit");
+            let _ = create_key_file(&key);
+        }
         "sending" => {
             let s = Store::open(&data, &key).expect("open");
             s.mark_part("a1", 0, PartMark::Sending).expect("sending");

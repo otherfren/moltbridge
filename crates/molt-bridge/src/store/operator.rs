@@ -299,7 +299,10 @@ fn check_finished(messages: &[InboxRecord], answers: &[OutboxRecord], discard: b
         }
     }
     for o in answers {
-        if o.parts.iter().any(|p| matches!(p.mark, PartMark::Uncertain | PartMark::Sending)) {
+        if o.parts.iter().any(|p| p.mark == PartMark::Sending) {
+            return Err(Error::Illegal("customer with an answer just being sent"));
+        }
+        if o.uncertain_part().is_some() {
             return Err(Error::Illegal("customer with an uncertain answer"));
         }
         if o.to_confirm() {

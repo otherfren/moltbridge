@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File, Metadata};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use super::records::NewMessage;
 use super::{Error, Result};
+use crate::file;
 
 const NONCE_LEN: usize = 24;
 const DOMAIN: &str = "moltbridge-store-v1";
@@ -227,12 +228,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn create_key_file(path: &Path) -> Result<()> {
     let mut key = Zeroizing::new([0u8; 32]);
     getrandom::getrandom(&mut *key).map_err(|_| Error::Random)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    file.write_all(&*key)?;
-    file.sync_all()?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok(file::put(path, &*key, false)?)
 }
 
 /// Ours and 0600 at most. A systemd `credential` may also be root's, not writable, and

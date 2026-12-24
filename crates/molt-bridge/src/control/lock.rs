@@ -4,8 +4,8 @@ use std::path::Path;
 
 use rustix::fs::OFlags;
 
-use super::config::beside;
 use super::{Done, Fail};
+use crate::file::beside;
 
 /// A lock file beside `path`, held as long as the result lives. The file stays: removed, two
 /// could hold one each.

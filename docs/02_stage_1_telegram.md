@@ -182,8 +182,9 @@ or directory that cannot be read right now ends it with 1.
 A marker outside the data directory follows the store's count of commits, at most a second
 behind. A state with fewer commits, another lineage or no marker is refused; accepting it
 starts a new lineage, so every state from before stays old. A setup interrupted at any
-point can be repeated: the store knows its first lineage before the marker does. Not noticed: a copy with at least
-as many commits, a marker restored or copied along (a snapshot of the whole machine), and
+point can be repeated: the store knows its first lineage before the marker does. Key file and
+first marker appear whole and replace nothing (`RENAME_NOREPLACE`, which NFS lacks); later a
+marker replaces only itself. Not noticed: a copy with at least as many commits, a marker restored or copied along (a snapshot of the whole machine), and
 commits of the last second before a crash.
 
 `remove` is refused, and changes nothing, while anything about the customer is unfinished.

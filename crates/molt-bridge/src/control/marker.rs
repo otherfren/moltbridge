@@ -5,17 +5,16 @@
 //! marker. It cannot notice a copy with at least as many commits, such as one of the stopped
 //! bridge moved elsewhere, nor a marker restored or copied along with the state.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::config::beside;
 use super::lock::lock;
 use super::{Done, Fail};
+use crate::file;
 use crate::flow::unless;
 use crate::store::{self, Lineage, Store};
 
@@ -35,7 +34,7 @@ pub(super) struct Marker(PathBuf);
 impl Marker {
     /// Refuses a place where something else is. The config has checked where it lies.
     pub fn new(path: &Path) -> Done<Marker> {
-        if !ours(path).map_err(|e| Fail::io("marker file", e))? {
+        if !ours(path).map_err(failed)? {
             return Err(Fail::operator(format!("marker file: {} is something else", path.display())));
         }
         Ok(Marker(path.to_owned()))
@@ -49,7 +48,7 @@ impl Marker {
     /// For a state without a lineage. A marker that exists is another one's, unless an
     /// interrupted setup of this state wrote it.
     pub fn check_unclaimed(&self, store: Option<&Store>) -> Done<()> {
-        let Some(text) = self.read()? else { return Ok(()) };
+        let Some(text) = self.read().map_err(failed)? else { return Ok(()) };
         let first = store.map(Store::first_lineage).transpose()?.flatten();
         if first.is_some() && parse(&text) == first {
             return Ok(());
@@ -61,19 +60,18 @@ impl Marker {
     }
 
     /// `None` if there is nothing.
-    fn read(&self) -> Done<Option<String>> {
+    fn read(&self) -> io::Result<Option<String>> {
         let mut text = String::new();
         match File::open(&self.0).and_then(|file| file.take(256).read_to_string(&mut text)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Fail::io("marker file", e)),
-            Ok(_) => Ok(Some(text).filter(|t| !t.is_empty())),
+            read => read.map(|_| Some(text)),
         }
     }
 
     /// Before the first commit after the open.
     pub fn standing(&self, store: &Store) -> Done<Standing> {
         let Some(stored) = store.lineage()? else { return Ok(Standing::New) };
-        let marked = self.read()?.as_deref().and_then(parse);
+        let marked = self.read().map_err(failed)?.as_deref().and_then(parse);
         let current = marked.is_some_and(|m| m.id == stored.id && m.commits <= stored.commits);
         Ok(if current { Standing::Current } else { Standing::Old })
     }
@@ -81,18 +79,19 @@ impl Marker {
     /// From here on every state from before is old. The first time with the lineage the
     /// setup has stored.
     pub fn start(&self, store: &Store) -> Done<()> {
-        let new = match store.first_lineage()? {
-            Some(first) => first,
+        let first = store.first_lineage()?;
+        let new = match &first {
+            Some(first) => first.clone(),
             None => Lineage::new()?,
         };
         // after a crash in between the store's is the old one
-        self.write(&new).map_err(|e| Fail::io("marker file", e))?;
+        self.write(&new, |m| first.as_ref().is_none_or(|first| m == first)).map_err(failed)?;
         Ok(store.start_lineage(&new)?)
     }
 
     pub fn update(&self, store: &Store) -> Result<(), store::Error> {
         match store.lineage()? {
-            Some(lineage) => Ok(self.write(&lineage)?),
+            Some(lineage) => Ok(self.write(&lineage, |m| m.id == lineage.id)?),
             None => Ok(()),
         }
     }
@@ -112,23 +111,18 @@ impl Marker {
         }
     }
 
-    fn write(&self, lineage: &Lineage) -> io::Result<()> {
-        // nobody else's, whatever lies there
-        let mut random = [0u8; 8];
-        getrandom::getrandom(&mut random).map_err(io::Error::other)?;
-        let new = beside(&self.0, &format!(".{:016x}.new", u64::from_ne_bytes(random)));
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-        let mut put = || {
-            writeln!(file, "{HEAD} {} {}", lineage.id, lineage.commits)?;
-            file.sync_all()?;
-            fs::rename(&new, &self.0)
-        };
-        put().inspect_err(|_| drop(fs::remove_file(&new)))?;
-        File::open(self.0.parent().unwrap_or(Path::new("/")))?.sync_all()
+    /// Over nothing, or over a marker that is `own`.
+    fn write(&self, lineage: &Lineage, own: impl Fn(&Lineage) -> bool) -> io::Result<()> {
+        let there = self.read()?;
+        if there.as_ref().is_some_and(|text| !parse(text).is_some_and(|m| own(&m))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the marker is not this state's"));
+        }
+        let text = format!("{HEAD} {} {}\n", lineage.id, lineage.commits);
+        file::put(&self.0, text.as_bytes(), there.is_some())
     }
 }
 
-/// Nothing there, nothing in it, or a marker.
+/// Nothing there, or a marker.
 fn ours(path: &Path) -> io::Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
@@ -139,7 +133,11 @@ fn ours(path: &Path) -> io::Result<bool> {
     }
     let mut head = Vec::new();
     File::open(path)?.take(HEAD.len() as u64).read_to_end(&mut head)?;
-    Ok(head.is_empty() || head == HEAD.as_bytes())
+    Ok(head == HEAD.as_bytes())
+}
+
+fn failed(e: io::Error) -> Fail {
+    Fail::io("marker file", e)
 }
 
 fn parse(text: &str) -> Option<Lineage> {

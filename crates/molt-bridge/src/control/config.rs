@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use super::{Done, Fail};
+use crate::file::beside;
 use crate::flow::fair::Limits;
 use crate::flow::gate::Gate;
 use crate::net::{Client, Dialer};
@@ -161,13 +162,6 @@ impl Config {
         };
         Client::new(&self.telegram, dialer).map_err(|_| refused())
     }
-}
-
-/// The same name with `more` at its end.
-pub(super) fn beside(path: &Path, more: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(more);
-    name.into()
 }
 
 /// Without links and dots, also if its end does not exist yet.

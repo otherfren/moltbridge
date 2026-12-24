@@ -43,7 +43,7 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     let request = s.message(&key).expect("read").expect("message").request_id.expect("id");
     s.store_answer(&NewAnswer { request_id: request, ..answer("a", &["one", "two"]) }).expect("answer");
     s.mark_part("a", 0, PartMark::Sending).expect("sending");
-    refused("uncertain");
+    refused("being sent");
     s.mark_part("a", 0, PartMark::Uncertain).expect("uncertain");
     refused("uncertain");
     assert!(s.resolve("a", 1, true).is_err(), "the other part");

@@ -131,4 +131,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_marker_replaces_nothing_but_itself() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| tmp.path().join(name);
+        create_key_file(&path("key")).expect("key");
+        let store = Store::create(&path("data"), &path("key")).expect("store");
+        let marker = Marker::new(&path("marker")).expect("marker");
+        marker.check_unclaimed(Some(&store)).expect("free");
+        // another setup makes its key there after that check
+        create_key_file(&path("marker")).expect("key");
+        let theirs = fs::read(path("marker")).expect("key");
+        let (bot, key) = (Bot { id: 42, token: Private::new("42:x") }, Private::new("mrk_0123456789abcdef_x"));
+        let finish = || finish(&store, &marker, &bot, "name", &key, false);
+        assert!(finish().is_err());
+        assert_eq!(fs::read(path("marker")).expect("kept"), theirs);
+        fs::remove_file(path("marker")).expect("remove");
+        finish().expect("repeated");
+        marker.update(&store).expect("its own");
+
+        let another = "molt-bridge state 0123456789abcdef 5\n";
+        for theirs in [&theirs[..], another.as_bytes(), b""] {
+            fs::write(path("marker"), theirs).expect("write");
+            assert!(marker.update(&store).is_err());
+            assert_eq!(fs::read(path("marker")).expect("kept"), theirs);
+        }
+        let left = fs::read_dir(tmp.path()).expect("dir").count();
+        assert_eq!(left, 3, "data, key and marker");
+    }
 }

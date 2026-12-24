@@ -516,7 +516,7 @@ async fn customers_are_blocked_and_removed() {
     b.telegram.stall_reply(ANNA, true);
     b.good(&["unblock", &anna]).await;
     until("sent", || b.sent() == 1).await;
-    b.bad(&["remove", &anna], 1, "uncertain answer").await;
+    b.bad(&["remove", &anna], 1, "being sent").await;
     b.telegram.stall_reply(ANNA, false);
     until("confirmed", || b.door.confirmed().contains(&answer)).await;
     b.until_status("confirmed", |s| s["answers"]["unconfirmed"] == 0).await;
