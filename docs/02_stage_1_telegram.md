@@ -110,8 +110,11 @@ white space, else between graphemes. The white space at a cut is in no part, and
 that shows nothing: white space, control characters, Unicode's default-ignorable code
 points, U+2800. One message a second to each customer, 30 in all.
 
-The door's word counts per run: a stored answer goes once the queue or a result showed in
-this run that it still holds, a DAO message once the queue was read. The others go on.
+The door's word counts per run: a stored answer or DAO message goes once the queue, or
+reading it, showed in this run that it still holds. The others go on.
+
+The bridge keeps facts only: the last list, what reading showed, tries, pauses, clocks and the
+store. What is to be done is found anew from them before each step, never kept.
 
 The queue, all entries to be read and all confirmations stand in one line, and each try
 moves to the end. So nothing is tried twice while something else that is ready has not been
@@ -125,7 +128,8 @@ whatever failed: a refusal, a 404, a replaced answer, no door, or an unknown req
 concerns all customers whose request id is not stored yet). It stops only when nothing waits
 for them any more. Past 10 minutes nothing holds back anything of theirs, so after a longer
 outage of the door their messages can arrive in another order.
-`flow/answers/tests/oracle.rs` judges random days by these rules.
+`flow/answers/tests/oracle.rs` judges random days by these rules; the days run the real
+store, scheduler and sending against a made-up door and Telegram.
 Only the operator ends the hold of an uncertain part. The one exception to the order: a
 message listed without `about` holds nobody until it is read, because nobody knows whose
 it is. What reading it told is kept, and if an earlier entry holds that customer it waits
@@ -150,10 +154,10 @@ after the pause ends this.
 | answer to a delivery report | confirmed, goes to nobody |
 | newer answer to a request | drops what is not sent of the older one, follows what is. If only a result names it, it waits for its place in the queue |
 
-A stored answer that leaves the queue unsent is looked up once: it is sent if it still
-holds, also after its text expired at the door. A withdrawn answer stays withdrawn when a
-send of it fails late, until the door lists it again. An answer waits for a customer who is
-gone without a time limit.
+A stored answer or message that is unsent and not in the queue is looked up once, also when
+the queue cannot be read: it is sent if it still holds, also after its text expired at the
+door. A withdrawn answer stays withdrawn when a send of it fails late, until the door lists it
+again. An answer waits for a customer who is gone without a time limit.
 
 **Delivery reports.** One per answer, stored in the commit that finds it uncertain or
 failed: `json` with `kind` "delivery", `outcome`, `request` and `answer` (or `message`),
