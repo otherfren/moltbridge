@@ -1,0 +1,146 @@
+use serde::{Deserialize, Serialize};
+
+use super::seal::{IdempotencyKey, Private, TelegramId};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bot {
+    pub id: i64,
+    pub token: Private,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoorKey {
+    pub generation: u32,
+    pub secret: Private,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomerState {
+    Active,
+    Blocked,
+    Left,
+}
+
+/// What Telegram last said about the customer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub first_name: Private,
+    pub last_name: Option<Private>,
+    pub username: Option<Private>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Customer {
+    pub user_id: TelegramId,
+    pub profile: Profile,
+    pub state: CustomerState,
+}
+
+/// One Telegram message or edit, as intake hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMessage {
+    pub chat_id: TelegramId,
+    pub message_id: i64,
+    pub edit_date: Option<i64>,
+    pub text: Option<Private>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxState {
+    New,
+    Submitting,
+    Open,
+    Closed,
+}
+
+/// The request body, repeated byte for byte with the key it was first sent with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBody {
+    pub json: Private,
+    pub key_generation: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxRecord {
+    /// Arrival order across all customers.
+    pub seq: u64,
+    pub key: IdempotencyKey,
+    pub chat_id: TelegramId,
+    pub message_id: i64,
+    pub edit_date: Option<i64>,
+    pub text: Option<Private>,
+    pub body: Option<StoredBody>,
+    pub request_id: Option<String>,
+    pub state: InboxState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestRecord {
+    pub request_id: String,
+    pub key: IdempotencyKey,
+    pub chat_id: TelegramId,
+    pub message_id: i64,
+    /// Ids of the stored answers and DAO messages, oldest first.
+    pub answers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAnswer {
+    /// Answer or DAO message id.
+    pub id: String,
+    pub request_id: String,
+    /// True for an answer, false for a DAO message about a request still open.
+    pub closes_request: bool,
+    pub parts: Vec<Private>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartMark {
+    Pending,
+    Sending,
+    /// `None` when an operator resolved an uncertain part.
+    Sent { message_id: Option<i64> },
+    Uncertain,
+    Failed,
+}
+
+impl PartMark {
+    pub fn is_settled(self) -> bool {
+        matches!(self, PartMark::Sent { .. } | PartMark::Failed)
+    }
+
+    pub fn may_become(self, next: PartMark) -> bool {
+        use PartMark::*;
+        matches!(
+            (self, next),
+            (Pending, Sending | Failed)
+                // back to pending only when it is certain that nothing was sent
+                | (Sending, Pending | Sent { .. } | Uncertain | Failed)
+                | (Uncertain, Sent { .. } | Failed)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub text: Option<Private>,
+    pub mark: PartMark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub seq: u64,
+    pub id: String,
+    pub request_id: String,
+    pub chat_id: TelegramId,
+    pub parts: Vec<Part>,
+}
+
+impl OutboxRecord {
+    pub fn is_settled(&self) -> bool {
+        self.parts.iter().all(|p| p.mark.is_settled())
+    }
+}

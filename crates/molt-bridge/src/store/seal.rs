@@ -1,0 +1,216 @@
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::{Error, Result};
+
+const NONCE_LEN: usize = 24;
+const DOMAIN: &str = "moltbridge-store-v1";
+
+/// A secret or a customer's text: `Debug` hides it, dropping wipes it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Private(Zeroizing<String>);
+
+impl Private {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(Zeroizing::new(s.into()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Private {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Private(..)")
+    }
+}
+
+/// A Telegram user or chat id. `Debug` hides it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TelegramId(pub i64);
+
+impl fmt::Debug for TelegramId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TelegramId(..)")
+    }
+}
+
+/// `tg1:` and an HMAC; tells nothing about the message, so it may be logged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Table {
+    Meta,
+    Customers,
+    Inbox,
+    Requests,
+    Outbox,
+}
+
+impl Table {
+    pub(super) const ALL: [Table; 5] =
+        [Table::Meta, Table::Customers, Table::Inbox, Table::Requests, Table::Outbox];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Table::Meta => "meta",
+            Table::Customers => "customers",
+            Table::Inbox => "inbox",
+            Table::Requests => "requests",
+            Table::Outbox => "outbox",
+        }
+    }
+}
+
+type Key = Zeroizing<[u8; 32]>;
+
+struct TableKeys {
+    seal: Key,
+    index: Key,
+}
+
+pub(super) struct Sealer {
+    tables: [TableKeys; 5],
+    idempotency: Key,
+}
+
+impl Sealer {
+    pub(super) fn new(key: &[u8; 32]) -> Self {
+        let hk = Hkdf::<Sha256>::new(None, key);
+        let derive = |label: &str| {
+            let mut out = Zeroizing::new([0u8; 32]);
+            hk.expand(format!("{DOMAIN}/{label}").as_bytes(), &mut *out)
+                .expect("32 bytes is a valid HKDF length");
+            out
+        };
+        Self {
+            tables: Table::ALL.map(|t| TableKeys {
+                seal: derive(&format!("seal/{}", t.name())),
+                index: derive(&format!("index/{}", t.name())),
+            }),
+            idempotency: derive("idempotency"),
+        }
+    }
+
+    pub(super) fn record_key(&self, t: Table, id: &[u8]) -> [u8; 32] {
+        hmac(&self.tables[t as usize].index, &[id])
+    }
+
+    /// `nonce || ciphertext`, bound to its table and record key.
+    pub(super) fn seal(&self, t: Table, record_key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::getrandom(&mut nonce).map_err(|_| Error::Random)?;
+        let ct = self
+            .cipher(t)
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &aad(t, record_key) })
+            .map_err(|_| Error::Malformed(t.name()))?;
+        Ok([nonce.as_slice(), &ct].concat())
+    }
+
+    pub(super) fn open(&self, t: Table, record_key: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let (nonce, ct) = blob.split_at_checked(NONCE_LEN).ok_or(Error::Unseal(t.name()))?;
+        self.cipher(t)
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &aad(t, record_key) })
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Unseal(t.name()))
+    }
+
+    /// Part of the protocol with the door: a change here duplicates open requests.
+    pub(super) fn idempotency_key(
+        &self,
+        bot: i64,
+        chat: TelegramId,
+        message: i64,
+        edit_date: Option<i64>,
+        text: Option<&str>,
+    ) -> IdempotencyKey {
+        let digest = text.map(Sha256::digest);
+        let mac = hmac(
+            &self.idempotency,
+            &[
+                &bot.to_le_bytes(),
+                &chat.0.to_le_bytes(),
+                &message.to_le_bytes(),
+                &edit_date.unwrap_or(0).to_le_bytes(),
+                digest.as_ref().map_or(&[], |d| d.as_slice()),
+            ],
+        );
+        IdempotencyKey(mac.iter().fold("tg1:".to_owned(), |s, b| s + &format!("{b:02x}")))
+    }
+
+    fn cipher(&self, t: Table) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new((&*self.tables[t as usize].seal).into())
+    }
+}
+
+fn aad(t: Table, record_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in [t.name().as_bytes(), record_key] {
+        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+fn hmac(key: &Key, fields: &[&[u8]]) -> [u8; 32] {
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(&**key).expect("HMAC takes a key of any length");
+    for field in fields {
+        mac.update(&(field.len() as u32).to_le_bytes());
+        mac.update(field);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// Writes a new random key file, mode 0600. Never replaces one.
+pub fn create_key_file(path: &Path) -> Result<()> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *key).map_err(|_| Error::Random)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(&*key)?;
+    file.sync_all()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn load_key_file(path: &Path, data_dir: &Path) -> Result<Key> {
+    let path = fs::canonicalize(path)?;
+    if path.starts_with(fs::canonicalize(data_dir)?) {
+        return Err(Error::KeyFile("inside the data directory"));
+    }
+    // checked before the open, which would block on a pipe
+    if !fs::metadata(&path)?.is_file() {
+        return Err(Error::KeyFile("not a regular file"));
+    }
+    let file = File::open(&path)?;
+    if file.metadata()?.permissions().mode() & 0o177 != 0 {
+        return Err(Error::KeyFile("permissions wider than 0600"));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(64));
+    file.take(33).read_to_end(&mut bytes)?;
+    let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| Error::KeyFile("not 32 bytes"))?;
+    Ok(Zeroizing::new(key))
+}
