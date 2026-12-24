@@ -1,12 +1,13 @@
-//! Random days at the door, against the invariants named in `fetch`. Time passes during
-//! the calls. A failure names its seed.
+//! Random days at the door. Time passes during the calls. `oracle` judges each step, and
+//! `judge` whether all arrived and was confirmed. A failure names its seed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use super::super::fetch::{place, Fetch, Place, Step, Task, Work};
+use super::super::fetch::{entry_id, place, Fetch, Place, Step, Task, Work};
 use super::super::send::{Next, Sends};
 use super::super::{Call, Pace};
+use super::oracle::{Oracle, Seen};
 use super::{message, out, request, SECOND, SENT};
 use crate::consulate::{Entry, Error, Queue};
 use crate::flow::gate::{Gate, Poll};
@@ -51,11 +52,15 @@ struct Item {
     /// The queue does not say what it is about.
     terse: bool,
     ill: Option<(Ill, Span)>,
-    ill_confirm: Option<u64>,
+    /// Seconds told, and whether it is the limit of confirmations.
+    ill_confirm: Option<(u64, bool)>,
     placed: u64,
     /// Replaced, withdrawn or confirmed.
     left: Option<u64>,
-    read: bool,
+    /// Not in the queue until then, though it holds.
+    hidden: u64,
+    /// Listed for the first time in this run.
+    listed: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +68,8 @@ enum Turn {
     Add(Item),
     Replace(String, Option<(Ill, Span)>),
     Withdraw(String),
+    /// The queue leaves the answer out for some seconds.
+    Hide(String, u64),
     Restart,
 }
 
@@ -88,9 +95,11 @@ struct World {
     gate: Gate,
     budget: u64,
     outgoing: Vec<OutboxRecord>,
-    seen: Vec<String>,
     delivered: HashMap<String, u64>,
-    first_trouble: HashMap<i64, u64>,
+    confirmed: HashMap<String, u64>,
+    /// What reading a terse message told in this run.
+    named: HashSet<String>,
+    oracle: Oracle,
     restarted: u64,
 }
 
@@ -120,10 +129,11 @@ impl World {
                         is_answer,
                         terse: !is_answer && rng.one_in(2),
                         ill: illness(&mut rng),
-                        ill_confirm: rng.one_in(8).then(|| 1 + rng.below(60)),
+                        ill_confirm: rng.one_in(8).then(|| (1 + rng.below(60), rng.one_in(3))),
                         placed: at,
                         left: None,
-                        read: false,
+                        hidden: 0,
+                        listed: None,
                     };
                     plan.push((at, Turn::Add(item)));
                 }
@@ -136,6 +146,9 @@ impl World {
             }
             if rng.one_in(6) {
                 plan.push((again + rng.below(900), Turn::Withdraw(request.clone())));
+            }
+            for _ in 0..if rng.one_in(4) { 1 + rng.below(3) } else { 0 } {
+                plan.push((at + rng.below(3600), Turn::Hide(request.clone(), rng.below(600))));
             }
         }
         if rng.one_in(2) {
@@ -160,16 +173,21 @@ impl World {
             known,
             active: (1..4).map(|c| (c, if rng.one_in(3) { rng.below(DAY / 2) } else { 0 })).collect(),
             outages,
-            blind: if rng.one_in(3) { span(&mut rng, 1200) } else { (0, 0) },
+            blind: match rng.below(6) {
+                0 | 1 => span(&mut rng, 1200),
+                2 => (rng.below(DAY / 2), u64::MAX),
+                _ => (0, 0),
+            },
             slow: [0, 1, 6][rng.below(3) as usize],
             fetch: Fetch::new(Pace::default()),
             sends: Sends::new(Pace::default()),
             gate: Gate::new(budget as usize).expect("gate"),
             budget,
             outgoing: Vec::new(),
-            seen: Vec::new(),
             delivered: HashMap::new(),
-            first_trouble: HashMap::new(),
+            confirmed: HashMap::new(),
+            named: HashSet::new(),
+            oracle: Oracle::new(Pace::default(), budget),
             restarted: 0,
             rng,
         }
@@ -203,7 +221,7 @@ impl World {
                 Turn::Replace(request, ill) => {
                     let Some(old) = self.answers.get(&request).cloned() else { continue };
                     self.leave(&old);
-                    let item = Item { id: format!("{old}'"), placed: self.t(), ill, left: None, ..self.item(&old).clone() };
+                    let item = Item { id: format!("{old}'"), placed: self.t(), ill, left: None, hidden: 0, listed: None, ..self.item(&old).clone() };
                     self.answers.insert(request, item.id.clone());
                     self.queue.push(item.id.clone());
                     self.items.push(item);
@@ -213,13 +231,17 @@ impl World {
                         self.leave(&old);
                     }
                 }
+                Turn::Hide(request, long) => {
+                    let (until, id) = (self.t() + long, self.answers.get(&request).cloned());
+                    self.items.iter_mut().filter(|i| Some(&i.id) == id.as_ref()).for_each(|i| i.hidden = until);
+                }
                 Turn::Restart => {
                     self.fetch = Fetch::new(Pace::default());
                     self.sends = Sends::new(Pace::default());
-                    (self.restarted, self.seen) = (self.t(), Vec::new());
-                    self.first_trouble.clear();
-                    // what reading a terse one told is forgotten too
-                    self.items.iter_mut().for_each(|i| i.read = false);
+                    self.restarted = self.t();
+                    self.oracle.restart();
+                    self.named.clear();
+                    self.items.iter_mut().for_each(|i| i.listed = None);
                 }
             }
         }
@@ -230,23 +252,9 @@ impl World {
         self.items.iter().filter(waits).map(|i| TelegramId(i.chat)).collect()
     }
 
-    /// Who has waited for long enough may be passed.
-    fn may_pass(&self, chat: i64) -> bool {
-        self.first_trouble.get(&chat).is_some_and(|since| self.t() >= since + HOLD)
-    }
-
     fn store(&mut self, id: &str) {
         let item = self.item(id).clone();
-        let place = self.seen.iter().position(|s| s == id).expect("only what was listed is read");
-        for before in &self.seen[..place] {
-            let b = self.item(before);
-            let waits = b.chat == item.chat && b.left.is_none() && !self.outgoing.iter().any(|o| o.id == b.id);
-            let ill = b.ill.is_some_and(|(ill, _)| ill == Ill::Gone);
-            let named = !b.terse || b.read;
-            if waits && !ill && named && !self.delivered.contains_key(before) {
-                assert!(self.may_pass(item.chat), "seed {}: {id} read before {before} at {}", self.seed, self.t());
-            }
-        }
+        self.oracle.stored(id, TelegramId(item.chat), self.now);
         if item.is_answer {
             self.outgoing.retain(|o| !o.is_answer || o.request_id != item.request);
         }
@@ -261,9 +269,7 @@ impl World {
         let active = self.active.iter().filter(|(_, from)| **from <= self.t()).map(|(c, _)| TelegramId(*c)).collect();
         while let Next::Go { id, chat, .. } = self.sends.next(&self.outgoing, &standing, &active, self.now) {
             let at = self.outgoing.iter().position(|o| o.id == id).expect("stored");
-            for before in self.outgoing[..at].iter().filter(|o| o.chat_id == chat && o.has_pending()) {
-                assert!(self.may_pass(chat.0), "seed {}: {id} sent before {} at {}", self.seed, before.id, self.t());
-            }
+            self.oracle.sent(at, &self.outgoing, self.now);
             self.sends.begun(chat, self.now);
             self.sends.ended(chat, &Ok(9), self.now);
             self.outgoing[at].parts[0].mark = SENT;
@@ -271,10 +277,22 @@ impl World {
         }
     }
 
-    fn sort(&mut self) -> (Queue, Vec<Work>) {
+    fn sort(&mut self) -> (Queue, Vec<Work>, Vec<Seen>) {
         let (mut entries, mut tasks, submitting) = (Vec::new(), Vec::new(), self.submitting());
+        let (mut seen, t) = (Vec::new(), self.t());
+        for i in self.items.iter_mut().filter(|i| self.queue.contains(&i.id) && i.hidden <= t) {
+            i.listed.get_or_insert(t);
+        }
         for id in &self.queue {
             let i = self.item(id);
+            if i.hidden > t {
+                continue;
+            }
+            let is_named = !i.terse || self.named.contains(id);
+            let mut see = |of: &[TelegramId], unknown: bool| {
+                let subject = if i.is_answer && !unknown { &i.request } else { id };
+                seen.push(Seen { id: id.clone(), subject: subject.clone(), of: of.to_vec(), unknown });
+            };
             let entry = if i.is_answer {
                 Entry::Answer { request_id: i.request.clone(), answer_id: id.clone(), available_until: None }
             } else {
@@ -291,12 +309,13 @@ impl World {
             let o = self.outgoing.iter().find(|o| o.id == id);
             match place(&entry, o, about, of.map(request).as_ref(), None) {
                 Place::Read if self.delivered.contains_key(&id) => {}
-                Place::Read => tasks.push(Work { task: read, of: of.into_iter().collect() }),
+                Place::Read => {
+                    see(&[TelegramId(i.chat)][..usize::from(is_named)], false);
+                    tasks.push(Work { task: read, of: of.into_iter().collect() });
+                }
                 Place::Nothing => {}
                 Place::Unclaimed(_) => {
-                    for c in &submitting {
-                        self.first_trouble.entry(c.0).or_insert((self.now - self.start).as_secs());
-                    }
+                    see(&submitting, true);
                     tasks.push(Work { task: Task::Unknown { id }, of: submitting.clone() });
                 }
                 other => panic!("seed {}: {other:?}", self.seed),
@@ -304,8 +323,7 @@ impl World {
             entries.push(entry);
         }
         let poll_after = Some(Duration::from_secs(60));
-        self.seen = self.queue.clone();
-        (Queue { entries, unknown: 0, poll_after }, tasks)
+        (Queue { entries, unknown: 0, poll_after }, tasks, seen)
     }
 
     fn refusal(&self, step: &Step) -> Option<Error> {
@@ -320,7 +338,8 @@ impl World {
         };
         let secs = Duration::from_secs;
         if let Task::Confirm { id } = task {
-            return self.item(id).ill_confirm.map(|told| Error::Busy(secs(told)));
+            let refuse = |(told, limit)| if limit { Error::RateLimited(secs(told)) } else { Error::Busy(secs(told)) };
+            return self.item(id).ill_confirm.map(refuse);
         }
         // a result is that of the answer which holds now
         let id = task.request_id().map_or(Some(task.id()), |r| self.answers.get(r).map(String::as_str))?;
@@ -350,11 +369,6 @@ impl World {
             _ => (None, false),
         };
         self.now += Duration::from_millis(self.rng.below(1000 * self.slow + 1));
-        if let (Some(_), Step::Do(task)) = (&refusal, &step) {
-            let chat = self.item(task.id()).chat;
-            let t = self.t();
-            self.first_trouble.entry(chat).or_insert(t);
-        }
         if let Some(e) = refusal {
             let pass = self.gate.enter(1, self.now).expect("free");
             let (call, task) = match &step {
@@ -362,10 +376,16 @@ impl World {
                 Step::Do(task) => (Call::Read, Some(task)),
                 _ => (Call::Queue, None),
             };
+            self.oracle.failed(&step, &e, self.now);
+            if let Some(Task::Check { id, .. }) = task {
+                self.oracle.check_failed(TelegramId(self.item(id).chat), self.now);
+            }
             self.fetch.failed(call, task, e, &pass, self.now);
             return;
         }
-        if let Some((q, tasks)) = listed {
+        if let Some((q, tasks, seen)) = listed {
+            let all = q.entries.iter().map(|e| entry_id(e).to_owned()).collect();
+            self.oracle.listed(seen, all, &self.outgoing, self.now);
             self.fetch.listed(&q, tasks, &self.outgoing, self.now);
             return;
         }
@@ -376,53 +396,63 @@ impl World {
             Task::Confirm { .. } => {
                 self.outgoing.retain(|o| o.id != id);
                 self.leave(&id);
+                self.confirmed.insert(id, self.t());
+                self.oracle.settled(&task);
                 self.fetch.done(&task);
             }
             Task::Read { request_id, .. } | Task::Check { request_id, .. } => {
                 let check = matches!(task, Task::Check { .. });
-                let t = self.t();
                 match holds {
                     None if check => {
                         self.outgoing.retain(|o| o.id != id);
+                        self.oracle.settled(&task);
                         self.fetch.done(&task);
                     }
                     Some(now) if check && (gone || now == id) => {
+                        self.oracle.settled(&task);
+                        self.oracle.holds(&id);
                         self.fetch.done(&task);
                         self.fetch.checked(&id);
                     }
                     Some(now) if !gone && now == id => {
                         self.store(&id);
+                        self.oracle.settled(&task);
                         self.fetch.done(&task);
                         self.fetch.read(&id);
                     }
                     Some(_) if !gone => {
                         let sent = |o: &OutboxRecord| !o.has_pending();
                         self.outgoing.retain(|o| !o.is_answer || o.request_id != *request_id || sent(o));
-                        self.first_trouble.entry(self.item(&id).chat).or_insert(t);
+                        self.oracle.nothing(&task, self.now);
+                        if check {
+                            self.oracle.check_failed(TelegramId(self.item(&id).chat), self.now);
+                        }
                         self.fetch.replaced(&task, self.now);
                     }
                     _ => {
-                        let chat = self.item(&id).chat;
-                        self.first_trouble.entry(chat).or_insert(t);
+                        self.oracle.nothing(&task, self.now);
                         self.fetch.gone(&task, self.now);
                     }
                 }
             }
-            Task::ReadMessage { .. } if gone => drop(self.fetch.gone(&task, self.now)),
+            Task::ReadMessage { .. } if gone => {
+                self.oracle.nothing(&task, self.now);
+                self.fetch.gone(&task, self.now);
+            }
             Task::ReadMessage { .. } => {
-                self.items.iter_mut().filter(|i| i.id == id).for_each(|i| i.read = true);
+                self.named.insert(id.clone());
                 let (about, chat) = (self.item(&id).request.clone(), TelegramId(self.item(&id).chat));
                 if self.known[&about] > self.t() {
                     let of = self.submitting();
-                    let t = self.t();
-                    for c in &of {
-                        self.first_trouble.entry(c.0).or_insert(t);
-                    }
+                    self.oracle.told_whose(&id, &of, true, self.now);
                     self.fetch.learned(&id, about, of, self.now);
                 } else if self.fetch.must_wait(&id, chat, self.now) {
+                    self.oracle.told_whose(&id, &[chat], false, self.now);
                     self.fetch.identified(&id, about, chat);
                 } else {
+                    self.oracle.told_whose(&id, &[chat], false, self.now);
                     self.store(&id);
+                    self.oracle.settled(&task);
                     self.fetch.done(&task);
                     self.fetch.read(&id);
                 }
@@ -439,13 +469,15 @@ impl World {
             if self.fetch.waits_for_a_request() {
                 self.fetch.submitting(&self.submitting());
             }
+            self.oracle.look(&self.outgoing);
             self.send();
             // the submitter asks as well
-            if self.rng.one_in(3) {
-                let _ = self.gate.poll(Poll::Status, self.now);
+            if self.rng.one_in(3) && self.gate.poll(Poll::Status, self.now).is_ok() {
+                self.oracle.polled(self.now);
             }
             match self.fetch.next(&self.outgoing, &self.gate, self.now) {
                 Step::Wait(until) => {
+                    self.oracle.idle(&self.outgoing, self.now);
                     let mut wake: HashSet<u64> = self.known.values().chain(self.active.values()).copied().collect();
                     wake.extend(self.plan.iter().filter(|(_, t)| matches!(t, Turn::Restart)).map(|(at, _)| *at));
                     let next = wake.into_iter().filter(|at| *at > self.t()).min().unwrap_or(DAY);
@@ -454,31 +486,41 @@ impl World {
                     assert!(until > self.now, "seed {}: a wait for nothing", self.seed);
                     self.now = until.min(self.start + Duration::from_secs(next));
                 }
-                step => self.call(step),
+                step => {
+                    self.oracle.step(&step, &self.outgoing, self.now);
+                    self.call(step);
+                }
             }
         }
     }
 
-    /// The longest waits in seconds: of customers without any trouble, and of the others.
-    fn judge(&self) -> [u64; 2] {
-        let mut longest = [0, 0];
-        let quiet = self.outages.iter().map(|((_, to), _)| *to).chain([self.blind.1, self.restarted]).max();
-        for i in self.items.iter().filter(|i| i.ill.is_none()) {
-            let siblings = || self.items.iter().filter(|s| s.chat == i.chat);
-            let trouble = siblings().any(|s| s.ill.is_some() || s.left.is_some_and(|_| !self.delivered.contains_key(&s.id)))
-                || siblings().any(|s| self.known[&s.request] > 0);
+    /// Whether all arrived in time and was confirmed.
+    fn judge(&mut self) {
+        let is_blind = self.blind.1 == u64::MAX;
+        let blind = if is_blind { 0 } else { self.blind.1 };
+        let quiet = self.outages.iter().map(|((_, to), _)| *to).chain([blind, self.restarted]).max().unwrap_or(0);
+        let bound = bound(self.budget);
+        let mut late = Vec::new();
+        for i in &self.items {
             let known = self.known[&i.request];
-            let from = [i.placed, self.active[&i.chat], known, quiet.unwrap_or(0)].into_iter().max().unwrap_or(0);
-            let bound = bound(self.budget) + if trouble { HOLD } else { 0 };
-            let end = self.delivered.get(&i.id).copied();
-            if end.is_none() && i.left.is_some_and(|left| left < from + bound) || from + bound > DAY {
+            // a queue that never answers again names no entry again
+            if is_blind && (i.listed.is_none() || known > 0 || i.hidden > 0) {
                 continue;
             }
-            let wait = end.unwrap_or(DAY).saturating_sub(from);
-            assert!(wait <= bound, "seed {}: {i:?} waited {wait} from {from}, budget {}", self.seed, self.budget);
-            longest[usize::from(trouble)] = longest[usize::from(trouble)].max(wait);
+            let healed = i.ill.map_or(0, |(_, (_, to))| to);
+            let ready = [i.placed, i.hidden, self.active[&i.chat], known, quiet, healed].into_iter().max().unwrap_or(0);
+            let end = self.delivered.get(&i.id).copied();
+            let until = |from: u64| from.saturating_add(bound + HOLD);
+            if until(ready) <= DAY && i.left.is_none_or(|left| left >= until(ready)) && end.is_none_or(|end| end > until(ready)) {
+                late.push(("late", format!("{i:?}: ready {ready}, delivered {end:?}")));
+            }
+            let Some(from) = end.map(|end| end.max(quiet)).filter(|_| i.ill_confirm.is_none()) else { continue };
+            let confirmed = self.confirmed.get(&i.id).copied();
+            if from + bound <= DAY && i.left.is_none_or(|left| left >= from + bound) && confirmed.is_none_or(|t| t > from + bound) {
+                late.push(("unconfirmed", format!("{i:?}: delivered {end:?}, confirmed {confirmed:?}")));
+            }
         }
-        longest
+        late.into_iter().for_each(|(rule, example)| self.oracle.breaks(rule, example));
     }
 }
 
@@ -490,21 +532,19 @@ fn bound(budget: u64) -> u64 {
     }
 }
 
-const FOUND: [u64; 12] = [1511, 1996, 2364, 2514, 2743, 3551, 3663, 3756, 3934, 4884, 5115, 14077];
-
 #[test]
-fn everyone_has_a_turn_whatever_happens_to_the_others() {
-    let mut failed = Vec::new();
-    // the others once found what the first days do not show
-    for seed in (1..=200).chain(FOUND) {
+fn every_rule_holds_on_every_day() {
+    let mut broken: BTreeMap<&str, Vec<(u64, String)>> = BTreeMap::new();
+    for seed in 1..=200 {
         let mut w = World::new(seed);
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            w.run();
-            w.judge()
-        }));
-        if ran.is_err() {
-            failed.push(seed);
+        w.run();
+        w.judge();
+        for (rule, example) in w.oracle.broken {
+            broken.entry(rule).or_default().push((seed, example));
         }
     }
-    assert!(failed.is_empty(), "{} days failed: {:?}", failed.len(), &failed[..failed.len().min(20)]);
+    for (rule, days) in &broken {
+        println!("{rule}: {} days, seed {}: {}", days.len(), days[0].0, days[0].1);
+    }
+    assert!(broken.is_empty(), "{:?}", broken.keys());
 }

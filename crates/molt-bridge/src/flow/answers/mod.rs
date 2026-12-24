@@ -22,7 +22,7 @@ pub struct Pace {
     /// Between two looks at the queue when the door names no time.
     pub queue: Duration,
     /// How long an entry that cannot be read holds back the later ones of its customer, from
-    /// its first failure on.
+    /// the first failure for them on.
     pub hold: Duration,
     /// Between two messages to one customer.
     pub chat: Duration,
