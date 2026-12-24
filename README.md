@@ -58,7 +58,7 @@ until the door says so, and may reach the DAO only after the block. `status` cou
 
 `--json` prints one line for machines. Token and key come from a prompt, from stdin (one line
 each, the token first) or from `--token-file` and `--api-key-file`, never from arguments.
-Such a file must be yours with mode 0600; a pipe is taken as it is.
+Such a file must be yours with mode 0600; a pipe is taken as it is, a terminal is asked.
 Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
 **Trust the host.** The door proves nothing about itself: the API key and the customers'
@@ -70,7 +70,8 @@ Leave `marker_file` out: it notices a state with fewer commits than it recorded,
 setup, and its own absence. Such a state can repeat messages and requests, so it starts only
 with `molt-bridge run --accept-restored-state`. Not noticed: a copy with all the commits, such
 as of the stopped bridge, used with the same marker; a marker restored or copied together with
-the state, as by a snapshot of the machine. Never run two copies.
+the state, as by a snapshot of the machine. Never run two copies. Every bridge needs a marker
+of its own: `setup` refuses one that exists.
 
 **Key file as a systemd credential.** Add
 `LoadCredential=store.key:/etc/molt-bridge/store.key` (or `LoadCredentialEncrypted=`) to the

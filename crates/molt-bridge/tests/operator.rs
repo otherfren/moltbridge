@@ -375,17 +375,18 @@ impl Bench {
 
 #[tokio::test]
 async fn a_message_in_doubt_is_the_operators_decision() {
-    use door::{Break::Cut, Fault::{After, Before}, Route::Submit};
+    use door::{Point::{After, Before}, Route::Submit};
     let mut b = Bench::new().await;
     b.setup().await;
     let run = b.start("run.log").await;
     b.admit().await;
 
-    // taken, but the reply is lost, and the key dies before the repeat
-    b.door.fault(Submit, After(Cut));
+    // taken, but the key dies before the reply, which is lost
+    let mut held = b.door.barrier(Submit, After);
     b.telegram.message(&b.anna(), QUESTION);
-    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    held.reached().await;
     b.renew(1).await;
+    drop(held);
     let m = b.undecided("1-2").await;
     assert!(b.good(&["status"]).await.contains(&format!("{m} 1-2")));
     b.bad(&["decide", &m, "1-1", "again"], 1, "1-2").await;
@@ -397,15 +398,17 @@ async fn a_message_in_doubt_is_the_operators_decision() {
     b.bad(&["decide", &m, "1-2", "again"], 1, "not undecided").await;
 
     // lost under one key, sent again, lost under the next one
-    b.door.fault(Submit, Before(Cut));
+    let mut held = b.door.barrier(Submit, Before);
     b.telegram.message(&b.anna(), QUESTION);
-    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    held.reached().await;
     b.renew(2).await;
+    drop(held);
     let m = b.undecided("2-3").await;
-    b.door.fault(Submit, Before(Cut));
+    let mut held = b.door.barrier(Submit, Before);
     b.good(&["decide", &m, "2-3", "again"]).await;
-    until("the second try", || b.tries(&m).len() == 2).await;
+    held.reached().await;
     b.renew(3).await;
+    drop(held);
     b.undecided("3-4").await;
     // the word on the first try says nothing about the second
     for what in ["again", "close"] {
@@ -589,8 +592,11 @@ async fn errors_in_the_config_are_named_without_its_values() {
         }
     }
     assert!(!find(&b.printed, "hidden"));
-    fs::remove_file(b.path("config.toml")).expect("remove");
+    fs::write(b.path("config.toml"), b"\xff").expect("write");
     b.bad(&["status"], 2, "config").await;
+    // it may come back, as with a mount
+    fs::remove_file(b.path("config.toml")).expect("remove");
+    b.bad(&["status"], 1, "config").await;
 }
 
 #[tokio::test]
@@ -924,7 +930,6 @@ async fn paths_that_fall_together_are_refused_before_anything_is_written() {
         format!("marker_file = \"{dir}/keys/none/../store.key\""),
         format!("socket = \"{store_key}\""),
         format!("socket = \"{store_key}.state\""),
-        format!("socket = \"{store_key}.state.new\""),
         format!("marker_file = \"{dir}/config.toml\""),
         format!("marker_file = \"{dir}/data/marker\""),
     ] {
@@ -934,11 +939,14 @@ async fn paths_that_fall_together_are_refused_before_anything_is_written() {
         assert_eq!(out.status.code(), Some(2), "{line}: {}", text(&out));
         assert!(!b.path("data").exists() && !b.path("keys/store.key").exists(), "{line}");
     }
-    // the marker's temporary file is the key
-    b.write("config.toml", &good.replace("store.key", "marker.new"));
-    b.also(&format!("marker_file = \"{dir}/keys/marker\""));
+    // a link to a directory that setup would make
+    fs::remove_dir(b.path("keys")).expect("remove");
+    std::os::unix::fs::symlink(b.path("keys"), b.path("alias")).expect("link");
+    b.write("config.toml", &good);
+    b.also(&format!("marker_file = \"{dir}/alias/store.key\""));
     let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!b.path("data").exists() && !b.path("keys/store.key").exists());
     // nor is a file of somebody else's replaced
     b.write("precious", "mine");
     b.write("config.toml", &good);
@@ -1039,9 +1047,113 @@ async fn a_secret_file_others_can_read_is_refused() {
     fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).expect("mode");
     b.bad(&["setup", "--token-file", &token, "--api-key-file", &api_key], 2, "0600").await;
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("mode");
+    b.bad(&["setup", "--token-file", "/dev/null", "--api-key-file", &api_key], 2, "neither a file nor a pipe").await;
     // a pipe has no reader but this one
     let out = b.call(&["setup", "--token-file", "/dev/stdin", "--api-key-file", &api_key], &format!("{TOKEN}\n")).await;
     assert!(out.status.success(), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn two_setups_do_not_share_a_marker() {
+    let (mut a, mut b) = (Bench::new().await, Bench::new().await);
+    let marker = a.path("marker");
+    let config = fs::read_to_string(b.path("config.toml")).expect("config");
+    for x in [&a, &b] {
+        x.also(&format!("marker_file = \"{}\"", marker.display()));
+    }
+    a.setup().await;
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("another state") && !b.path("data").exists(), "{}", text(&out));
+    a.start("one.log").await.stop().await;
+    // nor is a name next to it anybody's temporary file
+    b.write("config.toml", &config);
+    b.also(&format!("marker_file = \"{}.new\"", marker.display()));
+    b.setup().await;
+    a.start("two.log").await.stop().await;
+    b.start("one.log").await.stop().await;
+    let left = fs::read_dir(a.tmp.path()).expect("dir").filter_map(|f| f.ok()?.file_name().into_string().ok());
+    assert_eq!(left.filter(|n| n.starts_with("marker")).count(), 2, "no temporary file stays");
+}
+
+#[tokio::test]
+async fn an_older_key_comes_back_once_the_one_in_use_is_dead() {
+    for by_setup in [false, true] {
+        let mut b = Bench::new().await;
+        // the DAO went from key 1 to key 0, and still takes both
+        b.door.renew(&key(1), Duration::ZERO);
+        b.door.renew(&key(0), Duration::from_secs(3600));
+        b.setup().await;
+        let mut run = b.start("run.log").await;
+        b.admit().await;
+        b.new_key(1).await;
+        let file = b.path("api-key").to_string_lossy().into_owned();
+        b.bad(&["new-key", "--api-key-file", &file], 1, "replaced").await;
+        // key 1 dies
+        b.door.renew(&key(0), Duration::ZERO);
+        if by_setup {
+            run.stop().await;
+            b.setup().await;
+            run = b.start("again.log").await;
+        } else {
+            b.good(&["new-key", "--api-key-file", &file]).await;
+        }
+        b.question().await;
+        assert_eq!(b.door.requests()[0].key, key(0));
+        run.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_token_replaces_the_check_at_the_start() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.write("token-2", TOKEN_2);
+    let file = b.path("token-2").to_string_lossy().into_owned();
+    b.telegram.stall_check(true);
+    let run = b.start("run.log").await;
+    until("getMe", || b.telegram.held() == 1).await;
+    b.telegram.set_token(TOKEN_2, BOT_ID);
+    b.good(&["new-token", "--token-file", &file]).await;
+    // the late reply to the old token names another bot
+    b.telegram.set_token(TOKEN_2, 77);
+    b.telegram.stall_check(false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    b.telegram.set_token(TOKEN_2, BOT_ID);
+    b.admit().await;
+    run.stop().await;
+
+    // nor does a wait the old token was told hold up the new one
+    b.telegram.fault("getMe", Fault::retry_after(3600));
+    let run = b.start("again.log").await;
+    until("told to wait", || run.log().contains("event=bot_not_checked")).await;
+    b.good(&["new-token", "--token-file", &file]).await;
+    let request = b.question().await;
+    b.door.answer(&request);
+    until("sent", || b.sent() == 1).await;
+    b.until_status("no wait", |s| s["waits"] == json!([])).await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_socket_directory_may_come_back() {
+    let mut b = Bench::new().await;
+    b.also(&format!("socket = \"{}\"", b.path("runtime/s").display()));
+    b.setup().await;
+    b.bad(&["run"], 1, "socket").await;
+    fs::create_dir(b.path("runtime")).expect("dir");
+    b.start("run.log").await.stop().await;
+}
+
+#[tokio::test]
+async fn a_pipe_in_place_of_the_socket_lock_does_not_block() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let mode = rustix::fs::Mode::from_raw_mode(0o600);
+    rustix::fs::mkfifoat(rustix::fs::CWD, b.path("data/control.sock.lock"), mode).expect("mkfifo");
+    let mut run = b.spawn("run.log", &["run"]);
+    assert_eq!(run.code(Duration::from_secs(10)).await, 2);
+    assert!(run.log().contains("something else is there"), "{}", run.log());
 }
 
 mod prompt {
@@ -1067,12 +1179,25 @@ mod prompt {
         tcgetattr(t).expect("tcgetattr").local_modes.contains(LocalModes::ECHO)
     }
 
-    /// Types `typed` at the first prompt. The exit code and all the terminal showed.
-    async fn type_in(b: &Bench, typed: &[u8]) -> (Option<i32>, String, bool) {
+    enum Act {
+        Type(String),
+        Send(Signal),
+    }
+
+    /// Acts at the first prompt. The exit code, all the terminal showed, and whether it
+    /// echoes again. `by_name`: the terminal is given as the token file.
+    async fn prompted(b: &Bench, by_name: bool, act: Act) -> (Option<i32>, String, bool) {
         let (mut ours, theirs) = terminal();
         let side = || Stdio::from(theirs.try_clone().expect("clone"));
-        let mut child = b.command(&["setup"]).stdin(side()).stdout(side()).stderr(side()).spawn().expect("spawn");
-        let typed = typed.to_owned();
+        let name = ptsname(&ours, Vec::new()).expect("ptsname").into_string().expect("utf-8");
+        let api_key = b.path("api-key").to_string_lossy().into_owned();
+        let mut c = b.command(&["setup"]);
+        if by_name {
+            c.args(["--token-file", &name, "--api-key-file", &api_key]);
+        } else {
+            c.stdin(side());
+        }
+        let mut child = c.stdout(side()).stderr(side()).spawn().expect("spawn");
         tokio::task::spawn_blocking(move || {
             let mut shown = Vec::new();
             let mut buf = [0u8; 1024];
@@ -1081,7 +1206,10 @@ mod prompt {
                 shown.extend(&buf[..n]);
             }
             assert!(!echoes(&theirs), "echo after the prompt");
-            ours.write_all(&typed).expect("type");
+            match act {
+                Act::Type(text) => ours.write_all(text.as_bytes()).expect("type"),
+                Act::Send(signal) => kill_process(Pid::from_child(&child), signal).expect("signal"),
+            }
             let start = Instant::now();
             let code = loop {
                 if let Some(status) = child.try_wait().expect("wait") {
@@ -1108,18 +1236,24 @@ mod prompt {
     #[tokio::test]
     async fn a_terminal_never_shows_a_secret() {
         let b = Bench::new().await;
-        let (code, shown, restored) = type_in(&b, format!("{TOKEN}x\x7f\r{}\r", key(0)).as_bytes()).await;
+        let (code, shown, restored) = prompted(&b, false, Act::Type(format!("{TOKEN}x\x7f\r{}\r", key(0)))).await;
         assert_eq!(code, Some(0), "{shown}");
         assert!(shown.contains("API key: ") && !shown.contains(TOKEN) && !shown.contains(&key(0)), "{shown}");
         assert!(restored);
+        let (code, shown, restored) = prompted(&b, true, Act::Type(format!("{TOKEN}\r"))).await;
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(restored && !shown.contains(TOKEN), "{shown}");
     }
 
     #[tokio::test]
     async fn an_interrupted_prompt_leaves_the_terminal_as_it_was() {
         let b = Bench::new().await;
-        let (code, shown, restored) = type_in(&b, b"half\x03").await;
-        assert_eq!(code, Some(1), "{shown}");
-        assert!(restored && !shown.contains("half"), "{shown}");
+        let acts = [Act::Type("half\x03".into()), Act::Send(Signal::TERM), Act::Send(Signal::HUP), Act::Send(Signal::INT)];
+        for act in acts {
+            let (code, shown, restored) = prompted(&b, false, act).await;
+            assert_eq!(code, Some(1), "{shown}");
+            assert!(restored && !shown.contains("half"), "{shown}");
+        }
         assert!(!b.path("data").exists());
     }
 }

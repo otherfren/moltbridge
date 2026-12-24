@@ -161,13 +161,15 @@ has not been told of a failed answer.
 **Operator.** `setup` checks token and key before it creates anything. Commands go to the
 running bridge over a socket (0600, only its own user and root, 8 KiB, 5 s). A renewed key or
 token is stored only once the door or Telegram has taken it, one at a time; the same key keeps
-its number, a replaced one is refused. Only `customers` shows names and
+its number. A replaced one is refused while the door still takes the current one; after that it
+may come back under a new number, which its stored bodies get as well. Only `customers` shows names and
 ids, nothing shows text. A stop waits 20 s for sends on their way, then they are uncertain.
 Nothing is sent before `getMe` has shown in this run that the token is this bot's.
 
 The bridge cannot tell the door from another process on its port, which would get the API key:
 the host and its accounts must be trusted. The process cannot be dumped or traced by its user.
-What only an operator can repair ends it with code 2, and systemd does not restart it.
+What only an operator can repair ends it with code 2, and systemd does not restart it. A file
+or directory that cannot be read right now ends it with 1.
 
 A marker outside the data directory follows the store's count of commits, at most a second
 behind. A state with fewer commits, another lineage or no marker is refused; accepting it

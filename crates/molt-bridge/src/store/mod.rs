@@ -64,8 +64,7 @@ pub enum Error {
 impl Error {
     /// Stays until an operator repairs or replaces something.
     pub fn is_lasting(&self) -> bool {
-        use std::io::ErrorKind::{InvalidData, NotFound, PermissionDenied, ReadOnlyFilesystem};
-        let io = |e: &std::io::Error| matches!(e.kind(), InvalidData | NotFound | PermissionDenied | ReadOnlyFilesystem);
+        let io = |e: &std::io::Error| e.kind() == std::io::ErrorKind::InvalidData;
         match self {
             Error::Io(e) => io(e),
             Error::Db(e) => match &**e {

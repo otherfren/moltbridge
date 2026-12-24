@@ -1,7 +1,7 @@
 //! A token or key is asked about before it is stored.
 
 use crate::consulate;
-use crate::store::Private;
+use crate::store::{self, Private, Store};
 use crate::telegram::{self, User};
 
 /// Id and user name of the token's bot.
@@ -24,4 +24,14 @@ pub(super) async fn key(api: &consulate::Api, key: &Private) -> Result<(), consu
         Ok(_) | Err(Busy(_) | NotSynced(_) | Paused(_) | RateLimited(_)) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `new` is a key the current one had replaced, and the door refuses the current one.
+/// Both are good for a while after a renewal, so an older one can have been stored last.
+pub(super) async fn current_is_dead(api: &consulate::Api, store: &Store, new: &Private) -> Result<bool, store::Error> {
+    let keys = store.door_keys()?;
+    let Some(current) = keys.last().filter(|k| k.secret != *new && keys.iter().any(|k| k.secret == *new)) else {
+        return Ok(false);
+    };
+    Ok(matches!(key(api, &current.secret).await, Err(consulate::Error::InvalidKey)))
 }

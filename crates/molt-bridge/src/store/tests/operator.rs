@@ -127,9 +127,9 @@ fn a_setup_and_a_renewed_token_are_one_commit_each() {
     let before = commits();
     s.renew_bot(&bot(42, "42:new"), "name").expect("renewed");
     assert_eq!(commits(), before + 1);
-    s.set_up(&bot(42, "42:newer"), "other", &door_key("k2")).expect("set up");
+    s.set_up(&bot(42, "42:newer"), "other", &door_key("k2"), false).expect("set up");
     assert_eq!(commits(), before + 2);
-    assert!(s.set_up(&bot(42, "42:x"), "x", &Private::new("mrk_0123456789abcdee_x")).is_err());
+    assert!(s.set_up(&bot(42, "42:x"), "x", &Private::new("mrk_0123456789abcdee_x"), false).is_err());
     assert!(s.renew_bot(&bot(43, "43:x"), "x").is_err());
     let name = s.bot_name().expect("read");
     assert_eq!((s.bot().expect("read"), name.as_deref()), (Some(bot(42, "42:newer")), Some("other")), "nothing by halves");
@@ -191,4 +191,30 @@ fn closing_an_undecided_report_settles_its_answer() {
     }
     decide(1, 2, false).expect("closed");
     assert!(s.answer("a").expect("read").expect("answer").to_confirm());
+}
+
+#[test]
+fn a_key_that_comes_back_is_the_same_secret_under_a_new_number() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(2, &[msg(1, TEXT), msg(2, "two")]).expect("batch");
+    let keys: Vec<_> = s.inbox().expect("inbox").into_iter().map(|m| m.key).collect();
+    for key in &keys {
+        s.store_body(key, &Private::new("{}"), 1).expect("body");
+    }
+    s.leave_undecided(&keys[1]).expect("undecided");
+    assert_eq!(s.add_door_key(&door_key("k2")).expect("renewed"), 2);
+    let one = Private::new(KEY);
+    assert!(s.renew_door_key(&one, false).is_err());
+    assert_eq!(s.renew_door_key(&one, true).expect("back"), 3);
+    assert_eq!(s.current_door_key().expect("read").expect("key").secret, one);
+    assert_eq!((s.door_key(1).expect("read"), s.door_key(2).expect("read").is_some()), (None, true));
+    let body = record(&s, &keys[0]).body.expect("body");
+    assert!(body.key_generation == 3 && body.maybe_taken, "still a repeat with the same secret");
+    // decided on while the other key was current
+    let decide = |sent, next| s.decide(keys[1].as_str(), Keys { sent, next }, true);
+    assert!(matches!(decide(1, 2), Err(Error::Stale(Keys { sent: 3, next: 3 }))));
+    decide(3, 3).expect("again");
+    assert!(record(&s, &keys[1]).body.expect("body").maybe_taken);
+    assert_eq!(s.add_door_key(&door_key("k4")).expect("newer"), 4);
 }

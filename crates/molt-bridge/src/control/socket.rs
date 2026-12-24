@@ -7,6 +7,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rustix::fs::OFlags;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -56,8 +57,13 @@ impl Socket {
         let failed = |e: io::Error| Fail::io(format!("socket {}", path.display()), e);
         let in_use = || Fail::new(format!("socket {}: in use", path.display()));
         // not truncated, so a wrong path costs no content
-        let lock = beside(path, ".lock");
-        let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(lock).map_err(failed)?;
+        let flags = OFlags::NONBLOCK | OFlags::NOFOLLOW;
+        let mut lock = OpenOptions::new();
+        lock.read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(flags.bits().cast_signed());
+        let lock = lock.open(beside(path, ".lock")).map_err(failed)?;
+        if !lock.metadata().map_err(failed)?.is_file() {
+            return Err(Fail::operator(format!("socket {}.lock: something else is there", path.display())));
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(in_use()),

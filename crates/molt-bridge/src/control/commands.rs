@@ -312,7 +312,8 @@ impl Bridge {
             return Ok(json!({"done": "This key is already in use. Calls to the door go on."}));
         }
         check::key(&self.door, &key).await.map_err(|e| e.to_string())?;
-        let generation = self.store.add_door_key(&key).map_err(told)?;
+        let current_dead = check::current_is_dead(&self.door, &self.store, &key).await.map_err(told)?;
+        let generation = self.store.renew_door_key(&key, current_dead).map_err(told)?;
         log::info("key_renewed").with("generation", generation).write();
         Ok(json!({"done": "API key checked and stored."}))
     }
@@ -322,6 +323,8 @@ impl Bridge {
         let (id, name) = check::bot(&api).await?;
         self.store.renew_bot(&Bot { id, token: token.clone() }, &name).map_err(told)?;
         self.telegram.set_token(token).map_err(|e| e.to_string())?;
+        // ends the check at the start, whatever it waits for
+        self.checked.send_replace(true);
         log::info("token_renewed").write();
         Ok(json!({"done": "Bot token checked and stored."}))
     }

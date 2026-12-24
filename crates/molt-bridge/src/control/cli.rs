@@ -170,7 +170,7 @@ fn act(cli: Cli) -> Done<String> {
             Request::NewToken { token: secret::read("Bot token", token_file.as_deref())? }
         }
     };
-    let reply = run::block_on(socket::call(&config, &request))??;
+    let reply = run::unless_ended(socket::call(&config, &request))??;
     Ok(if cli.json { show::json(&reply) } else { show::text(&request, &reply) })
 }
 

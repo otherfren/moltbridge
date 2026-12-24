@@ -143,7 +143,13 @@ impl Store {
     /// for the same secret. The id cannot change. The previous key stays, and every key a
     /// body without an end was sent with.
     pub fn add_door_key(&self, secret: &Private) -> Result<u32> {
-        self.write(|tx| tx.add_door_key(secret))
+        self.renew_door_key(secret, false)
+    }
+
+    /// The same. `current_dead`: the door refuses the current key, so one that it replaced
+    /// may come back.
+    pub fn renew_door_key(&self, secret: &Private, current_dead: bool) -> Result<u32> {
+        self.write(|tx| tx.add_door_key(secret, current_dead))
     }
 
     pub fn current_door_key(&self) -> Result<Option<DoorKey>> {
@@ -154,7 +160,8 @@ impl Store {
         Ok(self.door_keys()?.into_iter().find(|k| k.generation == generation))
     }
 
-    fn door_keys(&self) -> Result<Vec<DoorKey>> {
+    /// The current one is the last.
+    pub(crate) fn door_keys(&self) -> Result<Vec<DoorKey>> {
         Ok(self.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default())
     }
 
@@ -641,8 +648,8 @@ impl Tx<'_> {
         Ok(self.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default())
     }
 
-    /// See `Store::add_door_key`.
-    pub(super) fn add_door_key(&self, secret: &Private) -> Result<u32> {
+    /// See `Store::renew_door_key`.
+    pub(super) fn add_door_key(&self, secret: &Private, current_dead: bool) -> Result<u32> {
         let id = door_key_id(secret.expose()).ok_or(Error::Malformed("door key"))?;
         let mut keys = self.door_keys()?;
         match keys.last() {
@@ -650,13 +657,22 @@ impl Tx<'_> {
             Some(k) if k.secret == *secret => return Ok(k.generation),
             _ => {}
         }
-        if keys.iter().any(|k| k.secret == *secret) {
+        let known = keys.iter().position(|k| k.secret == *secret);
+        if known.is_some() && !current_dead {
             return Err(Error::Illegal("this key was replaced by a newer one"));
         }
         let generation = keys.last().map_or(1, |k| k.generation + 1);
         keys.push(DoorKey { generation, id: id.to_owned(), secret: secret.clone() });
-        let in_use: Vec<u32> = self
-            .all::<InboxRecord>(Table::Inbox)?
+        let mut inbox: Vec<InboxRecord> = self.all(Table::Inbox)?;
+        if let Some(old) = known.map(|at| keys.remove(at).generation) {
+            // numbers only grow, and one secret has one: to the door a repeat with it is one
+            for m in &mut inbox {
+                let Some(body) = m.body.as_mut().filter(|b| b.key_generation == old) else { continue };
+                body.key_generation = generation;
+                self.put(Table::Inbox, m.key.as_str().as_bytes(), m)?;
+            }
+        }
+        let in_use: Vec<u32> = inbox
             .into_iter()
             .filter(|m| matches!(m.state, InboxState::Submitting | InboxState::Open))
             .filter_map(|m| m.body.map(|b| b.key_generation))

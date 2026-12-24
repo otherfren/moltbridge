@@ -40,6 +40,7 @@ impl Fail {
         Fail { code: OPERATOR, text: text.into() }
     }
 
+    /// Only wrong content stays as it is; what cannot be read now may come back.
     fn io(what: impl Display, e: std::io::Error) -> Fail {
         let code = if store::Error::Io(e.kind().into()).is_lasting() { OPERATOR } else { FAILED };
         Fail { code, text: format!("{what}: {e}") }

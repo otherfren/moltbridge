@@ -48,6 +48,22 @@ pub(super) fn block_on<T>(work: impl Future<Output = T>) -> Done<T> {
     Ok(out)
 }
 
+/// The same, but a signal to end is an error, so that what has to be put back is.
+pub(super) fn unless_ended<T>(work: impl Future<Output = T>) -> Done<T> {
+    block_on(async {
+        let signals = [SignalKind::terminate(), SignalKind::hangup(), SignalKind::interrupt()].map(signal);
+        let [Ok(mut term), Ok(mut hup), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+        tokio::select! {
+            biased;
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+            _ = int.recv() => {}
+            done = work => return Ok(done),
+        }
+        Err(Fail::new("interrupted"))
+    })?
+}
+
 pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
@@ -117,23 +133,32 @@ async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     Ok(())
 }
 
-/// Nothing is polled before Telegram has said that the token is this bot's.
+/// Nothing is polled before Telegram has said that the token is this bot's. A renewed one is
+/// checked already: what was asked with the old one no longer counts.
 async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
     let mut pause = Duration::from_secs(1);
+    let mut renewed = b.checked.subscribe();
     loop {
-        let Some(me) = unless(&mut stop, b.telegram.get_me()).await else { return Ok(()) };
+        let me = async {
+            tokio::select! {
+                biased;
+                Ok(_) = renewed.wait_for(|checked| *checked) => None,
+                me = b.telegram.get_me() => Some(me),
+            }
+        };
+        let Some(me) = unless(&mut stop, me).await else { return Ok(()) };
         let error = match me {
-            Ok(me) if b.store.bot()?.is_some_and(|bot| bot.id == me.id.0) => {
+            None => break,
+            Some(Ok(me)) if b.store.bot()?.is_some_and(|bot| bot.id == me.id.0) => {
                 if let Some(name) = check::name(&me) {
                     b.store.set_bot_name(&name)?;
                 }
-                b.waits.clear("bot_check");
                 b.checked.send_replace(true);
                 log::info("bot_checked").write();
                 break;
             }
-            Ok(_) => return Err(store::Error::OtherBot),
-            Err(e) => e,
+            Some(Ok(_)) => return Err(store::Error::OtherBot),
+            Some(Err(e)) => e,
         };
         let refused = matches!(error, telegram::Error::BadToken);
         if let telegram::Error::RetryAfter(told) = error {
@@ -142,11 +167,18 @@ async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result
         let line = if refused { log::alert("bot_not_checked") } else { log::warn("bot_not_checked") };
         line.with("error", &error).with("retry_s", pause.as_secs()).write();
         b.waits.telegram("bot_check", &error, pause);
-        if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() {
+        let pause_or_renewal = async {
+            tokio::select! {
+                Ok(_) = renewed.wait_for(|checked| *checked) => {}
+                () = tokio::time::sleep(pause) => {}
+            }
+        };
+        if unless(&mut stop, pause_or_renewal).await.is_none() {
             return Ok(());
         }
         pause = (pause * 2).min(Duration::from_secs(60));
     }
+    b.waits.clear("bot_check");
     let poller = telegram::Poller::new(b.telegram.clone(), b.store.clone(), Default::default());
     let report = |e: telegram::Event| {
         log::updates(&e).write();

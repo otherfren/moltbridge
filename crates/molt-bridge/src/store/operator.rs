@@ -56,12 +56,13 @@ impl Store {
         self.write(|tx| tx.put(Table::Meta, BOT_NAME, &name))
     }
 
-    /// Bot, name and key of a setup. Refuses another bot or key id.
-    pub fn set_up(&self, bot: &Bot, name: &str, door_key: &Private) -> Result<()> {
+    /// Bot, name and key of a setup. Refuses another bot or key id. `current_dead` as for
+    /// [`Store::renew_door_key`].
+    pub fn set_up(&self, bot: &Bot, name: &str, door_key: &Private, current_dead: bool) -> Result<()> {
         self.write(|tx| {
             tx.set_bot(bot)?;
             tx.put(Table::Meta, BOT_NAME, &name)?;
-            tx.add_door_key(door_key).map(|_| ())
+            tx.add_door_key(door_key, current_dead).map(|_| ())
         })
     }
 

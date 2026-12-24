@@ -151,8 +151,8 @@ struct State {
     sent: Vec<Sent>,
     /// Chats whose messages wait before they have any effect.
     stalled: HashSet<i64>,
-    /// `getMe` waits as well.
-    check_stalled: bool,
+    /// `getMe` with this token waits as well.
+    check_stalled: Option<String>,
     /// Calls that wait.
     held: usize,
 }
@@ -197,7 +197,7 @@ impl FakeTelegram {
             poller: 0,
             sent: Vec::new(),
             stalled: HashSet::new(),
-            check_stalled: false,
+            check_stalled: None,
             held: 0,
         };
         let shared = Shared { watcher: Arc::default(), state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
@@ -260,8 +260,11 @@ impl FakeTelegram {
         self.shared.lock().sent.clone()
     }
 
+    /// Holds `getMe` with the token that is good now.
     pub fn stall_check(&self, on: bool) {
-        self.shared.lock().check_stalled = on;
+        let mut s = self.shared.lock();
+        s.check_stalled = on.then(|| s.token.clone());
+        drop(s);
         self.shared.news.notify_waiters();
     }
 
@@ -460,7 +463,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         shared.pass(|s| chat_id.is_some_and(|id| s.stalled.contains(&id))).await;
     }
     if method == "getme" {
-        shared.pass(|s| s.check_stalled).await;
+        shared.pass(|s| s.check_stalled.as_deref() == Some(token)).await;
     }
     let fault = shared.lock().faults.get_mut(&method).and_then(VecDeque::pop_front);
     let after = match fault {

@@ -13,6 +13,8 @@ const TELEGRAM: &str = "https://api.telegram.org";
 
 #[derive(Debug)]
 pub(super) struct Config {
+    /// Where it was read.
+    file: PathBuf,
     pub door: String,
     telegram: String,
     pub tor: Option<SocketAddr>,
@@ -49,18 +51,24 @@ struct RawLimits {
 impl Config {
     pub fn load(path: &Path) -> Done<Config> {
         let text = fs::read_to_string(path)
-            .map_err(|e| Fail::operator(format!("config {}: {}", path.display(), e)))?;
-        let config = Config::read(&text).and_then(|c| c.check_places(path).map(|()| c));
-        config.map_err(|e| Fail::operator(format!("config: {e}")))
+            .map_err(|e| Fail::io(format!("config {}", path.display()), e))?;
+        let mut config = Config::read(&text).map_err(|e| Fail::operator(format!("config: {e}")))?;
+        config.file = path.to_owned();
+        config.check_places()?;
+        Ok(config)
     }
 
-    /// Nothing the bridge writes may be another file it needs, by whatever name.
-    fn check_places(&self, config: &Path) -> Result<(), String> {
+    /// Nothing the bridge writes may be another file it needs, by whatever name. A link to a
+    /// directory that does not exist yet stands for itself, so setup asks again.
+    pub fn check_places(&self) -> Done<()> {
+        self.apart().map_err(|e| Fail::operator(format!("config: {e}")))
+    }
+
+    fn apart(&self) -> Result<(), String> {
         let places = [
-            ("the config", config.to_owned()),
+            ("the config", self.file.clone()),
             ("key_file", self.key_file.clone()),
             ("marker_file", self.marker_file.clone()),
-            ("marker_file's temporary file", beside(&self.marker_file, ".new")),
             ("socket", self.socket.clone()),
             ("socket's lock file", beside(&self.socket, ".lock")),
         ];
@@ -107,6 +115,7 @@ impl Config {
         };
         let marker_file = raw.marker_file.unwrap_or_else(|| beside(&raw.key_file, ".state"));
         let config = Config {
+            file: PathBuf::new(),
             door: raw.door,
             telegram: raw.telegram.unwrap_or_else(|| TELEGRAM.into()),
             tor,

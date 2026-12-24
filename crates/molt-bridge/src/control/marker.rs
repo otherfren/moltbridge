@@ -34,12 +34,22 @@ pub(super) struct Marker(PathBuf);
 impl Marker {
     /// Refuses a place where something else is. The config has checked where it lies.
     pub fn new(path: &Path) -> Done<Marker> {
-        for path in [path, &beside(path, ".new")] {
-            if !ours(path).map_err(|e| Fail::io("marker file", e))? {
-                return Err(Fail::operator(format!("marker file: {} is something else", path.display())));
-            }
+        if !ours(path).map_err(|e| Fail::io("marker file", e))? {
+            return Err(Fail::operator(format!("marker file: {} is something else", path.display())));
         }
         Ok(Marker(path.to_owned()))
+    }
+
+    /// For a state without a lineage: a marker that exists is another one's.
+    pub fn check_unclaimed(&self) -> Done<()> {
+        match fs::metadata(&self.0) {
+            Ok(m) if m.len() > 0 => Err(Fail::operator(format!(
+                "marker file: {} belongs to another state. Name another file, or delete it if that state is gone.",
+                self.0.display(),
+            ))),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Fail::io("marker file", e)),
+            _ => Ok(()),
+        }
     }
 
     /// Before the first commit after the open.
@@ -89,15 +99,17 @@ impl Marker {
     }
 
     fn write(&self, lineage: &Lineage) -> io::Result<()> {
-        let new = beside(&self.0, ".new");
-        match fs::remove_file(&new) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        // nobody else's, whatever lies there
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random).map_err(io::Error::other)?;
+        let new = beside(&self.0, &format!(".{:016x}.new", u64::from_ne_bytes(random)));
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-        writeln!(file, "{HEAD} {} {}", lineage.id, lineage.commits)?;
-        file.sync_all()?;
-        fs::rename(&new, &self.0)?;
+        let mut put = || {
+            writeln!(file, "{HEAD} {} {}", lineage.id, lineage.commits)?;
+            file.sync_all()?;
+            fs::rename(&new, &self.0)
+        };
+        put().inspect_err(|_| drop(fs::remove_file(&new)))?;
         File::open(self.0.parent().unwrap_or(Path::new("/")))?.sync_all()
     }
 }
