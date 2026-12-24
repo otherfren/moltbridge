@@ -1,0 +1,130 @@
+# Stage 1: one Telegram bot
+
+Status: PLAN, open for discussion, nothing built. Implements the first part of
+[MoltBridge](01_moltbridge.md). Customers are connected only once the
+[pre-check](03_precheck_in_moltd.md) works.
+
+## Scope
+
+One headless binary `molt-bridge`: one bot, private chats, text, long polling,
+one API key, one Consulate door on the same machine (the door binds loopback
+only). It takes no decision and writes nothing to a customer by itself.
+
+Not in this stage: groups, files, buttons, several bots or bridges, takeover,
+other messengers.
+
+## Differences from the main plan
+
+| Main plan | Stage 1 | Why |
+|---|---|---|
+| Uncertain send is retried | Reported, never repeated | Telegram has no idempotent send |
+| DAO approves invitations | Operator creates single-use `/start` links | The API key door cannot carry invitations (open, Q1) |
+
+## Building blocks
+
+| Need | Choice | Verdict on the alternatives |
+|---|---|---|
+| Telegram | own types for `getMe`, `getUpdates`, `sendMessage` over hyper 1 | teloxide 0.17: ring, no release since 2025-07; frankenstein 0.54: aws-lc (C) |
+| TLS | tokio-rustls, rustls-rustcrypto 0.0.2-alpha, webpki-roots; TLS 1.3, X25519 | Same as MoltRepublic, a pre-release (open, Q4). Handshake with api.telegram.org measured 2026-12-24 |
+| Tor | tokio-socks 0.5, target as host name, fail closed | |
+| State | redb 5, values sealed with XChaCha20-Poly1305, keys as HMAC | fjall: built for more writes; plain files: hand-written transactions |
+
+The key file (0600) must lie outside the data directory. The bot token is part
+of the Telegram URL: no URL is ever logged.
+
+## Rules
+
+**Intake.** Batch and new offset are one commit; Telegram is told only by the
+next poll. Offset = last received + 1, never a maximum: ids restart at random
+after a quiet week. Each update is parsed alone. Unknown senders and groups
+leave nothing on disk.
+
+**Request.** Idempotency key `tg1:` + HMAC-SHA256 over bot, chat, message, edit
+date and text digest, each length-prefixed. The body is built once, stored, and
+repeated byte for byte. `text` is the customer's text unchanged; `json` names
+kind, customer label, time, and the request an edit or reply refers to. An edit
+with unchanged text is skipped. A message without text is submitted with
+`omitted` and its caption.
+
+**Door replies.**
+
+| Reply | Bridge |
+|---|---|
+| 201, 200 | store the request id |
+| none, `busy`, `not_synced` | same body after `Retry-After`, with backoff |
+| `rate_limited` | all submits wait for `Retry-After` |
+| `limit_open` | retry when a request ends, else every 60 s |
+| `paused` | hold submits, keep reading the queue |
+| `invalid_key` | stop door calls, alert, keep taking updates |
+| `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
+| 404 after submit | repeat the stored body once |
+
+Discarded requests never appear in the queue: poll open requests in turn, below
+half the poll budget. After a key renewal an unconfirmed body is repeated with
+the secret it was first sent with; a key with another id is refused.
+
+**Fairness.** One FIFO per customer, round robin, at most 2 open requests and a
+quarter of the hourly budget each, 100 messages or 1 MiB waiting. Anything over
+that is dropped, counted and reported.
+
+**Answers.** Queue, store, `sending`, send, `sent`, confirm. No `parse_mode`.
+Split at 4096 UTF-16 units (open, Q3). A failed dial, 429 or 4xx is "not sent".
+No parsed reply after the first byte, or 5xx, is **uncertain**: report, do not
+repeat, hold later parts. An answer with only `json`, or a DAO message without
+`about`, has no recipient: report it, leave it unconfirmed.
+
+**Deletion.** Customer text goes once the request is terminal and its answer
+settled; the request map after 30 days.
+
+## Crash points
+
+| Crash after | Restart |
+|---|---|
+| update received | Telegram sends it again (24 h) |
+| batch and offset committed | continues |
+| body stored, reply lost or not sent | same body, same request |
+| request id stored | polls |
+| answer released, not stored | the queue still lists it |
+| answer stored | sends |
+| `sending` committed | uncertain: reports |
+| `sent` committed, confirm lost | confirms again |
+
+Limits: a bridge down for more than 24 h loses updates at Telegram; down for
+longer than the DAO's retention (default 3 days) it loses the answer. Restoring
+an old state can repeat both, so it starts only on an operator command.
+
+## Steps
+
+Each step: red tests first, review by Codex, findings fixed, green commit.
+
+1. **Store.** Seal, tables, transactions, file lock. Tests: wrong key, swapped
+   or changed record fail; no chat id or text readable in the file.
+2. **Net.** Dial, TLS, one HTTP exchange that reports whether a byte was sent.
+   Tests: no direct dial and no local DNS with Tor; no ring, aws-lc or `cc` in
+   the graph.
+3. **Telegram and intake**, against a fake Bot API with faults. Tests: refetched
+   batch, restarted ids, strangers leave nothing.
+4. **Submit**, against a fake door. Tests: every reply above, lost reply gives
+   one request, key renewal, a flooding customer does not stop a second one.
+5. **Answers.** Tests: every crash point gives at most one request and one
+   message; blocked customer; split at 4095, 4096, 4097 and surrogate pairs.
+6. **Operator commands** over a local socket: setup, run, status, invite, block,
+   resolve. Test: no token or key in any log line.
+7. **Real door.** Two `moltd` nodes and `dev_relay`; the fake door's contract
+   tests run against it too. Setup guide.
+
+Layout: one package `crates/molt-bridge` with `net`, `telegram`, `consulate`,
+`store`, `flow` (state machines without I/O), `control`.
+
+## Open for the owner
+
+- **Q1** Who admits customers? Proposed: operator, by single-use link.
+- **Q2** How does the DAO learn of an uncertain or failed delivery? Proposed:
+  operator status and a request with a delivery report; it uses the key's limits.
+- **Q3** Split long answers? Proposed: yes, at paragraphs, text unchanged.
+- **Q4** Pre-release pure Rust TLS as in MoltRepublic? Proposed: yes.
+- **Q5** What names a customer to members? Proposed: only a label set by the
+  operator, since deletion does not reach members' copies.
+
+The key's default limit of 5 open requests is tight for a whole bot; the DAO can
+raise it to 100.
