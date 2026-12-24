@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::{watch, Mutex};
 
 use super::config::Config;
 use super::log::{self, word};
@@ -13,13 +14,13 @@ use super::waits::{Replied, Waits};
 use super::check;
 use crate::flow::gate::{Gate, Poll};
 use crate::store::{
-    self, unix_now, Bot, CustomerState, IdempotencyKey, InboxRecord, InboxState, PartMark, Private, Store,
-    TelegramId,
+    self, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
 };
 use crate::{consulate, telegram};
 
 /// Ids a reply lists at most of one kind.
 const LISTED: usize = 100;
+const RENEWING: &str = "another renewal is running";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -29,9 +30,11 @@ pub(super) enum Request {
     Customers {},
     Block { customer: i64 },
     Unblock { customer: i64 },
-    Remove { customer: i64 },
-    Resolve { answer: String, arrived: bool },
-    Decide { message: String, again: bool },
+    Remove { customer: i64, discard: bool },
+    /// Parts count from 1.
+    Resolve { answer: String, part: u32, arrived: bool },
+    Settle { answer: String },
+    Decide { message: String, keys: Keys, again: bool },
     NewKey { key: Private },
     NewToken { token: Private },
 }
@@ -43,6 +46,10 @@ pub(super) struct Bridge {
     pub telegram: Arc<telegram::Api>,
     pub door: Arc<consulate::Api>,
     pub gate: Arc<Gate>,
+    /// Telegram has said that the token is this bot's.
+    pub checked: watch::Sender<bool>,
+    /// One key or token at a time, or an older one could be stored last.
+    pub renewing: Mutex<()>,
     pub waits: Waits,
     pub started: Instant,
 }
@@ -70,11 +77,18 @@ impl Bridge {
             Request::Customers {} => self.customers().map_err(told),
             Request::Block { customer } => self.block(TelegramId(customer)),
             Request::Unblock { customer } => self.unblock(TelegramId(customer)),
-            Request::Remove { customer } => self.remove(TelegramId(customer)).map_err(told),
-            Request::Resolve { answer, arrived } => self.resolve(&answer, arrived).map_err(told),
-            Request::Decide { message, again } => self.decide(&message, again),
-            Request::NewKey { key } => self.new_key(key).await,
-            Request::NewToken { token } => self.new_token(token).await,
+            Request::Remove { customer, discard } => self.remove(TelegramId(customer), discard).map_err(told),
+            Request::Resolve { answer, part, arrived } => self.resolve(&answer, part, arrived).map_err(told),
+            Request::Settle { answer } => self.settle(&answer).map_err(told),
+            Request::Decide { message, keys, again } => self.decide(&message, keys, again).map_err(told),
+            Request::NewKey { key } => match self.renewing.try_lock() {
+                Ok(_alone) => self.new_key(key).await,
+                Err(_) => Err(RENEWING.into()),
+            },
+            Request::NewToken { token } => match self.renewing.try_lock() {
+                Ok(_alone) => self.new_token(token).await,
+                Err(_) => Err(RENEWING.into()),
+            },
         };
         match done {
             Ok(mut reply) => {
@@ -85,12 +99,11 @@ impl Bridge {
         }
     }
 
-    fn states(&self) -> Result<HashMap<TelegramId, CustomerState>, store::Error> {
-        Ok(self.store.customers()?.into_iter().map(|c| (c.user_id, c.state)).collect())
-    }
-
     fn status(&self) -> Result<Value, store::Error> {
-        let (inbox, outbox, states) = (self.store.inbox()?, self.store.outbox()?, self.states()?);
+        let all = self.store.overview()?;
+        let (inbox, outbox) = (&all.inbox, &all.outbox);
+        let states: HashMap<TelegramId, CustomerState> = all.customers.iter().map(|(c, _)| (c.user_id, c.state)).collect();
+        let key = self.store.current_door_key()?.map_or(0, |k| k.generation);
         let count = |state| inbox.iter().filter(|m| m.report.is_none() && m.state == state).count();
         let open = inbox.iter().filter(|m| m.state == InboxState::Open).count();
         let reports = inbox.iter().filter(|m| m.report.is_some() && m.state != InboxState::Closed).count();
@@ -122,11 +135,15 @@ impl Bridge {
         let mut waits: Vec<Value> = self.waits.current(replied, now).iter()
             .map(|w| json!({"what": w.what, "reason": w.reason, "seconds": seconds(w.until)}))
             .collect();
-        let key = self.store.current_door_key()?;
-        if let Some(until) = key.and_then(|k| self.gate.refused_until(k.generation, now)) {
+        if let Some(until) = self.gate.refused_until(key, now) {
             waits.push(json!({"what": "door", "reason": consulate::Error::InvalidKey.to_string(), "seconds": seconds(until)}));
         }
 
+        // possibly taken, so it is repeated until the door says what became of it
+        let on_the_way = |m: &&InboxRecord| {
+            m.state == InboxState::Submitting && m.body.as_ref().is_some_and(|b| b.maybe_taken)
+                && states.get(&m.chat_id) == Some(&CustomerState::Blocked)
+        };
         let last_hour = unix_now() - 3600;
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -157,13 +174,15 @@ impl Bridge {
                 .filter_map(|o| Some(json!({"answer": o.id, "part": o.uncertain_part()? + 1, "parts": o.parts.len()})))
                 .take(LISTED).collect::<Vec<_>>(),
             "failed": failed().rev().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
-            "untold": self.store.untold()?.into_iter().take(LISTED).collect::<Vec<_>>(),
-            "undecided": inbox.iter().filter(|m| m.state == InboxState::Undecided)
-                .take(LISTED).map(|m| m.key.as_str()).collect::<Vec<_>>(),
+            "untold": all.untold().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
+            "undecided": inbox.iter()
+                .filter_map(|m| Some(json!({"message": m.key.as_str(), "keys": m.undecided_keys(key)?})))
+                .take(LISTED).collect::<Vec<_>>(),
             "unclaimed": self.store.notes()?.iter()
                 .take(LISTED).map(|n| json!({"id": n.id, "why": word(n.why)})).collect::<Vec<_>>(),
-            "dropped": self.store.dropped()?.iter().map(|d| d.count).sum::<u64>(),
+            "dropped": all.customers.iter().map(|(_, dropped)| dropped).sum::<u64>(),
             "held": held,
+            "blocked_on_the_way": inbox.iter().filter(on_the_way).count(),
             "waits": waits,
             "telegram": {"last_contact": telegram.map(|r| r.1)},
             "door": {"last_contact": door.map(|r| r.1)},
@@ -179,26 +198,42 @@ impl Bridge {
     }
 
     fn customers(&self) -> Result<Value, store::Error> {
-        let (inbox, outbox, dropped) = (self.store.inbox()?, self.store.outbox()?, self.store.dropped()?);
-        let one = |c: store::Customer| {
-            let theirs = |f: fn(&InboxRecord) -> bool| inbox.iter().filter(move |m| m.chat_id == c.user_id && f(m));
-            let uncertain = outbox.iter().filter(|o| o.chat_id == c.user_id && o.uncertain_part().is_some());
+        #[derive(Default)]
+        struct Theirs<'a> {
+            waiting: usize,
+            open: usize,
+            undecided: Vec<&'a str>,
+            uncertain: Vec<&'a str>,
+        }
+        let mut all = self.store.overview()?;
+        all.customers.sort_by_key(|(c, _)| c.user_id.0);
+        let mut theirs: HashMap<TelegramId, Theirs> = HashMap::new();
+        for m in all.inbox.iter().filter(|m| m.state != InboxState::Closed) {
+            let t = theirs.entry(m.chat_id).or_default();
+            *(if m.state == InboxState::Open { &mut t.open } else { &mut t.waiting }) += 1;
+            if m.state == InboxState::Undecided {
+                t.undecided.push(m.key.as_str());
+            }
+        }
+        for o in all.outbox.iter().filter(|o| o.uncertain_part().is_some()) {
+            theirs.entry(o.chat_id).or_default().uncertain.push(&o.id);
+        }
+        let one = |(c, dropped): &(store::Customer, u64)| {
+            let t = theirs.remove(&c.user_id).unwrap_or_default();
             json!({
                 "id": c.user_id.0,
                 "state": word(c.state),
                 "first_name": c.profile.first_name,
                 "last_name": c.profile.last_name,
                 "username": c.profile.username,
-                "waiting": theirs(|m| !matches!(m.state, InboxState::Open | InboxState::Closed)).count(),
-                "open": theirs(|m| m.state == InboxState::Open).count(),
-                "dropped": dropped.iter().find(|d| d.user_id == c.user_id).map_or(0, |d| d.count),
-                "uncertain": uncertain.map(|o| &o.id).collect::<Vec<_>>(),
-                "undecided": theirs(|m| m.state == InboxState::Undecided).map(|m| m.key.as_str()).collect::<Vec<_>>(),
+                "waiting": t.waiting,
+                "open": t.open,
+                "dropped": dropped,
+                "uncertain": t.uncertain,
+                "undecided": t.undecided,
             })
         };
-        let mut customers = self.store.customers()?;
-        customers.sort_by_key(|c| c.user_id.0);
-        Ok(json!({"customers": customers.into_iter().map(one).collect::<Vec<_>>()}))
+        Ok(json!({"customers": all.customers.iter().map(one).collect::<Vec<_>>()}))
     }
 
     fn known(&self, id: TelegramId) -> Result<CustomerState, String> {
@@ -209,7 +244,7 @@ impl Bridge {
         self.known(id)?;
         self.store.set_customer_state(id, CustomerState::Blocked).map_err(told)?;
         log::info("customer_blocked").write();
-        Ok(json!({"done": "Blocked. Messages they already sent wait."}))
+        Ok(json!({"done": "Blocked. What they sent waits, but a message already on its way to the DAO still goes."}))
     }
 
     fn unblock(&self, id: TelegramId) -> Reply {
@@ -221,50 +256,43 @@ impl Bridge {
         Ok(json!({"done": "Unblocked."}))
     }
 
-    fn remove(&self, id: TelegramId) -> Result<Value, store::Error> {
-        if !self.store.drop_unsent(id)? {
-            return Err(store::Error::Illegal("the DAO still has to be told of a failed answer"));
-        }
-        self.store.remove_customer(id)?;
-        log::info("customer_removed").write();
-        Ok(json!({"done": "Removed, with all that was stored about them."}))
+    fn remove(&self, id: TelegramId, discard: bool) -> Result<Value, store::Error> {
+        let Removal { removed, messages, answers } = self.store.remove(id, discard)?;
+        let event = if removed { "customer_removed" } else { "customer_discarded" };
+        log::info(event).with("messages", messages).with("answers", answers).write();
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let discarded = format!("Discarded {} and {}.", count(messages, "message"), count(answers, "answer"));
+        let done = match (removed, messages + answers) {
+            (true, 0) => "Removed, with all that was stored about them.".into(),
+            (true, _) => format!("{discarded} Removed, with all that was stored about them."),
+            (false, _) => format!("{discarded} The DAO is told first: remove them again after that."),
+        };
+        Ok(json!({"done": done, "removed": removed, "discarded": {"messages": messages, "answers": answers}}))
     }
 
-    fn resolve(&self, answer: &str, arrived: bool) -> Result<Value, store::Error> {
-        let known = self.store.answer(answer)?.ok_or(store::Error::Unknown("answer"))?;
-        if known.uncertain_part().is_none() && !arrived {
-            self.store.settle_untold(answer)?;
-            log::info("failure_settled").with("answer", answer).write();
-            return Ok(json!({"done": "Settled as failed. The DAO is not told."}));
-        }
-        let part = self.store.resolve_part(answer, arrived)? + 1;
+    fn resolve(&self, answer: &str, part: u32, arrived: bool) -> Result<Value, store::Error> {
+        // 0 is no part
+        self.store.resolve(answer, (part as usize).wrapping_sub(1), arrived)?;
         let outcome = if arrived { "sent" } else { "failed" };
         log::info("resolved").with("answer", answer).with("part", part).with("as", outcome).write();
         Ok(json!({"done": format!("Part {part} counts as {outcome}."), "part": part}))
     }
 
-    fn decide(&self, message: &str, again: bool) -> Reply {
-        let found = self.store.inbox().map_err(told)?.into_iter().find(|m| m.key.as_str() == message);
-        let m = found.ok_or("unknown message")?;
-        if m.state != InboxState::Undecided {
-            return Err("this message is not undecided".into());
-        }
-        let done = if again { self.send_again(&m)? } else { self.close(&m.key)? };
-        log::info("decided").with("message", message).with("as", if again { "again" } else { "close" }).write();
-        Ok(json!({"done": done}))
+    fn settle(&self, answer: &str) -> Result<Value, store::Error> {
+        self.store.settle_untold(answer)?;
+        log::info("failure_settled").with("answer", answer).write();
+        Ok(json!({"done": "Settled. The DAO is not told."}))
     }
 
-    fn send_again(&self, m: &InboxRecord) -> Result<&'static str, String> {
-        let current = self.store.current_door_key().map_err(told)?.ok_or("no API key")?;
-        self.store.rekey_body(&m.key, current.generation).map_err(told)?;
-        // to the door the same key is only a repeat
-        let same = m.body.as_ref().is_some_and(|b| b.key_generation == current.generation);
-        Ok(if same { "Sent again." } else { "Sent again. The DAO may have it twice." })
-    }
-
-    fn close(&self, key: &IdempotencyKey) -> Result<&'static str, String> {
-        self.store.close_undecided(key).map_err(told)?;
-        Ok("Closed. The customer gets no answer.")
+    fn decide(&self, message: &str, keys: Keys, again: bool) -> Result<Value, store::Error> {
+        self.store.decide(message, keys, again)?;
+        log::info("decided").with("message", message).with("keys", keys).with("as", if again { "again" } else { "close" }).write();
+        Ok(json!({"done": match again {
+            // to the door the same key is only a repeat
+            true if keys.sent == keys.next => "It will be sent again.",
+            true => "It will be sent again. The DAO may get it twice.",
+            false => "Closed. The customer gets no answer.",
+        }}))
     }
 
     async fn new_key(&self, key: Private) -> Reply {
@@ -292,8 +320,7 @@ impl Bridge {
     async fn new_token(&self, token: Private) -> Reply {
         let api = telegram::Api::new(self.config.telegram_client()?, token.clone()).map_err(|e| e.to_string())?;
         let (id, name) = check::bot(&api).await?;
-        self.store.set_bot(&Bot { id, token: token.clone() }).map_err(told)?;
-        self.store.set_bot_name(&name).map_err(told)?;
+        self.store.renew_bot(&Bot { id, token: token.clone() }, &name).map_err(told)?;
         self.telegram.set_token(token).map_err(|e| e.to_string())?;
         log::info("token_renewed").write();
         Ok(json!({"done": "Bot token checked and stored."}))

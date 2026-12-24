@@ -520,7 +520,7 @@ fn a_failure_the_dao_was_not_told_of_is_never_forgotten() {
     };
     assert_eq!(run(), 1, "the report itself");
     assert!(s.message(&key).expect("read").is_some() && s.request("r1").expect("read").is_some());
-    assert_eq!(s.untold().expect("untold"), ["a1"]);
+    assert!(s.overview().expect("read").untold().map(|o| o.id.as_str()).eq(["a1"]));
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
     s.settle_untold("a1").expect("the operator told them");
     assert_eq!(run(), 0, "to be confirmed");

@@ -1,8 +1,9 @@
+use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -234,10 +235,11 @@ pub fn create_key_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ours and 0600 at most, or a systemd credential: root's, not writable, and readable for us
-/// by an access list, whose mask shows as the group's bits.
-pub(super) fn check_owner(mode: u32, uid: u32, gid: u32, me: u32) -> std::result::Result<(), &'static str> {
-    if (uid, gid) == (0, 0) && me != 0 && mode & 0o337 == 0 {
+/// Ours and 0600 at most. A systemd `credential` may also be root's, not writable, and
+/// readable for us by an access list, whose mask shows as the group's bits. Elsewhere that
+/// says nothing about who else is on the list.
+pub(super) fn check_owner(credential: bool, mode: u32, uid: u32, gid: u32, me: u32) -> std::result::Result<(), &'static str> {
+    if credential && (uid, gid) == (0, 0) && mode & 0o337 == 0 {
         return Ok(());
     }
     if mode & 0o177 != 0 {
@@ -247,6 +249,19 @@ pub(super) fn check_owner(mode: u32, uid: u32, gid: u32, me: u32) -> std::result
         return Err("owned by another user");
     }
     Ok(())
+}
+
+/// `path` lies right in the directory systemd made for this service.
+pub(super) fn is_credential(path: &Path, dir: Option<OsString>) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).ok();
+    let dir = dir.map(PathBuf::from).filter(|d| d.is_absolute()).and_then(|d| real(&d));
+    dir.is_some() && real(path).as_deref().and_then(Path::parent) == dir.as_deref()
+}
+
+/// Nobody else may read this open file.
+pub(crate) fn check_private(path: &Path, meta: &Metadata) -> std::result::Result<(), &'static str> {
+    let credential = is_credential(path, std::env::var_os("CREDENTIALS_DIRECTORY"));
+    check_owner(credential, meta.mode(), meta.uid(), meta.gid(), rustix::process::geteuid().as_raw())
 }
 
 pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key> {
@@ -260,7 +275,8 @@ pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key
     }
     let file = File::open(&path)?;
     let meta = file.metadata()?;
-    check_owner(meta.mode(), meta.uid(), meta.gid(), me).map_err(Error::KeyFile)?;
+    let credential = is_credential(&path, std::env::var_os("CREDENTIALS_DIRECTORY"));
+    check_owner(credential, meta.mode(), meta.uid(), meta.gid(), me).map_err(Error::KeyFile)?;
     if meta.nlink() != 1 {
         return Err(Error::KeyFile("more than one hard link"));
     }

@@ -1,10 +1,17 @@
 //! What only the operator's commands need.
 
+use std::collections::HashSet;
+use std::fmt;
+use std::str::FromStr;
+
+use redb::ReadableDatabase;
 use serde::{Deserialize, Serialize};
 
-use super::db::{Store, Tx};
-use super::records::{Bot, Ended, InboxRecord, InboxState, Outcome, OutboxRecord, PartMark};
-use super::seal::{IdempotencyKey, Private, Table, TelegramId};
+use super::db::{definition, read_all, version_id, Store, Tx, BOT};
+use super::records::{
+    Bot, Customer, CustomerRecord, Ended, InboxRecord, InboxState, Outcome, OutboxRecord, PartMark, RequestRecord, Version,
+};
+use super::seal::{Private, Table, TelegramId};
 use super::{Error, Result};
 
 const LINEAGE: &[u8] = b"lineage";
@@ -51,81 +58,109 @@ impl Store {
 
     /// Bot, name and key of a setup. Refuses another bot or key id.
     pub fn set_up(&self, bot: &Bot, name: &str, door_key: &Private) -> Result<()> {
-        if self.bot()?.is_some_and(|old| old.id != bot.id) {
-            return Err(Error::OtherBot);
-        }
-        if self.current_door_key()?.is_none_or(|k| k.secret != *door_key) {
-            self.add_door_key(door_key)?;
-        }
-        self.set_bot(bot)?;
-        self.set_bot_name(name)
-    }
-
-    /// Before a customer is removed: closes what the door never got and fails what was not
-    /// sent yet, which the DAO is told. Refused, and nothing changed, while anything else
-    /// about them is not finished. False while the DAO still has to be told of a failed
-    /// answer: without its record the door would list it on.
-    pub fn drop_unsent(&self, user_id: TelegramId) -> Result<bool> {
         self.write(|tx| {
-            tx.customer(user_id)?.ok_or(Error::Unknown("customer"))?;
-            let messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
-            let messages = messages.into_iter().filter(|m| m.chat_id == user_id && m.state != InboxState::Closed);
-            let answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
-            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && !o.is_done());
-            let mut told = true;
-            for mut m in messages {
-                match m.state {
-                    InboxState::Undecided => return Err(Error::Illegal("customer with an undecided message")),
-                    InboxState::Open => return Err(Error::Illegal("customer with a request open at the DAO")),
-                    InboxState::Submitting if m.body.as_ref().is_none_or(|b| b.maybe_taken) => {
-                        return Err(Error::Illegal("customer with a message on its way to the DAO"));
-                    }
-                    _ => {}
-                }
-                tx.close(&mut m, Ended::Withdrawn)?;
-                tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)?;
-            }
-            for mut o in answers {
-                if o.is_untold() {
-                    told = false;
-                    continue;
-                }
-                if o.to_confirm() {
-                    return Err(Error::Illegal("customer with an answer the DAO does not know to be sent yet"));
-                }
-                if o.parts.iter().any(|p| matches!(p.mark, PartMark::Uncertain | PartMark::Sending)) {
-                    return Err(Error::Illegal("customer with an uncertain answer"));
-                }
-                o.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Failed);
-                tx.report(&mut o, Outcome::Failed)?;
-                tx.put_answer(o)?;
-                told = false;
-            }
-            Ok(told)
+            tx.set_bot(bot)?;
+            tx.put(Table::Meta, BOT_NAME, &name)?;
+            tx.add_door_key(door_key).map(|_| ())
         })
     }
 
-    /// Failed answers the DAO will not be told of, because their report ended as well. The
-    /// door lists them until an operator settles them.
-    pub fn untold(&self) -> Result<Vec<String>> {
-        let failed: Vec<OutboxRecord> = self.outbox()?.into_iter().filter(OutboxRecord::is_untold).collect();
-        if failed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let inbox = self.inbox()?;
-        let on_its_way = |id: &str| inbox.iter().any(|m| is_report_of(m, id) && m.state != InboxState::Closed);
-        Ok(failed.into_iter().map(|o| o.id).filter(|id| !on_its_way(id)).collect())
+    /// A renewed token with the bot's name.
+    pub fn renew_bot(&self, bot: &Bot, name: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.set_bot(bot)?;
+            tx.put(Table::Meta, BOT_NAME, &name)
+        })
     }
 
-    /// The operator's word on such an answer: the door may drop it.
+    /// Every message, answer and customer, each table read once.
+    pub fn overview(&self) -> Result<Overview> {
+        let tx = self.db.begin_read()?;
+        let mut inbox: Vec<InboxRecord> = read_all(&self.sealer, Table::Inbox, &tx.open_table(definition(Table::Inbox))?)?;
+        let mut outbox: Vec<OutboxRecord> =
+            read_all(&self.sealer, Table::Outbox, &tx.open_table(definition(Table::Outbox))?)?;
+        let customers: Vec<CustomerRecord> =
+            read_all(&self.sealer, Table::Customers, &tx.open_table(definition(Table::Customers))?)?;
+        inbox.sort_by_key(|m| m.seq);
+        outbox.sort_by_key(|o| o.seq);
+        let customers = customers.into_iter().map(|r| (r.customer, r.dropped)).collect();
+        Ok(Overview { inbox, outbox, customers })
+    }
+
+    /// Removes everything about a customer. Refused, and nothing changed, while anything
+    /// about them is not finished.
+    ///
+    /// `discard` gives up what is not sent yet: messages the door never got, and answers. The
+    /// DAO has to be told of such an answer first, so the customer then stays for now.
+    pub fn remove(&self, user_id: TelegramId, discard: bool) -> Result<Removal> {
+        let id = user_id.0.to_le_bytes();
+        self.write(|tx| {
+            tx.customer(user_id)?.ok_or(Error::Unknown("customer"))?;
+            let mut messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
+            messages.retain(|m| m.chat_id == user_id);
+            let mut answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
+            answers.retain(|o| o.chat_id == user_id);
+            check_finished(&messages, &answers, discard)?;
+
+            let mut done = Removal::default();
+            for m in messages.iter_mut().filter(|m| m.state != InboxState::Closed) {
+                tx.close(m, Ended::Withdrawn)?;
+                tx.put(Table::Inbox, m.key.as_str().as_bytes(), m)?;
+                done.messages += 1;
+            }
+            for o in answers.iter_mut().filter(|o| o.has_pending()) {
+                o.parts.iter_mut().filter(|p| p.mark == PartMark::Pending).for_each(|p| p.mark = PartMark::Failed);
+                tx.report(o, Outcome::Failed)?;
+                tx.put_answer(o.clone())?;
+                done.answers += 1;
+            }
+            if done.answers > 0 {
+                return Ok(done);
+            }
+            for m in &messages {
+                tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
+            }
+            for o in &answers {
+                tx.remove(Table::Outbox, o.id.as_bytes())?;
+                tx.track(&o.id, false)?;
+            }
+            for r in tx.all::<RequestRecord>(Table::Requests)?.iter().filter(|r| r.chat_id == user_id) {
+                tx.remove(Table::Requests, r.request_id.as_bytes())?;
+            }
+            for v in tx.all::<Version>(Table::Versions)?.iter().filter(|v| v.chat_id == user_id) {
+                tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))?;
+            }
+            tx.remove(Table::Customers, &id)?;
+            done.removed = true;
+            Ok(done)
+        })
+    }
+
+    /// The operator's word on an uncertain part; later parts then go on. Refused for any
+    /// part but the uncertain one, so a repeated command decides nothing new.
+    pub fn resolve(&self, id: &str, part: usize, arrived: bool) -> Result<()> {
+        self.write(|tx| {
+            let mut o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
+            if o.uncertain_part() != Some(part) {
+                return Err(Error::Illegal("this part is not uncertain"));
+            }
+            o.parts[part].mark = if arrived { PartMark::Sent { message_id: None } } else { PartMark::Failed };
+            o.drop_unless_held();
+            tx.put_answer(o)
+        })
+    }
+
+    /// The operator's word on a failed answer the DAO will not be told of, because its report
+    /// ended as well: the door may drop it.
     pub fn settle_untold(&self, id: &str) -> Result<()> {
         self.write(|tx| {
             let o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
             if !o.is_untold() {
-                return Err(Error::Illegal("no uncertain part, nor a failure to settle"));
+                return Err(Error::Illegal("no failure to settle"));
             }
-            let inbox: Vec<InboxRecord> = tx.all(Table::Inbox)?;
-            match inbox.iter().find(|m| is_report_of(m, id)).map(|m| m.state) {
+            let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
+            let report = tx.sealer.report_key(bot.id, id);
+            match tx.get::<InboxRecord>(Table::Inbox, report.as_str().as_bytes())?.map(|m| m.state) {
                 Some(InboxState::Undecided) => Err(Error::Illegal("decide the undecided report on it first")),
                 Some(InboxState::Closed) | None => tx.report_taken(id),
                 Some(_) => Err(Error::Illegal("its report is still on the way to the DAO")),
@@ -133,13 +168,21 @@ impl Store {
         })
     }
 
-    /// Closes an undecided message. Of a report, the answer is settled with it.
-    pub fn close_undecided(&self, key: &IdempotencyKey) -> Result<()> {
-        let id = key.as_str().as_bytes();
+    /// The operator's word on an undecided message: `again` sends it with the newest key,
+    /// else it is closed, and of a report the answer is settled with it. Refused unless
+    /// `keys` still are its [`Keys`].
+    pub fn decide(&self, message: &str, keys: Keys, again: bool) -> Result<()> {
+        let id = message.as_bytes();
         self.write(|tx| {
             let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
-            if m.state != InboxState::Undecided {
-                return Err(Error::Illegal("message not undecided"));
+            let newest = tx.door_keys()?.last().map_or(0, |k| k.generation);
+            let now = m.undecided_keys(newest).ok_or(Error::Illegal("message not undecided"))?;
+            if now != keys {
+                return Err(Error::Stale(now));
+            }
+            if again {
+                tx.rekey(&mut m, keys.next)?;
+                return tx.put(Table::Inbox, id, &m);
             }
             tx.close(&mut m, Ended::Lost)?;
             tx.put(Table::Inbox, id, &m)?;
@@ -151,8 +194,110 @@ impl Store {
     }
 }
 
-fn is_report_of(m: &InboxRecord, answer: &str) -> bool {
-    m.report.as_ref().is_some_and(|r| r.answer_id.as_deref() == Some(answer))
+/// What the operator's lists are made of.
+#[derive(Debug)]
+pub struct Overview {
+    /// In the order of arrival.
+    pub inbox: Vec<InboxRecord>,
+    pub outbox: Vec<OutboxRecord>,
+    /// With the number of messages dropped over the cap.
+    pub customers: Vec<(Customer, u64)>,
+}
+
+impl Overview {
+    /// Failed answers the DAO will not be told of, because their report ended as well. The
+    /// door lists them until an operator settles them.
+    pub fn untold(&self) -> impl Iterator<Item = &OutboxRecord> {
+        let reports = self.inbox.iter().filter(|m| m.state != InboxState::Closed).filter_map(|m| m.report.as_ref());
+        let on_their_way: HashSet<&str> = reports.filter_map(|r| r.answer_id.as_deref()).collect();
+        self.outbox.iter().filter(move |o| o.is_untold() && !on_their_way.contains(o.id.as_str()))
+    }
+}
+
+/// What a removal did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Removal {
+    /// False while the DAO has to be told of the discarded answers.
+    pub removed: bool,
+    /// Discarded.
+    pub messages: usize,
+    pub answers: usize,
+}
+
+/// Numbers of the key an undecided message was sent with and of the one it would go with
+/// now. They name what an operator decides on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Keys {
+    pub sent: u32,
+    pub next: u32,
+}
+
+impl fmt::Display for Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.sent, self.next)
+    }
+}
+
+impl From<Keys> for String {
+    fn from(k: Keys) -> String {
+        k.to_string()
+    }
+}
+
+impl TryFrom<String> for Keys {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> std::result::Result<Keys, &'static str> {
+        text.parse()
+    }
+}
+
+impl FromStr for Keys {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> std::result::Result<Keys, &'static str> {
+        let keys = text.split_once('-').and_then(|(a, b)| Some(Keys { sent: a.parse().ok()?, next: b.parse().ok()? }));
+        keys.ok_or("two key numbers as status shows them, such as 1-2")
+    }
+}
+
+impl InboxRecord {
+    /// `None` unless it is undecided.
+    pub fn undecided_keys(&self, newest: u32) -> Option<Keys> {
+        let body = self.body.as_ref().filter(|_| self.state == InboxState::Undecided)?;
+        Some(Keys { sent: body.key_generation, next: newest })
+    }
+}
+
+/// Whether a customer with these can go. `discard`: what is not sent yet may go with them.
+fn check_finished(messages: &[InboxRecord], answers: &[OutboxRecord], discard: bool) -> Result<()> {
+    for m in messages {
+        match m.state {
+            InboxState::Undecided => return Err(Error::Illegal("customer with an undecided message")),
+            InboxState::Open => return Err(Error::Illegal("customer with a request open at the DAO")),
+            InboxState::Submitting if m.body.as_ref().is_none_or(|b| b.maybe_taken) => {
+                return Err(Error::Illegal("customer with a message on its way to the DAO"));
+            }
+            _ => {}
+        }
+    }
+    for o in answers {
+        if o.parts.iter().any(|p| matches!(p.mark, PartMark::Uncertain | PartMark::Sending)) {
+            return Err(Error::Illegal("customer with an uncertain answer"));
+        }
+        if o.to_confirm() {
+            return Err(Error::Illegal("customer with an answer the DAO does not know to be sent yet"));
+        }
+        if o.is_untold() {
+            return Err(Error::Illegal("customer with a failed answer the DAO does not know of yet"));
+        }
+    }
+    let unsent = messages.iter().any(|m| m.state != InboxState::Closed) || answers.iter().any(|o| o.has_pending());
+    if unsent && !discard {
+        return Err(Error::Illegal("customer with messages or answers not sent yet, which only --discard gives up"));
+    }
+    Ok(())
 }
 
 impl Tx<'_> {

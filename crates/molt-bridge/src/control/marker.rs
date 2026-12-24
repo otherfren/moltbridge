@@ -1,8 +1,9 @@
-//! Tells a restored or copied state from the one that ran last. The marker lies outside the
+//! Tells a state that lost commits from the one that ran last. The marker lies outside the
 //! data directory and follows the store's count of commits, at most a second behind.
 //!
-//! It cannot notice a marker that was restored or copied along with the data directory, such
-//! as by a snapshot of the whole machine, nor that a copy with its own marker runs elsewhere.
+//! It notices a state with fewer commits than marked, one of another lineage, and a missing
+//! marker. It cannot notice a copy with at least as many commits, such as one of the stopped
+//! bridge moved elsewhere, nor a marker restored or copied along with the state.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::config::beside;
 use super::{Done, Fail};
 use crate::flow::unless;
 use crate::store::{self, Lineage, Store};
@@ -30,12 +32,12 @@ pub(super) enum Standing {
 pub(super) struct Marker(PathBuf);
 
 impl Marker {
-    /// Refuses a place inside the data directory: it would be restored with it.
-    pub fn new(path: &Path, data_dir: &Path) -> Done<Marker> {
-        let place = |p: &Path| fs::canonicalize(p).map_err(|e| Fail::new(format!("marker file: {}", e)));
-        let parent = path.parent().unwrap_or(Path::new("/"));
-        if place(parent)?.starts_with(place(data_dir)?) {
-            return Err(Fail::operator("The marker file must lie outside the data directory."));
+    /// Refuses a place where something else is. The config has checked where it lies.
+    pub fn new(path: &Path) -> Done<Marker> {
+        for path in [path, &beside(path, ".new")] {
+            if !ours(path).map_err(|e| Fail::io("marker file", e))? {
+                return Err(Fail::operator(format!("marker file: {} is something else", path.display())));
+            }
         }
         Ok(Marker(path.to_owned()))
     }
@@ -46,11 +48,11 @@ impl Marker {
         let marked = match File::open(&self.0) {
             Ok(file) => {
                 let mut text = String::new();
-                file.take(256).read_to_string(&mut text).map_err(|e| Fail::new(format!("marker file: {}", e)))?;
+                file.take(256).read_to_string(&mut text).map_err(|e| Fail::io("marker file", e))?;
                 parse(&text)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(Fail::new(format!("marker file: {}", e))),
+            Err(e) => return Err(Fail::io("marker file", e)),
         };
         let current = marked.is_some_and(|m| m.id == stored.id && m.commits <= stored.commits);
         Ok(if current { Standing::Current } else { Standing::Old })
@@ -60,7 +62,7 @@ impl Marker {
     pub fn start(&self, store: &Store) -> Done<()> {
         let new = Lineage::new()?;
         // after a crash in between the store's is the old one
-        self.write(&new).map_err(|e| Fail::new(format!("marker file: {}", e)))?;
+        self.write(&new).map_err(|e| Fail::io("marker file", e))?;
         Ok(store.start_lineage(&new)?)
     }
 
@@ -87,15 +89,31 @@ impl Marker {
     }
 
     fn write(&self, lineage: &Lineage) -> io::Result<()> {
-        let mut new = self.0.clone().into_os_string();
-        new.push(".new");
-        let new = PathBuf::from(new);
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        let new = beside(&self.0, ".new");
+        match fs::remove_file(&new) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
         writeln!(file, "{HEAD} {} {}", lineage.id, lineage.commits)?;
         file.sync_all()?;
         fs::rename(&new, &self.0)?;
         File::open(self.0.parent().unwrap_or(Path::new("/")))?.sync_all()
     }
+}
+
+/// Nothing there, nothing in it, or a marker.
+fn ours(path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        meta => meta?,
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    File::open(path)?.take(HEAD.len() as u64).read_to_end(&mut head)?;
+    Ok(head.is_empty() || head == HEAD.as_bytes())
 }
 
 fn parse(text: &str) -> Option<Lineage> {

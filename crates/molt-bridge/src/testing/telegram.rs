@@ -151,6 +151,10 @@ struct State {
     sent: Vec<Sent>,
     /// Chats whose messages wait before they have any effect.
     stalled: HashSet<i64>,
+    /// `getMe` waits as well.
+    check_stalled: bool,
+    /// Calls that wait.
+    held: usize,
 }
 
 type Watcher = Arc<dyn Fn(&Poll) + Send + Sync>;
@@ -193,6 +197,8 @@ impl FakeTelegram {
             poller: 0,
             sent: Vec::new(),
             stalled: HashSet::new(),
+            check_stalled: false,
+            held: 0,
         };
         let shared = Shared { watcher: Arc::default(), state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
         let server = tokio::spawn(serve(listener, shared.clone()));
@@ -252,6 +258,16 @@ impl FakeTelegram {
 
     pub fn sent(&self) -> Vec<Sent> {
         self.shared.lock().sent.clone()
+    }
+
+    pub fn stall_check(&self, on: bool) {
+        self.shared.lock().check_stalled = on;
+        self.shared.news.notify_waiters();
+    }
+
+    /// Calls read but held by a stall.
+    pub fn held(&self) -> usize {
+        self.shared.lock().held
     }
 
     /// Messages to this chat wait until it is lifted.
@@ -440,7 +456,11 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let method = method.to_ascii_lowercase();
     let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
     if method == "sendmessage" {
-        shared.pass(params["chat_id"].as_i64()).await;
+        let chat_id = params["chat_id"].as_i64();
+        shared.pass(|s| chat_id.is_some_and(|id| s.stalled.contains(&id))).await;
+    }
+    if method == "getme" {
+        shared.pass(|s| s.check_stalled).await;
     }
     let fault = shared.lock().faults.get_mut(&method).and_then(VecDeque::pop_front);
     let after = match fault {
@@ -467,12 +487,21 @@ fn ok(result: Value) -> String {
 }
 
 impl Shared {
-    async fn pass(&self, chat_id: Option<i64>) {
+    async fn pass(&self, stalled: impl Fn(&State) -> bool) {
+        /// Counted out also when the caller hangs up.
+        struct Held<'a>(&'a Shared);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.lock().held -= 1;
+            }
+        }
+        self.lock().held += 1;
+        let _held = Held(self);
         loop {
             let news = self.news.notified();
             tokio::pin!(news);
             news.as_mut().enable();
-            if !chat_id.is_some_and(|id| self.lock().stalled.contains(&id)) {
+            if !stalled(&self.lock()) {
                 return;
             }
             news.await;

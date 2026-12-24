@@ -11,8 +11,9 @@ use crate::{consulate, telegram};
 /// Creates nothing before both secrets are checked. Again on an existing store it renews them.
 pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option<&Path>) -> Done<String> {
     let existing = run::open(config)?;
+    let marker = Marker::new(&config.marker_file)?;
     if let Some(store) = &existing {
-        if Marker::new(&config.marker_file, &config.data_dir)?.standing(store)? == Standing::Old {
+        if marker.standing(store)? == Standing::Old {
             return Err(run::restored());
         }
     }
@@ -39,7 +40,6 @@ pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option
             Store::create(&config.data_dir, &config.key_file)?
         }
     };
-    let marker = Marker::new(&config.marker_file, &config.data_dir)?;
     store.set_up(&Bot { id, token }, &name, &key)?;
     match store.lineage()? {
         None => marker.start(&store)?,
@@ -51,5 +51,5 @@ pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option
 fn make_parent(file: &Path) -> Done<()> {
     let parent = file.parent().unwrap_or(Path::new("/"));
     let made = DirBuilder::new().recursive(true).mode(0o700).create(parent);
-    made.map_err(|e| Fail::new(format!("{}: {}", parent.display(), e)))
+    made.map_err(|e| Fail::io(parent.display(), e))
 }

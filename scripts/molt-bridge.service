@@ -50,7 +50,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
-# keys and texts are in memory
+# keys and texts are in memory; the process forbids dumps itself as well
 LimitCORE=0
 
 [Install]

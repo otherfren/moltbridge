@@ -71,13 +71,16 @@ fn status(s: &Value) -> String {
     for (why, n) in s["held"].as_object().into_iter().flatten() {
         rows.push(("held", format!("{n} {}", why.replace('_', " "))));
     }
+    if let Some(n) = s["blocked_on_the_way"].as_u64().filter(|n| *n > 0) {
+        rows.push(("not held", format!("{n} of a blocked customer, already on its way to the DAO")));
+    }
     for w in list(&s["waits"]) {
         rows.push(("wait", format!("{}: {}, next try in {} s", plain(&w["what"]), plain(&w["reason"]), w["seconds"])));
     }
     for u in list(&s["uncertain"]) {
         rows.push(("uncertain", format!("{} part {} of {}", plain(&u["answer"]), u["part"], u["parts"])));
     }
-    rows.extend(list(&s["undecided"]).map(|id| ("undecided", plain(id))));
+    rows.extend(list(&s["undecided"]).map(|u| ("undecided", format!("{} {}", plain(&u["message"]), plain(&u["keys"])))));
     rows.extend(list(&s["untold"]).map(|id| ("untold", format!("{} failed, and the DAO does not know", plain(id)))));
     rows.extend(list(&s["failed"]).map(|id| ("failed", plain(id))));
     rows.extend(list(&s["unclaimed"]).map(|n| ("unclaimed", format!("{} {}", plain(&n["id"]), plain(&n["why"]).replace('_', " ")))));

@@ -1,6 +1,6 @@
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -50,7 +50,30 @@ impl Config {
     pub fn load(path: &Path) -> Done<Config> {
         let text = fs::read_to_string(path)
             .map_err(|e| Fail::operator(format!("config {}: {}", path.display(), e)))?;
-        Config::read(&text).map_err(|e| Fail::operator(format!("config: {e}")))
+        let config = Config::read(&text).and_then(|c| c.check_places(path).map(|()| c));
+        config.map_err(|e| Fail::operator(format!("config: {e}")))
+    }
+
+    /// Nothing the bridge writes may be another file it needs, by whatever name.
+    fn check_places(&self, config: &Path) -> Result<(), String> {
+        let places = [
+            ("the config", config.to_owned()),
+            ("key_file", self.key_file.clone()),
+            ("marker_file", self.marker_file.clone()),
+            ("marker_file's temporary file", beside(&self.marker_file, ".new")),
+            ("socket", self.socket.clone()),
+            ("socket's lock file", beside(&self.socket, ".lock")),
+        ];
+        let places = places.map(|(name, path)| (name, real(&path)));
+        for (i, (name, path)) in places.iter().enumerate() {
+            if let Some((other, _)) = places[..i].iter().find(|(_, p)| p == path) {
+                return Err(format!("{other} and {name} are the same file"));
+            }
+        }
+        if real(&self.marker_file).starts_with(real(&self.data_dir)) {
+            return Err("marker_file must lie outside data_dir".into());
+        }
+        Ok(())
     }
 
     /// The error quotes no value: a secret may stand in the wrong place.
@@ -82,11 +105,7 @@ impl Config {
             "off" => None,
             addr => Some(addr.parse().map_err(|_| "tor: the IP address and port of its SOCKS proxy, or \"off\"")?),
         };
-        let marker_file = raw.marker_file.unwrap_or_else(|| {
-            let mut name = raw.key_file.clone().into_os_string();
-            name.push(".state");
-            name.into()
-        });
+        let marker_file = raw.marker_file.unwrap_or_else(|| beside(&raw.key_file, ".state"));
         let config = Config {
             door: raw.door,
             telegram: raw.telegram.unwrap_or_else(|| TELEGRAM.into()),
@@ -132,6 +151,28 @@ impl Config {
         };
         Client::new(&self.telegram, dialer).map_err(|_| refused())
     }
+}
+
+/// The same name with `more` at its end.
+pub(super) fn beside(path: &Path, more: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(more);
+    name.into()
+}
+
+/// Without links and dots, also if its end does not exist yet.
+fn real(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir => drop(out.pop()),
+            _ => {}
+        }
+        out = fs::canonicalize(&out).unwrap_or(out);
+    }
+    out
 }
 
 #[cfg(test)]

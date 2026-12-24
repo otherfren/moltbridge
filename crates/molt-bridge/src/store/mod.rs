@@ -12,12 +12,13 @@ mod tests;
 pub use answers::{Sweep, MAP_KEPT};
 pub use db::Store;
 pub(crate) use db::unix_now;
-pub use operator::Lineage;
+pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
     IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, Note, Outcome, OutboxRecord, Part, PartMark, Profile,
     Redeemed, Report, RequestRecord, StoredBody, Unclaimed, WaitingCap, NOBODY,
 };
+pub(crate) use seal::check_private;
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,6 +56,28 @@ pub enum Error {
     OtherDoorKey,
     #[error("illegal transition: {0}")]
     Illegal(&'static str),
+    /// Something changed since the operator looked.
+    #[error("not what was decided on: now it is {0}")]
+    Stale(Keys),
+}
+
+impl Error {
+    /// Stays until an operator repairs or replaces something.
+    pub fn is_lasting(&self) -> bool {
+        use std::io::ErrorKind::{InvalidData, NotFound, PermissionDenied, ReadOnlyFilesystem};
+        let io = |e: &std::io::Error| matches!(e.kind(), InvalidData | NotFound | PermissionDenied | ReadOnlyFilesystem);
+        match self {
+            Error::Io(e) => io(e),
+            Error::Db(e) => match &**e {
+                redb::Error::Io(e) => io(e),
+                redb::Error::Corrupted(_) | redb::Error::UpgradeRequired(_) | redb::Error::RepairAborted => true,
+                _ => false,
+            },
+            Error::KeyFile(_) | Error::DataDir(_) | Error::Exists | Error::Missing | Error::Schema { .. } => true,
+            Error::Unseal(_) | Error::Malformed(_) | Error::OtherBot | Error::OtherDoorKey => true,
+            Error::Random | Error::Locked | Error::Unknown(_) | Error::Illegal(_) | Error::Stale(_) => false,
+        }
+    }
 }
 
 macro_rules! from_redb {

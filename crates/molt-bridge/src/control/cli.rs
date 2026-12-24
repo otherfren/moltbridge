@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use super::commands::Request;
 use super::config::Config;
-use super::{log, run, secret, setup, show, socket, Done, Fail, OPERATOR};
+use super::{log, run, secret, setup, show, socket, Done, Fail, FAILED, OPERATOR};
+use crate::store::Keys;
 
 /// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
 #[derive(Parser)]
@@ -49,15 +50,32 @@ enum Command {
     },
     /// List the customers with names and ids
     Customers,
-    /// Hold a customer's messages and answers
+    /// Hold a customer's messages and answers, but for a message already on its way to the DAO
     Block { customer: i64 },
     Unblock { customer: i64 },
-    /// Delete a customer and all that is stored about them
-    Remove { customer: i64 },
-    /// Say whether an uncertain part arrived, or settle an untold failure as failed
-    Resolve { answer: String, outcome: Outcome },
+    /// Delete a customer and all that is stored about them, once nothing is unfinished
+    Remove {
+        customer: i64,
+        /// Give up their messages and answers that were not sent yet
+        #[arg(long)]
+        discard: bool,
+    },
+    /// Say whether an uncertain part of an answer arrived
+    Resolve {
+        answer: String,
+        /// As status shows it, from 1
+        part: u32,
+        outcome: Outcome,
+    },
+    /// Let the door drop a failed answer the DAO was not told of
+    Settle { answer: String },
     /// Send an undecided message again, or close it
-    Decide { message: String, what: Decision },
+    Decide {
+        message: String,
+        /// As status shows them, such as 1-2
+        keys: Keys,
+        what: Decision,
+    },
     /// Store a renewed API key
     NewKey {
         #[arg(long, value_name = "FILE")]
@@ -90,6 +108,11 @@ fn valid(text: &str) -> Result<u32, String> {
 }
 
 pub fn main() -> ExitCode {
+    // keys and texts are in memory: no core dump, and no other process of this user looks in
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let _ = writeln!(std::io::stderr(), "core dumps cannot be turned off: {e}");
+        return ExitCode::from(FAILED);
+    }
     // key, store and socket are nobody else's
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let cli = match Cli::try_parse() {
@@ -136,9 +159,12 @@ fn act(cli: Cli) -> Done<String> {
         Command::Customers => Request::Customers {},
         Command::Block { customer } => Request::Block { customer },
         Command::Unblock { customer } => Request::Unblock { customer },
-        Command::Remove { customer } => Request::Remove { customer },
-        Command::Resolve { answer, outcome } => Request::Resolve { answer, arrived: outcome == Outcome::Sent },
-        Command::Decide { message, what } => Request::Decide { message, again: what == Decision::Again },
+        Command::Remove { customer, discard } => Request::Remove { customer, discard },
+        Command::Resolve { answer, part, outcome } => {
+            Request::Resolve { answer, part, arrived: outcome == Outcome::Sent }
+        }
+        Command::Settle { answer } => Request::Settle { answer },
+        Command::Decide { message, keys, what } => Request::Decide { message, keys, again: what == Decision::Again },
         Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
         Command::NewToken { token_file } => {
             Request::NewToken { token: secret::read("Bot token", token_file.as_deref())? }

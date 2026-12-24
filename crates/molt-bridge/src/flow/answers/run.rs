@@ -29,6 +29,7 @@ pub struct Answers {
     gate: Arc<Gate>,
     pace: Pace,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    may_send: Option<watch::Receiver<bool>>,
 }
 
 impl Answers {
@@ -39,12 +40,18 @@ impl Answers {
         gate: Arc<Gate>,
         pace: Pace,
     ) -> Answers {
-        Answers { door, telegram, store, gate, pace, clock: Box::new(store::unix_now) }
+        Answers { door, telegram, store, gate, pace, clock: Box::new(store::unix_now), may_send: None }
     }
 
     /// Unix seconds from elsewhere than the system, for the deletion.
     pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Answers {
         self.clock = Box::new(clock);
+        self
+    }
+
+    /// Sends nothing to Telegram before this is true.
+    pub fn once(mut self, may_send: watch::Receiver<bool>) -> Answers {
+        self.may_send = Some(may_send);
         self
     }
 
@@ -382,6 +389,11 @@ impl Answers {
         mut told: watch::Receiver<Standing>,
         report: &impl Fn(Event),
     ) -> Result<(), store::Error> {
+        if let Some(mut may) = self.may_send.clone() {
+            if unless(&mut stop, async move { may.wait_for(|may| *may).await.is_ok() }).await != Some(true) {
+                return Ok(());
+            }
+        }
         let mut commits = self.store.commits();
         let mut sends = Sends::new(self.pace);
         let mut flying = JoinSet::new();

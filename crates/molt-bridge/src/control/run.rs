@@ -50,7 +50,7 @@ pub(super) fn block_on<T>(work: impl Future<Output = T>) -> Done<T> {
 
 pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
-    let marker = Marker::new(&config.marker_file, &config.data_dir)?;
+    let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
         return Err(Fail::operator("The setup is not finished: run setup again."));
     };
@@ -70,6 +70,8 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
         door: Arc::new(consulate::Api::new(config.door_client().map_err(Fail::operator)?)),
         gate: Arc::new(Gate::new(config.limits.polls_per_minute).map_err(|e| Fail::operator(e.to_string()))?),
         store: Arc::new(store),
+        checked: watch::Sender::new(false),
+        renewing: Default::default(),
         waits: Waits::default(),
         started: Instant::now(),
         config,
@@ -80,7 +82,7 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
 async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
     let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
-    let socket = socket::Socket::bind(&b.config.socket)?;
+    let socket = socket::Socket::bind(&b.config.socket).await?;
     log::info("ready")
         .with("version", env!("CARGO_PKG_VERSION"))
         .with("telegram_over", if b.config.tor.is_some() { "tor" } else { "direct" })
@@ -126,6 +128,7 @@ async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result
                     b.store.set_bot_name(&name)?;
                 }
                 b.waits.clear("bot_check");
+                b.checked.send_replace(true);
                 log::info("bot_checked").write();
                 break;
             }
@@ -178,7 +181,8 @@ async fn answers(b: &Bridge, stop: watch::Receiver<bool>) -> Result<(), store::E
         b.store.clone(),
         b.gate.clone(),
         answers::Pace::default(),
-    );
+    )
+    .once(b.checked.subscribe());
     let report = |e: answers::Event| {
         log::answers(&e).write();
         match &e {

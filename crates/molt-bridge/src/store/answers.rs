@@ -130,7 +130,8 @@ impl Store {
         })
     }
 
-    /// The operator's word on the uncertain part; later parts then go on. Returns its index.
+    /// [`Store::resolve`] for whichever part is uncertain. Returns its index.
+    #[cfg(feature = "testing")]
     pub fn resolve_part(&self, id: &str, arrived: bool) -> Result<usize> {
         let mut resolved = 0;
         self.change_answer(id, |_, o| {

@@ -3,7 +3,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,9 @@ use tokio_rustls::TlsAcceptor;
 use super::http::{converse, Marked};
 use super::tls::{provider, Tls};
 use super::{Client, Dialer, Error, Kind, Limits, Outcome, Reply, Request};
+use crate::store::{Private, TelegramId};
+use crate::telegram::Api;
+use crate::testing::telegram::{self, FakeTelegram, Person};
 
 const TOKEN: &str = "123456:TOKEN-in-the-path";
 const KEY: &str = "KEY-in-the-header";
@@ -482,32 +485,38 @@ struct Asked {
     port: u16,
 }
 
+/// The server's side of SOCKS5 until it has answered `code`.
+async fn greet(s: &mut TcpStream, code: u8) -> Asked {
+    let n = s.read_u16().await.expect("greeting").to_be_bytes();
+    assert_eq!(n[0], 5);
+    s.read_exact(&mut vec![0u8; n[1].into()]).await.expect("methods");
+    s.write_all(&[5, 2]).await.expect("method");
+    assert_eq!(s.read_u8().await.expect("auth"), 1);
+    let user = short(s).await;
+    short(s).await;
+    s.write_all(&[1, 0]).await.expect("auth reply");
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await.expect("command");
+    assert_eq!(head[..3], [5, 1, 0]);
+    let target = match head[3] {
+        3 => short(s).await,
+        1 => fixed(s, 4).await,
+        _ => fixed(s, 16).await,
+    };
+    let port = s.read_u16().await.expect("port");
+    s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await.expect("answer");
+    Asked { user: String::from_utf8(user).expect("user"), kind: head[3], target, port }
+}
+
 /// A SOCKS5 server for one connection: records, answers `code`, then relays to `to`.
 async fn socks(code: u8, to: SocketAddr) -> (SocketAddr, JoinHandle<Asked>) {
     serve(move |mut s| async move {
-        let n = s.read_u16().await.expect("greeting").to_be_bytes();
-        assert_eq!(n[0], 5);
-        s.read_exact(&mut vec![0u8; n[1].into()]).await.expect("methods");
-        s.write_all(&[5, 2]).await.expect("method");
-        assert_eq!(s.read_u8().await.expect("auth"), 1);
-        let user = short(&mut s).await;
-        short(&mut s).await;
-        s.write_all(&[1, 0]).await.expect("auth reply");
-        let mut head = [0u8; 4];
-        s.read_exact(&mut head).await.expect("command");
-        assert_eq!(head[..3], [5, 1, 0]);
-        let target = match head[3] {
-            3 => short(&mut s).await,
-            1 => fixed(&mut s, 4).await,
-            _ => fixed(&mut s, 16).await,
-        };
-        let port = s.read_u16().await.expect("port");
-        s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await.expect("answer");
+        let asked = greet(&mut s, code).await;
         if code == 0 {
             let mut up = TcpStream::connect(to).await.expect("upstream");
             let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
         }
-        Asked { user: String::from_utf8(user).expect("user"), kind: head[3], target, port }
+        asked
     })
     .await
 }
@@ -547,6 +556,37 @@ async fn tor_gets_the_host_name_and_carries_the_exchange() {
     }
     assert_ne!(users[0], users[1], "two bridges must offer different credentials");
     assert!(users.iter().all(|u| !u.is_empty()));
+}
+
+/// The API's host never resolves here: whatever arrives at the fake came through the proxy.
+#[tokio::test]
+async fn every_telegram_method_goes_over_tor() {
+    let fake = FakeTelegram::start().await;
+    let to = fake.origin().strip_prefix("http://").expect("http").to_owned();
+    let (cert, tls) = Authority::new().issue(&["telegram.invalid"], 2100);
+    let (listener, proxy) = listen().await;
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let seen = targets.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let mut s = listener.accept().await.expect("accept").0;
+            let asked = greet(&mut s, 0).await;
+            seen.lock().expect("targets").push((asked.target, asked.port));
+            let mut s = TlsAcceptor::from(cert.clone()).accept(s).await.expect("handshake");
+            let mut up = TcpStream::connect(&to).await.expect("fake");
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut s, &mut up).await });
+        }
+    });
+    let client = Client::with_tls("https://telegram.invalid", Dialer::tor(proxy).expect("tor"), tls).expect("client");
+    let api = Api::new(client, Private::new(telegram::TOKEN)).expect("api");
+    assert_eq!(api.get_me().await.expect("getMe").id.0, telegram::BOT_ID);
+    fake.message(&Person::new(5, "A"), "hello");
+    api.get_updates(None, 10, Duration::ZERO).await.expect("getUpdates");
+    api.send_message(TelegramId(5), "back").await.expect("sendMessage");
+    assert_eq!((fake.polls().len(), fake.sent().len()), (1, 1));
+    let targets = targets.lock().expect("targets");
+    assert!(!targets.is_empty() && targets.iter().all(|t| *t == (b"telegram.invalid".to_vec(), 443)));
+    server.abort();
 }
 
 /// The target listens on this machine and its name resolves here: a fallback would reach it.

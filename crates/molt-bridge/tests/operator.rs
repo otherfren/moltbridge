@@ -97,6 +97,7 @@ impl Bench {
 
     fn write(&self, name: &str, content: &str) {
         fs::write(self.path(name), format!("{content}\n")).expect("write");
+        fs::set_permissions(self.path(name), fs::Permissions::from_mode(0o600)).expect("mode");
     }
 
     fn configure(&self, door: &str, telegram: &str, tor: &str) {
@@ -105,6 +106,12 @@ impl Bench {
              [limits]\nper_minute = {MANY}\nper_hour = {MANY}\npolls_per_minute = {MANY}",
             self.path("data").display(), self.path("keys/store.key").display(),
         ));
+    }
+
+    /// More lines for the config, before its limits.
+    fn also(&self, lines: &str) {
+        let config = fs::read_to_string(self.path("config.toml")).expect("config");
+        self.write("config.toml", &config.replace("[limits]", &format!("{lines}\n[limits]")));
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -286,9 +293,9 @@ async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
     let shown = b.good(&["status"]).await;
     assert!(shown.contains(&answer) && !shown.contains(&ANNA.to_string()), "{shown}");
     until("reported", || b.door.requests().iter().any(|r| r.json.as_ref().is_some_and(|j| j["kind"] == "delivery"))).await;
-    b.good(&["resolve", &answer, "sent"]).await;
+    b.good(&["resolve", &answer, "1", "sent"]).await;
     b.until_status("resolved", |s| s["answers"]["uncertain"] == 0).await;
-    b.bad(&["resolve", &answer, "sent"], 1, "no uncertain").await;
+    b.bad(&["resolve", &answer, "1", "sent"], 1, "not uncertain").await;
     assert_eq!(b.sent(), 2, "never repeated");
 
     b.door.renew(&key(1), Duration::ZERO);
@@ -311,11 +318,13 @@ async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
     for command in [&["status", "--json"][..], &["block", &ANNA.to_string()], &["unblock", &ANNA.to_string()]] {
         b.good(command).await;
     }
-    let log = run.log();
+    let log = run.log.clone();
     run.stop().await;
     assert!(!b.socket().exists());
 
-    let mut places = vec![("printed", b.printed.clone()), ("log", log.into_bytes())];
+    let log = fs::read(log).expect("log");
+    assert!(find(&log, "event=stopped"), "the whole log");
+    let mut places = vec![("printed", b.printed.clone()), ("log", log)];
     for dir in ["data", "keys"] {
         for f in fs::read_dir(b.path(dir)).expect("dir") {
             places.push((dir, fs::read(f.expect("entry").path()).expect("read")));
@@ -338,33 +347,124 @@ async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
     }
 }
 
+impl Bench {
+    /// The door has `key(n)` from now on, and the bridge is told.
+    async fn renew(&mut self, n: u8) {
+        self.door.renew(&key(n), Duration::ZERO);
+        self.new_key(n).await;
+    }
+
+    async fn new_key(&mut self, n: u8) -> String {
+        self.write("next", &key(n));
+        let file = self.path("next").to_string_lossy().into_owned();
+        self.good(&["new-key", "--api-key-file", &file]).await
+    }
+
+    /// The one undecided message, once it goes from the first to the second key.
+    async fn undecided(&mut self, keys: &str) -> String {
+        let s = self.until_status(keys, |s| s["undecided"][0]["keys"] == keys).await;
+        s["undecided"][0]["message"].as_str().expect("id").to_owned()
+    }
+
+    /// The keys a message's body arrived with, one per try.
+    fn tries(&self, message: &str) -> Vec<String> {
+        let calls = self.door.calls().into_iter().filter(|c| c.path == "/v1/requests" && find(&c.body, message));
+        calls.map(|c| c.key).collect()
+    }
+}
+
 #[tokio::test]
 async fn a_message_in_doubt_is_the_operators_decision() {
+    use door::{Break::Cut, Fault::{After, Before}, Route::Submit};
     let mut b = Bench::new().await;
     b.setup().await;
     let run = b.start("run.log").await;
     b.admit().await;
-    let mut lost = Vec::new();
-    for (word, left) in [("again", 0), ("close", 0)] {
-        // taken or not, the reply is lost, and the key dies before the repeat
-        b.door.fault(door::Route::Submit, door::Fault::Before(door::Break::Cut));
-        b.telegram.message(&b.anna(), QUESTION);
-        b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
-        let n = lost.len() as u8 + 1;
-        b.door.renew(&key(n), Duration::ZERO);
-        b.write("next", &key(n));
-        let file = b.path("next").to_string_lossy().into_owned();
-        b.good(&["new-key", "--api-key-file", &file]).await;
-        let s = b.until_status("undecided", |s| s["messages"]["undecided"] == 1).await;
-        let message = s["undecided"][0].as_str().expect("id").to_owned();
-        b.good(&["decide", &message, word]).await;
-        b.until_status("decided", |s| s["messages"]["undecided"] == left).await;
-        b.bad(&["decide", &message, word], 1, "not undecided").await;
-        lost.push(message);
+
+    // taken, but the reply is lost, and the key dies before the repeat
+    b.door.fault(Submit, After(Cut));
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    b.renew(1).await;
+    let m = b.undecided("1-2").await;
+    assert!(b.good(&["status"]).await.contains(&format!("{m} 1-2")));
+    b.bad(&["decide", &m, "1-1", "again"], 1, "1-2").await;
+    assert_eq!(b.tries(&m), [key(0)]);
+    assert!(b.good(&["decide", &m, "1-2", "again"]).await.contains("twice"));
+    b.until_status("sent again", |s| s["messages"]["open"] == 1).await;
+    assert_eq!(b.tries(&m), [key(0), key(1)]);
+    assert_eq!(b.door.requests().len(), 1, "the door knew it");
+    b.bad(&["decide", &m, "1-2", "again"], 1, "not undecided").await;
+
+    // lost under one key, sent again, lost under the next one
+    b.door.fault(Submit, Before(Cut));
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    b.renew(2).await;
+    let m = b.undecided("2-3").await;
+    b.door.fault(Submit, Before(Cut));
+    b.good(&["decide", &m, "2-3", "again"]).await;
+    until("the second try", || b.tries(&m).len() == 2).await;
+    b.renew(3).await;
+    b.undecided("3-4").await;
+    // the word on the first try says nothing about the second
+    for what in ["again", "close"] {
+        b.bad(&["decide", &m, "2-3", what], 1, "3-4").await;
     }
-    until("sent again", || b.door.requests().iter().any(|r| r.idempotency_key == lost[0])).await;
-    assert!(b.door.requests().iter().all(|r| r.idempotency_key != lost[1]));
-    b.bad(&["decide", "tg1:00", "close"], 1, "unknown message").await;
+    assert_eq!(b.status().await["messages"]["undecided"], 1);
+    b.good(&["decide", &m, "3-4", "close"]).await;
+    b.until_status("closed", |s| s["messages"]["undecided"] == 0).await;
+    b.bad(&["decide", "tg1:00", "1-2", "close"], 1, "unknown message").await;
+    run.stop().await;
+    assert_eq!(b.tries(&m), [key(1), key(2)]);
+    assert!(b.door.requests().iter().all(|r| r.idempotency_key != m));
+}
+
+#[tokio::test]
+async fn a_repeated_resolve_does_not_decide_the_next_part() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    let request = b.question().await;
+    for _ in 0..2 {
+        b.telegram.fault("sendMessage", Fault::After(Break::Cut));
+    }
+    let answer = b.door.answer_with(&request, Some(&format!("{} {}", "a".repeat(4000), "b".repeat(4000))), None);
+    b.until_status("the first", |s| s["uncertain"][0]["part"] == 1).await;
+    b.bad(&["resolve", &answer, "2", "sent"], 1, "not uncertain").await;
+    b.good(&["resolve", &answer, "1", "sent"]).await;
+    b.until_status("the second", |s| s["uncertain"][0]["part"] == 2).await;
+    b.bad(&["resolve", &answer, "1", "sent"], 1, "not uncertain").await;
+    b.bad(&["settle", &answer], 1, "no failure").await;
+    assert_eq!(b.status().await["uncertain"], json!([{"answer": answer, "part": 2, "parts": 2}]));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn renewals_do_not_overtake_each_other() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    let hour = Duration::from_secs(3600);
+    b.door.renew(&key(1), hour);
+    b.door.set_slow(Duration::from_secs(2));
+    b.write("one", &key(1));
+    b.write("two", &key(2));
+    let (one, two) = (b.path("one").to_string_lossy().into_owned(), b.path("two").to_string_lossy().into_owned());
+    let first = b.command(&["new-key", "--api-key-file", &one]).stderr(Stdio::null()).stdout(Stdio::null()).spawn();
+    let mut first = Running { child: first.expect("spawn"), log: run.log.clone() };
+    until("the first check", || b.door.calls().iter().any(|c| c.key == key(1))).await;
+    b.door.renew(&key(2), hour);
+    b.bad(&["new-key", "--api-key-file", &two], 1, "renewal is running").await;
+    assert_eq!(first.code(Duration::from_secs(10)).await, 0);
+    b.door.set_slow(Duration::ZERO);
+    b.new_key(2).await;
+    assert!(b.new_key(2).await.contains("already in use"));
+    // still good at the door, but older
+    b.bad(&["new-key", "--api-key-file", &one], 1, "replaced").await;
+    let renewed = |log: &str| log.lines().filter(|l| l.contains("event=key_renewed")).count();
+    assert_eq!(renewed(&run.log()), 2);
     run.stop().await;
 }
 
@@ -381,9 +481,12 @@ async fn a_failure_the_dao_cannot_be_told_of_is_settled_by_the_operator() {
     let s = b.until_status("untold", |s| s["untold"] == json!([answer])).await;
     assert_eq!(s["answers"]["failed"], 1);
     assert!(b.good(&["status"]).await.contains("the DAO does not know"));
-    b.bad(&["remove", &ANNA.to_string()], 1, "has to be told").await;
-    b.bad(&["resolve", &answer, "sent"], 1, "no uncertain").await;
-    b.good(&["resolve", &answer, "failed"]).await;
+    b.bad(&["remove", &ANNA.to_string()], 1, "does not know").await;
+    for outcome in ["sent", "failed"] {
+        b.bad(&["resolve", &answer, "1", outcome], 1, "not uncertain").await;
+    }
+    b.good(&["settle", &answer]).await;
+    b.bad(&["settle", &answer], 1, "no failure").await;
     let confirmed = format!("/v1/queue/{answer}/confirm");
     until("confirmed", || b.door.calls().iter().any(|c| c.path == confirmed)).await;
     b.until_status("settled", |s| s["untold"] == json!([]) && s["answers"]["unconfirmed"] == 0).await;
@@ -412,7 +515,8 @@ async fn customers_are_blocked_and_removed() {
     b.good(&["remove", &anna]).await;
     assert!(!b.good(&["customers"]).await.contains(&anna));
     b.bad(&["block", &anna], 1, "unknown customer").await;
-    b.bad(&["resolve", &answer, "failed"], 1, "unknown answer").await;
+    b.bad(&["resolve", &answer, "1", "failed"], 1, "unknown answer").await;
+    b.bad(&["settle", &answer], 1, "unknown answer").await;
     run.stop().await;
 }
 
@@ -532,7 +636,7 @@ async fn a_second_instance_is_refused_and_a_stale_socket_replaced() {
     b.good(&["status"]).await;
     run.stop().await;
     fs::write(b.socket(), "a file").expect("write");
-    b.bad(&["run"], 1, "socket").await;
+    b.bad(&["run"], 2, "socket").await;
     assert_eq!(fs::read(b.socket()).expect("kept"), b"a file");
 }
 
@@ -545,16 +649,39 @@ async fn a_stop_during_a_send_is_bounded_and_leaves_it_uncertain() {
     b.telegram.stall(ANNA, true);
     let request = b.question().await;
     let answer = b.door.answer(&request);
-    b.until_status("sending", |s| s["answers"]["sending"] == 1).await;
+    until("a send at Telegram", || b.telegram.held() == 1).await;
     run.signal(Signal::INT);
     assert_eq!(run.code(Duration::from_secs(28)).await, 0, "{}", run.log());
     b.telegram.stall(ANNA, false);
     let run = b.start("again.log").await;
     let s = b.status().await;
     assert_eq!(s["uncertain"][0]["answer"], json!(answer));
-    b.good(&["resolve", &answer, "failed"]).await;
+    b.good(&["resolve", &answer, "1", "failed"]).await;
     run.stop().await;
     assert_eq!(b.sent(), 0);
+}
+
+#[tokio::test]
+async fn a_send_that_ends_during_a_stop_counts() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let mut run = b.start("run.log").await;
+    b.admit().await;
+    b.telegram.stall(ANNA, true);
+    let request = b.question().await;
+    b.door.answer(&request);
+    until("a send at Telegram", || b.telegram.held() == 1).await;
+    run.signal(Signal::TERM);
+    until("stopping", || run.log().contains("event=stopping")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(run.child.try_wait().expect("wait").is_none(), "it waits for the send");
+    b.telegram.stall(ANNA, false);
+    assert_eq!(run.code(Duration::from_secs(5)).await, 0, "{}", run.log());
+    let run = b.start("again.log").await;
+    let s = b.until_status("confirmed", |s| s["answers"]["unconfirmed"] == 0).await;
+    assert_eq!((&s["answers"]["uncertain"], &s["answers"]["waiting"]), (&json!(0), &json!(0)));
+    run.stop().await;
+    assert_eq!(b.sent(), 1);
 }
 
 #[tokio::test]
@@ -607,8 +734,40 @@ async fn another_bot_behind_the_token_ends_the_run() {
     b.setup().await;
     b.telegram.set_token(TOKEN, 77);
     let mut run = b.spawn("run.log", &["run"]);
-    assert_eq!(run.code(Duration::from_secs(10)).await, 1);
+    assert_eq!(run.code(Duration::from_secs(10)).await, 2);
     assert!(run.log().contains("another bot"), "{}", run.log());
+}
+
+#[tokio::test]
+async fn nothing_is_sent_before_the_bot_is_known_to_be_the_same() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    b.telegram.fault("sendMessage", Fault::retry_after(3600));
+    let request = b.question().await;
+    let answer = b.door.answer(&request);
+    until("put off", || run.log().contains("event=not_sent")).await;
+    b.until_status("waits", |s| s["answers"]["waiting"] == 1).await;
+    run.stop().await;
+
+    b.telegram.set_token(TOKEN, 77);
+    b.telegram.stall_check(true);
+    let calls = b.door.calls().len();
+    let mut run = b.start("again.log").await;
+    until("getMe", || b.telegram.held() == 1).await;
+    // the door has said that the answer still holds
+    until("the queue", || b.door.calls()[calls..].iter().filter(|c| c.path.starts_with("/v1/queue")).count() > 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.status().await["answers"]["waiting"], 1, "{answer}");
+    b.telegram.stall_check(false);
+    assert_eq!(run.code(Duration::from_secs(10)).await, 2);
+    assert_eq!(b.sent(), 0);
+
+    b.telegram.set_token(TOKEN, BOT_ID);
+    let run = b.start("same.log").await;
+    until("sent", || b.sent() == 1).await;
+    run.stop().await;
 }
 
 #[tokio::test]
@@ -689,4 +848,278 @@ async fn with_tor_every_call_to_telegram_goes_over_it() {
     assert!(next().is_some_and(|t| t == "api.telegram.org:443"));
     assert!(b.status().await["telegram"]["last_contact"].is_null());
     run.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_changes_nothing_and_a_discard_says_what_goes() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    let anna = ANNA.to_string();
+    // a third one waits: a customer has two open requests at most
+    let open = [b.question().await, b.question().await];
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("the third", |s| s["messages"]["new"] == 1).await;
+    b.bad(&["remove", &anna, "--discard"], 1, "open at the DAO").await;
+    b.good(&["block", &anna]).await;
+    let answers = open.map(|id| b.door.answer(&id));
+    let before = b.until_status("held", |s| s["held"]["customer_blocked"] == 3).await;
+    b.bad(&["remove", &anna], 1, "--discard").await;
+    let after = b.status().await;
+    for what in ["messages", "answers", "held"] {
+        assert_eq!(before[what], after[what]);
+    }
+    let said = b.good(&["remove", &anna, "--discard"]).await;
+    assert!(said.contains("1 message") && said.contains("2 answers") && said.contains("again"), "{said}");
+    b.bad(&["remove", &anna, "--discard"], 1, "does not know").await;
+    // it gets one report at a time, the next once it has answered
+    let mut answered = std::collections::HashSet::new();
+    until("the DAO knows", || {
+        let reports = b.door.requests().into_iter().filter(|r| r.json.as_ref().is_some_and(|j| j["kind"] == "delivery"));
+        for r in reports.filter(|r| answered.insert(r.id.clone())) {
+            b.door.answer(&r.id);
+        }
+        answers.iter().all(|a| b.door.confirmed().contains(a))
+    })
+    .await;
+    b.until_status("confirmed", |s| s["answers"]["unconfirmed"] == 0).await;
+    b.good(&["remove", &anna]).await;
+    assert!(!b.good(&["customers"]).await.contains(&anna));
+    run.stop().await;
+    assert_eq!(b.sent(), 0);
+}
+
+#[tokio::test]
+async fn a_block_says_what_it_does_not_hold() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    for _ in 0..3 {
+        b.door.fault(door::Route::Submit, door::Fault::Before(door::Break::Cut));
+    }
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("on its way", |s| s["messages"]["submitting"] == 1).await;
+    assert!(b.good(&["block", &ANNA.to_string()]).await.contains("on its way"));
+    let s = b.status().await;
+    assert_eq!(s["blocked_on_the_way"], 1);
+    assert!(b.good(&["status"]).await.contains("on its way"));
+    until("taken", || b.door.requests().len() == 1).await;
+    b.until_status("open", |s| s["blocked_on_the_way"] == 0).await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn paths_that_fall_together_are_refused_before_anything_is_written() {
+    let mut b = Bench::new().await;
+    let good = fs::read_to_string(b.path("config.toml")).expect("config");
+    std::os::unix::fs::symlink(b.tmp.path(), b.path("link")).expect("link");
+    fs::create_dir(b.path("keys")).expect("dir");
+    let (store_key, dir) = (b.path("keys/store.key"), b.tmp.path().display().to_string());
+    let store_key = store_key.display();
+    for line in [
+        format!("marker_file = \"{store_key}\""),
+        format!("marker_file = \"{dir}/link/keys/store.key\""),
+        format!("marker_file = \"{dir}/keys/none/../store.key\""),
+        format!("socket = \"{store_key}\""),
+        format!("socket = \"{store_key}.state\""),
+        format!("socket = \"{store_key}.state.new\""),
+        format!("marker_file = \"{dir}/config.toml\""),
+        format!("marker_file = \"{dir}/data/marker\""),
+    ] {
+        b.write("config.toml", &good);
+        b.also(&line);
+        let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
+        assert_eq!(out.status.code(), Some(2), "{line}: {}", text(&out));
+        assert!(!b.path("data").exists() && !b.path("keys/store.key").exists(), "{line}");
+    }
+    // the marker's temporary file is the key
+    b.write("config.toml", &good.replace("store.key", "marker.new"));
+    b.also(&format!("marker_file = \"{dir}/keys/marker\""));
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // nor is a file of somebody else's replaced
+    b.write("precious", "mine");
+    b.write("config.toml", &good);
+    b.also(&format!("marker_file = \"{dir}/precious\""));
+    let out = b.call(&["setup"], &format!("{TOKEN}\n{}\n", key(0))).await;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert_eq!(fs::read(b.path("precious")).expect("kept"), b"mine\n");
+    assert!(!b.path("data").exists());
+    b.write("config.toml", &good);
+    b.setup().await;
+}
+
+#[tokio::test]
+async fn what_only_the_operator_can_repair_ends_with_2() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let file = b.path("keys/store.key");
+    let mode = |m| fs::set_permissions(&file, fs::Permissions::from_mode(m)).expect("mode");
+    let key = fs::read(&file).expect("key");
+    mode(0o644);
+    b.bad(&["run"], 2, "0600").await;
+    mode(0o600);
+    fs::write(&file, [7u8; 32]).expect("write");
+    b.bad(&["run"], 2, "wrong key").await;
+    fs::write(&file, key).expect("write");
+    let data = b.path("data");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).expect("mode");
+    b.bad(&["run"], 2, "0700").await;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("mode");
+    fs::write(b.path("data/bridge.redb"), "not a database").expect("write");
+    b.bad(&["run"], 2, "store").await;
+}
+
+#[tokio::test]
+async fn two_bridges_do_not_share_a_socket() {
+    let (mut a, mut b) = (Bench::new().await, Bench::new().await);
+    let socket = a.path("shared.sock");
+    for x in [&a, &b] {
+        x.also(&format!("socket = \"{}\"", socket.display()));
+    }
+    a.setup().await;
+    b.setup().await;
+    let run = a.start("run.log").await;
+    b.bad(&["run"], 1, "in use").await;
+    // not even while its listener cannot be reached
+    fs::rename(&socket, a.path("aside")).expect("rename");
+    b.bad(&["run"], 1, "in use").await;
+    fs::rename(a.path("aside"), &socket).expect("rename");
+    a.good(&["status"]).await;
+    run.stop().await;
+    assert!(!socket.exists());
+    b.start("other.log").await.stop().await;
+}
+
+#[tokio::test]
+async fn the_marker_follows_a_running_bridge() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let (data, backup, marker) = (b.path("data"), b.path("backup"), b.path("keys/store.key.state"));
+    b.start("one.log").await.stop().await;
+    copy(&data, &backup);
+    let mut run = b.start("two.log").await;
+    let before = fs::read(&marker).expect("marker");
+    b.admit().await;
+    until("the marker moves", || fs::read(&marker).expect("marker") != before).await;
+    run.signal(Signal::KILL);
+    run.code(Duration::from_secs(5)).await;
+    fs::remove_dir_all(&data).expect("remove");
+    copy(&backup, &data);
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+}
+
+#[tokio::test]
+async fn a_state_without_its_marker_starts_only_when_told() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.start("one.log").await.stop().await;
+    fs::remove_file(b.path("keys/store.key.state")).expect("marker");
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+}
+
+#[tokio::test]
+async fn the_process_leaves_no_core_dump() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    // the kernel gives these files to root for a process that must not be dumped
+    let environ = format!("/proc/{}/environ", run.child.id());
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(environ).expect("environ"));
+    assert_eq!(owner, 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn a_secret_file_others_can_read_is_refused() {
+    let mut b = Bench::new().await;
+    let (token, api_key) = (b.path("token").to_string_lossy().into_owned(), b.path("api-key").to_string_lossy().into_owned());
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).expect("mode");
+    b.bad(&["setup", "--token-file", &token, "--api-key-file", &api_key], 2, "0600").await;
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("mode");
+    // a pipe has no reader but this one
+    let out = b.call(&["setup", "--token-file", "/dev/stdin", "--api-key-file", &api_key], &format!("{TOKEN}\n")).await;
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+mod prompt {
+    use std::os::fd::OwnedFd;
+
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    use rustix::termios::{tcgetattr, LocalModes};
+
+    use super::*;
+
+    /// A terminal, and the side the binary gets.
+    fn terminal() -> (fs::File, OwnedFd) {
+        let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
+        grantpt(&ours).expect("grantpt");
+        unlockpt(&ours).expect("unlockpt");
+        let name = ptsname(&ours, Vec::new()).expect("ptsname");
+        let theirs = rustix::fs::open(name, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).expect("open");
+        (ours.into(), theirs)
+    }
+
+    fn echoes(t: &OwnedFd) -> bool {
+        tcgetattr(t).expect("tcgetattr").local_modes.contains(LocalModes::ECHO)
+    }
+
+    /// Types `typed` at the first prompt. The exit code and all the terminal showed.
+    async fn type_in(b: &Bench, typed: &[u8]) -> (Option<i32>, String, bool) {
+        let (mut ours, theirs) = terminal();
+        let side = || Stdio::from(theirs.try_clone().expect("clone"));
+        let mut child = b.command(&["setup"]).stdin(side()).stdout(side()).stderr(side()).spawn().expect("spawn");
+        let typed = typed.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut shown = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !find(&shown, "Bot token: ") {
+                let n = ours.read(&mut buf).expect("read");
+                shown.extend(&buf[..n]);
+            }
+            assert!(!echoes(&theirs), "echo after the prompt");
+            ours.write_all(&typed).expect("type");
+            let start = Instant::now();
+            let code = loop {
+                if let Some(status) = child.try_wait().expect("wait") {
+                    break status.code();
+                }
+                if start.elapsed() > Duration::from_secs(15) {
+                    let _ = child.kill();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let restored = echoes(&theirs);
+            // marks the end of what there is to read
+            rustix::io::write(&theirs, b"END").expect("write");
+            while !find(&shown, "END") {
+                let n = ours.read(&mut buf).expect("read");
+                shown.extend(&buf[..n]);
+            }
+            (code, String::from_utf8_lossy(&shown).into_owned(), restored)
+        })
+        .await
+        .expect("join")
+    }
+
+    #[tokio::test]
+    async fn a_terminal_never_shows_a_secret() {
+        let b = Bench::new().await;
+        let (code, shown, restored) = type_in(&b, format!("{TOKEN}x\x7f\r{}\r", key(0)).as_bytes()).await;
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(shown.contains("API key: ") && !shown.contains(TOKEN) && !shown.contains(&key(0)), "{shown}");
+        assert!(restored);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_prompt_leaves_the_terminal_as_it_was() {
+        let b = Bench::new().await;
+        let (code, shown, restored) = type_in(&b, b"half\x03").await;
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(restored && !shown.contains("half"), "{shown}");
+        assert!(!b.path("data").exists());
+    }
 }

@@ -15,6 +15,8 @@ mod waits;
 
 pub use cli::main;
 
+use std::fmt::Display;
+
 use crate::store;
 
 /// Ends the program. The text is for the operator: no secret, no customer.
@@ -37,12 +39,18 @@ impl Fail {
     fn operator(text: impl Into<String>) -> Fail {
         Fail { code: OPERATOR, text: text.into() }
     }
+
+    fn io(what: impl Display, e: std::io::Error) -> Fail {
+        let code = if store::Error::Io(e.kind().into()).is_lasting() { OPERATOR } else { FAILED };
+        Fail { code, text: format!("{what}: {e}") }
+    }
 }
 
 impl From<store::Error> for Fail {
     fn from(e: store::Error) -> Fail {
         match e {
             store::Error::Locked => Fail::new("The bridge is already running."),
+            e if e.is_lasting() => Fail::operator(format!("store: {e}")),
             e => Fail::new(format!("store: {e}")),
         }
     }

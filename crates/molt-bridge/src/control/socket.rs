@@ -1,9 +1,9 @@
 //! One request per connection: a JSON object in one line, answered by one line.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::commands::Request;
-use super::config::Config;
+use super::config::{beside, Config};
 use super::{log, Done, Fail};
 use crate::json::object_bytes;
 use crate::store;
@@ -31,35 +31,59 @@ const CONNECTIONS: usize = 8;
 pub(super) struct Socket {
     listener: UnixListener,
     path: PathBuf,
+    /// Device and inode.
+    file: Option<(u64, u64)>,
+    /// Held until the socket is gone. The file stays: removed, two could hold one each.
+    _lock: File,
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // whatever took its place is not ours to remove
+        if self.file.is_some() && self.file == file(&self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+fn file(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 impl Socket {
     /// Replaces a socket nobody listens on, and nothing else.
-    pub fn bind(path: &Path) -> Done<Socket> {
-        let failed = |e: io::Error| Fail::new(format!("socket {}: {e}", path.display()));
+    pub async fn bind(path: &Path) -> Done<Socket> {
+        let failed = |e: io::Error| Fail::io(format!("socket {}", path.display()), e);
+        let in_use = || Fail::new(format!("socket {}: in use", path.display()));
+        // not truncated, so a wrong path costs no content
+        let lock = beside(path, ".lock");
+        let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(lock).map_err(failed)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(in_use()),
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
+        }
         match fs::symlink_metadata(path) {
             Ok(m) if !m.file_type().is_socket() => {
-                return Err(Fail::new(format!("socket {}: something else is there", path.display())));
+                return Err(Fail::operator(format!("socket {}: something else is there", path.display())));
             }
-            Ok(_) if std::os::unix::net::UnixStream::connect(path).is_ok() => {
-                return Err(Fail::new(format!("socket {}: in use", path.display())));
-            }
-            Ok(_) => fs::remove_file(path).map_err(failed)?,
-            Err(_) => {}
+            // does not wait: a full queue is an error of its own
+            Ok(_) => match UnixStream::connect(path).await {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path).map_err(failed)?,
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(failed(e)),
+                _ => return Err(in_use()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(e)),
         }
         // the umask of the process keeps others out until the mode is set
         let listener = UnixListener::bind(path).map_err(failed)?;
+        let socket = Socket { listener, path: path.to_owned(), file: file(path), _lock: lock };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(failed)?;
-        Ok(Socket { listener, path: path.to_owned() })
+        Ok(socket)
     }
 
-    /// Listens for `owner` and root, who could become `owner` anyway.
+    /// Listens for `owner` and root.
     pub async fn serve<F>(
         &self,
         owner: u32,
@@ -94,13 +118,18 @@ impl Socket {
     }
 }
 
+/// Root could become `owner` anyway.
+fn may_use(peer: u32, owner: u32) -> bool {
+    peer == owner || peer == 0
+}
+
 fn refusal(why: &str) -> Value {
     json!({"ok": false, "error": why})
 }
 
 async fn talk<F: Future<Output = Value>>(mut stream: UnixStream, owner: u32, answer: impl Fn(Request) -> F) {
     let peer = stream.peer_cred().map(|c| c.uid());
-    let reply = if peer.is_ok_and(|uid| uid == owner || uid == 0) {
+    let reply = if peer.is_ok_and(|uid| may_use(uid, owner)) {
         match read(&mut stream).await {
             Ok(request) => answer(request).await,
             Err(why) => refusal(why),
@@ -128,13 +157,13 @@ async fn read(stream: &mut UnixStream) -> Result<Request, &'static str> {
 pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
     let stream = UnixStream::connect(&config.socket).await.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Fail::new("The bridge is not running."),
-        io::ErrorKind::PermissionDenied => Fail::new("No access: use the bridge's own user."),
+        io::ErrorKind::PermissionDenied => Fail::operator("No access: use the bridge's own user."),
         kind => Fail::new(format!("socket: {kind}")),
     })?;
     // a key may follow
     let owner = fs::metadata(&config.data_dir).map(|m| m.uid());
     if owner.ok() != stream.peer_cred().ok().map(|c| c.uid()) {
-        return Err(Fail::new("The socket belongs to another user than the data directory."));
+        return Err(Fail::operator("The socket belongs to another user than the data directory."));
     }
     let lost = |_| Fail::new("The bridge did not reply. Look at status before you repeat it.");
     let talk = async {
@@ -160,11 +189,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::control::FAILED;
 
     async fn ask(owner: u32) -> (String, usize) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("s");
-        let socket = Socket::bind(&path).expect("bind");
+        let socket = Socket::bind(&path).await.expect("bind");
         let (_stop, stopped) = watch::channel(false);
         let asked = Arc::new(AtomicUsize::new(0));
         let count = asked.clone();
@@ -185,10 +215,49 @@ mod tests {
 
     #[tokio::test]
     async fn another_user_is_refused_unheard() {
+        assert!(may_use(5, 5) && may_use(0, 5));
+        assert!(!may_use(6, 5) && !may_use(5, 0));
         let me = rustix::process::geteuid().as_raw();
         assert_eq!(ask(me).await, ("{\"ok\":true}\n".into(), 1));
+        // to root no other user can be shown here
         if me != 0 {
             assert_eq!(ask(me + 1).await, ("{\"error\":\"another user\",\"ok\":false}\n".into(), 0));
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_connection_shows_that_nobody_listens() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("s");
+        // of somebody without our lock, who does not get to accept
+        let busy = tokio::net::UnixSocket::new_stream().expect("socket");
+        busy.bind(&path).expect("bind");
+        let busy = busy.listen(1).expect("listen");
+        let mut waiting = Vec::new();
+        while let Ok(s) = UnixStream::connect(&path).await {
+            waiting.push(s);
+        }
+        let there = file(&path);
+        for _ in 0..2 {
+            let e = Socket::bind(&path).await.err().expect("refused");
+            assert!(e.code == FAILED && e.text.ends_with("in use"), "{e:?}");
+            waiting.clear();
+        }
+        assert!(there.is_some() && file(&path) == there);
+        drop(busy);
+        Socket::bind(&path).await.expect("nobody listens now");
+        assert_eq!(file(&path), None);
+    }
+
+    #[tokio::test]
+    async fn a_socket_removes_only_itself() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("s");
+        let ours = Socket::bind(&path).await.expect("bind");
+        assert!(Socket::bind(&path).await.is_err(), "locked");
+        fs::rename(&path, tmp.path().join("aside")).expect("rename");
+        let _other = UnixListener::bind(&path).expect("bind");
+        drop(ours);
+        assert!(file(&path).is_some());
     }
 }

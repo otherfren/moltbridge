@@ -160,20 +160,34 @@ has not been told of a failed answer.
 
 **Operator.** `setup` checks token and key before it creates anything. Commands go to the
 running bridge over a socket (0600, only its own user and root, 8 KiB, 5 s). A renewed key or
-token is stored only once the door or Telegram has taken it. Only `customers` shows names and
+token is stored only once the door or Telegram has taken it, one at a time; the same key keeps
+its number, a replaced one is refused. Only `customers` shows names and
 ids, nothing shows text. A stop waits 20 s for sends on their way, then they are uncertain.
+Nothing is sent before `getMe` has shown in this run that the token is this bot's.
+
+The bridge cannot tell the door from another process on its port, which would get the API key:
+the host and its accounts must be trusted. The process cannot be dumped or traced by its user.
+What only an operator can repair ends it with code 2, and systemd does not restart it.
 
 A marker outside the data directory follows the store's count of commits, at most a second
 behind. A state with fewer commits, another lineage or no marker is refused; accepting it
-starts a new lineage, so every state from before stays old. Not noticed: a marker restored or
-copied along (a snapshot of the whole machine), a second copy that runs elsewhere, and commits
-of the last second before a crash.
+starts a new lineage, so every state from before stays old. Not noticed: a copy with at least
+as many commits, a marker restored or copied along (a snapshot of the whole machine), and
+commits of the last second before a crash.
 
-`remove` closes what the door never got and fails what was not sent, which the DAO is told.
-It waits for open requests, undecided messages, uncertain parts and confirmations.
+`remove` is refused, and changes nothing, while anything about the customer is unfinished.
+`remove --discard` closes what the door never got and fails what was not sent, which the DAO is
+told first. Open requests, undecided messages, uncertain parts and confirmations it does not
+give up.
+
+A block does not hold a message the door may already have: it is repeated until the door says
+what became of it. `status` counts these.
+
+A command names what it decides, so a repeated or late one decides nothing new: `resolve` the
+part, `decide` the numbers of the key the message went with and of the one it would go with.
 
 A failed answer whose report ended or is undecided stays unconfirmed at the door. `status`
-shows it; `resolve ANSWER failed`, or closing the undecided report, settles it without the
+shows it; `settle ANSWER`, or closing the undecided report, settles it without the
 DAO being told.
 
 ## Crash points

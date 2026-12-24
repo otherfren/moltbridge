@@ -41,20 +41,36 @@ sudo -u molt-bridge molt-bridge status
 | `invite --valid 7d` | prints a link that admits one customer |
 | `customers` | names, ids and what waits; the only command that names anyone |
 | `block ID`, `unblock ID` | holds a customer's messages and answers |
-| `remove ID` | deletes a customer; refused while something is unfinished, so `block` them first |
-| `resolve ANSWER sent\|failed` | says whether an uncertain part arrived; `failed` also settles an answer shown as `untold` |
-| `decide MESSAGE again\|close` | sends an undecided message again, or closes it |
-| `new-key`, `new-token` | checks a renewed API key or bot token and stores it |
+| `remove ID` | deletes a customer; refused, and nothing changed, while something is unfinished, so `block` them first |
+| `remove ID --discard` | also gives up their messages and answers not sent yet, and says how many; the DAO is told of the answers, one after the other as it answers, and `remove` works after that |
+| `resolve ANSWER PART sent\|failed` | says whether an uncertain part arrived |
+| `settle ANSWER` | ends a failed answer shown as `untold`, without the DAO being told |
+| `decide MESSAGE KEYS again\|close` | sends an undecided message again, or closes it |
+| `new-key`, `new-token` | checks a renewed API key or bot token and stores it; one at a time |
+
+`status` shows the values for these: `uncertain ANSWER part 1 of 2`, `undecided MESSAGE 1-2`.
+`1-2` says that the message went with the first API key and would now go with the second, so
+the DAO may get it twice; `1-1` is a harmless repeat. A command for a part or keys that no
+longer apply is refused.
+
+A block does not stop a message already on its way: the door may have it, so it is repeated
+until the door says so, and may reach the DAO only after the block. `status` counts these.
 
 `--json` prints one line for machines. Token and key come from a prompt, from stdin (one line
 each, the token first) or from `--token-file` and `--api-key-file`, never from arguments.
+Such a file must be yours with mode 0600; a pipe is taken as it is.
 Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
+**Trust the host.** The door proves nothing about itself: the API key and the customers'
+messages go to whatever listens on its port. While the DAO is not running, any account on the
+machine could listen there. So run the bridge only where you trust every account and process.
+
 **Backup.** Back up `data_dir` while the bridge is stopped, and the key file somewhere else.
-Leave `marker_file` out: it notices that a state is old or copied. Such a state can repeat
-messages and requests, so it starts only with `molt-bridge run --accept-restored-state`. A
-marker restored or copied together with the state, as by a snapshot of the machine, goes
-unnoticed; so does a second copy that runs elsewhere with its own marker.
+Leave `marker_file` out: it notices a state with fewer commits than it recorded, one of another
+setup, and its own absence. Such a state can repeat messages and requests, so it starts only
+with `molt-bridge run --accept-restored-state`. Not noticed: a copy with all the commits, such
+as of the stopped bridge, used with the same marker; a marker restored or copied together with
+the state, as by a snapshot of the machine. Never run two copies.
 
 **Key file as a systemd credential.** Add
 `LoadCredential=store.key:/etc/molt-bridge/store.key` (or `LoadCredentialEncrypted=`) to the

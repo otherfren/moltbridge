@@ -132,37 +132,18 @@ impl Store {
 
     /// Stores the bot or its new token. The bot itself cannot change.
     pub fn set_bot(&self, bot: &Bot) -> Result<()> {
-        self.write(|tx| match tx.get::<Bot>(Table::Meta, BOT)? {
-            Some(old) if old.id != bot.id => Err(Error::OtherBot),
-            _ => tx.put(Table::Meta, BOT, bot),
-        })
+        self.write(|tx| tx.set_bot(bot))
     }
 
     pub fn bot(&self) -> Result<Option<Bot>> {
         self.get(Table::Meta, BOT)
     }
 
-    /// Adds a door key `mrk_<id>_<secret>` and returns its generation. The id cannot
-    /// change. The previous key stays, and every key a body without an end was sent with.
+    /// Adds a door key `mrk_<id>_<secret>` and returns its generation, which stays the same
+    /// for the same secret. The id cannot change. The previous key stays, and every key a
+    /// body without an end was sent with.
     pub fn add_door_key(&self, secret: &Private) -> Result<u32> {
-        let id = door_key_id(secret.expose()).ok_or(Error::Malformed("door key"))?;
-        self.write(|tx| {
-            let mut keys: Vec<DoorKey> = tx.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
-            if keys.last().is_some_and(|k| k.id != id) {
-                return Err(Error::OtherDoorKey);
-            }
-            let generation = keys.last().map_or(1, |k| k.generation + 1);
-            keys.push(DoorKey { generation, id: id.to_owned(), secret: secret.clone() });
-            let in_use: Vec<u32> = tx
-                .all::<InboxRecord>(Table::Inbox)?
-                .into_iter()
-                .filter(|m| matches!(m.state, InboxState::Submitting | InboxState::Open))
-                .filter_map(|m| m.body.map(|b| b.key_generation))
-                .collect();
-            keys.retain(|k| k.generation + 1 >= generation || in_use.contains(&k.generation));
-            tx.put(Table::Meta, DOOR_KEYS, &keys)?;
-            Ok(generation)
-        })
+        self.write(|tx| tx.add_door_key(secret))
     }
 
     pub fn current_door_key(&self) -> Result<Option<DoorKey>> {
@@ -220,33 +201,10 @@ impl Store {
         Ok(rows.into_iter().map(|r| r.customer).collect())
     }
 
-    /// Removes everything about a customer. Refused while a message of theirs is not
-    /// closed, or an answer not settled, still to be confirmed, or failed untold.
+    /// Removes everything about a customer. Refused, and nothing changed, while anything
+    /// about them is not finished. See [`Store::remove`].
     pub fn remove_customer(&self, user_id: TelegramId) -> Result<()> {
-        let id = user_id.0.to_le_bytes();
-        self.write(|tx| {
-            tx.need::<CustomerRecord>(Table::Customers, &id, "customer")?;
-            for m in tx.all::<InboxRecord>(Table::Inbox)?.iter().filter(|m| m.chat_id == user_id) {
-                if m.state != InboxState::Closed {
-                    return Err(Error::Illegal("customer with an open message"));
-                }
-                tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
-            }
-            for o in tx.all::<OutboxRecord>(Table::Outbox)?.iter().filter(|o| o.chat_id == user_id) {
-                if !o.is_done() {
-                    return Err(Error::Illegal("customer with an unsettled or unconfirmed answer"));
-                }
-                tx.remove(Table::Outbox, o.id.as_bytes())?;
-                tx.track(&o.id, false)?;
-            }
-            for r in tx.all::<RequestRecord>(Table::Requests)?.iter().filter(|r| r.chat_id == user_id) {
-                tx.remove(Table::Requests, r.request_id.as_bytes())?;
-            }
-            for v in tx.all::<Version>(Table::Versions)?.iter().filter(|v| v.chat_id == user_id) {
-                tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))?;
-            }
-            tx.remove(Table::Customers, &id)
-        })
+        self.remove(user_id, false).map(|_| ())
     }
 
     // --- invitations ---
@@ -464,18 +422,7 @@ impl Store {
     /// From now on the body goes with another key. Refused if the door may have taken it,
     /// but for an undecided message: then it is the operator's decision.
     pub fn rekey_body(&self, key: &IdempotencyKey, key_generation: u32) -> Result<()> {
-        self.change_message(key, |tx, m| {
-            let undecided = m.state == InboxState::Undecided;
-            let free = m.state == InboxState::Submitting && m.request_id.is_none();
-            let body = m.body.as_mut().filter(|b| undecided || (free && !b.maybe_taken));
-            let body = body.ok_or(Error::Illegal("another key on a message the door may have taken"))?;
-            tx.need_door_key(key_generation)?;
-            // for the door the same key is only another repeat
-            body.maybe_taken &= body.key_generation == key_generation;
-            body.key_generation = key_generation;
-            m.state = InboxState::Submitting;
-            Ok(())
-        })
+        self.change_message(key, |tx, m| tx.rekey(m, key_generation))
     }
 
     /// Ends a message that gets no answer, and drops its text and body. False if it may be
@@ -683,8 +630,58 @@ impl Tx<'_> {
         self.get(t, id)?.ok_or(Error::Unknown(what))
     }
 
+    pub(super) fn set_bot(&self, bot: &Bot) -> Result<()> {
+        match self.get::<Bot>(Table::Meta, BOT)? {
+            Some(old) if old.id != bot.id => Err(Error::OtherBot),
+            _ => self.put(Table::Meta, BOT, bot),
+        }
+    }
+
+    pub(super) fn door_keys(&self) -> Result<Vec<DoorKey>> {
+        Ok(self.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default())
+    }
+
+    /// See `Store::add_door_key`.
+    pub(super) fn add_door_key(&self, secret: &Private) -> Result<u32> {
+        let id = door_key_id(secret.expose()).ok_or(Error::Malformed("door key"))?;
+        let mut keys = self.door_keys()?;
+        match keys.last() {
+            Some(k) if k.id != id => return Err(Error::OtherDoorKey),
+            Some(k) if k.secret == *secret => return Ok(k.generation),
+            _ => {}
+        }
+        if keys.iter().any(|k| k.secret == *secret) {
+            return Err(Error::Illegal("this key was replaced by a newer one"));
+        }
+        let generation = keys.last().map_or(1, |k| k.generation + 1);
+        keys.push(DoorKey { generation, id: id.to_owned(), secret: secret.clone() });
+        let in_use: Vec<u32> = self
+            .all::<InboxRecord>(Table::Inbox)?
+            .into_iter()
+            .filter(|m| matches!(m.state, InboxState::Submitting | InboxState::Open))
+            .filter_map(|m| m.body.map(|b| b.key_generation))
+            .collect();
+        keys.retain(|k| k.generation + 1 >= generation || in_use.contains(&k.generation));
+        self.put(Table::Meta, DOOR_KEYS, &keys)?;
+        Ok(generation)
+    }
+
+    /// See `Store::rekey_body`.
+    pub(super) fn rekey(&self, m: &mut InboxRecord, key_generation: u32) -> Result<()> {
+        let undecided = m.state == InboxState::Undecided;
+        let free = m.state == InboxState::Submitting && m.request_id.is_none();
+        let body = m.body.as_mut().filter(|b| undecided || (free && !b.maybe_taken));
+        let body = body.ok_or(Error::Illegal("another key on a message the door may have taken"))?;
+        self.need_door_key(key_generation)?;
+        // for the door the same key is only another repeat
+        body.maybe_taken &= body.key_generation == key_generation;
+        body.key_generation = key_generation;
+        m.state = InboxState::Submitting;
+        Ok(())
+    }
+
     fn need_door_key(&self, generation: u32) -> Result<()> {
-        let keys: Vec<DoorKey> = self.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
+        let keys = self.door_keys()?;
         let known = keys.iter().any(|k| k.generation == generation);
         known.then_some(()).ok_or(Error::Unknown("door key generation"))
     }
@@ -927,7 +924,7 @@ fn read_one<T: DeserializeOwned>(
     table.get(k)?.map(|v| decode(sealer, t, k, v.value())).transpose()
 }
 
-fn read_all<T: DeserializeOwned>(
+pub(super) fn read_all<T: DeserializeOwned>(
     sealer: &Sealer,
     t: Table,
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,

@@ -1,4 +1,4 @@
-use super::super::seal::check_owner;
+use super::super::seal::{check_owner, is_credential};
 use super::*;
 
 #[test]
@@ -32,8 +32,10 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     let who = s.message(&key).expect("read").expect("message").chat_id;
     let refused = |why: &str| {
         let before = (s.inbox().expect("inbox"), s.outbox().expect("outbox"));
-        let e = s.drop_unsent(who).expect_err("refused").to_string();
-        assert!(e.contains(why), "{e}");
+        for discard in [false, true] {
+            let e = s.remove(who, discard).expect_err("refused").to_string();
+            assert!(e.contains(why), "{e}");
+        }
         assert_eq!((s.inbox().expect("inbox"), s.outbox().expect("outbox")), before);
     };
     s.commit_batch(900, &[msg(77, "never sent")]).expect("batch");
@@ -44,29 +46,93 @@ fn what_a_removal_drops_and_what_it_waits_for() {
     refused("uncertain");
     s.mark_part("a", 0, PartMark::Uncertain).expect("uncertain");
     refused("uncertain");
-    s.resolve_part("a", true).expect("resolve");
-    assert!(!s.drop_unsent(who).expect("dropped"), "the DAO has to be told");
-    assert!(!s.drop_unsent(who).expect("again"));
+    assert!(s.resolve("a", 1, true).is_err(), "the other part");
+    s.resolve("a", 0, true).expect("resolve");
+    assert!(s.resolve("a", 0, true).is_err(), "once");
+    let e = s.remove(who, false).expect_err("not sent").to_string();
+    assert!(e.contains("--discard"), "{e}");
+    assert_eq!(marks(&s, "a"), [PartMark::Sent { message_id: None }, PartMark::Pending]);
+    let done = s.remove(who, true).expect("discarded");
+    assert_eq!(done, Removal { removed: false, messages: 1, answers: 1 }, "the DAO has to be told");
     assert_eq!(marks(&s, "a"), [PartMark::Sent { message_id: None }, PartMark::Failed]);
+    refused("does not know of yet");
     let inbox = s.inbox().expect("inbox");
     assert!(inbox.iter().all(|m| m.report.is_some() || (m.state == InboxState::Closed && m.text.is_none())));
     s.set_confirmed("a").expect("confirmed");
-    assert!(s.drop_unsent(who).expect("done"));
-    s.remove_customer(who).expect("removed");
+    assert_eq!(s.remove(who, false).expect("done"), Removal { removed: true, messages: 0, answers: 0 });
     assert_eq!(s.customer(who).expect("read"), None);
     assert!(s.inbox().expect("inbox").iter().all(|m| m.report.is_some()), "the DAO is still told");
 }
 
+#[test]
+fn messages_alone_go_with_the_customer() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(2, &[msg(1, "one"), msg(2, "two")]).expect("batch");
+    assert!(s.remove(TelegramId(CHAT), false).is_err());
+    let done = s.remove(TelegramId(CHAT), true).expect("removed");
+    assert_eq!(done, Removal { removed: true, messages: 2, answers: 0 });
+    assert!(s.inbox().expect("inbox").is_empty());
+}
+
 /// Modes and owners as `write_credential` of systemd 257 leaves them.
 #[test]
-fn a_systemd_credential_is_a_key_file() {
+fn only_a_systemd_credential_may_be_roots() {
     let me = 1000;
-    assert_eq!(check_owner(0o100_600, me, me, me), Ok(()));
-    assert_eq!(check_owner(0o100_400, me, me, me), Ok(()), "a file system without access lists");
-    assert_eq!(check_owner(0o100_440, 0, 0, me), Ok(()), "root's, with an access list");
-    for (mode, uid, gid) in [(0o100_444, 0, 0), (0o100_640, 0, 0), (0o100_440, 0, me), (0o100_440, me, me), (0o100_400, 5, 5)] {
-        assert!(check_owner(mode, uid, gid, me).is_err(), "{mode:o} {uid} {gid}");
+    for credential in [false, true] {
+        assert_eq!(check_owner(credential, 0o100_600, me, me, me), Ok(()));
+        assert_eq!(check_owner(credential, 0o100_400, me, me, me), Ok(()), "a file system without access lists");
+        // with an access list, which may name anybody
+        assert_eq!(check_owner(credential, 0o100_440, 0, 0, me).is_ok(), credential);
+        for (mode, uid, gid) in [(0o100_444, 0, 0), (0o100_640, 0, 0), (0o100_440, 0, me), (0o100_440, me, me), (0o100_400, 5, 5)] {
+            assert!(check_owner(credential, mode, uid, gid, me).is_err(), "{mode:o} {uid} {gid}");
+        }
     }
+}
+
+#[test]
+fn a_credential_lies_right_in_the_directory_systemd_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (dir, file) = (tmp.path().join("credentials"), tmp.path().join("credentials/store.key"));
+    fs::create_dir_all(dir.join("deeper")).expect("dir");
+    for f in [&file, &tmp.path().join("store.key"), &dir.join("deeper/store.key")] {
+        fs::write(f, "").expect("write");
+    }
+    symlink(tmp.path().join("store.key"), dir.join("link")).expect("link");
+    let is = |f: &std::path::Path, d: Option<&std::path::Path>| is_credential(f, d.map(|d| d.as_os_str().to_owned()));
+    assert!(is(&file, Some(&dir)));
+    assert!(!is(&file, None) && !is(&file, Some("".as_ref())) && !is(&file, Some(tmp.path())));
+    assert!(!is(&tmp.path().join("store.key"), Some(&dir)) && !is(&dir.join("deeper/store.key"), Some(&dir)));
+    assert!(!is(&dir.join("link"), Some(&dir)), "leads out of it");
+}
+
+#[test]
+fn the_same_secret_keeps_its_generation() {
+    let p = Place::new();
+    let s = p.create();
+    let (one, two) = (Private::new(KEY), door_key("k2"));
+    assert_eq!(s.add_door_key(&one).expect("the same"), 1);
+    assert_eq!(s.add_door_key(&two).expect("new"), 2);
+    assert_eq!(s.add_door_key(&two).expect("the same"), 2);
+    assert!(s.add_door_key(&one).expect_err("older").to_string().contains("replaced"));
+    assert_eq!(s.current_door_key().expect("read").expect("key").generation, 2);
+}
+
+#[test]
+fn a_setup_and_a_renewed_token_are_one_commit_each() {
+    let p = Place::new();
+    let s = p.create();
+    let commits = || *s.commits().borrow();
+    let bot = |id, token: &str| Bot { id, token: Private::new(token) };
+    let before = commits();
+    s.renew_bot(&bot(42, "42:new"), "name").expect("renewed");
+    assert_eq!(commits(), before + 1);
+    s.set_up(&bot(42, "42:newer"), "other", &door_key("k2")).expect("set up");
+    assert_eq!(commits(), before + 2);
+    assert!(s.set_up(&bot(42, "42:x"), "x", &Private::new("mrk_0123456789abcdee_x")).is_err());
+    assert!(s.renew_bot(&bot(43, "43:x"), "x").is_err());
+    let name = s.bot_name().expect("read");
+    assert_eq!((s.bot().expect("read"), name.as_deref()), (Some(bot(42, "42:newer")), Some("other")), "nothing by halves");
 }
 
 #[test]
@@ -77,10 +143,9 @@ fn a_removal_waits_for_the_confirmation() {
     s.store_answer(&answer("a", &["one"])).expect("answer");
     s.mark_part("a", 0, PartMark::Sending).expect("sending");
     s.mark_part("a", 0, PartMark::Sent { message_id: Some(1) }).expect("sent");
-    let e = s.drop_unsent(TelegramId(CHAT)).expect_err("unconfirmed").to_string();
+    let e = s.remove(TelegramId(CHAT), true).expect_err("unconfirmed").to_string();
     assert!(e.contains("does not know"), "{e}");
     s.set_confirmed("a").expect("confirmed");
-    assert!(s.drop_unsent(TelegramId(CHAT)).expect("nothing left"));
     s.remove_customer(TelegramId(CHAT)).expect("removed");
 }
 
@@ -97,14 +162,15 @@ fn a_failed_answer_whose_report_ended_is_the_operators_to_settle() {
     let p = Place::new();
     let s = p.create();
     let report = failed(&s);
+    let untold = || s.overview().expect("read").untold().map(|o| o.id.clone()).collect::<Vec<_>>();
     let to_confirm = || s.answer("a").expect("read").expect("answer").to_confirm();
-    assert!(s.untold().expect("read").is_empty(), "the report is on its way");
+    assert!(untold().is_empty(), "the report is on its way");
     assert!(s.settle_untold("a").expect_err("early").to_string().contains("on the way"));
     s.close_request(&report, Ended::Conflict).expect("ended");
-    assert_eq!(s.untold().expect("read"), ["a"]);
+    assert_eq!(untold(), ["a"]);
     assert!(!to_confirm());
     s.settle_untold("a").expect("settled");
-    assert!(s.untold().expect("read").is_empty() && to_confirm());
+    assert!(untold().is_empty() && to_confirm());
     assert!(s.settle_untold("a").is_err(), "once");
     assert!(s.settle_untold("b").expect_err("unknown").to_string().contains("unknown answer"));
 }
@@ -114,10 +180,15 @@ fn closing_an_undecided_report_settles_its_answer() {
     let p = Place::new();
     let s = p.create();
     let report = failed(&s);
-    assert!(s.close_undecided(&report).is_err());
+    let decide = |sent, next, again| s.decide(report.as_str(), Keys { sent, next }, again);
+    assert!(decide(1, 1, false).expect_err("early").to_string().contains("not undecided"));
     s.store_body(&report, &Private::new("{}"), 1).expect("body");
     s.leave_undecided(&report).expect("undecided");
     assert!(s.settle_untold("a").expect_err("first").to_string().contains("undecided report"));
-    s.close_undecided(&report).expect("closed");
+    s.add_door_key(&door_key("k2")).expect("renewed");
+    for again in [false, true] {
+        assert!(matches!(decide(1, 1, again), Err(Error::Stale(Keys { sent: 1, next: 2 }))));
+    }
+    decide(1, 2, false).expect("closed");
     assert!(s.answer("a").expect("read").expect("answer").to_confirm());
 }
