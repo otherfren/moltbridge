@@ -40,7 +40,7 @@ after a quiet week. Each update is parsed alone. Unknown senders and groups
 leave nothing on disk.
 
 **Request.** Idempotency key `tg1:` + HMAC-SHA256 over bot, chat, message, edit
-date and text digest, each length-prefixed. The body is built once, stored, and
+date, text digest and, for an edit, the update id, each length-prefixed. The body is built once, stored, and
 repeated byte for byte. `text` is the customer's text unchanged; `json` names
 kind, customer (name, username, user id), time, and the request an edit or reply refers to. An edit
 with unchanged text is skipped. A message without text is submitted with

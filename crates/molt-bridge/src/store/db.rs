@@ -13,14 +13,14 @@ use zeroize::Zeroizing;
 use super::records::{
     BatchResult, Bot, Customer, CustomerState, DoorKey, InboxRecord, InboxState, Invite,
     NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed, RequestRecord,
-    StoredBody, Version,
+    Seen, StoredBody, Version,
 };
 use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -29,6 +29,10 @@ const BOT: &[u8] = b"bot";
 const OFFSET: &[u8] = b"offset";
 const DOOR_KEYS: &[u8] = b"door_keys";
 const SEQ: &[u8] = b"seq";
+const SEEN: &[u8] = b"seen";
+/// Batch and offset commit together, so Telegram can repeat at most the last batch,
+/// and `getUpdates` returns at most 100 updates. Twice that is kept.
+pub(super) const SEEN_MAX: usize = 200;
 
 pub(super) fn definition(t: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
     TableDefinition::new(t.name())
@@ -39,7 +43,16 @@ pub struct Store {
     pub(super) sealer: Sealer,
     pub(super) db: Database,
     // after `db`: fields drop in order, the lock goes last
-    _lock: File,
+    pub(super) _lock: Lock,
+}
+
+pub(super) struct Lock(pub(super) File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // closing alone keeps the lock while a forked child still holds a copy
+        let _ = self.0.unlock();
+    }
 }
 
 impl fmt::Debug for Store {
@@ -89,7 +102,7 @@ impl Store {
         Self::start(sealer, &path, lock)
     }
 
-    fn start(sealer: Sealer, path: &Path, lock: File) -> Result<Self> {
+    fn start(sealer: Sealer, path: &Path, lock: Lock) -> Result<Self> {
         let db = builder().open(path)?;
         check_schema(&db, &sealer)?;
         let store = Self { sealer, db, _lock: lock };
@@ -225,6 +238,9 @@ impl Store {
             for v in tx.all::<Version>(Table::Versions)?.iter().filter(|v| v.chat_id == user_id) {
                 tx.remove(Table::Versions, &version_id(v.chat_id, v.message_id))?;
             }
+            let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
+            seen.retain(|s| s.chat_id != user_id);
+            tx.put(Table::Meta, SEEN, &seen)?;
             tx.remove(Table::Customers, &id)
         })
     }
@@ -276,6 +292,7 @@ impl Store {
     pub fn commit_batch(&self, offset: i64, messages: &[NewMessage]) -> Result<BatchResult> {
         self.write(|tx| {
             let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
+            let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
             let mut result = BatchResult::default();
             for m in messages {
                 let sender = tx.get::<Customer>(Table::Customers, &m.chat_id.0.to_le_bytes())?;
@@ -283,14 +300,14 @@ impl Store {
                     result.refused += 1;
                     continue;
                 }
-                let text = m.text.as_ref().map(Private::expose);
-                let key =
-                    self.sealer.idempotency_key(bot.id, m.chat_id, m.message_id, m.edit_date, text);
+                let key = self.sealer.idempotency_key(bot.id, m);
                 let id = key.as_str().as_bytes();
-                if tx.get::<InboxRecord>(Table::Inbox, id)?.is_some() {
+                let known = tx.get::<InboxRecord>(Table::Inbox, id)?.is_some();
+                if known || seen.iter().any(|s| s.key == key) {
                     continue;
                 }
-                if !tx.take_version(m, &key)? {
+                seen.push(Seen { chat_id: m.chat_id, key: key.clone() });
+                if !tx.take_version(m)? {
                     continue;
                 }
                 let record = InboxRecord {
@@ -310,6 +327,8 @@ impl Store {
                 tx.put(Table::Inbox, id, &record)?;
                 result.added += 1;
             }
+            seen.drain(..seen.len().saturating_sub(SEEN_MAX));
+            tx.put(Table::Meta, SEEN, &seen)?;
             tx.put(Table::Meta, OFFSET, &offset)?;
             Ok(result)
         })
@@ -503,7 +522,7 @@ impl Store {
         Ok(out)
     }
 
-    fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
+    pub(super) fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
         let k = self.sealer.record_key(t, id);
         let table = self.db.begin_read()?.open_table(definition(t))?;
         read_one(&self.sealer, t, &table, &k)
@@ -563,28 +582,18 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Records the message's text as its latest. False for an edit that changed nothing.
-    fn take_version(&self, m: &NewMessage, key: &IdempotencyKey) -> Result<bool> {
+    /// Records the message's text as its latest. False if it already was.
+    fn take_version(&self, m: &NewMessage) -> Result<bool> {
         let id = version_id(m.chat_id, m.message_id);
         let text = m.text.as_ref().map(Private::expose);
         let fingerprint = self.sealer.fingerprint(m.chat_id, m.message_id, text);
-        let mut v = match self.get::<Version>(Table::Versions, &id)? {
-            Some(v) if v.unchanged.contains(key) => return Ok(false),
-            Some(v) => v,
-            None => Version {
-                chat_id: m.chat_id,
-                message_id: m.message_id,
-                fingerprint: [0; 32],
-                unchanged: Vec::new(),
-            },
-        };
-        let changed = v.fingerprint != fingerprint;
-        if !changed {
-            v.unchanged.push(key.clone());
+        let last: Option<Version> = self.get(Table::Versions, &id)?;
+        if last.is_some_and(|v| v.fingerprint == fingerprint) {
+            return Ok(false);
         }
-        v.fingerprint = fingerprint;
+        let v = Version { chat_id: m.chat_id, message_id: m.message_id, fingerprint };
         self.put(Table::Versions, &id, &v)?;
-        Ok(changed)
+        Ok(true)
     }
 
     fn next_seq(&self) -> Result<u64> {
@@ -692,7 +701,7 @@ fn builder() -> Builder {
     b
 }
 
-fn lock(data_dir: &Path) -> Result<File> {
+fn lock(data_dir: &Path) -> Result<Lock> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -700,7 +709,7 @@ fn lock(data_dir: &Path) -> Result<File> {
         .mode(0o600)
         .open(data_dir.join(LOCK_FILE))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::Locked),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }

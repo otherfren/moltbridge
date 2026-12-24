@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::records::NewMessage;
 use super::{Error, Result};
 
 const NONCE_LEN: usize = 24;
@@ -151,23 +152,18 @@ impl Sealer {
     }
 
     /// Part of the protocol with the door: a change here duplicates open requests.
-    pub(super) fn idempotency_key(
-        &self,
-        bot: i64,
-        chat: TelegramId,
-        message: i64,
-        edit_date: Option<i64>,
-        text: Option<&str>,
-    ) -> IdempotencyKey {
-        let digest = text.map(Sha256::digest);
+    pub(super) fn idempotency_key(&self, bot: i64, m: &NewMessage) -> IdempotencyKey {
+        let digest = m.text.as_ref().map(|t| Sha256::digest(t.expose()));
+        let update = m.edit_date.map(|_| m.update_id.to_le_bytes());
         let mac = hmac(
             &self.idempotency,
             &[
                 &bot.to_le_bytes(),
-                &chat.0.to_le_bytes(),
-                &message.to_le_bytes(),
-                &edit_date.unwrap_or(0).to_le_bytes(),
+                &m.chat_id.0.to_le_bytes(),
+                &m.message_id.to_le_bytes(),
+                &m.edit_date.unwrap_or(0).to_le_bytes(),
                 digest.as_ref().map_or(&[], |d| d.as_slice()),
+                update.as_ref().map_or(&[], |u| u.as_slice()),
             ],
         );
         IdempotencyKey(format!("tg1:{}", hex(&mac)))

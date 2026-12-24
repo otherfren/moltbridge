@@ -5,7 +5,8 @@ use std::process::Command;
 
 use redb::ReadableTable;
 
-use super::db::{begin_write, check_data_dir, create_dirs, definition, DB_FILE};
+use super::db::{begin_write, check_data_dir, create_dirs, definition, DB_FILE, SEEN_MAX};
+use super::records::Seen;
 use super::seal::{load_key_file, Sealer, Table};
 use super::*;
 
@@ -45,6 +46,7 @@ impl Place {
 
 fn msg(message_id: i64, text: &str) -> NewMessage {
     NewMessage {
+        update_id: message_id,
         chat_id: TelegramId(CHAT),
         message_id,
         date: 1_790_000_000,
@@ -159,22 +161,28 @@ fn nonces_and_record_keys_differ() {
 #[test]
 fn idempotency_key_is_pinned_and_separates_every_field() {
     let s = Sealer::new(&[1; 32]);
-    let k = |bot, chat, m, e, t| s.idempotency_key(bot, TelegramId(chat), m, e, t).as_str().to_owned();
-    let base = k(42, 5, 6, None, Some("hi"));
+    let k = |bot, m: &NewMessage| s.idempotency_key(bot, m).as_str().to_owned();
+    let base = NewMessage { update_id: 8, chat_id: TelegramId(5), ..msg(6, "hi") };
+    let edited = NewMessage { edit_date: Some(9), ..base.clone() };
     // computed with Python's hmac and hashlib
-    assert_eq!(base, "tg1:08a055617fe96975c5345048b8ae08e37794e89394a4b8051f50f10bc76275fa");
-    for other in [
-        k(43, 5, 6, None, Some("hi")),
-        k(42, 6, 6, None, Some("hi")),
-        k(42, 5, 7, None, Some("hi")),
-        k(42, 5, 6, Some(9), Some("hi")),
-        k(42, 5, 6, None, Some("ho")),
-        k(42, 5, 6, None, Some("")),
-        k(42, 5, 6, None, None),
-    ] {
-        assert_ne!(base, other);
-    }
-    assert_ne!(k(42, 5, 6, None, Some("")), k(42, 5, 6, None, None));
+    assert_eq!(k(42, &base), "tg1:d3522591a3b17717f6adaf62168029be4b968bbeb467d68c4ddded1f4509126f");
+    assert_eq!(k(42, &edited), "tg1:b24c34783081f3276adde4f7407fa3bbdf15d0e70a2668258957b69321b8d7a9");
+    let text = |t: Option<&str>| NewMessage { text: t.map(Private::new), ..base.clone() };
+    let keys = [
+        k(42, &base),
+        k(43, &base),
+        k(42, &NewMessage { chat_id: TelegramId(6), ..base.clone() }),
+        k(42, &NewMessage { message_id: 7, ..base.clone() }),
+        k(42, &edited),
+        k(42, &NewMessage { edit_date: Some(10), ..edited.clone() }),
+        k(42, &NewMessage { update_id: 9, ..edited.clone() }),
+        k(42, &text(Some("ho"))),
+        k(42, &text(Some(""))),
+        k(42, &text(None)),
+    ];
+    let distinct: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
+    assert_eq!(k(42, &NewMessage { update_id: 9, ..base.clone() }), keys[0], "only edits carry it");
 }
 
 #[test]
@@ -341,14 +349,23 @@ fn an_interrupted_create_can_be_repeated() {
 fn another_schema_version_is_refused() {
     let p = Place::new();
     let s = p.create();
-    let (k, mut v) = raw_get(&s, Table::Meta)
+    let (k, v) = raw_get(&s, Table::Meta)
         .into_iter()
         .find(|(k, _)| k == b"schema")
         .expect("schema record under its plain key");
-    v[..4].copy_from_slice(&2u32.to_le_bytes());
-    raw_put(&s, Table::Meta, &k, &v);
     drop(s);
-    assert!(matches!(Store::open(&p.data, &p.key), Err(Error::Schema { found: 2, known: 1 })));
+    for version in [1u32, 3] {
+        let s = p.open();
+        raw_put(&s, Table::Meta, &k, &[&version.to_le_bytes(), &v[4..]].concat());
+        drop(s);
+        let opened = Store::open(&p.data, &p.key);
+        assert!(matches!(opened, Err(Error::Schema { found, known: 2 }) if found == version));
+        let db = redb::Database::open(p.data.join(DB_FILE)).expect("raw open");
+        let tx = begin_write(&db).expect("tx");
+        tx.open_table(definition(Table::Meta)).expect("table").insert(&k[..], &v[..]).expect("put");
+        tx.commit().expect("commit");
+    }
+    p.open();
 }
 
 #[test]
@@ -408,7 +425,8 @@ fn a_damaged_newest_commit_never_brings_back_the_one_before() {
     s.store_answer(&answer("a1", &["x"])).expect("answer");
     drop(s);
     let old = p.raw();
-    run_child(&p, "sending");
+    let status = run_child(&p, "sending");
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(6));
     let new = p.raw();
     let file = p.data.join(DB_FILE);
     let mark_after = |at: usize| {
@@ -417,6 +435,8 @@ fn a_damaged_newest_commit_never_brings_back_the_one_before() {
         fs::write(&file, &bad).expect("damage");
         Store::open(&p.data, &p.key).ok().map(|s| marks(&s, "a1")[0])
     };
+
+    assert_eq!(marks(&p.open(), "a1"), [PartMark::Uncertain], "undamaged");
 
     // redb's header: byte 9 names the newest of the two commit slots at 64 and 192
     let slot = 64 + 128 * usize::from(new[9] & 1);
@@ -435,6 +455,17 @@ fn a_damaged_newest_commit_never_brings_back_the_one_before() {
         }
     }
     assert!(refused > 0);
+}
+
+/// A process forked elsewhere in the program holds a copy of the handle until it execs.
+#[test]
+fn closing_frees_the_lock_despite_a_copied_handle() {
+    let p = Place::new();
+    let s = p.create();
+    let copy = s._lock.0.try_clone().expect("copy");
+    drop(s);
+    p.open();
+    drop(copy);
 }
 
 // --- what the file and Debug show ---
@@ -491,7 +522,7 @@ fn a_refetched_batch_adds_nothing() {
 }
 
 fn edit(date: i64, text: &str) -> NewMessage {
-    NewMessage { edit_date: Some(date), ..msg(1, text) }
+    NewMessage { update_id: 1000 + date, edit_date: Some(date), ..msg(1, text) }
 }
 
 #[test]
@@ -512,14 +543,39 @@ fn an_edit_without_a_new_text_is_no_second_request() {
 }
 
 #[test]
-fn a_refetch_with_an_unchanged_edit_adds_nothing() {
+fn every_change_within_one_second_is_its_own_request() {
     let p = Place::new();
     let s = p.create();
-    let batch = [msg(1, "a"), edit(5, "a"), edit(6, "b"), edit(7, "a"), edit(7, "a")];
-    assert_eq!(s.commit_batch(2, &batch).expect("batch"), added(3));
-    assert_eq!(s.commit_batch(2, &batch).expect("refetch"), added(0));
-    assert_eq!(s.commit_batch(3, &[edit(8, "a")]).expect("still a"), added(0));
-    assert_eq!(s.commit_batch(3, &[edit(9, "b")]).expect("b again"), added(1));
+    let at = |update_id, text: &str| NewMessage { update_id, ..edit(100, text) };
+    let batch = [msg(1, "A"), at(2, "B"), at(3, "C"), at(4, "B"), at(5, "B")];
+    assert_eq!(s.commit_batch(6, &batch).expect("batch"), added(4));
+    let texts: Vec<_> = s.inbox().expect("inbox").into_iter().filter_map(|m| m.text).collect();
+    assert_eq!(texts, ["A", "B", "C", "B"].map(Private::new));
+    let unchanged = NewMessage { update_id: 6, ..edit(101, "B") };
+    assert_eq!(s.commit_batch(7, std::slice::from_ref(&unchanged)).expect("unchanged"), added(0));
+    assert_eq!(s.commit_batch(8, &[at(7, "D")]).expect("change"), added(1));
+    drop(s);
+    let s = p.open();
+    let all = [&batch[..], &[unchanged, at(7, "D")]].concat();
+    assert_eq!(s.commit_batch(8, &all).expect("refetch"), added(0));
+    assert_eq!(s.inbox().expect("inbox").len(), 5);
+}
+
+#[test]
+fn the_replay_window_covers_a_full_batch_and_stays_bounded() {
+    let p = Place::new();
+    let s = p.create();
+    let seen = || s.get::<Vec<Seen>>(Table::Meta, b"seen").expect("read").expect("window");
+    s.commit_batch(1, &[msg(1, "A")]).expect("batch");
+    let batch = |from: i64| -> Vec<_> { (from..from + 100).map(|n| edit(n, "A")).collect() };
+    for from in [0, 100, 200, 300] {
+        assert_eq!(s.commit_batch(from, &batch(from)).expect("unchanged"), added(0));
+    }
+    assert_eq!(seen().len(), SEEN_MAX);
+    assert_eq!(s.commit_batch(400, &[edit(400, "B")]).expect("change"), added(1));
+    // each of these would look like a change back to A
+    assert_eq!(s.commit_batch(400, &batch(300)).expect("refetch"), added(0));
+    assert_eq!(seen().len(), SEEN_MAX);
 }
 
 #[test]
@@ -556,6 +612,7 @@ fn a_message_keeps_all_that_its_body_needs() {
     drop(s);
     let r = p.open().inbox().expect("inbox").remove(0);
     let stored = NewMessage {
+        update_id: m.update_id,
         chat_id: r.chat_id,
         message_id: r.message_id,
         date: r.date,
@@ -714,10 +771,15 @@ fn an_invitation_is_kept_for_known_customers_and_brings_back_who_left() {
 fn expired_invitations_are_dropped() {
     let p = Place::new();
     let s = p.create();
-    s.create_invite(100, 200).expect("invite");
-    s.create_invite(100, 300).expect("invite");
-    s.create_invite(200, 300).expect("invite");
+    let invite = |now, end| s.create_invite(now, end).expect("invite");
+    let (short, long, last) = (invite(100, 200), invite(100, 300), invite(200, 300));
     assert_eq!(raw_get(&s, Table::Invites).len(), 2);
+    let redeem = |code: &Private, id| {
+        s.redeem_invite(code.expose(), 150, TelegramId(id), &profile("New")).expect("redeem")
+    };
+    assert_eq!(redeem(&short, 5), Redeemed::Invalid);
+    assert_eq!(redeem(&long, 6), Redeemed::Admitted);
+    assert_eq!(redeem(&last, 7), Redeemed::Admitted);
 }
 
 #[test]
@@ -730,22 +792,30 @@ fn a_customer_is_removed_whole_and_only_when_settled() {
     s.commit_batch(3, &[msg(2, "second"), msg(3, "third")]).expect("batch");
     let keys: Vec<_> = s.inbox().expect("inbox").into_iter().map(|m| m.key).collect();
     let count = |t| raw_get(&s, t).len();
-    let refused = || {
+    let refused = |state: &str| {
         let before = Table::ALL.map(|t| raw_get(&s, t));
-        assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
-        assert_eq!(Table::ALL.map(|t| raw_get(&s, t)), before, "refusal changed something");
+        assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))), "{state}");
+        assert_eq!(Table::ALL.map(|t| raw_get(&s, t)), before, "{state}: something changed");
     };
     s.close_request(&keys[1]).expect("close");
-    refused();
+    refused("new");
     s.store_body(&keys[2], &Private::new("{}"), 1).expect("body");
+    refused("submitting");
     s.store_request_id(&keys[2], "r1").expect("id");
+    refused("open");
     s.store_answer(&answer("a1", &["x"])).expect("answer");
-    refused();
+    refused("pending");
+    s.mark_part("a1", 0, PartMark::Sending).expect("sending");
+    refused("sending");
+    s.mark_part("a1", 0, PartMark::Uncertain).expect("uncertain");
+    refused("uncertain");
     s.mark_part("a1", 0, PartMark::Failed).expect("failed");
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(s.customers().expect("read"), [customer(5)]);
     assert_eq!(s.inbox().expect("inbox").len(), 1);
     assert_eq!((count(Table::Requests), count(Table::Outbox), count(Table::Versions)), (0, 0, 1));
+    let seen: Vec<Seen> = s.get(Table::Meta, b"seen").expect("read").expect("window");
+    assert_eq!(seen.iter().map(|s| s.chat_id).collect::<Vec<_>>(), [TelegramId(5)]);
     assert_eq!(s.commit_batch(3, &[msg(2, "second")]).expect("refetch").refused, 1);
     assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Unknown("customer"))));
 }

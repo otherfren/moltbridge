@@ -42,6 +42,8 @@ pub struct Customer {
 /// One Telegram message or edit, as intake hands it over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMessage {
+    /// Tells apart two edits within one second, which carry the same `edit_date`.
+    pub update_id: i64,
     /// Private chat, so this is also the sender's user id.
     pub chat_id: TelegramId,
     pub message_id: i64,
@@ -88,8 +90,13 @@ pub(super) struct Version {
     pub chat_id: TelegramId,
     pub message_id: i64,
     pub fingerprint: [u8; 32],
-    /// Edits that changed nothing; a refetch must find them known.
-    pub unchanged: Vec<IdempotencyKey>,
+}
+
+/// One update of the replay window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    pub chat_id: TelegramId,
+    pub key: IdempotencyKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
