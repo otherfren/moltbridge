@@ -44,7 +44,7 @@ impl Dialer {
 
     /// The proxy is an address, so finding it needs no DNS either.
     pub fn tor(proxy: SocketAddr) -> Result<Dialer, Kind> {
-        // the user name isolates this bridge's circuits from every other client of the proxy
+        // Tor isolates circuits by user name; a proxy that picks "no authentication" never sees it
         let mut id = [0u8; 8];
         getrandom::getrandom(&mut id).map_err(|_| Kind::Random)?;
         let lane = format!("molt-bridge-{:016x}", u64::from_be_bytes(id));

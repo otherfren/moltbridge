@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
 
-use http::{header, Method, Uri};
+use http::{header, HeaderValue, Method, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::client::conn::http1;
@@ -236,7 +236,9 @@ impl Request {
             .header(header::HOST, authority)
             .header(header::CONNECTION, "close");
         if let Some(key) = &self.bearer {
-            b = b.header(header::AUTHORIZATION, format!("Bearer {key}"));
+            let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| Kind::Request)?;
+            value.set_sensitive(true);
+            b = b.header(header::AUTHORIZATION, value);
         }
         if self.json.is_some() {
             b = b.header(header::CONTENT_TYPE, "application/json");
@@ -270,7 +272,8 @@ async fn read_reply(reply: http::Response<Incoming>, max: usize) -> Result<Reply
         return Err(Kind::Malformed);
     }
     let length = incoming.size_hint().exact();
-    let chunked = head.headers.get(header::TRANSFER_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"));
+    let mut codings = head.headers.get_all(header::TRANSFER_ENCODING).iter();
+    let chunked = codings.next().is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked")) && codings.next().is_none();
     // read until close: a cut reply would look whole
     if length.is_none() && !chunked {
         return Err(Kind::Unframed);

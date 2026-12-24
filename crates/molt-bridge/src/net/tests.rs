@@ -261,6 +261,23 @@ async fn a_reply_whose_end_cannot_be_told_is_maybe_sent() {
     assert_eq!(maybe_sent(answered("not http at all\r\n\r\n").await), Kind::Malformed);
 }
 
+/// hyper frames by the last coding, so any other combination may run until close.
+#[tokio::test]
+async fn only_one_plain_chunked_field_tells_the_end() {
+    for fields in [
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked, gzip\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+    ] {
+        for body in ["{\"ok\"", "2\r\n{}\r\n0\r\n\r\n"] {
+            let out = answered(format!("HTTP/1.1 200 OK\r\n{fields}\r\n{body}")).await;
+            assert_eq!(maybe_sent(out), Kind::Unframed, "{fields:?} {body:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn interim_replies_are_not_the_reply() {
     let r = replied(answered([b"HTTP/1.1 100 Continue\r\n\r\n".as_slice(), OK].concat()).await);
@@ -528,7 +545,7 @@ async fn tor_gets_the_host_name_and_carries_the_exchange() {
         assert_eq!((asked.kind, asked.target.as_slice(), asked.port), (3, b"telegram.invalid".as_slice(), 443));
         users.push(asked.user);
     }
-    assert_ne!(users[0], users[1], "two bridges must not share a circuit");
+    assert_ne!(users[0], users[1], "two bridges must offer different credentials");
     assert!(users.iter().all(|u| !u.is_empty()));
 }
 
@@ -751,6 +768,10 @@ async fn token_key_and_customer_text_are_in_no_printed_form() {
             assert!(!text.contains(secret), "{text}");
         }
     }
+    // the built request still prints its path: only its headers are safe to format
+    let built = request().build("h").expect("request");
+    let headers = format!("{:?}", built.headers());
+    assert!(headers.contains("authorization") && !headers.contains(KEY), "{headers}");
     let e = Error { host: "h".into(), kind: Kind::Lost };
     assert_eq!(e.to_string(), "h: connection lost before the whole reply");
 }
