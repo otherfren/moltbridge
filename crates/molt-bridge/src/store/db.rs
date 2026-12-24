@@ -221,7 +221,7 @@ impl Store {
     }
 
     /// Removes everything about a customer. Refused while a message of theirs is not
-    /// closed, or an answer not settled or still to be confirmed.
+    /// closed, or an answer not settled, still to be confirmed, or failed untold.
     pub fn remove_customer(&self, user_id: TelegramId) -> Result<()> {
         let id = user_id.0.to_le_bytes();
         self.write(|tx| {
@@ -233,7 +233,7 @@ impl Store {
                 tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
             }
             for o in tx.all::<OutboxRecord>(Table::Outbox)?.iter().filter(|o| o.chat_id == user_id) {
-                if !o.is_settled() || o.to_confirm() {
+                if !o.is_done() {
                     return Err(Error::Illegal("customer with an unsettled or unconfirmed answer"));
                 }
                 tx.remove(Table::Outbox, o.id.as_bytes())?;
@@ -753,7 +753,13 @@ impl Tx<'_> {
                 self.update_customer(*user_id, Active, |c| c.profile = profile.clone())?;
             }
             IntakeOp::Left(id) => self.update_customer(*id, Active, |c| c.state = Left)?,
-            IntakeOp::Returned(id) => self.update_customer(*id, Left, |c| c.state = Active)?,
+            IntakeOp::Returned(id) => {
+                self.update_customer(*id, Left, |c| c.state = Active)?;
+                // a sign of life even if they never seemed gone
+                if let Some(r) = self.customer(*id)? {
+                    self.put(Table::Customers, &id.0.to_le_bytes(), &CustomerRecord { signs: r.signs + 1, ..r })?;
+                }
+            }
             IntakeOp::Redeem { user_id, code, at, profile } => {
                 if self.redeem(code.expose(), *at, *user_id, profile)? == Redeemed::Admitted {
                     result.admitted.push(*user_id);

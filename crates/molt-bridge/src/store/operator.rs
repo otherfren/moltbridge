@@ -71,7 +71,7 @@ impl Store {
             let messages: Vec<InboxRecord> = tx.all(Table::Inbox)?;
             let messages = messages.into_iter().filter(|m| m.chat_id == user_id && m.state != InboxState::Closed);
             let answers: Vec<OutboxRecord> = tx.all(Table::Outbox)?;
-            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && (!o.is_settled() || o.to_confirm() || is_untold(o)));
+            let answers = answers.into_iter().filter(|o| o.chat_id == user_id && !o.is_done());
             let mut told = true;
             for mut m in messages {
                 match m.state {
@@ -86,7 +86,7 @@ impl Store {
                 tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)?;
             }
             for mut o in answers {
-                if is_untold(&o) {
+                if o.is_untold() {
                     told = false;
                     continue;
                 }
@@ -108,7 +108,7 @@ impl Store {
     /// Failed answers the DAO will not be told of, because their report ended as well. The
     /// door lists them until an operator settles them.
     pub fn untold(&self) -> Result<Vec<String>> {
-        let failed: Vec<OutboxRecord> = self.outbox()?.into_iter().filter(is_untold).collect();
+        let failed: Vec<OutboxRecord> = self.outbox()?.into_iter().filter(OutboxRecord::is_untold).collect();
         if failed.is_empty() {
             return Ok(Vec::new());
         }
@@ -121,7 +121,7 @@ impl Store {
     pub fn settle_untold(&self, id: &str) -> Result<()> {
         self.write(|tx| {
             let o: OutboxRecord = tx.need(Table::Outbox, id.as_bytes(), "answer")?;
-            if !is_untold(&o) {
+            if !o.is_untold() {
                 return Err(Error::Illegal("no uncertain part, nor a failure to settle"));
             }
             let inbox: Vec<InboxRecord> = tx.all(Table::Inbox)?;
@@ -149,11 +149,6 @@ impl Store {
             }
         })
     }
-}
-
-/// Failed, and the DAO does not know.
-fn is_untold(o: &OutboxRecord) -> bool {
-    !o.confirmed && !o.told && o.is_settled() && o.parts.iter().any(|p| p.mark == PartMark::Failed)
 }
 
 fn is_report_of(m: &InboxRecord, answer: &str) -> bool {

@@ -362,6 +362,16 @@ impl OutboxRecord {
         !self.confirmed && (self.parts.iter().all(|p| matches!(p.mark, PartMark::Sent { .. })) || (self.told && failed()))
     }
 
+    /// Failed, and the DAO does not know.
+    pub fn is_untold(&self) -> bool {
+        !self.confirmed && !self.told && self.is_settled() && self.parts.iter().any(|p| p.mark == PartMark::Failed)
+    }
+
+    /// Nothing is left to do, so the record may go.
+    pub fn is_done(&self) -> bool {
+        self.is_settled() && !self.to_confirm() && !self.is_untold()
+    }
+
     /// The next part to send. `None` while an earlier one is not settled.
     pub fn next_part(&self) -> Option<usize> {
         let next = self.parts.iter().position(|p| !p.mark.is_settled())?;

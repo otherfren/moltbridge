@@ -410,6 +410,8 @@ fn a_block_that_the_customer_lifted_since_is_not_believed() {
     let id = TelegramId(CHAT);
     for signs in [
         vec![IntakeOp::Left(id), IntakeOp::Returned(id)],
+        // a bare /start, while the block itself was never seen
+        vec![IntakeOp::Returned(id)],
         vec![IntakeOp::Message(msg(5, "are you there?"))],
         vec![],
     ] {
@@ -499,4 +501,29 @@ fn the_deletion_spares_a_version_renewed_meanwhile() {
     let mut old = versions();
     old.iter_mut().for_each(|v| v.at -= MAP_KEPT);
     assert_eq!((s.delete_versions(&old, crate::store::db::unix_now() - MAP_KEPT).expect("delete"), versions().len()), ((), 2));
+}
+
+#[test]
+fn a_failure_the_dao_was_not_told_of_is_never_forgotten() {
+    let p = Place::new();
+    let s = p.create();
+    let key = open_request(&s);
+    s.store_answer(&answer("a1", &["x"])).expect("answer");
+    s.fail_answer("a1").expect("fail");
+    let report = s.inbox().expect("inbox").pop().expect("report").key;
+    s.store_body(&report, &Private::new("{}"), 1).expect("body");
+    s.end_request(&report, Ended::BadRequest).expect("refused for good");
+    let later = crate::store::db::unix_now() + MAP_KEPT + 60;
+    let run = || {
+        let mut sweep = Sweep::default();
+        (0..9).map(|_| s.clean_up(later, &mut sweep, 2).expect("clean up")).sum::<usize>()
+    };
+    assert_eq!(run(), 1, "the report itself");
+    assert!(s.message(&key).expect("read").is_some() && s.request("r1").expect("read").is_some());
+    assert_eq!(s.untold().expect("untold"), ["a1"]);
+    assert!(matches!(s.remove_customer(TelegramId(CHAT)), Err(Error::Illegal(_))));
+    s.settle_untold("a1").expect("the operator told them");
+    assert_eq!(run(), 0, "to be confirmed");
+    s.set_confirmed("a1").expect("confirmed");
+    assert_eq!((run(), s.outbox().expect("outbox").len()), (1, 0));
 }

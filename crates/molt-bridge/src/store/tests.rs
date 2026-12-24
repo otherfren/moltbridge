@@ -815,6 +815,12 @@ fn a_customer_is_removed_whole_and_only_when_settled() {
     s.mark_part("a1", 0, PartMark::Uncertain).expect("uncertain");
     refused("uncertain");
     s.mark_part("a1", 0, PartMark::Failed).expect("failed");
+    refused("untold");
+    let report = s.inbox().expect("inbox").pop().expect("report").key;
+    s.close_request(&report, Ended::Lost).expect("close");
+    s.settle_untold("a1").expect("settle");
+    refused("unconfirmed");
+    s.set_confirmed("a1").expect("confirmed");
     s.remove_customer(TelegramId(CHAT)).expect("remove");
     assert_eq!(s.customers().expect("read"), [customer(5)]);
     // the other customer's message, and the report of the failed answer

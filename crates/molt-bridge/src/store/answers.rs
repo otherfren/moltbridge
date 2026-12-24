@@ -309,15 +309,11 @@ fn finished(
     let Some(request_id) = &m.request_id else { return Ok(true) };
     let request = request(Table::Requests, request_id.as_bytes())?;
     for id in request.iter().flat_map(|r| &r.answers) {
-        if answer(id)?.is_some_and(|o| !is_done(&o)) {
+        if answer(id)?.is_some_and(|o| !o.is_done()) {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-fn is_done(o: &OutboxRecord) -> bool {
-    o.is_settled() && !o.to_confirm()
 }
 
 impl OutboxRecord {
@@ -353,7 +349,7 @@ impl Tx<'_> {
             o.parts.iter_mut().for_each(|p| p.text = None);
         }
         self.put(Table::Outbox, o.id.as_bytes(), &o)?;
-        self.track(&o.id, !is_done(&o))?;
+        self.track(&o.id, !o.is_settled() || o.to_confirm())?;
         if !settled {
             return Ok(());
         }
