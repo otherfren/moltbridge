@@ -7,10 +7,14 @@ The DAO manages customer access, bot assignments and outgoing messages.
 Start with the [architecture and implementation plan](docs/01_moltbridge.md).
 The plan also describes the required changes in MoltRepublic.
 
-Stage 1, one Telegram bot for one DAO, is in `crates/molt-bridge`. It has not run against a
-real door or Telegram yet, and customers are connected only once the
-[pre-check](docs/02_stage_1_telegram.md) in MoltRepublic works.
+Stage 1, one Telegram bot for one DAO, is in `crates/molt-bridge`. It runs against real
+MoltRepublic v0.2.0 nodes, but has not met the real Telegram yet. Customers are connected
+only once the [pre-check](docs/02_stage_1_telegram.md) in MoltRepublic works.
+To set it up step by step, the DAO's side included: [Setting up a Telegram bot](docs/setup_telegram.md).
 Before a release: `scripts/check-advisories.sh` (known advisories: `deny.toml`).
+Tests against real nodes take the programs from the environment:
+`MOLTD=... DEV_RELAY=... cargo test -p molt-bridge --test real_door -- --ignored --nocapture --test-threads 1`
+(`dev_relay` is an example of MoltRepublic's `molt-net`); `RECORD=1` rewrites what the fake door is compared with.
 The projects communicate through the versioned Consulate API and release independently.
 
 ## Usage

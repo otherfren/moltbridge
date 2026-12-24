@@ -1,7 +1,7 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake), 4 (submit), 5 (answers) and 6 (operator commands) built, 7 not. Implements the first part of
-[MoltBridge](01_moltbridge.md). Customers are connected only once the
+Status: BUILT, decided 2026-12-24, all seven steps; it has not met the real Telegram. Implements the first part of
+[MoltBridge](01_moltbridge.md). Setup: [setup_telegram.md](setup_telegram.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
 ## Scope
@@ -237,8 +237,11 @@ Each step: red tests first, review by Codex, findings fixed, green commit.
    message; blocked customer; split at 4095, 4096, 4097 and surrogate pairs.
 6. **Operator commands** over a local socket: setup, run, status, invite, block,
    resolve (uncertain parts and undecided messages). Test: no token or key in any log line.
-7. **Real door.** Two `moltd` nodes and `dev_relay`; the fake door's contract
-   tests run against it too. Setup guide.
+7. **Real door.** `moltd` nodes and `dev_relay`, `tests/real_door.rs`. One list of calls
+   goes to the real and the fake door. What the real one said is recorded in
+   `tests/real_door/*.txt`, so every test run compares the fake with it. Then the real
+   binary's whole life between the fake Telegram and three nodes. Setup guide. Not produced
+   by real nodes: a displaced answer.
 
 Layout: one package `crates/molt-bridge` with `net`, `telegram`, `consulate`,
 `store`, `flow` (state machines without I/O), `control`.
