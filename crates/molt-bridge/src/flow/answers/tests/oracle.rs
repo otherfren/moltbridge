@@ -21,9 +21,11 @@ pub(super) enum Need {
     Confirm,
     /// Its request is not stored yet, so it cannot be asked for.
     Unknown,
+    /// Not listed: only the status told that the request is answered.
+    Told,
 }
 
-/// A listed entry that is not settled.
+/// An entry that is not settled.
 #[derive(Clone, Debug)]
 pub(super) struct Seen {
     pub id: String,
@@ -51,7 +53,9 @@ pub(super) struct Oracle {
     gone: HashSet<String>,
     /// For whom the stored ones are.
     whose: HashMap<String, TelegramId>,
-    listed: HashSet<String>,
+    /// In its order.
+    listed: Vec<String>,
+    told: HashSet<String>,
     checked: HashSet<String>,
     queue_due: Option<Instant>,
     /// The first failure since something waits for the customer without a break.
@@ -63,6 +67,8 @@ pub(super) struct Oracle {
     pauses: HashMap<String, Rest>,
     /// The queue has a time of its own as well.
     queue_early: Option<Instant>,
+    /// Its last answer was a refusal, whose pause counts.
+    queue_refused: bool,
     /// No call, no poll, no confirmation before.
     closed: Option<Instant>,
     no_poll: Option<Instant>,
@@ -95,7 +101,8 @@ impl Oracle {
             waits: Vec::new(),
             gone: HashSet::new(),
             whose: HashMap::new(),
-            listed: HashSet::new(),
+            listed: Vec::new(),
+            told: HashSet::new(),
             checked: HashSet::new(),
             queue_due: None,
             clocks: HashMap::new(),
@@ -104,6 +111,7 @@ impl Oracle {
             ready: HashMap::new(),
             pauses: HashMap::new(),
             queue_early: None,
+            queue_refused: false,
             closed: None,
             no_poll: None,
             no_confirm: None,
@@ -124,14 +132,21 @@ impl Oracle {
     }
 
     fn stands(&self, id: &str) -> bool {
-        self.listed.contains(id) || self.checked.contains(id)
+        self.listed.iter().any(|l| l == id) || self.checked.contains(id)
     }
 
-    /// To be called before each decision, also one to wait. `waits`: the entries of the last
-    /// list and what each needs now. Stops the clocks of customers for whom nothing waits.
-    pub fn look(&mut self, waits: Vec<Seen>, outgoing: &[OutboxRecord], now: Instant) {
+    /// To be called before each reply. `waits`: the entries of the last list and what each needs
+    /// now.
+    pub fn update(&mut self, waits: Vec<Seen>, outgoing: &[OutboxRecord], now: Instant) {
         self.waits = waits;
         self.whose = outgoing.iter().map(|o| (o.id.clone(), o.chat_id)).collect();
+        self.see(outgoing, now);
+    }
+
+    /// To be called before each decision, also one to wait. Stops the clocks of customers for
+    /// whom nothing waits.
+    pub fn look(&mut self, waits: Vec<Seen>, outgoing: &[OutboxRecord], now: Instant) {
+        self.update(waits, outgoing, now);
         let mut waiting: HashSet<TelegramId> = HashSet::new();
         for w in self.waits.iter().filter(|w| self.holds_others(w)) {
             waiting.extend(&w.of);
@@ -139,13 +154,19 @@ impl Oracle {
         let open = outgoing.iter().filter(|o| o.has_pending() && !self.stands(&o.id));
         waiting.extend(open.map(|o| o.chat_id));
         self.clocks.retain(|c, _| waiting.contains(c));
-        let unknown = self.waits.iter().filter(|w| w.need == Need::Unknown).flat_map(|w| w.of.clone());
-        self.start(&unknown.collect::<Vec<_>>(), now);
+        let at_once = self.waits.iter().filter(|w| matches!(w.need, Need::Unknown | Need::Told)).flat_map(|w| w.of.clone());
+        self.start(&at_once.collect::<Vec<_>>(), now);
         self.see(outgoing, now);
+        let told: HashSet<String> = self.waits.iter().filter(|w| w.need == Need::Told).map(|w| w.id.clone()).collect();
+        if !told.is_subset(&self.told) && !self.queue_refused {
+            // the queue tells the order as well
+            self.queue_early = None;
+        }
+        self.told = told;
     }
 
     fn holds_others(&self, w: &Seen) -> bool {
-        w.need != Need::Confirm && !self.gone.contains(&w.id)
+        w.need == Need::Told || (w.need != Need::Confirm && !self.gone.contains(&w.id))
     }
 
     fn over(&self, chat: TelegramId, now: Instant) -> bool {
@@ -158,10 +179,11 @@ impl Oracle {
         }
     }
 
-    /// The earlier entry that `at` has to wait for.
-    fn holder(&self, at: usize, chat: TelegramId, now: Instant) -> Option<&Seen> {
-        let earlier = self.waits[..at].iter().filter(|w| w.of.contains(&chat) && self.holds_others(w));
-        earlier.take(usize::from(!self.over(chat, now))).next()
+    /// The unread entry listed before `id` that it has to wait for.
+    fn holder(&self, id: &str, chat: TelegramId) -> Option<&Seen> {
+        let at = |id: &str| self.listed.iter().position(|l| l == id);
+        let place = at(id)?;
+        self.waits.iter().find(|w| w.of.contains(&chat) && self.holds_others(w) && at(&w.id).is_some_and(|p| p < place))
     }
 
     fn all_ready(&self, outgoing: &[OutboxRecord], now: Instant) -> Vec<(Kind, String, String)> {
@@ -170,20 +192,17 @@ impl Oracle {
         if self.queue_due.is_none_or(|t| now >= t) {
             all.push((Kind::Queue, QUEUE.to_owned(), String::new()));
         }
-        for (i, w) in self.waits.iter().enumerate().filter(|(_, w)| rested(&w.subject)) {
+        for w in self.waits.iter().filter(|w| rested(&w.subject)) {
             match w.need {
                 Need::Unknown => {}
+                Need::Told if !w.of.iter().all(|c| self.over(*c, now)) => {}
                 Need::Confirm => all.push((Kind::Confirm, w.id.clone(), w.id.clone())),
-                Need::Read if w.of.iter().all(|c| self.holder(i, *c, now).is_none()) => {
-                    all.push((Kind::Read, w.subject.clone(), w.id.clone()));
-                }
-                Need::Read => {}
+                Need::Read | Need::Told => all.push((Kind::Read, w.subject.clone(), w.id.clone())),
             }
         }
         for o in outgoing.iter().filter(|o| o.has_pending() && !self.stands(&o.id)) {
             let subject = if o.is_answer { &o.request_id } else { &o.id };
-            // reading the one that took its place tells as much
-            if rested(subject) && !self.waits.iter().any(|w| w.need == Need::Read && w.subject == *subject) {
+            if rested(subject) {
                 all.push((Kind::Read, subject.clone(), o.id.clone()));
             }
         }
@@ -231,6 +250,10 @@ impl Oracle {
         if before(rest) || (kind == Kind::Queue && before(self.queue_early)) {
             self.breaks("a call before its time", format!("{step:?}"));
         }
+        let too_early = |w: &&Seen| w.need == Need::Told && w.subject == subject && !w.of.iter().all(|c| self.over(*c, now));
+        if self.waits.iter().any(|w| too_early(&w)) {
+            self.breaks("asked before the queue could tell the order", format!("{step:?}"));
+        }
         let last = self.tried.insert(subject.clone(), self.turn);
         let (polls, confirms) = (self.may_poll(now), !before(self.no_confirm));
         self.ready.retain(|(k, s, _), _| (*k, s) != (kind, &subject));
@@ -254,6 +277,16 @@ impl Oracle {
         }
     }
 
+    /// `good`: what the bridge would send now.
+    pub fn held(&mut self, good: &HashSet<String>, outgoing: &[OutboxRecord], now: Instant) {
+        for o in outgoing.iter().filter(|o| o.has_pending() && self.stands(&o.id) && !good.contains(&o.id)) {
+            let waits = self.waits.iter().any(|w| w.of.contains(&o.chat_id) && self.holds_others(w));
+            if !waits || self.over(o.chat_id, now) {
+                return self.breaks("held for nothing", o.id.clone());
+            }
+        }
+    }
+
     /// The bridge calls nobody although nothing prevents it.
     pub fn idle(&mut self, outgoing: &[OutboxRecord], now: Instant) {
         if self.closed.max(self.down.1).is_some_and(|t| now < t) {
@@ -267,14 +300,23 @@ impl Oracle {
         }
     }
 
-    /// `subjects`: of its entries that were not in the list before.
-    pub fn listed(&mut self, all: Vec<String>, subjects: &[String], still: impl Fn(&str) -> bool, now: Instant) {
+    /// `subjects`: of its entries that were not in the list before. `again`: whether it names
+    /// another answer to the same request.
+    pub fn listed(
+        &mut self,
+        all: Vec<String>,
+        subjects: &[String],
+        still: impl Fn(&str) -> bool,
+        again: impl Fn(&str) -> bool,
+        now: Instant,
+    ) {
         self.down = (0, None);
         (self.queue_due, self.queue_early) = (Some(now + self.pace.queue), Some(now + self.pace.queue));
-        self.listed = all.into_iter().collect();
-        self.checked.retain(|id| !self.listed.contains(id));
+        self.queue_refused = false;
+        self.listed = all;
+        self.checked.retain(|id| !self.listed.contains(id) && !again(id));
         self.gone.retain(|id| self.listed.contains(id));
-        self.pauses.retain(|subject, _| still(subject));
+        self.pauses.retain(|subject, _| still(subject) || self.told.contains(subject));
         // a new one may be tried at once
         for s in subjects {
             if let Some(r) = self.pauses.get_mut(s) {
@@ -310,12 +352,14 @@ impl Oracle {
                 pause = self.pace.backoff(self.down.0 + 1);
                 down = (self.down.0 + 1, Some(now + pause));
             }
+            Error::NotSynced(told) | Error::Unknown { retry_after: Some(told), .. } => pause = (*told).max(first),
             _ => {}
         }
         self.down = down;
         let Step::Do(task) = step else {
             self.queue_due = Some(now + pause.max(self.pace.longest) + first);
             self.queue_early = Some(now + pause);
+            self.queue_refused = true;
             return;
         };
         // the limit of confirmations is nobody's own
@@ -351,7 +395,9 @@ impl Oracle {
     /// The door named a newer one, so the queue is read again at once.
     pub fn replaced(&mut self, task: &Task, now: Instant) {
         self.nothing(task, now);
-        (self.queue_due, self.queue_early) = (None, None);
+        if !self.queue_refused {
+            (self.queue_due, self.queue_early) = (None, None);
+        }
     }
 
     pub fn settled(&mut self, task: &Task) {
@@ -363,22 +409,19 @@ impl Oracle {
 
     /// The door took it off the queue.
     pub fn confirmed(&mut self, id: &str) {
-        self.listed.remove(id);
+        self.listed.retain(|l| l != id);
     }
 
     /// The door named it as the one that holds, though not in the queue.
     pub fn holds(&mut self, id: &str) {
-        self.checked.insert(id.to_owned());
+        if !self.listed.iter().any(|l| l == id) {
+            self.checked.insert(id.to_owned());
+        }
     }
 
-    pub fn stored(&mut self, id: &str, chat: TelegramId, now: Instant) {
-        let Some(at) = self.waits.iter().position(|w| w.id == id) else {
-            return self.breaks("read what is not listed", id.to_owned());
-        };
-        if let Some(before) = self.holder(at, chat, now) {
-            let example = format!("{id} before {}, clock {:?}", before.id, self.clocks.get(&chat).map(|t| now - *t));
-            self.breaks("read out of order", example);
-        }
+    /// Whether it named this one so since the last list.
+    pub fn is_named(&self, id: &str) -> bool {
+        self.checked.contains(id)
     }
 
     /// A part of `outgoing[at]` went to its customer.
@@ -392,10 +435,26 @@ impl Oracle {
         if let Some(before) = earlier().find(|b| b.parts.iter().any(|p| is_open(&p.mark))) {
             self.breaks("sent past one on its way or uncertain", format!("{} before {}", o.id, before.id));
         }
-        if let Some(before) = earlier().find(|b| b.has_pending()).filter(|_| !self.over(o.chat_id, now)) {
-            let since = self.clocks.get(&o.chat_id).map(|t| now - *t);
+        if self.over(o.chat_id, now) {
+            return;
+        }
+        let since = self.clocks.get(&o.chat_id).map(|t| now - *t);
+        if let Some(before) = earlier().find(|b| b.has_pending()) {
             let example = format!("{} before {}, clock {since:?}", o.id, before.id);
             self.breaks("sent out of order", example);
+        }
+        // the first part decided that
+        if o.parts.iter().any(|p| matches!(p.mark, PartMark::Sent { .. } | PartMark::Failed)) {
+            return;
+        }
+        if let Some(before) = self.holder(&o.id, o.chat_id) {
+            let example = format!("{} before {}, clock {since:?}", o.id, before.id);
+            self.breaks("sent past one not read", example);
+        }
+        let at = |id: &str| self.listed.iter().position(|l| l == id);
+        let pending = outgoing.iter().filter(|b| b.chat_id == o.chat_id && b.has_pending());
+        if let Some(before) = pending.filter(|b| at(&b.id).is_some() && at(&b.id) < at(&o.id)).map(|b| b.id.clone()).next() {
+            self.breaks("sent against the order of the queue", format!("{} before {before}, clock {since:?}", o.id));
         }
     }
 }

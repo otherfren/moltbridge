@@ -51,6 +51,7 @@ struct Bridge {
     store: Option<Arc<Store>>,
     updates: i64,
     ahead: i64,
+    hold: Duration,
 }
 
 struct Running {
@@ -67,13 +68,13 @@ fn client(origin: &str) -> Client {
     Client::new(origin, if origin.contains("127.0.0.1") { Dialer::loopback() } else { Dialer::direct() }).expect("client")
 }
 
-fn start(store: &Arc<Store>, door: &str, telegram: &str, ahead: i64) -> Running {
+fn start(store: &Arc<Store>, door: &str, telegram: &str, ahead: i64, hold: Duration) -> Running {
     let gate = Arc::new(Gate::new(MANY).expect("gate"));
     let door = Arc::new(consulate::Api::new(client(door)));
     let telegram = tg::Api::new(client(telegram), Private::new(telegram::TOKEN)).expect("token");
     let limits = Limits { per_minute: MANY, per_hour: MANY, ..Limits::default() };
     let submitter = Submitter::new(door.clone(), store.clone(), gate.clone(), limits, SUBMIT_PACE);
-    let answers = Answers::new(door, Arc::new(telegram), store.clone(), gate, PACE).with_clock(move || now() + ahead);
+    let answers = Answers::new(door, Arc::new(telegram), store.clone(), gate, answers::Pace { hold, ..PACE }).with_clock(move || now() + ahead);
     let (stop, stopped) = watch::channel(false);
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -142,7 +143,7 @@ impl Bridge {
         door.set_limits(door::Limits { per_minute: MANY, per_hour: MANY, polls_per_minute: MANY, ..Default::default() });
         telegram.meet(ANNA);
         telegram.meet(BEN);
-        Bridge { tmp, door, telegram, elsewhere: None, store, updates: 0, ahead: 0 }
+        Bridge { tmp, door, telegram, elsewhere: None, store, updates: 0, ahead: 0, hold: PACE.hold }
     }
 
     fn s(&self) -> &Arc<Store> {
@@ -151,7 +152,7 @@ impl Bridge {
 
     fn start(&self) -> Running {
         let telegram = self.elsewhere.clone().unwrap_or_else(|| self.telegram.origin());
-        start(self.s(), &self.door.origin(), &telegram, self.ahead)
+        start(self.s(), &self.door.origin(), &telegram, self.ahead, self.hold)
     }
 
     /// Ends the process and opens the store again.
@@ -783,6 +784,131 @@ async fn an_answer_that_left_the_queue_on_its_way_out_is_checked_when_it_did_not
     r.stop().await;
 }
 
+/// What the door has by now is past its retention.
+fn expire(b: &Bridge) {
+    b.door.set_retention(Duration::from_secs(1));
+    b.door.advance(Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_message_read_while_an_earlier_answer_holds_it_back_outlives_the_door() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let one = b.ask(&r, ANNA).await;
+    b.door.set_broken(&one, true);
+    b.door.answer_with(&one, Some("first"), None);
+    let id = b.door.message_with(Some(&one), Some("second"), None);
+    r.until("read", || b.calls(&id) > 0).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty(), "the first one may still come");
+    expire(&b);
+    r.until("sent", || b.texts(ANNA) == ["second"]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_message_read_before_its_request_was_stored_outlives_the_door() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let mut taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    taken.reached().await;
+    let id = b.door.message_with(Some(&b.door.requests()[0].id), Some("Wait."), None);
+    r.until("read", || b.calls(&id) > 0).await;
+    b.quiet(&r).await;
+    expire(&b);
+    b.quiet(&r).await;
+    taken.open();
+    r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_text_read_early_is_kept_over_a_restart() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let taken = b.door.barrier(Route::Submit, Point::After);
+    b.say(ANNA, "Where is my parcel?");
+    r.until("taken", || b.door.requests().len() == 1).await;
+    let request = b.door.requests()[0].id.clone();
+    b.door.message_with(Some(&request), Some("Wait."), None);
+    r.until("on the shelf", || !b.s().shelf().expect("read").is_empty()).await;
+    r.stop().await;
+    drop(taken);
+    expire(&b);
+    b.restart();
+    let r = b.start();
+    r.until("sent", || b.texts(ANNA) == ["Wait."]).await;
+    assert!(b.s().shelf().expect("read").is_empty());
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_result_that_names_the_stored_answer_verifies_it_whatever_was_asked() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let one = b.ask(&r, ANNA).await;
+    b.set_state(ANNA, CustomerState::Left);
+    let first = b.door.answer(&one);
+    r.event(|e| matches!(e, Event::Stored { .. })).await;
+    b.door.set_broken(&one, true);
+    b.door.displace(&one);
+    b.door.answer_with(&one, Some("Six."), None);
+    b.quiet(&r).await;
+    blind(&b);
+    b.quiet(&r).await;
+    b.door.displace(&one);
+    b.door.answer_as(&one, &first, Some("Five."), None);
+    b.door.set_broken(&one, false);
+    b.set_state(ANNA, CustomerState::Active);
+    r.until("sent", || b.texts(ANNA) == ["Five."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_verified_since_the_last_list_outlives_the_door() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let one = b.ask(&r, ANNA).await;
+    b.set_state(ANNA, CustomerState::Left);
+    let first = b.door.answer(&one);
+    r.event(|e| matches!(e, Event::Stored { .. })).await;
+    b.door.set_broken(&one, true);
+    b.door.displace(&one);
+    b.door.answer_with(&one, Some("Six."), None);
+    b.quiet(&r).await;
+    blind(&b);
+    b.quiet(&r).await;
+    b.door.displace(&one);
+    b.door.answer_as(&one, &first, Some("Five."), None);
+    b.door.set_broken(&one, false);
+    let read = b.calls("/result");
+    r.until("named", || b.calls("/result") >= read + 2).await;
+    expire(&b);
+    let read = b.calls("/result");
+    r.until("deleted", || b.calls("/result") >= read + 2).await;
+    b.set_state(ANNA, CustomerState::Active);
+    r.until("sent", || b.texts(ANNA) == ["Five."]).await;
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_only_a_status_tells_of_is_read() {
+    let mut b = Bridge::new().await;
+    let r = b.start();
+    let one = b.ask(&r, ANNA).await;
+    r.stop().await;
+    blind(&b);
+    b.door.answer(&one);
+    b.hold = Duration::from_millis(200);
+    let r = b.start();
+    r.until("sent", || b.texts(ANNA) == ["Five."]).await;
+    r.stop().await;
+}
+
 // --- the door ---
 
 #[tokio::test]
@@ -920,7 +1046,7 @@ async fn child() {
     let (data, key_file) = paths(Path::new(&var("MB_DIR")));
     let store = Arc::new(Store::open(&data, &key_file).expect("open"));
     store.abort_at(var("MB_AT").parse().expect("number"), var("MB_AFTER") == "true");
-    let r = start(&store, &var("MB_DOOR"), &var("MB_TELEGRAM"), 0);
+    let r = start(&store, &var("MB_DOOR"), &var("MB_TELEGRAM"), 0, PACE.hold);
     let finished = || {
         for o in store.outgoing().expect("outgoing").iter().filter(|o| o.uncertain_part().is_some()) {
             // the scripted doubt: the message did arrive
@@ -980,7 +1106,7 @@ async fn a_crash_at_any_commit_repeats_nothing() {
             }
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(status.signal(), Some(6), "commit {at}: not the crash");
-            let r = start(&store, &b.door.origin(), &b.telegram.origin(), 0);
+            let r = start(&store, &b.door.origin(), &b.telegram.origin(), 0, PACE.hold);
             let from = Instant::now();
             // parts in doubt after the crash, and whether they had arrived
             let mut doubts: Vec<(usize, bool)> = Vec::new();

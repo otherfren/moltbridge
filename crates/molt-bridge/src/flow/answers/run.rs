@@ -119,7 +119,10 @@ impl Answers {
                     }
                 }
                 // without a key there is nothing to do but wait
-                _ => Err(if let Some(Access::Wait(until)) = access { until } else { None }),
+                _ => {
+                    let until = if let Some(Access::Wait(until)) = access { until } else { None };
+                    Err(until.into_iter().chain(desk.clock(now)).min())
+                }
             };
             let ended = match step {
                 Ok((step, key, pass)) => {

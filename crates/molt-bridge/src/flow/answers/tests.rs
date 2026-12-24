@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use super::fetch::{holds, place, Fetch, Holds, Place, Standing, Step, Task, Work};
+use super::fetch::{place, Fetch, Place, Standing, Step, Task, Work};
 use super::send::{Mark, Next, Sends};
 use super::{Call, Event, Pace};
-use crate::consulate::{Answer, Doubt, Entry, Error, Queue, RequestResult, RequestStatus, Status};
+use crate::consulate::{Doubt, Entry, Error, Queue};
 use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{Note, OutboxRecord, Part, PartMark, Private, RequestRecord, TelegramId, Unclaimed, NOBODY};
@@ -280,28 +280,6 @@ fn every_entry_has_its_place() {
     assert_eq!(terse(Some(&r), unknown()), Place::Read);
 }
 
-fn status(status: Status, expired: bool) -> RequestStatus {
-    RequestStatus { id: "r".into(), status, received_at: None, poll_after: None, expired }
-}
-
-#[test]
-fn an_answer_off_the_queue_holds_unless_the_door_says_otherwise() {
-    let says = |s, expired, id: Option<&str>| {
-        let answer = id.map(|id| Answer { id: id.into(), text: None, has_json: true, replaces: vec![] });
-        holds("a", &RequestResult { request: status(s, expired), answer })
-    };
-    assert_eq!(says(Status::Answered, false, Some("a")), Holds::Yes);
-    assert_eq!(says(Status::Answered, true, None), Holds::Yes, "only its text is deleted");
-    assert_eq!(says(Status::Answered, false, Some("b")), Holds::Replaced);
-    for s in [Status::Open, Status::CancelRequested, Status::Other] {
-        assert_eq!(says(s, false, None), Holds::No { open: true });
-    }
-    for s in [Status::Discarded, Status::Withdrawn] {
-        assert_eq!(says(s, false, None), Holds::No { open: false });
-        assert_eq!(says(s, true, None), Holds::No { open: false });
-    }
-}
-
 /// The facts, and what the store would say of the last list.
 struct Desk {
     fetch: Fetch,
@@ -337,7 +315,7 @@ impl Desk {
     /// Every task is of another customer, unless an answer to its request is stored.
     fn listed(&mut self, q: Queue, tasks: Vec<Task>, outgoing: &[OutboxRecord]) -> Option<Event> {
         let stored = |t: &Task| outgoing.iter().find(|o| Some(o.request_id.as_str()) == t.request_id()).map(|o| o.chat_id);
-        let of = |(i, task)| Work { of: vec![stored(&task).unwrap_or(TelegramId(100 + i as i64))], task };
+        let of = |(i, task)| Work { of: vec![stored(&task).unwrap_or(TelegramId(100 + i as i64))], task, place: 0 };
         self.listed_for(q, tasks.into_iter().enumerate().map(of).collect(), outgoing)
     }
     fn listed_for(&mut self, q: Queue, works: Vec<Work>, outgoing: &[OutboxRecord]) -> Option<Event> {
@@ -349,14 +327,17 @@ impl Desk {
         self.fetch.done(task);
     }
     fn good(&mut self, outgoing: &[OutboxRecord]) -> Vec<String> {
-        self.works(outgoing);
-        let mut good: Vec<String> = self.fetch.standing(outgoing, self.now).good.into_iter().collect();
+        let mut good: Vec<String> = self.standing(outgoing).good.into_iter().collect();
         good.sort();
         good
     }
     fn passed(&mut self, outgoing: &[OutboxRecord]) -> HashSet<String> {
-        self.works(outgoing);
-        self.fetch.standing(outgoing, self.now).passed
+        self.standing(outgoing).passed
+    }
+    /// `outgoing`: with their place as `seq`.
+    fn standing(&mut self, outgoing: &[OutboxRecord]) -> Standing {
+        let works = self.works(outgoing);
+        self.fetch.standing(&works, outgoing, &HashMap::new(), self.now)
     }
     fn gone(&mut self, task: &Task, of: i64) -> bool {
         self.fetch.gone(task, &[TelegramId(of)], self.now)
@@ -483,80 +464,131 @@ fn a_doubt_about_one_entry_holds_no_other() {
     assert_eq!(d.waits(&sent[..1]), Some(5));
 }
 
-#[test]
-fn an_entry_that_cannot_be_read_holds_the_later_ones_of_its_customer_for_ten_minutes() {
-    let work = |chats: &[i64], task: Task| Work { task, of: chats.iter().map(|c| TelegramId(*c)).collect() };
-    let q = || list(vec![answer("a"), answer("b"), answer("c")]);
-    let tasks = || vec![work(&[1], read("a")), work(&[1], read("b")), work(&[2], read("c"))];
-    let failing = || {
-        let mut d = desk();
-        d.listed_for(q(), tasks(), &[]);
-        assert_eq!(d.next(&[]), Step::Do(read("a")));
-        d.read_failed("a", Error::BadRequest);
-        assert_eq!(d.next(&[]), Step::Do(read("c")));
-        d.done(&read("c"));
-        assert_eq!(d.waits(&[]), Some(1), "not b");
-        d
-    };
-    // read after all, or gone at the door
-    let mut d = failing();
-    d.done(&read("a"));
-    assert_eq!(d.next(&[]), Step::Do(read("b")));
-    let mut d = failing();
-    assert!(d.gone(&read("a"), 1) && !d.gone(&read("a"), 1), "said once");
-    assert_eq!(d.next(&[]), Step::Do(read("b")));
-    // off the queue
-    let mut d = failing();
-    d.listed_for(list(vec![answer("b")]), vec![work(&[1], read("b"))], &[]);
-    assert_eq!(d.next(&[]), Step::Do(read("b")));
-    // or for too long
-    let mut d = failing();
-    let from = d.now;
-    let first = loop {
-        d.now += SECOND;
-        match d.next(&[]) {
-            Step::Queue => drop(d.listed_for(q(), tasks()[..2].to_vec(), &[])),
-            Step::Do(task) if task == read("a") => drop(d.read_failed("a", Error::BadRequest)),
-            Step::Do(task) => break task,
-            Step::Wait(until) => assert!(until.is_some_and(|t| t > d.now)),
-        }
-    };
-    assert_eq!(first, read("b"));
-    assert!((600..603).contains(&(d.now - from).as_secs()), "{:?}", d.now - from);
-
-    // whose it is will be known once the requests on their way are stored
-    let unknown = || Task::Unknown { id: "u".into() };
-    let mut d = desk();
-    let tasks = || vec![work(&[1, 2], unknown()), work(&[1], read("a")), work(&[2], read("b")), work(&[3], read("c"))];
-    d.listed_for(q(), tasks(), &[]);
-    assert_eq!(d.next(&[]), Step::Do(read("c")));
-    d.done(&read("c"));
-    assert_eq!(d.waits(&[]), Some(60));
-    d.left[0].of = vec![TelegramId(1)];
-    assert_eq!(d.next(&[]), Step::Do(read("b")), "it is not for them");
-    d.done(&read("b"));
-    d.left[0] = work(&[1], read("u"));
-    assert_eq!(d.next(&[]), Step::Do(read("u")), "its request is stored now");
+/// Of customer 1, stored, in its place.
+fn later() -> [OutboxRecord; 1] {
+    [OutboxRecord { seq: 2, ..out(1, "b", &[Pending]) }]
 }
 
-/// Asks for `a` and `b` of one customer and `c` of another until `b` has its turn.
+fn work(chats: &[i64], place: u64, task: Task) -> Work {
+    Work { task, of: chats.iter().map(|c| TelegramId(*c)).collect(), place }
+}
+
+#[test]
+fn an_entry_that_cannot_be_read_holds_the_later_ones_of_its_customer_for_ten_minutes() {
+    let q = || list(vec![answer("a"), answer("b")]);
+    let failing = || {
+        let mut d = desk();
+        d.listed_for(q(), vec![work(&[1], 1, read("a"))], &later());
+        assert!(d.good(&later()).is_empty());
+        assert_eq!(d.next(&later()), Step::Do(read("a")));
+        d.read_failed("a", Error::BadRequest);
+        assert!(d.good(&later()).is_empty());
+        d
+    };
+    let mut d = failing();
+    assert_eq!(d.good(&[OutboxRecord { seq: 2, ..out(2, "b", &[Pending]) }]), ["b"], "of another customer");
+    assert_eq!(d.good(&[out(1, "b", &[Pending])]), ["b"], "not later");
+    assert_eq!(d.good(&[OutboxRecord { seq: 2, ..out(1, "b", &[SENT, Pending]) }]), ["b"], "it has begun");
+    // read after all, or gone at the door
+    d.done(&read("a"));
+    assert_eq!(d.good(&later()), ["b"]);
+    let mut d = failing();
+    assert!(d.gone(&read("a"), 1) && !d.gone(&read("a"), 1), "said once");
+    assert_eq!(d.good(&later()), ["b"]);
+    // off the queue
+    let mut d = failing();
+    d.listed_for(list(vec![answer("b")]), vec![], &later());
+    assert_eq!(d.good(&later()), ["b"]);
+    // or for too long
+    let mut d = failing();
+    let until = d.now + 600 * SECOND;
+    assert_eq!(d.fetch.clock(d.now), Some(until));
+    d.now = until - SECOND;
+    assert!(d.good(&later()).is_empty());
+    d.now = until;
+    assert_eq!(d.good(&later()), ["b"]);
+    assert_eq!(d.fetch.clock(d.now), None);
+
+    // whose it is will be known once the requests on their way are stored
+    let mut d = desk();
+    d.listed_for(q(), vec![work(&[1, 2], 1, Task::Unknown { id: "a".into() })], &later());
+    assert_eq!(d.waits(&later()), Some(60), "nothing to ask");
+    assert!(d.good(&later()).is_empty());
+    d.left[0].of = vec![TelegramId(2)];
+    assert_eq!(d.good(&later()), ["b"], "it is not for them");
+}
+
+#[test]
+fn a_clock_wakes_whatever_else_is_waited_for() {
+    let mut d = desk();
+    d.listed_for(list(vec![answer("a"), answer("b")]), vec![work(&[1], 1, read("a"))], &later());
+    d.read_failed("a", Error::BadRequest);
+    d.now += 590 * SECOND;
+    d.queue_failed(Error::Busy(300 * SECOND));
+    assert_eq!(d.waits(&later()), Some(10));
+}
+
+#[test]
+fn an_answer_only_the_status_tells_of_is_read_after_ten_minutes() {
+    let task = Task::Answered { request_id: "r".into() };
+    let mut d = desk();
+    d.listed(list(vec![]), vec![], &[]);
+    assert_eq!(d.waits(&[]), Some(60));
+    d.left = vec![work(&[1], u64::MAX, task.clone())];
+    assert_eq!(d.next(&[]), Step::Queue, "it tells the order as well");
+    d.queue_failed(Error::Busy(3600 * SECOND));
+    assert_eq!(d.waits(&[]), Some(600));
+    // nor is it asked early after it named a pause
+    let mut d = desk();
+    d.queue_failed(Error::NotSynced(90 * SECOND));
+    d.left = vec![work(&[1], u64::MAX, task.clone())];
+    assert_eq!(d.waits(&[]), Some(90));
+    d.fetch.replaced(&read("x"), &[], d.now);
+    assert_eq!(d.waits(&[]), Some(90));
+    let mut d = desk();
+    d.left = vec![work(&[1], u64::MAX, task.clone())];
+    d.queue_failed(Error::BadRequest);
+    d.now += 600 * SECOND;
+    assert!([d.next(&[]), d.next(&[])].contains(&Step::Do(task.clone())));
+    // its pause outlasts a list that says nothing of it
+    d.failed(Call::Read, Some(&task), Error::NotSynced(200 * SECOND), &[]);
+    let left = d.left.clone();
+    d.listed_for(Queue { poll_after: Some(900 * SECOND), ..list(vec![]) }, left, &[]);
+    assert_eq!(d.waits(&[]), Some(200));
+}
+
+#[test]
+fn the_door_naming_another_answer_makes_the_checked_one_uncertain() {
+    let stored = [out(1, "a", &[Pending])];
+    let mut d = desk();
+    d.fetch.checked("a");
+    d.listed(list(vec![]), vec![], &stored);
+    assert_eq!(d.good(&stored), ["a"]);
+    let other = Entry::Answer { request_id: "r-a".into(), answer_id: "b".into(), available_until: None };
+    d.listed(list(vec![other]), vec![], &stored);
+    assert!(d.good(&stored).is_empty());
+}
+
+/// How long `a` holds `b` of the same customer, with an answer of another one to be read.
 fn until_b(d: &mut Desk, mut says: impl FnMut(&Step, Instant) -> Option<Error>) -> (Vec<Step>, Duration) {
     let q = || list(vec![answer("a"), answer("b"), answer("c")]);
-    let tasks = || [(1, "a"), (1, "b"), (2, "c")].map(|(c, id)| Work { task: read(id), of: vec![TelegramId(c)] }).to_vec();
+    let tasks = || vec![work(&[1], 1, read("a")), work(&[2], 3, read("c"))];
     let (from, mut steps) = (d.now, Vec::new());
     loop {
         assert!(d.now - from < 7200 * SECOND, "never");
-        let step = d.next(&[]);
+        if !steps.is_empty() && !d.left.is_empty() && !d.good(&later()).is_empty() {
+            return (steps, d.now - from);
+        }
+        let step = d.next(&later());
         if let Step::Wait(_) = step {
             d.now += SECOND;
             continue;
         }
         steps.push(step.clone());
         match (says(&step, d.now), &step) {
-            (_, Step::Do(task)) if *task == read("b") => return (steps, d.now - from),
             (Some(e), Step::Queue) => drop(d.queue_failed(e)),
-            (Some(e), Step::Do(task)) => drop(d.failed(Call::Read, Some(task), e, &[])),
-            (None, Step::Queue) => drop(d.listed_for(q(), tasks(), &[])),
+            (Some(e), Step::Do(task)) => drop(d.failed(Call::Read, Some(task), e, &later())),
+            (None, Step::Queue) => drop(d.listed_for(q(), tasks(), &later())),
             (None, Step::Do(task)) => d.done(task),
             (_, Step::Wait(_)) => {}
         }
@@ -596,11 +628,13 @@ fn replacements_do_not_start_the_hold_again() {
 fn a_message_that_does_not_tell_whose_it_is_holds_nobody() {
     let mut d = desk();
     let message = Task::ReadMessage { id: "m".into() };
-    let tasks = vec![Work { task: message.clone(), of: vec![] }, Work { task: read("a"), of: vec![TelegramId(1)] }];
+    let tasks = vec![work(&[], 1, message.clone()), work(&[1], 2, read("a"))];
     d.listed_for(list(vec![self::message("m", None), answer("a")]), tasks, &[]);
     assert_eq!(d.next(&[]), Step::Do(message.clone()));
     d.failed(Call::Read, Some(&message), Error::BadRequest, &[]);
     assert_eq!(d.next(&[]), Step::Do(read("a")));
+    d.done(&read("a"));
+    assert_eq!(d.good(&[OutboxRecord { seq: 2, ..out(1, "a", &[Pending]) }]), ["a"]);
 }
 
 #[test]
@@ -765,29 +799,31 @@ fn a_replacement_that_is_gone_does_not_hold_the_customer_for_ever() {
 
 #[test]
 fn others_that_are_always_refused_do_not_prolong_a_hold() {
-    let work = |id, chat| Work { task: read(id), of: vec![TelegramId(chat)] };
     let told = HashMap::from([("a", 60), ("c", 5), ("x", 8), ("y", 57)]);
-    let sent = [out(8, "x", &[SENT]), out(9, "y", &[SENT])];
+    let outgoing = [out(8, "x", &[SENT]), out(9, "y", &[SENT]), later()[0].clone()];
     let mut d = desk();
-    let from = d.now;
+    let mut from = None;
     loop {
-        assert!(d.now - from < 1200 * SECOND, "never");
-        match d.next(&sent) {
+        assert!(from.is_none_or(|from| d.now - from < 700 * SECOND), "never");
+        match d.next(&outgoing) {
             Step::Queue => {
                 let q = list(vec![answer("a"), answer("c"), answer("b")]);
-                d.listed_for(q, vec![work("a", 1), work("c", 2), work("b", 1)], &sent);
+                d.listed_for(q, vec![work(&[1], 1, read("a")), work(&[2], 3, read("c"))], &outgoing);
+                from = from.or(Some(d.now));
             }
-            Step::Do(task) if task == read("b") => break,
             Step::Do(task) => {
                 let call = if task.request_id().is_some() { Call::Read } else { Call::Confirm };
                 let told = Duration::from_secs(told[task.id()]);
                 let error = if call == Call::Read { Error::RateLimited(told) } else { Error::Busy(told) };
-                d.failed(call, Some(&task), error, &sent);
+                d.failed(call, Some(&task), error, &outgoing);
             }
             Step::Wait(until) => d.now = until.expect("something is left"),
         }
+        if from.is_some() && !d.good(&outgoing).is_empty() {
+            break;
+        }
     }
-    assert!(d.now - from >= 600 * SECOND, "too early");
+    assert!(from.is_some_and(|from| d.now - from >= 600 * SECOND), "too early");
 }
 
 #[test]
@@ -808,20 +844,18 @@ fn a_queue_that_is_always_refused_holds_up_no_confirmation() {
 
 #[test]
 fn an_unknown_entry_holds_nobody_for_ever_when_the_queue_is_refused() {
-    let work = |task| Work { task, of: vec![TelegramId(1)] };
     let mut d = desk();
     let from = d.now;
-    let tasks = vec![work(Task::Unknown { id: "a".into() }), work(read("b"))];
-    d.listed_for(list(vec![answer("a"), answer("b")]), tasks, &[]);
-    loop {
+    d.listed_for(list(vec![answer("a"), answer("b")]), vec![work(&[1], 1, Task::Unknown { id: "a".into() })], &later());
+    while d.good(&later()).is_empty() {
         assert!(d.now - from < 900 * SECOND, "never");
-        match d.next(&[]) {
+        match d.next(&later()) {
             Step::Queue => drop(d.queue_failed(Error::Busy(60 * SECOND))),
-            Step::Do(task) => break assert_eq!(task, read("b")),
+            Step::Do(task) => panic!("{task:?}"),
             Step::Wait(until) => d.now = until.expect("something is left"),
         }
     }
-    assert!(d.now - from >= 600 * SECOND, "too early");
+    assert_eq!(d.now - from, 600 * SECOND);
 }
 
 #[test]

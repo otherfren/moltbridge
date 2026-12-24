@@ -1,17 +1,18 @@
 //! The words of the door and of Telegram on one side, the store on the other. No I/O but the
 //! store's, so `tests/simulation.rs` runs all of it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::fetch::{entry_id, holds, place, Fetch, Holds, Place, Standing, Step, Task, Work, LIST_MAX};
+use super::fetch::{entry_id, place, Fetch, Place, Standing, Step, Task, Work, LIST_MAX};
 use super::send::{Mark, Next, Sends};
 use super::{Call, Event, Pace};
-use crate::consulate::{Answer, DaoMessage, Entry, Error, Queue, RequestResult, Status};
+use crate::consulate::{DaoMessage, Entry, Error, Queue, RequestResult, Status};
 use crate::flow::gate::{Gate, Pass};
 use crate::store::{
-    self, CustomerState, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Store, TelegramId, Unclaimed,
+    self, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, Store, TelegramId,
+    Unclaimed, NOBODY,
 };
 use crate::telegram::{self, split::split};
 
@@ -31,6 +32,7 @@ pub(super) enum Reply {
 pub(super) struct View {
     pub outgoing: Vec<OutboxRecord>,
     pub works: Vec<Work>,
+    places: HashMap<String, u64>,
 }
 
 /// From the door.
@@ -46,8 +48,12 @@ impl Desk {
 
     /// Found anew each time from the store and what the door said.
     pub fn view(&mut self, now: Instant, report: Report) -> Stored<View> {
-        let notes = self.store.notes()?;
-        let mut submitting = None;
+        let inbox = self.store.inbox()?;
+        let submitting = submitting(&inbox);
+        self.unpack(&submitting, report)?;
+        let (notes, places) = (self.store.notes()?, self.store.places()?);
+        let place_of = |id: &str| places.get(id).copied().unwrap_or(u64::MAX);
+        let shelf = self.store.shelf()?;
         let mut listed = Vec::new();
         for entry in self.fetch.entries() {
             let id = entry_id(entry).to_owned();
@@ -55,12 +61,14 @@ impl Desk {
             let request_id = match entry {
                 Entry::Answer { request_id, .. } => Some(request_id.as_str()),
                 Entry::Message { about, .. } => {
-                    about.as_deref().or(noted.and_then(|n| n.about.as_deref())).or(self.fetch.about(&id))
+                    let read = || shelf.iter().find(|s| s.id == id).map(|s| s.request_id.as_str());
+                    about.as_deref().or(noted.and_then(|n| n.about.as_deref())).or_else(read).or(self.fetch.about(&id))
                 }
             };
             let request = request_id.map(|r| self.store.request(r)).transpose()?.flatten();
             let of: Vec<TelegramId> = request.iter().map(|r| r.chat_id).collect();
-            let mut add = |task, of| listed.push(Work { task, of });
+            let place_here = place_of(&id);
+            let mut add = |task, of| listed.push(Work { task, of, place: place_here });
             match place(entry, self.store.answer(&id)?.as_ref(), request_id, request.as_ref(), noted) {
                 Place::Nothing => {}
                 Place::Confirm => add(Task::Confirm { id }, Vec::new()),
@@ -79,31 +87,44 @@ impl Desk {
                     add(Task::Confirm { id }, Vec::new());
                 }
                 Place::Unclaimed(why) => {
-                    if why == Unclaimed::UnknownRequest {
-                        let of = match &submitting {
-                            Some(of) => of,
-                            None => submitting.insert(self.submitting()?),
-                        };
-                        if !of.is_empty() {
-                            add(Task::Unknown { id }, of.clone());
-                            continue;
-                        }
-                    }
-                    if noted.is_none_or(|n| n.why != why) {
+                    if why == Unclaimed::UnknownRequest && !submitting.is_empty() {
+                        add(Task::Unknown { id }, submitting.clone());
+                    } else if noted.is_none_or(|n| n.why != why) {
                         self.unclaimed(id, why, request_id, report)?;
                     }
                 }
             }
         }
+        // read before, and no longer listed
+        for s in shelf.iter().filter(|s| !self.fetch.lists(&s.id)) {
+            listed.push(Work { task: Task::Unknown { id: s.id.clone() }, of: submitting.clone(), place: place_of(&s.id) });
+        }
+        for m in inbox.iter().filter(|m| m.answered && m.state == InboxState::Open && m.chat_id != NOBODY) {
+            if let Some(request_id) = m.request_id.clone().filter(|r| !self.fetch.lists(r)) {
+                listed.push(Work { task: Task::Answered { request_id }, of: vec![m.chat_id], place: u64::MAX });
+            }
+        }
         let outgoing = self.store.outgoing()?;
-        Ok(View { works: self.fetch.works(listed, &outgoing, now), outgoing })
+        Ok(View { works: self.fetch.works(listed, &outgoing, now), outgoing, places })
     }
 
-    /// Whose request id may be on its way to the store.
-    fn submitting(&self) -> Stored<Vec<TelegramId>> {
-        let mut inbox = self.store.inbox()?;
-        inbox.retain(|m| m.state == InboxState::Submitting && m.request_id.is_none());
-        Ok(inbox.into_iter().map(|m| m.chat_id).collect())
+    /// Takes from the shelf what waits for its request no longer.
+    fn unpack(&mut self, submitting: &[TelegramId], report: Report) -> Stored<()> {
+        for new in self.store.shelf()? {
+            match self.store.request(&new.request_id)? {
+                Some(r) if r.chat_id != NOBODY => self.put(new, report)?,
+                Some(_) => {
+                    self.store.unshelve(&new.id)?;
+                    self.fetch.learned(&new.id, new.request_id);
+                }
+                None if submitting.is_empty() => {
+                    self.store.unshelve(&new.id)?;
+                    self.unclaimed(new.id, Unclaimed::UnknownRequest, Some(&new.request_id), report)?;
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     fn unclaimed(&self, id: String, why: Unclaimed, about: Option<&str>, report: Report) -> Stored<()> {
@@ -114,7 +135,12 @@ impl Desk {
     }
 
     pub fn standing(&self, view: &View, now: Instant) -> Standing {
-        self.fetch.standing(&view.outgoing, now)
+        self.fetch.standing(&view.works, &view.outgoing, &view.places, now)
+    }
+
+    /// When the standing changes by itself.
+    pub fn clock(&self, now: Instant) -> Option<Instant> {
+        self.fetch.clock(now)
     }
 
     /// Counts the poll if it names one.
@@ -159,7 +185,7 @@ impl Desk {
             (Some(Reply::Queue(q)), _) => self.listed(q, now, report),
             (_, None) => Ok(()),
             (Some(Reply::Confirmed), Some(w)) => self.confirmed(&w.task, report),
-            (Some(Reply::Message(m)), Some(w)) => self.message(w, m, now, report),
+            (Some(Reply::Message(m)), Some(w)) => self.message(w, m, report),
             (Some(Reply::Result(r)), Some(w)) => self.result(w, r, now, report),
             (None, Some(w)) => {
                 match w.task {
@@ -173,6 +199,7 @@ impl Desk {
     }
 
     fn listed(&mut self, q: Queue, now: Instant, report: Report) -> Stored<()> {
+        self.store.put_in_order(&q.entries.iter().map(entry_id).collect::<Vec<_>>())?;
         if q.entries.len() + q.unknown < LIST_MAX {
             let listed: HashSet<&str> = q.entries.iter().map(entry_id).collect();
             self.store.keep_notes(|id| listed.contains(id))?;
@@ -198,61 +225,85 @@ impl Desk {
     }
 
     fn gone(&mut self, w: &Work, now: Instant, report: Report) {
-        if self.fetch.gone(&w.task, &w.of, now) {
+        let news = self.fetch.gone(&w.task, &w.of, now);
+        if news && !matches!(w.task, Task::Answered { .. }) {
             report(Event::Gone { id: w.task.id().to_owned() });
         }
     }
 
-    fn message(&mut self, w: &Work, m: DaoMessage, now: Instant, report: Report) -> Stored<()> {
-        if let Task::Check { .. } = w.task {
-            self.holds(&w.task);
+    fn message(&mut self, w: &Work, m: DaoMessage, report: Report) -> Stored<()> {
+        self.fetch.done(&w.task);
+        if self.store.answer(&m.id)?.is_some() {
+            self.fetch.checked(&m.id);
             return Ok(());
         }
-        self.fetch.done(&w.task);
         let Some(about) = m.about else { return self.unclaimed(m.id, Unclaimed::NoRequest, None, report) };
         self.fetch.learned(&m.id, about.clone());
-        let view = self.view(now, report)?;
-        // whose it is may be new, and that they wait for an earlier one
-        if self.fetch.may_go(&view.works, &w.task, now) {
-            self.keep(m.id, about, m.text.as_ref(), false, report)?;
+        // first, or a request stored just now would be in neither
+        let submitting = submitting(&self.store.inbox()?);
+        match self.store.request(&about)? {
+            Some(r) if r.chat_id == NOBODY => Ok(()),
+            Some(_) => self.keep(m.id, about, m.text.as_ref(), false, report),
+            None if submitting.is_empty() => Ok(()),
+            None => match parts(m.text.as_ref()) {
+                parts if parts.is_empty() => self.unclaimed(m.id, Unclaimed::NoText, Some(&about), report),
+                parts => self.store.shelve(&NewAnswer { id: m.id, request_id: about, closes_request: false, parts }),
+            },
         }
-        Ok(())
     }
 
+    /// Whichever answer it names counts, not the one asked for. That a request ended without one
+    /// is left to the submitter, who asks until it does.
     fn result(&mut self, w: &Work, r: RequestResult, now: Instant, report: Report) -> Stored<()> {
-        let (task, id) = (&w.task, w.task.id());
-        let Some(request_id) = task.request_id() else { return Ok(()) };
-        if let Task::Check { .. } = task {
-            match holds(id, &r) {
-                Holds::Yes => {
-                    self.holds(task);
-                    return Ok(());
-                }
-                Holds::Replaced => {}
-                Holds::No { open } => {
-                    if known(self.store.withdraw_answer(id, open))? {
-                        report(Event::Withdrawn { id: id.to_owned() });
-                    }
-                    self.fetch.done(task);
-                    return Ok(());
-                }
-            }
+        let task = &w.task;
+        let Some(request) = task.request_id().map(|r| self.store.request(r)).transpose()?.flatten() else {
+            self.fetch.done(task);
+            return Ok(());
+        };
+        let (request_id, status) = (request.request_id, r.request.status);
+        let mut stored = Vec::new();
+        for id in &request.answers {
+            stored.extend(self.store.answer(id)?.filter(|o| o.is_answer && o.holds));
         }
-        let expired = r.request.expired && r.request.status == Status::Answered;
-        match r.answer {
-            None | Some(Answer { text: None, .. }) if expired => {
-                known(self.store.answer_expired(request_id).map(|_| ()))?;
-                self.gone(w, now, report);
+        if r.answer.is_none() && status != Status::Answered {
+            let open = !matches!(status, Status::Discarded | Status::Withdrawn);
+            for o in &stored {
+                if known(self.store.withdraw_answer(&o.id, open))? && o.has_pending() {
+                    report(Event::Withdrawn { id: o.id.clone() });
+                }
             }
-            None => self.gone(w, now, report),
-            Some(a) if a.id != id => {
-                known(self.store.answer_replaced(request_id, &a.id))?;
-                self.fetch.replaced(task, &w.of, now);
+            if self.store.message(&request.key)?.is_some_and(|m| m.state == InboxState::Open && (m.missing || m.answered)) {
+                known(self.store.looked_up(&request.key, false))?;
             }
-            Some(a) => {
-                self.fetch.done(task);
-                self.keep(a.id, request_id.to_owned(), a.text.as_ref(), true, report)?;
+            match task {
+                Task::Check { .. } => self.fetch.done(task),
+                _ => self.gone(w, now, report),
             }
+            return Ok(());
+        }
+        let text = r.answer.as_ref().and_then(|a| a.text.as_ref());
+        // what it named since the last list is newer than what that list named
+        let checked = || stored.iter().find(|o| self.fetch.is_checked(&o.id)).map(|o| o.id.clone());
+        let id = match r.answer.as_ref().map(|a| a.id.clone()).or_else(checked) {
+            Some(id) => id,
+            None => task.id().to_owned(),
+        };
+        let is_stored = stored.iter().any(|o| o.id == id);
+        if text.is_none() && !is_stored && (r.request.expired || r.answer.is_none()) {
+            if r.request.expired {
+                known(self.store.answer_expired(&request_id).map(|_| ()))?;
+            }
+            self.gone(w, now, report);
+            return Ok(());
+        }
+        // of a stored one only the text is deleted
+        if text.is_some() || !is_stored {
+            self.keep(id.clone(), request_id, text, true, report)?;
+        }
+        self.fetch.checked(&id);
+        match task {
+            Task::Read { id: asked, .. } if *asked != id => self.fetch.replaced(task, &w.of, now),
+            _ => self.fetch.done(task),
         }
         Ok(())
     }
@@ -266,14 +317,18 @@ impl Desk {
         is_answer: bool,
         report: Report,
     ) -> Stored<()> {
-        let parts: Vec<Private> = split(text.map_or("", |t| t.expose())).into_iter().map(Private::new).collect();
+        let parts = parts(text);
         if parts.is_empty() {
             if is_answer && !known(self.store.answer_without_text(&request_id))? {
                 return Ok(());
             }
-            return self.unclaimed(id, Unclaimed::NoText, None, report);
+            let about = (!is_answer).then_some(request_id.as_str());
+            return self.unclaimed(id, Unclaimed::NoText, about, report);
         }
-        let new = NewAnswer { id, request_id, closes_request: is_answer, parts };
+        self.put(NewAnswer { id, request_id, closes_request: is_answer, parts }, report)
+    }
+
+    fn put(&self, new: NewAnswer, report: Report) -> Stored<()> {
         match self.store.store_answer(&new) {
             Ok(true) => report(Event::Stored { id: new.id, request_id: new.request_id, parts: new.parts.len() }),
             other => {
@@ -359,6 +414,15 @@ impl Post {
     }
 }
 
+/// Whose request id may be on its way to the store.
+fn submitting(inbox: &[InboxRecord]) -> Vec<TelegramId> {
+    let on_its_way = |m: &&InboxRecord| m.state == InboxState::Submitting && m.request_id.is_none();
+    inbox.iter().filter(on_its_way).map(|m| m.chat_id).collect()
+}
+
+fn parts(text: Option<&Private>) -> Vec<Private> {
+    split(text.map_or("", |t| t.expose())).into_iter().map(Private::new).collect()
+}
 
 /// False if the customer was removed meanwhile, with all that is theirs.
 fn known(done: Result<(), store::Error>) -> Result<bool, store::Error> {

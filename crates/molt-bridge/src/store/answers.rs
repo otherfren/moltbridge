@@ -155,14 +155,6 @@ impl Store {
         Ok(left)
     }
 
-    /// Of the request's answers at most `by` holds, which need not be stored yet.
-    pub fn answer_replaced(&self, request_id: &str, by: &str) -> Result<()> {
-        self.write(|tx| {
-            let request: RequestRecord = tx.need(Table::Requests, request_id.as_bytes(), "request")?;
-            tx.drop_replaced(&request, by)
-        })
-    }
-
     /// The text of the request's newest answer was deleted before it was read: ends the
     /// request if it is open, and tells the DAO once. False if that is done.
     pub fn answer_expired(&self, request_id: &str) -> Result<bool> {
