@@ -15,8 +15,9 @@ const LIMIT: u8 = 100;
 /// After a week without updates the ids restart anywhere, and an old offset just above
 /// them would make Telegram forget the new ones. Before that the offset is left out until
 /// something arrives. That is safe: by then everything earlier is confirmed or expired,
-/// and the store's replay window skips what is not.
-const QUIET: Duration = Duration::from_secs(6 * 24 * 60 * 60);
+/// and the store's replay window skips what is not. The week less a day, which the last
+/// update may have been old when it came, and less an hour for a poll and the clocks.
+const QUIET: Duration = Duration::from_secs((6 * 24 - 1) * 60 * 60);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {

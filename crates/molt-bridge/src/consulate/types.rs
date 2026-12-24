@@ -3,6 +3,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::json::{object, object_bytes};
+
 /// Any status a later version adds is `Other`: not finished, ask again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +89,7 @@ pub(super) fn is_id(id: &str) -> bool {
 
 impl RequestStatus {
     pub(super) fn read(body: &[u8]) -> Option<RequestStatus> {
-        let r: RawStatus = serde_json::from_slice(body).ok()?;
+        let r: RawStatus = object_bytes(body)?;
         is_id(&r.id).then_some(RequestStatus {
             id: r.id,
             status: r.status,
@@ -100,7 +102,7 @@ impl RequestStatus {
 
 impl Queue {
     pub(super) fn read(body: &[u8]) -> Option<Queue> {
-        let raw: RawQueue = serde_json::from_slice(body).ok()?;
+        let raw: RawQueue = object_bytes(body)?;
         let entries: Vec<Entry> = raw.entries.iter().filter_map(|e| Entry::read(e)).collect();
         Some(Queue {
             unknown: raw.entries.len() - entries.len(),
@@ -112,7 +114,7 @@ impl Queue {
 
 impl Entry {
     fn read(raw: &RawValue) -> Option<Entry> {
-        let e: RawEntry = serde_json::from_str(raw.get()).ok()?;
+        let e: RawEntry = object(raw.get())?;
         let available_until = e.available_until;
         let ids = [Some(&e.id), e.answer_id.as_ref(), e.about.as_ref()];
         if !ids.into_iter().flatten().all(|id| is_id(id)) {

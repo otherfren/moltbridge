@@ -211,8 +211,8 @@ fn a_doubt_concerns_one_message_and_doubles_its_pause() {
         (Error::MaybeSent(Doubt::Unreadable(502)), [1, 2, 4]),
         (Error::Busy(10 * SECOND), [10, 10, 10]),
         (Error::NotSynced(3 * SECOND), [3, 3, 4]),
-        (Error::Unknown { status: 418, code: "teapot".into(), retry_after: None }, [1, 2, 4]),
-        (Error::Unknown { status: 503, code: "later".into(), retry_after: Some(9 * SECOND) }, [9, 9, 9]),
+        (Error::Unknown { status: 418, code: "other", retry_after: None }, [1, 2, 4]),
+        (Error::Unknown { status: 503, code: "bad_request", retry_after: Some(9 * SECOND) }, [9, 9, 9]),
     ];
     for (error, pauses) in doubts {
         let mut d = desk();

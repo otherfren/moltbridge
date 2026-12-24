@@ -2,7 +2,7 @@
 //! tdlib/telegram-bot-api, `do_get_updates`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
+use std::{fmt, io};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -75,7 +75,7 @@ pub struct Poll {
 }
 
 /// One message Telegram accepted.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Sent {
     pub chat_id: i64,
     pub message_id: i64,
@@ -84,7 +84,21 @@ pub struct Sent {
     pub params: Value,
 }
 
-#[derive(Debug, Clone)]
+// a failed assertion prints these
+
+impl fmt::Debug for Sent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sent(message {}, {} bytes)", self.message_id, self.text.len())
+    }
+}
+
+impl fmt::Debug for Person {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Person(..)")
+    }
+}
+
+#[derive(Clone)]
 pub struct Person {
     pub id: i64,
     pub first_name: String,
@@ -206,6 +220,11 @@ impl FakeTelegram {
     /// Everything unread expires and the ids start again at `next_id`.
     pub fn quiet_week(&self, next_id: i64) {
         self.advance(Duration::from_secs(8 * DAY as u64));
+        self.restart_ids(next_id);
+    }
+
+    /// What a week without an update does to the ids.
+    pub fn restart_ids(&self, next_id: i64) {
         let mut s = self.shared.lock();
         s.expire();
         s.next_update = next_id;

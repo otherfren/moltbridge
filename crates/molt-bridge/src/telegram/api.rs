@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 
-use super::types::{object, Batch, User};
+use super::types::{Batch, User};
+use crate::json::{object, object_bytes};
 use crate::net::{self, Client, Limits, Outcome, Reply, Request};
 use crate::store::{Private, TelegramId};
 
@@ -17,9 +18,14 @@ const SMALL_REPLY: usize = 1 << 20;
 const BATCH_REPLY: usize = 8 << 20;
 /// When Telegram says 429 without a time.
 const RETRY_DEFAULT: Duration = Duration::from_secs(5);
-const DESCRIPTION_MAX: usize = 200;
 
-/// Never carries the token.
+/// What is told of Telegram's words: the rest could quote a message.
+const DESCRIPTIONS: &[&str] = &[
+    "chat not found", "message is too long", "message text is empty", "text must be encoded in UTF-8",
+    "PEER_ID_INVALID",
+];
+
+/// Never carries the token, nor words of Telegram that this build does not know.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("telegram: too many requests, retry after {} s", .0.as_secs())]
@@ -31,7 +37,7 @@ pub enum Error {
     #[error("telegram: token refused")]
     BadToken,
     #[error("telegram: rejected with {status}: {description}")]
-    Rejected { status: u16, description: String },
+    Rejected { status: u16, description: &'static str },
     #[error("telegram: not sent, {0}")]
     NotSent(net::Error),
     #[error("telegram: maybe sent, {0}")]
@@ -142,43 +148,38 @@ impl Api {
         match self.http.exchange(&request, limits).await {
             Outcome::NotSent(e) => Err(Error::NotSent(e)),
             Outcome::MaybeSent(e) => Err(Error::MaybeSent(Doubt::Net(e))),
-            Outcome::Reply(reply) => self.judge(&reply, read),
+            Outcome::Reply(reply) => judge(&reply, read),
         }
     }
+}
 
-    fn judge<T>(&self, reply: &Reply, read: impl FnOnce(&RawValue) -> Option<T>) -> Result<T, Error> {
-        let status = reply.status;
-        if status >= 500 {
-            return Err(Error::MaybeSent(Doubt::Server(status)));
-        }
-        let unreadable = Error::MaybeSent(Doubt::Unreadable(status));
-        let body = std::str::from_utf8(&reply.body).ok();
-        let Some(e) = body.and_then(object::<Envelope>) else { return Err(unreadable) };
-        // anything short of a whole, consistent refusal may hide a message that went out
-        if !e.ok && e.error_code != Some(status.into()) {
-            return Err(unreadable);
-        }
-        Err(match (status, e.ok) {
-            (200..=299, true) => return e.result.and_then(read).ok_or(unreadable),
-            (429, false) => {
-                let told = e.parameters.and_then(|p| p.retry_after).map(Duration::from_secs);
-                Error::RetryAfter(told.or(reply.retry_after).unwrap_or(RETRY_DEFAULT))
-            }
-            (409, false) => Error::Conflict,
-            (401 | 404, false) => Error::BadToken,
-            (400..=499, false) => {
-                Error::Rejected { status, description: self.clean(&e.description.unwrap_or_default()) }
-            }
-            _ => unreadable,
-        })
+fn judge<T>(reply: &Reply, read: impl FnOnce(&RawValue) -> Option<T>) -> Result<T, Error> {
+    let status = reply.status;
+    if status >= 500 {
+        return Err(Error::MaybeSent(Doubt::Server(status)));
     }
+    let unreadable = Error::MaybeSent(Doubt::Unreadable(status));
+    let Some(e) = object_bytes::<Envelope>(&reply.body) else { return Err(unreadable) };
+    // anything short of a whole, consistent refusal may hide a message that went out
+    if !e.ok && (e.error_code != Some(status.into()) || e.result.is_some()) {
+        return Err(unreadable);
+    }
+    Err(match (status, e.ok) {
+        (200..=299, true) => return e.result.and_then(read).ok_or(unreadable),
+        (429, false) => {
+            let told = e.parameters.and_then(|p| p.retry_after).map(Duration::from_secs);
+            Error::RetryAfter(told.or(reply.retry_after).unwrap_or(RETRY_DEFAULT))
+        }
+        (409, false) => Error::Conflict,
+        (401 | 404, false) => Error::BadToken,
+        (400..=499, false) => Error::Rejected { status, description: known(&e.description.unwrap_or_default()) },
+        _ => unreadable,
+    })
+}
 
-    /// Telegram's words, made fit for a log line.
-    fn clean(&self, text: &str) -> String {
-        let secret = self.token.expose().split_once(':').map_or("", |t| t.1);
-        let text = text.replace(secret, "<token>");
-        text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(DESCRIPTION_MAX).collect()
-    }
+fn known(description: &str) -> &'static str {
+    let reason = description.split_once(": ").map_or(description, |(_, reason)| reason);
+    DESCRIPTIONS.iter().find(|d| **d == reason).copied().unwrap_or("other reason")
 }
 
 fn limits(wait: Duration, reply: usize) -> Limits {

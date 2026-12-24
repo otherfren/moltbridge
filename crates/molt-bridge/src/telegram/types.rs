@@ -5,6 +5,7 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::json::object;
 use crate::store::{Private, TelegramId};
 
 /// One `getUpdates` reply, in the order received.
@@ -191,12 +192,6 @@ fn standing(raw: &RawValue) -> Option<Content> {
         "kicked" => Some(Content::Reachable { chat: chat.id, at: m.date, reachable: false }),
         _ => Some(Content::Other),
     }
-}
-
-/// Objects only: serde would also fill a struct from an array, by position. Its errors can
-/// quote the text, so they are not passed on.
-pub(super) fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
-    json.trim_start().starts_with('{').then(|| serde_json::from_str(json).ok()).flatten()
 }
 
 fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {

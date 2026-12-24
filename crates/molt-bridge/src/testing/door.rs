@@ -3,7 +3,7 @@
 //! results and messages are missing.
 
 use std::collections::{HashSet, VecDeque};
-use std::io;
+use std::{fmt, io};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::json::object_bytes;
 
 pub const KEY_ID: &str = "0123456789abcdef";
 const CONTENT_MAX: usize = 65_536;
@@ -92,7 +94,7 @@ impl Fault {
 }
 
 /// One request the door took.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Taken {
     pub id: String,
     pub idempotency_key: String,
@@ -104,7 +106,7 @@ pub struct Taken {
 }
 
 /// One call as it arrived.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: String,
     pub path: String,
@@ -112,6 +114,20 @@ pub struct Call {
     pub body: Vec<u8>,
     /// `None` for a cut connection.
     pub status: Option<u16>,
+}
+
+// a failed assertion prints these
+
+impl fmt::Debug for Taken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Taken({} as {}, at {})", self.idempotency_key, self.id, self.received_at)
+    }
+}
+
+impl fmt::Debug for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Call({} {}, {} bytes: {:?})", self.method, self.path, self.body.len(), self.status)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,6 +466,10 @@ impl State {
         if key == self.secret || old { Ok(()) } else { Err(Refusal::new(401, "invalid_key")) }
     }
 
+    fn read(body: &[u8]) -> Done<Submission<'_>> {
+        object_bytes(body).ok_or_else(|| Refusal::malformed("malformed"))
+    }
+
     /// The order of the checks is part of the contract.
     fn act(&mut self, route: Route, id: &str, key: &str, body: &[u8]) -> Done<(u16, Value)> {
         self.expire();
@@ -457,9 +477,8 @@ impl State {
         if !self.synced {
             return Err(Refusal::not_synced());
         }
-        let malformed = |_| Refusal::malformed("malformed");
         if route == Route::Submit {
-            serde_json::from_slice::<Submission>(body).map_err(malformed)?;
+            State::read(body)?;
         }
         if self.mode == Mode::Off || (self.mode == Mode::Paused && route == Route::Submit) {
             return Err(Refusal::after(503, "paused", HOUR));
@@ -479,7 +498,7 @@ impl State {
     }
 
     fn submit(&mut self, key: &str, body: &[u8]) -> Done<(u16, Value)> {
-        let s: Submission = serde_json::from_slice(body).map_err(|_| Refusal::malformed("malformed"))?;
+        let s = State::read(body)?;
         let idem = s.idempotency_key;
         if !(1..=128).contains(&idem.len()) || !idem.bytes().all(|b| matches!(b, 0x20..=0x7e)) {
             return Err(Refusal::malformed("idempotency_key: 1 to 128 printable ASCII characters"));

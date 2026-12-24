@@ -3,10 +3,17 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::types::{is_id, Accepted, Queue, RequestStatus};
+use crate::json::object_bytes;
 use crate::net::{self, Client, Kind, Limits, Outcome, Reply, Request};
 use crate::store::Private;
 
-/// Never carries the key, nor anything the door wrote but its error code.
+/// The guide's codes. Whoever holds the port could echo the call as one.
+const CODES: &[&str] = &[
+    "bad_request", "invalid_key", "forbidden", "not_found", "conflict", "too_large", "rate_limited", "limit_open",
+    "not_synced", "paused", "busy",
+];
+
+/// Never carries the key, nor anything the door wrote.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("door: call refused as malformed")]
@@ -31,9 +38,9 @@ pub enum Error {
     Paused(Duration),
     #[error("door: busy, retry after {} s", .0.as_secs())]
     Busy(Duration),
-    /// A code this build does not know, or one with another status than its own.
+    /// One of the guide's codes with another status than its own, or `other`.
     #[error("door: refused with {status} {code}")]
-    Unknown { status: u16, code: String, retry_after: Option<Duration> },
+    Unknown { status: u16, code: &'static str, retry_after: Option<Duration> },
     #[error("door: not sent, {0}")]
     NotSent(net::Error),
     #[error("door: maybe sent, {0}")]
@@ -65,6 +72,11 @@ struct Refusal {
     retry_after_seconds: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct Confirmed {
+    id: String,
+}
+
 impl Api {
     pub fn new(http: Client) -> Api {
         Api { http }
@@ -92,7 +104,8 @@ impl Api {
     /// `id` is an `answer_id` or a message id. Confirming twice does no harm.
     pub async fn confirm(&self, key: &Private, id: &str) -> Result<(), Error> {
         let reply = self.call(key, Request::post(format!("/v1/queue/{}/confirm", fit(id)?), "")).await?;
-        (reply.status == 200).then_some(()).ok_or(unreadable(&reply))
+        let confirmed = object_bytes::<Confirmed>(&reply.body).filter(|c| reply.status == 200 && c.id == id);
+        confirmed.map(|_| ()).ok_or(unreadable(&reply))
     }
 
     /// Any reply that is no error.
@@ -118,7 +131,7 @@ fn unreadable(reply: &Reply) -> Error {
 }
 
 fn refused(reply: &Reply) -> Error {
-    let Ok(r) = serde_json::from_slice::<Refusal>(&reply.body) else { return unreadable(reply) };
+    let Some(r) = object_bytes::<Refusal>(&reply.body) else { return unreadable(reply) };
     let told = r.retry_after_seconds.map(Duration::from_secs).or(reply.retry_after);
     let after = |default| told.unwrap_or(Duration::from_secs(default));
     match (reply.status, r.error.as_str()) {
@@ -133,12 +146,10 @@ fn refused(reply: &Reply) -> Error {
         (503, "not_synced") => Error::NotSynced(after(60)),
         (503, "paused") => Error::Paused(after(3600)),
         (503, "busy") => Error::Busy(after(10)),
-        (status, code) => Error::Unknown { status, code: clean(code), retry_after: told },
+        (status, code) => Error::Unknown { status, code: known(code), retry_after: told },
     }
 }
 
-/// Only what has the form of a code: whoever holds the port could echo the call.
-fn clean(code: &str) -> String {
-    let fits = (1..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    if fits { code } else { "?" }.to_owned()
+fn known(code: &str) -> &'static str {
+    CODES.iter().find(|c| **c == code).copied().unwrap_or("other")
 }

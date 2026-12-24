@@ -109,7 +109,7 @@ async fn what_a_later_version_adds_is_tolerated() {
 #[tokio::test]
 async fn every_error_of_the_guide_has_its_class() {
     let secs = Duration::from_secs;
-    let unknown = |status, code: &str| Error::Unknown { status, code: code.into(), retry_after: None };
+    let unknown = |status, code| Error::Unknown { status, code, retry_after: None };
     let cases = [
         (400, "bad_request", None, Error::BadRequest),
         (401, "invalid_key", None, Error::InvalidKey),
@@ -130,8 +130,8 @@ async fn every_error_of_the_guide_has_its_class() {
         (405, "bad_request", None, unknown(405, "bad_request")),
         (500, "conflict", None, unknown(500, "conflict")),
         (400, "too_large", None, unknown(400, "too_large")),
-        (418, "teapot", None, unknown(418, "teapot")),
-        (400, "Wh3re is\nmy parcel?", None, unknown(400, "?")),
+        (418, "teapot", None, unknown(418, "other")),
+        (400, "Wh3re is\nmy parcel?", None, unknown(400, "other")),
     ];
     let d = FakeDoor::start().await;
     for (status, code, retry, want) in cases {
@@ -141,7 +141,7 @@ async fn every_error_of_the_guide_has_its_class() {
         assert_eq!(api(&d).status(&k(0), &"a".repeat(64)).await, Err(want), "{status} {code}");
     }
     d.fault(Route::Submit, Fault::refusal(502, "later", Some(9)));
-    let later = Error::Unknown { status: 502, code: "later".into(), retry_after: Some(secs(9)) };
+    let later = Error::Unknown { status: 502, code: "other", retry_after: Some(secs(9)) };
     assert_eq!(submit(&d, "a", "hi").await, Err(later));
 }
 
@@ -152,9 +152,12 @@ async fn a_reply_that_says_nothing_certain_is_a_doubt() {
     let long = json!({"id": "a".repeat(65), "status": "open"}).to_string();
     let error = r#"{"error":"conflict","message":"x"}"#;
     let ok = json!({"id": id, "status": "open"}).to_string();
+    let array = json!([id, "discarded", 5, null, false]).to_string();
     for (status, text) in [
         (200, ""), (200, "{\"id\":"), (200, "{}"), (201, long.as_str()), (200, error), (409, "<html>"), (503, ""),
         (302, error), (500, ok.as_str()), (202, ok.as_str()),
+        // an array fills a struct by position
+        (409, r#"["conflict",null]"#), (413, r#"["too_large",null]"#), (200, array.as_str()), (201, array.as_str()),
     ] {
         d.fault(Route::Submit, Fault::After(Break::Reply { status, retry_after: None, body: text.into() }));
         let got = submit(&d, "a", "hi").await;
@@ -164,6 +167,35 @@ async fn a_reply_that_says_nothing_certain_is_a_doubt() {
     let got = submit(&d, "a", "hi").await;
     assert!(matches!(&got, Err(Error::MaybeSent(Doubt::Net(e))) if e.kind == Kind::Lost), "{got:?}");
     assert_eq!(d.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn only_objects_are_read() {
+    let d = FakeDoor::start().await;
+    let id = "a".repeat(64);
+    let say = |route, body: Value| {
+        d.fault(route, Fault::Before(Break::Reply { status: 200, retry_after: None, body: body.to_string() }));
+    };
+    let unreadable = Error::MaybeSent(Doubt::Unreadable(200));
+    say(Route::Status, json!([id, "discarded", 5, null, false]));
+    assert_eq!(api(&d).status(&k(0), &id).await, Err(unreadable.clone()));
+    say(Route::Queue, json!([[], 60]));
+    assert_eq!(api(&d).queue(&k(0)).await, Err(unreadable));
+    say(Route::Queue, json!({"entries": [["message", id, null, null, 5]]}));
+    let q = api(&d).queue(&k(0)).await.expect("queue");
+    assert_eq!((q.entries.len(), q.unknown), (0, 1));
+}
+
+#[tokio::test]
+async fn a_confirmation_names_what_it_confirms() {
+    let d = FakeDoor::start().await;
+    let id = "a".repeat(64);
+    let other = json!({"id": "b".repeat(64)}).to_string();
+    for body in ["", "{\"id\":", "{}", "null", &json!([id]).to_string(), &other] {
+        d.fault(Route::Confirm, Fault::After(Break::Reply { status: 200, retry_after: None, body: body.into() }));
+        let got = api(&d).confirm(&k(0), &id).await;
+        assert_eq!(got, Err(Error::MaybeSent(Doubt::Unreadable(200))), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -190,7 +222,7 @@ async fn no_error_shows_the_key_or_the_text() {
     let d = FakeDoor::start().await;
     let text = "Where is my parcel?";
     let mut seen = format!("{:?}", api(&d));
-    for echo in [format!("{} {text}", key(0)), key(0), text.into()] {
+    for echo in [format!("{} {text}", key(0)), key(0), text.into(), "parcel".into()] {
         let body = |field: &str| json!({field: echo, "error": echo, "message": echo}).to_string();
         for (status, body) in [(400, body("x")), (200, body("id")), (400, echo.clone()), (200, echo.clone())] {
             d.fault(Route::Submit, Fault::Before(Break::Reply { status, retry_after: None, body }));
@@ -198,6 +230,8 @@ async fn no_error_shows_the_key_or_the_text() {
             seen += &format!("{e} {e:?}");
         }
     }
+    submit(&d, "a", text).await.expect("submit");
+    seen += &format!("{:?} {:?}", d.requests(), d.calls());
     for secret in [&key(0)[21..40], "parcel", "aaaa"] {
         assert!(!seen.contains(secret), "{seen}");
     }
@@ -213,6 +247,7 @@ async fn the_door_refuses_what_the_real_one_refuses() {
     let cases = [
         ("", 400, "bad_request"),
         ("[]", 400, "bad_request"),
+        (r#"["k","a",null,null]"#, 400, "bad_request"),
         (r#"{"text":"a"}"#, 400, "bad_request"),
         (r#"{"idempotency_key":"","text":"a"}"#, 400, "bad_request"),
         (r#"{"idempotency_key":"ä","text":"a"}"#, 400, "bad_request"),

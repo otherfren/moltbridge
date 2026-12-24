@@ -16,6 +16,8 @@ use molt_bridge::testing::telegram::{Break, FakeTelegram, Fault, Person, BOT_ID,
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+const SECOND: Duration = Duration::from_secs(1);
+const DAY: Duration = Duration::from_secs(86_400);
 const SECRET: &str = "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
 const PACE: Pace =
     Pace { poll: Duration::from_secs(1), first: Duration::from_millis(10), longest: Duration::from_millis(40) };
@@ -183,7 +185,7 @@ async fn certain_refusals_of_a_message() {
         (Fault::error(404, "Not Found"), Error::BadToken),
         (
             Fault::error(400, "Bad Request: chat not found"),
-            Error::Rejected { status: 400, description: "Bad Request: chat not found".into() },
+            Error::Rejected { status: 400, description: "chat not found" },
         ),
     ];
     for (fault, want) in cases {
@@ -220,6 +222,9 @@ async fn a_message_that_may_have_been_sent() {
         (after(400, r#"{"error_code":400}"#), Doubt::Unreadable(400), true),
         (after(400, "[false,null,400,null,null]"), Doubt::Unreadable(400), true),
         (after(200, r#"{"ok":true,"result":[7]}"#), Doubt::Unreadable(200), true),
+        // refused and done at once
+        (after(429, r#"{"ok":false,"error_code":429,"result":{"message_id":1}}"#), Doubt::Unreadable(429), true),
+        (after(403, r#"{"ok":false,"error_code":403,"result":true}"#), Doubt::Unreadable(403), true),
     ];
     for (fault, doubt, taken) in cases {
         let what = format!("{fault:?}");
@@ -236,7 +241,7 @@ async fn a_message_that_may_have_been_sent() {
 async fn nobody_is_written_to_who_never_wrote() {
     let t = FakeTelegram::start().await;
     let e = api(&t).send_message(TelegramId(6), "hello").await.expect_err("unknown chat");
-    assert_eq!(e, Error::Rejected { status: 400, description: "Bad Request: chat not found".into() });
+    assert_eq!(e, Error::Rejected { status: 400, description: "chat not found" });
     assert_eq!(t.sent(), []);
 }
 
@@ -254,7 +259,21 @@ async fn blocked_is_said_of_messages_only() {
     let t = FakeTelegram::start().await;
     t.fault("getUpdates", Fault::error(403, "Forbidden: x"));
     let e = api(&t).get_updates(None, 100, Duration::ZERO).await.expect_err("fault");
-    assert_eq!(e, Error::Rejected { status: 403, description: "Forbidden: x".into() });
+    assert_eq!(e, Error::Rejected { status: 403, description: "other reason" });
+}
+
+#[tokio::test]
+async fn an_error_shows_none_of_telegrams_words() {
+    let t = FakeTelegram::start().await;
+    let eve = met(&t);
+    for words in ["parcel", "Bad Request: parcel", "Bad Request: chat not found parcel"] {
+        t.fault("sendMessage", Fault::error(400, words));
+        let e = api(&t).send_message(eve, "parcel").await.expect_err("fault");
+        assert!(!format!("{e} {e:?}").contains("parcel"), "{e:?}");
+    }
+    api(&t).send_message(eve, "parcel").await.expect("sent");
+    let anna = Person { last_name: Some("parcel".into()), ..Person::new(7, "parcel") };
+    assert!(!format!("{:?} {anna:?}", t.sent()).contains("parcel"));
 }
 
 #[tokio::test]
@@ -281,9 +300,6 @@ async fn no_error_shows_the_token() {
         t.fault("sendMessage", f);
         let e = api.send_message(eve, "hello").await.expect_err("fault");
         seen += &format!("{e} {e:?}");
-        if let Error::Rejected { description, .. } = &e {
-            assert!(description.len() <= 200 && !description.contains('\n'), "{description:?}");
-        }
     }
     let p = Place::new();
     let s = Arc::new(p.create());
@@ -402,8 +418,41 @@ async fn ids_that_start_again_close_to_the_old_offset_are_taken() {
     }
 }
 
+/// Updates count from when they happened, up to a day before they arrive, and Telegram
+/// applies the offset again when a waiting poll ends.
 #[tokio::test]
-async fn the_offset_rests_after_six_quiet_days() {
+async fn a_poll_never_carries_the_offset_across_the_quiet_week() {
+    let (t, p) = (FakeTelegram::start().await, Place::new());
+    let s = Arc::new(p.create());
+    invite(&t, &s, &aurelia());
+    // the last update of all, fetched almost a day late
+    t.advance(DAY - 2 * SECOND);
+    run(&t, &s, |_| state(&s, &aurelia()).is_some() && t.pending().is_empty()).await;
+    let old = s.offset().expect("offset").expect("set");
+    t.advance(6 * DAY - 20 * SECOND);
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let seen = waiting.clone();
+    t.on_poll(move |_| seen.notify_one());
+    let polls = Pace { poll: 45 * SECOND, ..PACE };
+    let poller = Poller::new(Arc::new(api(&t)), s.clone(), polls).with_clock(t.clock());
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(async move { poller.run(stopped, |_| {}).await });
+    waiting.notified().await;
+    // the week ends during the poll, and the ids start again just below the offset
+    t.advance(30 * SECOND);
+    t.restart_ids(old - 1);
+    t.message(&aurelia(), "hello");
+    let start = Instant::now();
+    while texts(&s).is_empty() && start.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.send(true).expect("running");
+    task.await.expect("task").expect("store");
+    assert_eq!(texts(&s), ["hello"]);
+}
+
+#[tokio::test]
+async fn the_offset_rests_before_the_sixth_quiet_day_ends() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = Arc::new(p.create());
     invite(&t, &s, &aurelia());
@@ -414,9 +463,9 @@ async fn the_offset_rests_after_six_quiet_days() {
     };
     last().await;
     let offset = s.offset().expect("offset");
-    t.advance(Duration::from_secs(6 * 24 * 3600));
-    assert_eq!(last().await, offset, "six days");
-    t.advance(Duration::from_secs(1));
+    t.advance(6 * DAY - 3600 * SECOND);
+    assert_eq!(last().await, offset, "an hour less than six days");
+    t.advance(SECOND);
     assert_eq!(last().await, None, "longer");
     t.message(&aurelia(), "hello");
     assert_eq!(last().await, s.offset().expect("offset"), "after an update");
