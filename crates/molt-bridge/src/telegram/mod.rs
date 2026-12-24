@@ -2,6 +2,7 @@
 
 mod api;
 mod poll;
+pub mod split;
 mod types;
 
 pub use api::{Api, Doubt, Error};
