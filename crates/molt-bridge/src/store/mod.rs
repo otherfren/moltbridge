@@ -9,7 +9,7 @@ mod tests;
 
 pub use db::Store;
 pub use records::{
-    BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, InboxRecord, InboxState,
+    BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
     IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile, Redeemed,
     RequestRecord, StoredBody, WaitingCap,
 };

@@ -182,6 +182,22 @@ pub enum InboxState {
     Closed,
 }
 
+/// Why a message got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    /// The members decided not to answer.
+    Discarded,
+    Withdrawn,
+    /// Answered, but the text was deleted before it was read.
+    Expired,
+    /// The door does not know it, not even after a repeat.
+    Lost,
+    TooLarge,
+    BadRequest,
+    Conflict,
+}
+
 /// The request body, repeated byte for byte with the key it was first sent with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBody {
@@ -207,7 +223,10 @@ pub struct InboxRecord {
     pub omitted: Option<String>,
     pub body: Option<StoredBody>,
     pub request_id: Option<String>,
+    /// When the door took it, Unix seconds.
+    pub received_at: Option<i64>,
     pub state: InboxState,
+    pub ended: Option<Ended>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

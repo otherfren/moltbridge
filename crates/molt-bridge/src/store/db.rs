@@ -8,12 +8,13 @@ use redb::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "testing")]
 use super::records::BatchResult;
 use super::records::{
-    Bot, Cursor, Customer, CustomerRecord, CustomerState, DoorKey, Dropped, InboxRecord, InboxState,
+    Bot, Cursor, Customer, CustomerRecord, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
     IntakeOp, IntakeResult, IntakeStep, Invite, NewAnswer, NewMessage, OutboxRecord, Part, PartMark, Profile,
     Redeemed, RequestRecord, Seen, StoredBody, Version, WaitingCap,
 };
@@ -22,7 +23,7 @@ use super::{Error, Result};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -46,6 +47,7 @@ pub struct Store {
     pub(super) db: Database,
     // after `db`: fields drop in order, the lock goes last
     pub(super) _lock: Lock,
+    commits: watch::Sender<u64>,
 }
 
 pub(super) struct Lock(pub(super) File);
@@ -107,7 +109,7 @@ impl Store {
     fn start(sealer: Sealer, path: &Path, lock: Lock) -> Result<Self> {
         let db = builder().open(path)?;
         check_schema(&db, &sealer)?;
-        let store = Self { sealer, db, _lock: lock };
+        let store = Self { sealer, db, _lock: lock, commits: watch::Sender::new(0) };
         store.settle_interrupted_sends()?;
         Ok(store)
     }
@@ -347,10 +349,7 @@ impl Store {
             if m.state != InboxState::New {
                 return Err(Error::Illegal("body on a message that is not new"));
             }
-            let keys: Vec<DoorKey> = tx.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
-            if !keys.iter().any(|k| k.generation == key_generation) {
-                return Err(Error::Unknown("door key generation"));
-            }
+            tx.need_door_key(key_generation)?;
             m.body = Some(StoredBody { json: json.clone(), key_generation });
             m.state = InboxState::Submitting;
             Ok(())
@@ -358,7 +357,7 @@ impl Store {
     }
 
     /// Stores the id the door returned. Repeating the same id is harmless.
-    pub fn store_request_id(&self, key: &IdempotencyKey, request_id: &str) -> Result<()> {
+    pub fn store_request_id(&self, key: &IdempotencyKey, request_id: &str, received_at: i64) -> Result<()> {
         self.write(|tx| {
             let mut m: InboxRecord = tx.need(Table::Inbox, key.as_str().as_bytes(), "message")?;
             if m.request_id.as_deref() == Some(request_id) {
@@ -367,13 +366,18 @@ impl Store {
             if m.state != InboxState::Submitting {
                 return Err(Error::Illegal("request id on a message that is not submitting"));
             }
-            if tx.get::<RequestRecord>(Table::Requests, request_id.as_bytes())?.is_some() {
+            let known: Option<RequestRecord> = tx.get(Table::Requests, request_id.as_bytes())?;
+            if known.as_ref().is_some_and(|r| r.key != *key) {
                 return Err(Error::Illegal("request id of another message"));
             }
             tx.stop_waiting(&m)?;
             m.request_id = Some(request_id.to_owned());
+            m.received_at = Some(received_at);
             m.state = InboxState::Open;
             tx.put(Table::Inbox, key.as_str().as_bytes(), &m)?;
+            if known.is_some() {
+                return Ok(());
+            }
             let request = RequestRecord {
                 request_id: request_id.to_owned(),
                 key: key.clone(),
@@ -389,14 +393,42 @@ impl Store {
         self.get(Table::Requests, request_id.as_bytes())
     }
 
-    /// Ends a message that gets no answer: refused, discarded or dropped.
-    pub fn close_request(&self, key: &IdempotencyKey) -> Result<()> {
+    /// The door no longer knows an open request: its body is to be sent again.
+    pub fn reopen_request(&self, key: &IdempotencyKey) -> Result<()> {
+        self.change_message(key, |tx, m| {
+            if m.state != InboxState::Open {
+                return Err(Error::Illegal("another submit of a message that is not open"));
+            }
+            tx.wait_again(m)?;
+            m.state = InboxState::Submitting;
+            m.request_id = None;
+            m.received_at = None;
+            Ok(())
+        })
+    }
+
+    /// The key the body was first sent with is dead; from now on it goes with another.
+    pub fn rekey_body(&self, key: &IdempotencyKey, key_generation: u32) -> Result<()> {
+        self.change_message(key, |tx, m| {
+            let body = m.body.as_mut().filter(|_| m.state == InboxState::Submitting);
+            let body = body.ok_or(Error::Illegal("another key on a message that is not submitting"))?;
+            tx.need_door_key(key_generation)?;
+            body.key_generation = key_generation;
+            Ok(())
+        })
+    }
+
+    /// Ends a message that gets no answer, and drops its text and body.
+    pub fn close_request(&self, key: &IdempotencyKey, ended: Ended) -> Result<()> {
         self.change_message(key, |tx, m| {
             if m.state == InboxState::Closed {
                 return Err(Error::Illegal("message already closed"));
             }
             tx.stop_waiting(m)?;
             m.state = InboxState::Closed;
+            m.ended = Some(ended);
+            m.text = None;
+            m.body = None;
             Ok(())
         })
     }
@@ -432,7 +464,9 @@ impl Store {
             if answer.closes_request {
                 let id = request.key.as_str().as_bytes();
                 let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
+                tx.stop_waiting(&m)?;
                 m.state = InboxState::Closed;
+                m.ended = None;
                 tx.put(Table::Inbox, id, &m)?;
             }
             let part = |t: &Private| Part { text: Some(t.clone()), mark: PartMark::Pending };
@@ -507,10 +541,16 @@ impl Store {
 
     // --- access ---
 
+    /// Counts the commits of this process.
+    pub fn commits(&self) -> watch::Receiver<u64> {
+        self.commits.subscribe()
+    }
+
     fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
         let tx = Tx { tx: begin_write(&self.db)?, sealer: &self.sealer };
         let out = f(&tx)?;
         tx.tx.commit()?;
+        self.commits.send_modify(|n| *n += 1);
         Ok(out)
     }
 
@@ -554,6 +594,12 @@ impl Tx<'_> {
 
     fn need<T: DeserializeOwned>(&self, t: Table, id: &[u8], what: &'static str) -> Result<T> {
         self.get(t, id)?.ok_or(Error::Unknown(what))
+    }
+
+    fn need_door_key(&self, generation: u32) -> Result<()> {
+        let keys: Vec<DoorKey> = self.get(Table::Meta, DOOR_KEYS)?.unwrap_or_default();
+        let known = keys.iter().any(|k| k.generation == generation);
+        known.then_some(()).ok_or(Error::Unknown("door key generation"))
     }
 
     fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
@@ -662,6 +708,15 @@ impl Tx<'_> {
         self.put(Table::Customers, &id, &r)
     }
 
+    /// The opposite, for a message the door has to take again.
+    fn wait_again(&self, m: &InboxRecord) -> Result<()> {
+        let id = m.chat_id.0.to_le_bytes();
+        let mut r: CustomerRecord = self.need(Table::Customers, &id, "customer")?;
+        r.waiting += 1;
+        r.waiting_bytes = r.waiting_bytes.saturating_add(text_len(&m.text));
+        self.put(Table::Customers, &id, &r)
+    }
+
     /// The customer comes first: a stranger's message costs one lookup.
     fn add_message(&self, bot: i64, m: &NewMessage, cap: WaitingCap) -> Result<Added> {
         let sender = self.customer(m.chat_id)?.filter(|r| r.customer.state == CustomerState::Active);
@@ -698,7 +753,9 @@ impl Tx<'_> {
             omitted: m.omitted.clone(),
             body: None,
             request_id: None,
+            received_at: None,
             state: InboxState::New,
+            ended: None,
         };
         self.put(Table::Inbox, id, &record)?;
         Ok(added)
