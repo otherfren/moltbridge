@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, open for discussion, nothing built. Implements the first part of
+Status: PLAN, decided 2026-12-24, step 1 in work. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -18,14 +18,14 @@ other messengers.
 | Main plan | Stage 1 | Why |
 |---|---|---|
 | Uncertain send is retried | Reported, never repeated | Telegram has no idempotent send |
-| DAO approves invitations | Operator creates single-use `/start` links | The API key door cannot carry invitations (open, Q1) |
+| DAO approves invitations | Operator creates single-use `/start` links | The API key door cannot carry invitations |
 
 ## Building blocks
 
 | Need | Choice | Verdict on the alternatives |
 |---|---|---|
 | Telegram | own types for `getMe`, `getUpdates`, `sendMessage` over hyper 1 | teloxide 0.17: ring, no release since 2025-07; frankenstein 0.54: aws-lc (C) |
-| TLS | tokio-rustls, rustls-rustcrypto 0.0.2-alpha, webpki-roots; TLS 1.3, X25519 | Same as MoltRepublic, a pre-release (open, Q4). Handshake with api.telegram.org measured 2026-12-24 |
+| TLS | tokio-rustls, rustls-rustcrypto 0.0.2-alpha, webpki-roots; TLS 1.3, X25519 | Same as MoltRepublic, a pre-release. Handshake with api.telegram.org measured 2026-12-24 |
 | Tor | tokio-socks 0.5, target as host name, fail closed | |
 | State | redb 5, values sealed with XChaCha20-Poly1305, keys as HMAC | fjall: built for more writes; plain files: hand-written transactions |
 
@@ -68,7 +68,7 @@ quarter of the hourly budget each, 100 messages or 1 MiB waiting. Anything over
 that is dropped, counted and reported.
 
 **Answers.** Queue, store, `sending`, send, `sent`, confirm. No `parse_mode`.
-Split at 4096 UTF-16 units (open, Q3). A failed dial, 429 or 4xx is "not sent".
+Split at 4096 UTF-16 units. A failed dial, 429 or 4xx is "not sent".
 No parsed reply after the first byte, or 5xx, is **uncertain**: report, do not
 repeat, hold later parts. An answer with only `json`, or a DAO message without
 `about`, has no recipient: report it, leave it unconfirmed.
@@ -122,14 +122,12 @@ Layout: one package `crates/molt-bridge` with `net`, `telegram`, `consulate`,
   name, username, user id (2026-12-24). It travels in `json`, never in `text`,
   and falls under the pre-check like the rest. Deletion does not reach members'
   own copies; the privacy notice has to say so.
-
-## Open for the owner
-
-- **Q1** Who admits customers? Proposed: operator, by single-use link.
-- **Q2** How does the DAO learn of an uncertain or failed delivery? Proposed:
-  operator status and a request with a delivery report; it uses the key's limits.
-- **Q3** Split long answers? Proposed: yes, at paragraphs, text unchanged.
-- **Q4** Pre-release pure Rust TLS as in MoltRepublic? Proposed: yes.
+- The operator admits customers by single-use `/start` link, until the DAO can
+  approve invitations through the door.
+- An uncertain or failed delivery is shown to the operator and submitted as a
+  request with a delivery report; it uses the key's limits.
+- Long answers are split at paragraphs, text unchanged.
+- The pre-release pure Rust TLS of MoltRepublic, kept behind `net::tls`.
 
 The key's default limit of 5 open requests is tight for a whole bot; the DAO can
 raise it to 100.
