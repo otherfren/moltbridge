@@ -116,9 +116,12 @@ this run that it still holds, a DAO message once the queue was read. The others 
 The order of the queue holds per customer. An entry that cannot be read yet, or a stored
 answer that cannot be asked about, holds back only the later ones of its customer. This
 ends when it is read, the door no longer has it, it leaves the queue, or 10 minutes after
-its first failure; it is still tried then. An entry with an unknown request holds those
+its first failure; it is still tried then. The time counts per request, whichever answer
+the queue names, and not while the door serves nothing else either. An entry with an unknown request holds those
 customers whose request id is not stored yet, 10 minutes from its first listing at most.
-Only the operator ends the hold of an uncertain part.
+Only the operator ends the hold of an uncertain part. The one exception to the order: a
+message listed without `about` holds nobody until it is read, because nobody knows whose
+it is. What reading it told is kept.
 
 | Telegram | Bridge |
 |---|---|
@@ -137,7 +140,7 @@ after the pause ends this.
 | message listed without `about` | read once to find it |
 | message about nothing, unknown request | reported once, unconfirmed |
 | answer to a delivery report | confirmed, goes to nobody |
-| newer answer to a request | drops what is not sent of the older one, follows what is |
+| newer answer to a request | drops what is not sent of the older one, follows what is. If only a result names it, it waits for its place in the queue |
 
 A stored answer that leaves the queue unsent is looked up once: it is sent if it still
 holds, also after its text expired at the door. A withdrawn answer stays withdrawn when a
@@ -152,7 +155,8 @@ failed answer is confirmed, so failures cannot fill the queue. Reports go when n
 
 **Deletion.** A request without an answer loses its text and body as it closes; the
 reason stays. Otherwise the texts go in the commit that settles the last answer of a
-closed request; the request map 30 days after the request closed.
+closed request; the request map 30 days after the request closed, but not while the DAO
+has not been told of a failed answer.
 
 **Operator.** `setup` checks token and key before it creates anything. Commands go to the
 running bridge over a socket (0600, only its own user and root, 8 KiB, 5 s). A renewed key or
