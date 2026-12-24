@@ -2,7 +2,7 @@
 
 Status: PLAN, open for discussion, nothing built. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
-[pre-check](03_precheck_in_moltd.md) works.
+pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
 ## Scope
 
