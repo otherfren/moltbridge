@@ -680,6 +680,27 @@ async fn a_message_listed_without_its_request_is_read_to_find_it() {
 }
 
 #[tokio::test]
+async fn a_message_found_to_be_for_a_customer_waits_behind_their_earlier_answer() {
+    let mut b = Bridge::new().await;
+    b.door.set_terse(true);
+    let r = b.start();
+    let (one, ben) = (b.ask(&r, ANNA).await, b.ask(&r, BEN).await);
+    b.door.set_broken(&one, true);
+    b.door.answer_with(&one, Some("first"), None);
+    b.door.advance(Duration::from_secs(1));
+    b.door.message_with(Some(&one), Some("second"), None);
+    b.door.message_with(Some(&ben), Some("Hi Ben."), None);
+    r.until("Ben", || b.texts(BEN) == ["Hi Ben."]).await;
+    b.quiet(&r).await;
+    b.quiet(&r).await;
+    assert!(b.texts(ANNA).is_empty());
+    b.door.set_broken(&one, false);
+    r.until("both", || b.texts(ANNA).len() == 2).await;
+    assert_eq!(b.texts(ANNA), ["first", "second"]);
+    r.stop().await;
+}
+
+#[tokio::test]
 async fn a_message_about_a_request_not_stored_yet_keeps_its_place() {
     let mut b = Bridge::new().await;
     b.door.set_terse(true);

@@ -246,7 +246,7 @@ impl Answers {
         let (call, result) = match task {
             Task::Unknown { .. } => return Ok(()),
             Task::Confirm { id } => (Call::Confirm, self.confirm(id, key, report).await?),
-            Task::ReadMessage { id } => (Call::Read, self.read_message(id, key, report).await?),
+            Task::ReadMessage { id } => (Call::Read, self.read_message(id, key, fetch, report).await?),
             Task::Read { request_id, id } | Task::Check { request_id, id } => {
                 (Call::Read, self.read(request_id, id, matches!(task, Task::Check { .. }), key, report).await?)
             }
@@ -274,6 +274,7 @@ impl Answers {
                         }
                     }
                     Done::Replaced => fetch.replaced(task, Instant::now()),
+                    Done::Waits { about, chat } => fetch.identified(task.id(), about, chat),
                     Done::NotYet { about, of } => fetch.learned(task.id(), about, of, Instant::now()),
                 }
             }
@@ -298,7 +299,7 @@ impl Answers {
         Ok(Ok(Done::Yes))
     }
 
-    async fn read_message(&self, id: &str, key: &DoorKey, report: &impl Fn(Event)) -> Worked {
+    async fn read_message(&self, id: &str, key: &DoorKey, fetch: &Fetch, report: &impl Fn(Event)) -> Worked {
         let m = match self.door.message(&key.secret, id).await {
             Ok(m) => m,
             Err(Error::NotFound) => return Ok(Ok(Done::Gone)),
@@ -311,6 +312,9 @@ impl Answers {
         let of = self.submitting()?;
         match self.store.request(&about)? {
             Some(r) if r.chat_id == NOBODY => return Ok(Ok(Done::OfReport)),
+            Some(r) if fetch.must_wait(id, r.chat_id, Instant::now()) => {
+                return Ok(Ok(Done::Waits { about, chat: r.chat_id }));
+            }
             Some(_) => {}
             None if !of.is_empty() => return Ok(Ok(Done::NotYet { about, of })),
             None => {
@@ -487,6 +491,8 @@ enum Done {
     OfReport,
     /// Its request id may be on its way to the store, for a message of one of these.
     NotYet { about: String, of: Vec<TelegramId> },
+    /// It is for this customer, and an earlier entry of theirs is not settled.
+    Waits { about: String, chat: TelegramId },
     /// The queue will list a newer answer.
     Replaced,
     Gone,

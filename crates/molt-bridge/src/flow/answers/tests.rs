@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::fetch::{holds, place, Fetch, Holds, Place, Standing, Step, Task, Work};
@@ -9,6 +10,8 @@ use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{Note, OutboxRecord, Part, PartMark, Private, RequestRecord, TelegramId, Unclaimed, NOBODY};
 use crate::telegram;
+
+mod simulation;
 
 const SECOND: Duration = Duration::from_secs(1);
 const SENT: PartMark = PartMark::Sent { message_id: Some(9) };
@@ -323,9 +326,10 @@ impl Desk {
     fn next(&mut self, outgoing: &[OutboxRecord]) -> Step {
         self.fetch.next(outgoing, &self.gate, self.now)
     }
-    /// Every task is of another customer.
+    /// Every task is of another customer, unless an answer to its request is stored.
     fn listed(&mut self, q: Queue, tasks: Vec<Task>, outgoing: &[OutboxRecord]) -> Option<Event> {
-        let of = |(i, task)| Work { task, of: vec![TelegramId(100 + i as i64)] };
+        let stored = |t: &Task| outgoing.iter().find(|o| Some(o.request_id.as_str()) == t.request_id()).map(|o| o.chat_id);
+        let of = |(i, task)| Work { of: vec![stored(&task).unwrap_or(TelegramId(100 + i as i64))], task };
         self.fetch.listed(&q, tasks.into_iter().enumerate().map(of).collect(), outgoing, self.now)
     }
     fn good(&self, outgoing: &[OutboxRecord]) -> Vec<String> {
@@ -628,6 +632,7 @@ fn a_refusal_that_concerns_the_key_holds_the_calls_it_names() {
     let sent = [out(1, "x", &[SENT])];
     let held = |error: Error, call| {
         let mut d = desk();
+        assert_eq!(d.next(&[]), Step::Queue);
         d.listed(list(vec![answer("a")]), vec![read("a")], &[]);
         d.failed(call, Some("a"), error);
         d
@@ -664,4 +669,115 @@ fn a_door_that_is_not_there_holds_all_and_a_refused_key_is_said_once() {
     assert!(d.gate.refused_until(1, d.now).is_some());
     d.now += 300 * SECOND;
     assert_eq!(d.failed(Call::Queue, None, Error::InvalidKey), None);
+}
+
+#[test]
+fn a_result_that_is_always_refused_takes_its_turn_like_the_others() {
+    let sent = [out(9, "x", &[SENT])];
+    for (ill, outgoing) in [(read("a"), &[][..]), (confirm("x"), &sent[..])] {
+        for budget in [3, 60] {
+            let mut d = Desk { gate: Gate::new(budget).expect("gate"), ..desk() };
+            let mut open = vec!["a", "b", "c"];
+            let from = d.now;
+            while open.iter().any(|id| *id != "a") {
+                assert!(d.now - from < 900 * SECOND, "{ill:?} alone, {open:?} wait");
+                let step = d.next(outgoing);
+                // slower than the head start of the others
+                d.now += 3 * SECOND;
+                match step {
+                    Step::Queue => {
+                        let q = Queue { poll_after: Some(SECOND), ..list(open.iter().map(|id| answer(id)).collect()) };
+                        d.listed(q, open.iter().map(|id| read(id)).collect(), &[]);
+                    }
+                    Step::Do(task) if task == ill => {
+                        let call = if ill == read("a") { Call::Read } else { Call::Confirm };
+                        d.failed(call, Some(ill.id()), Error::Busy(60 * SECOND));
+                    }
+                    Step::Do(task) => {
+                        open.retain(|id| *id != task.id());
+                        d.fetch.done(&task);
+                    }
+                    Step::Wait(until) => d.now = d.now.max(until.expect("something is left")),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_queue_that_is_always_refused_holds_up_no_entry() {
+    let mut d = desk();
+    d.listed(Queue { poll_after: Some(SECOND), ..list(vec![answer("a")]) }, vec![read("a")], &[]);
+    let from = d.now;
+    d.now += 3 * SECOND;
+    d.failed(Call::Read, Some("a"), Error::BadRequest);
+    loop {
+        assert!(d.now - from < 300 * SECOND, "never");
+        match d.next(&[]) {
+            Step::Queue => drop(d.failed(Call::Queue, None, Error::Busy(20 * SECOND))),
+            Step::Do(_) => break,
+            Step::Wait(until) => d.now = until.expect("something is left"),
+        }
+    }
+}
+
+#[test]
+fn a_replacement_that_is_gone_does_not_hold_the_customer_for_ever() {
+    let stored = [out(1, "a", &[Pending])];
+    let next = Task::Read { request_id: "r-a".into(), id: "b".into() };
+    let mut d = desk();
+    let from = d.now;
+    d.listed(list(vec![answer("b")]), vec![next.clone()], &stored);
+    while d.fetch.standing(&stored, d.now).passed.is_empty() {
+        assert!(d.now - from <= 700 * SECOND, "never");
+        match d.next(&stored) {
+            Step::Queue => drop(d.listed(list(vec![answer("b")]), vec![next.clone()], &stored)),
+            Step::Do(task) => drop(d.fetch.gone(&task, d.now)),
+            Step::Wait(until) => d.now = until.expect("something is left"),
+        }
+    }
+}
+
+#[test]
+fn others_that_are_always_refused_do_not_prolong_a_hold() {
+    let work = |id, chat| Work { task: read(id), of: vec![TelegramId(chat)] };
+    let told = HashMap::from([("a", 60), ("c", 5), ("x", 8), ("y", 57)]);
+    let sent = [out(8, "x", &[SENT]), out(9, "y", &[SENT])];
+    let mut d = desk();
+    let from = d.now;
+    loop {
+        assert!(d.now - from < 1200 * SECOND, "never");
+        match d.next(&sent) {
+            Step::Queue => {
+                let q = list(vec![answer("a"), answer("c"), answer("b")]);
+                d.fetch.listed(&q, vec![work("a", 1), work("c", 2), work("b", 1)], &sent, d.now);
+            }
+            Step::Do(task) if task == read("b") => break,
+            Step::Do(task) => {
+                let call = if task.request_id().is_some() { Call::Read } else { Call::Confirm };
+                let told = Duration::from_secs(told[task.id()]);
+                let pass = d.gate.enter(1, d.now).expect("free");
+                d.fetch.failed(call, Some(&task), if call == Call::Read { Error::RateLimited(told) } else { Error::Busy(told) }, &pass, d.now);
+            }
+            Step::Wait(until) => d.now = until.expect("something is left"),
+        }
+    }
+    assert!(d.now - from >= 600 * SECOND, "too early");
+}
+
+#[test]
+fn a_message_that_is_gone_starts_no_clock() {
+    let gone = Task::ReadMessage { id: "m".into() };
+    let work = |task: &Task| Work { task: task.clone(), of: vec![TelegramId(1)] };
+    let tasks = [work(&gone), work(&read("a")), work(&read("b"))];
+    let mut d = desk();
+    let q = list(vec![message("m", Some("r-m")), answer("a"), answer("b")]);
+    d.fetch.listed(&q, tasks.to_vec(), &[], d.now);
+    d.fetch.gone(&gone, d.now);
+    d.now += 599 * SECOND;
+    d.failed(Call::Read, Some("a"), Error::BadRequest);
+    d.now += 2 * SECOND;
+    assert!(d.fetch.must_wait("b", TelegramId(1), d.now));
+    d.now += 600 * SECOND;
+    assert!(!d.fetch.must_wait("b", TelegramId(1), d.now));
 }
