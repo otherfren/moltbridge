@@ -1,0 +1,20 @@
+# Read by scripts/check-advisories.sh. An ignored id carries the reason it does
+# not apply; one that no longer matches the lockfile fails the check.
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "none"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "deny"
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = "rsa: no RSA private key is ever loaded, only signatures in certificates and handshakes are verified" },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint: reached with public values only (ECDSA verification); key exchange is X25519 alone. Tests sign with a throwaway key" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 backend needs nightly, rust-toolchain.toml pins stable" },
+  { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102: algorithm ids only; certificates are verified by 0.103, and no CRL is used" },
+  { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102: algorithm ids only; certificates are verified by 0.103" },
+  { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102: algorithm ids only; certificates are verified by 0.103" },
+  { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102: algorithm ids only; no CRL is parsed" },
+  { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102: algorithm ids only; certificates are verified by 0.103.17, which has the fix" },
+]
