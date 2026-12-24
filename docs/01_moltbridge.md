@@ -18,7 +18,9 @@ a reply of its own.
 | MoltRepublic Vault | Generic operational secrets and quorum-controlled access |
 | DAO members and Wiki | Business context, interpretation, decisions and long-term customer knowledge |
 
-Only bridges are technical clients of the Consulate. Only one DAO administers
+**Clients (decided 2026-12-24).** A bridge is a client of the Consulate like any
+other. Clients with a plain API key keep working unchanged, beside bridges and
+without one. A messenger user is a customer, never a client. Only one DAO administers
 an instance. A host may run several isolated instances with separate identities,
 stores and resource limits. A bridge can reach multiple endpoints of its DAO.
 
@@ -30,12 +32,17 @@ The repositories have independent release cycles.
 ### Changes required in MoltRepublic
 
 Coordinate with the authors of MoltRepublic's docs/11_consulate.md and Vault.
-These are target contracts. The existing per-key client model cannot be used as-is.
+These are target contracts. They add to the Consulate of v0.2.0 and take nothing
+away: its API key, `/v1` calls, limits and queue per key stay as they are.
 
-1. Separate authentication from request ownership. Replace customer bearer
-   credentials with internal relationship IDs, descriptions, limits and queues.
-   Remove the old active-key count as a customer capacity constraint. Keep request
-   ownership stable across bridge changes, token renewals and endpoint retries.
+A bridge can start as an ordinary API key client, one key per bot, with no change
+to MoltRepublic. It then keeps customers and their limits apart itself, and all of
+them share the limits of that key. The items below lift this.
+
+1. Let a paired bridge submit for customer relationships with internal IDs,
+   descriptions, limits and queues of their own. Such a request belongs to the
+   relationship and stays with it across bridge changes, token renewals and
+   endpoint retries. A request of an API key client still belongs to its key.
 2. Add the bot registry, pairing, version negotiation, capabilities, filters,
    scoped leases, synchronisation, relay and diagnostics on the Consulate.
 3. Add event identities, batch decisions, outbound action state, native message
@@ -47,9 +54,10 @@ These are target contracts. The existing per-key client model cannot be used as-
    Required before a bridge connects real customers.
 
 **Open before integration.** Agree a versioned wire contract and fixtures,
-migration of any existing key-owned data, activation gates, and behaviour of
-older nodes. Never infer a customer from the authenticating bridge. A legacy
-key must not silently become a bridge credential.
+activation gates, behaviour of older nodes, how both kinds of client share the
+store's capacity, and how a bot moves from an API key to a paired bridge. Never
+infer a customer from the authenticating bridge. A plain API key never gains the
+rights of a paired bridge.
 
 ## 2. Identities and configuration
 
@@ -403,7 +411,8 @@ and budgets. Filters do not change visibility or voting rights.
 ### Pre-check of customer text
 
 **Decided 2026-12-24.** Before an agent sees customer text, a sandboxed model
-checks it for prompt injection and answers OK or rejected.
+checks it for prompt injection and answers OK or rejected. This covers requests of
+API key clients too.
 
 | Key | Customer text | May do |
 | --- | --- | --- |
@@ -482,6 +491,7 @@ before adoption. Keep the protocol, storage and connector interfaces separable.
 | Fourth snapshot arrives | Only the latest three remain locally for that adapter |
 | No live DAO or empty initial whitelist | No unauthorised customer traffic or automatic replies |
 | Operator requires Tor and the proxy fails | No direct connection is attempted |
+| API key client beside a paired bridge | Its calls, limits, queue and results are as in v0.2.0 |
 | Customer text is rejected or not checked yet | No read path of the seat key returns it |
 | Checker answers anything but an exact OK, or not at all | The text stays withheld |
 | Customer edits a text after its OK | Withheld until checked anew |
