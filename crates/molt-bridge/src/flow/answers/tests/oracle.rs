@@ -106,8 +106,9 @@ impl Oracle {
         self.listed.contains(id) || self.checked.contains(id)
     }
 
-    /// Forgets the clock of whoever nothing waits for. To be called whenever something changed.
-    pub fn look(&mut self, outgoing: &[OutboxRecord]) {
+    /// To be called before each decision, also one to wait. Stops the clocks of customers for
+    /// whom nothing waits, and sees who is ready.
+    pub fn look(&mut self, outgoing: &[OutboxRecord], now: Instant) {
         let mut waiting: HashSet<TelegramId> = HashSet::new();
         for w in self.waits.iter().filter(|w| !self.gone.contains(&w.id)) {
             waiting.extend(&w.of);
@@ -115,6 +116,7 @@ impl Oracle {
         let open = outgoing.iter().filter(|o| o.is_answer && o.has_pending() && !self.stands(&o.id));
         waiting.extend(open.map(|o| o.chat_id));
         self.clocks.retain(|c, _| waiting.contains(c));
+        self.see(outgoing, now);
     }
 
     fn over(&self, chat: TelegramId, now: Instant) -> bool {
@@ -166,14 +168,19 @@ impl Oracle {
         self.polls.retain(|at| now < *at + WINDOW);
     }
 
-    /// The bridge makes this call now.
-    pub fn step(&mut self, step: &Step, outgoing: &[OutboxRecord], now: Instant) {
-        self.turn += 1;
+    fn see(&mut self, outgoing: &[OutboxRecord], now: Instant) {
         let ready = self.all_ready(outgoing, now);
         self.ready.retain(|r, _| ready.contains(r));
         for r in ready {
-            self.ready.entry(r).or_insert(self.turn);
+            self.ready.entry(r).or_insert(self.turn + 1);
         }
+    }
+
+    /// The bridge makes this call now.
+    pub fn step(&mut self, step: &Step, outgoing: &[OutboxRecord], now: Instant) {
+        // what was sent since then is to be confirmed
+        self.see(outgoing, now);
+        self.turn += 1;
         let (kind, subject) = match step {
             Step::Do(task @ Task::Confirm { .. }) => (Kind::Confirm, key(task)),
             Step::Do(task) => (Kind::Read, key(task)),
@@ -317,6 +324,8 @@ impl Oracle {
         for w in self.waits.iter_mut().filter(|w| w.id == id) {
             (w.of, w.unknown) = (of.to_vec(), unknown);
         }
+        // it was read, so it is there
+        self.gone.remove(id);
         if unknown {
             self.start(of, now);
         }

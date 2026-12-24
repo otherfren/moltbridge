@@ -469,7 +469,7 @@ impl World {
             if self.fetch.waits_for_a_request() {
                 self.fetch.submitting(&self.submitting());
             }
-            self.oracle.look(&self.outgoing);
+            self.oracle.look(&self.outgoing, self.now);
             self.send();
             // the submitter asks as well
             if self.rng.one_in(3) && self.gate.poll(Poll::Status, self.now).is_ok() {
@@ -535,7 +535,8 @@ fn bound(budget: u64) -> u64 {
 #[test]
 fn every_rule_holds_on_every_day() {
     let mut broken: BTreeMap<&str, Vec<(u64, String)>> = BTreeMap::new();
-    for seed in 1..=200 {
+    // the others once found a mistake that the first days do not show
+    for seed in (1..=200).chain([102_273, 102_831]) {
         let mut w = World::new(seed);
         w.run();
         w.judge();
