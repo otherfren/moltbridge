@@ -1,0 +1,114 @@
+//! The bridge and its fake door against real `moltd` nodes. The ignored tests need the
+//! programs, each a path in the environment:
+//! MOLTD=.. DEV_RELAY=.. cargo test --test real_door -- --ignored --nocapture --test-threads 1
+
+#[path = "real_door/bridge.rs"]
+mod bridge;
+#[path = "real_door/contract.rs"]
+mod contract;
+#[path = "real_door/door.rs"]
+mod door;
+#[path = "real_door/lab.rs"]
+mod lab;
+#[path = "real_door/whole.rs"]
+mod whole;
+#[path = "real_door/wire.rs"]
+mod wire;
+
+use contract::Contract;
+use door::Door;
+use lab::Lab;
+
+/// What the real door said when this was last recorded.
+const FAST: &str = include_str!("real_door/said.txt");
+const SLOW: &str = include_str!("real_door/said_slow.txt");
+
+fn differences(want: &str, got: &[String]) -> String {
+    let want: Vec<&str> = want.lines().collect();
+    let longest = want.len().max(got.len());
+    let line = |i: usize| (want.get(i).copied().unwrap_or("nothing"), got.get(i).map_or("nothing", String::as_str));
+    let differ: Vec<String> =
+        (0..longest).map(line).filter(|(w, g)| w != g).map(|(w, g)| format!("recorded {w}\nnow      {g}\n")).collect();
+    differ.join("\n")
+}
+
+fn check(what: &str, want: &str, got: &[String]) {
+    let differ = differences(want, got);
+    assert!(differ.is_empty(), "{what}:\n{differ}");
+}
+
+/// `RECORD=1` replaces what was recorded.
+fn check_real(file: &str, want: &str, got: &[String]) {
+    eprintln!("{} replies", got.iter().filter(|l| !l.starts_with("---")).count());
+    if std::env::var_os("RECORD").is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/real_door").join(file);
+        std::fs::write(path, got.join("\n") + "\n").expect("record");
+    } else {
+        check("the real door", want, got);
+    }
+}
+
+#[tokio::test]
+async fn the_fake_door_says_what_the_real_one_said() {
+    let mut c = Contract::new(Door::fake().await);
+    c.all().await;
+    check("the fake door", FAST, &c.lines);
+}
+
+#[tokio::test]
+async fn the_fake_door_is_alone_and_forgets_like_the_real_one() {
+    let mut c = Contract::new(Door::fake().await);
+    c.slow().await;
+    check("the fake door", SLOW, &c.lines);
+}
+
+async fn real() -> Option<Contract> {
+    let programs = lab::programs()?;
+    let start = std::time::Instant::now();
+    let lab = Lab::found(&["anna", "ben"], programs).await;
+    eprintln!("founded after {} s", start.elapsed().as_secs());
+    Some(Contract::new(Door::real(lab).await))
+}
+
+#[tokio::test]
+#[ignore = "needs moltd and dev_relay, six minutes"]
+async fn the_real_door_says_what_was_recorded() {
+    let Some(mut c) = real().await else { return };
+    c.all().await;
+    check_real("said.txt", FAST, &c.lines);
+}
+
+#[tokio::test]
+#[ignore = "needs moltd and dev_relay, eighty minutes"]
+async fn the_real_door_alone_and_after_the_retention() {
+    let Some(mut c) = real().await else { return };
+    c.slow().await;
+    check_real("said_slow.txt", SLOW, &c.lines);
+}
+
+#[tokio::test]
+#[ignore = "needs moltd and dev_relay, an hour"]
+async fn a_bridge_lives_with_a_real_dao() {
+    let Some(programs) = lab::programs() else { return };
+    let mut w = whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], programs).await).await;
+    let start = std::time::Instant::now();
+    let at = |what: &str| eprintln!("[{:>5} s] {what}", start.elapsed().as_secs());
+    at("talk");
+    w.talk().await;
+    at("doubt");
+    w.doubt().await;
+    at("kills");
+    w.kills().await;
+    at("storm");
+    w.storm().await;
+    at("restarts");
+    w.restarts().await;
+    at("renewal");
+    w.renewal().await;
+    at("pause");
+    w.pause().await;
+    at("a seat away");
+    w.away().await;
+    at("end");
+    w.end().await;
+}

@@ -1,0 +1,52 @@
+--- alone
+a request: 201 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+result: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+queue: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+alone: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+alone, a repeat: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+alone and malformed: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+confirm: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+withdraw, alone: 503 {"error":"not_synced","message":"words","retry_after_seconds":60} | application/json | retry 60 | allow - | auth -
+a stranger learns nothing: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+status: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+--- expiry
+a request: 201 {"id":"#1","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#2","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#3","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#4","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#5","available_until":"time","id":"#1","type":"answer"},{"answer_id":"#6","available_until":"time","id":"#2","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#6"} | application/json | retry - | allow - | auth -
+withdraw: 200 {"id":"#4","intake":"taken in","poll_after_seconds":10,"received_at":"time","status":"cancel_requested"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#5","available_until":"time","id":"#1","type":"answer"},{"available_until":"time","id":"#7","type":"message"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+status: 200 {"expired":true,"id":"#1","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"expired":true,"id":"#1","status":"answered"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+repeat, expired: 200 {"expired":true,"id":"#1","status":"answered"} | application/json | retry - | allow - | auth -
+other text, expired: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+withdraw, expired: 200 {"expired":true,"id":"#1","status":"answered"} | application/json | retry - | allow - | auth -
+status: 200 {"expired":true,"id":"#2","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"expired":true,"id":"#2","status":"answered"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+repeat, expired: 200 {"expired":true,"id":"#2","status":"answered"} | application/json | retry - | allow - | auth -
+other text, expired: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+withdraw, expired: 200 {"expired":true,"id":"#2","status":"answered"} | application/json | retry - | allow - | auth -
+status: 200 {"expired":true,"id":"#3","status":"discarded"} | application/json | retry - | allow - | auth -
+result: 200 {"expired":true,"id":"#3","status":"discarded"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+repeat, expired: 200 {"expired":true,"id":"#3","status":"discarded"} | application/json | retry - | allow - | auth -
+other text, expired: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+withdraw, expired: 200 {"expired":true,"id":"#3","status":"discarded"} | application/json | retry - | allow - | auth -
+status: 200 {"expired":true,"id":"#4","status":"withdrawn"} | application/json | retry - | allow - | auth -
+result: 200 {"expired":true,"id":"#4","status":"withdrawn"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+repeat, expired: 200 {"expired":true,"id":"#4","status":"withdrawn"} | application/json | retry - | allow - | auth -
+other text, expired: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+withdraw, expired: 200 {"expired":true,"id":"#4","status":"withdrawn"} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message, expired: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+about an expired one: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -

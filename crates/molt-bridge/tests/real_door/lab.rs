@@ -1,0 +1,322 @@
+//! A republic of real `moltd` nodes on this machine: headless, own ports, one local relay.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::wire::{http, Call};
+
+pub struct Seat {
+    name: &'static str,
+    mcp: u16,
+    pub door: u16,
+    token: String,
+    node: Option<Child>,
+}
+
+pub struct Lab {
+    dir: PathBuf,
+    moltd: PathBuf,
+    relay: Child,
+    pub seats: Vec<Seat>,
+}
+
+/// The paths of the programs, or `None` with a note: these tests need both.
+pub fn programs() -> Option<(PathBuf, PathBuf)> {
+    let get = |name| std::env::var_os(name).map(PathBuf::from);
+    let found = get("MOLTD").zip(get("DEV_RELAY"));
+    if found.is_none() {
+        eprintln!("skipped: MOLTD and DEV_RELAY name no programs");
+    }
+    found
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    l.local_addr().expect("addr").port()
+}
+
+fn end(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.seats.iter_mut().filter_map(|s| s.node.as_mut()).for_each(end);
+        end(&mut self.relay);
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Asks until there is an answer.
+pub async fn until<T>(what: &str, within: u64, mut ask: impl AsyncFnMut() -> Result<Option<T>, String>) -> T {
+    let start = Instant::now();
+    loop {
+        let last = match ask().await {
+            Ok(Some(found)) => return found,
+            Ok(None) => "not yet".to_owned(),
+            Err(e) => e,
+        };
+        assert!(start.elapsed() < Duration::from_secs(within), "never: {what}: {last}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+impl Lab {
+    /// Founds it with two votes needed, the Consulate switched on and every door open.
+    pub async fn found(names: &[&'static str], (moltd, dev_relay): (PathBuf, PathBuf)) -> Lab {
+        let root = std::env::var_os("REAL_DOOR_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
+        let dir = root.join(format!("real-door-{}-{}", std::process::id(), names.concat()));
+        fs::create_dir_all(&dir).expect("lab folder");
+        let mut relay = Command::new(dev_relay);
+        let mut relay = relay.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("dev_relay");
+        let mut said = BufReader::new(relay.stdout.take().expect("stdout"));
+        let url = loop {
+            let mut line = String::new();
+            assert!(said.read_line(&mut line).expect("dev_relay") > 0, "dev_relay said no address");
+            if let Some(at) = line.find("ws://127.0.0.1:") {
+                break line[at..].split_whitespace().next().expect("url").to_owned();
+            }
+        };
+        // it must be able to go on writing
+        std::thread::spawn(move || std::io::copy(&mut said, &mut std::io::sink()));
+        let seat = |name: &&'static str| Seat { name, mcp: free_port(), door: free_port(), token: hex(24), node: None };
+        let mut lab = Lab { dir, moltd, relay, seats: names.iter().map(seat).collect() };
+        for i in 0..names.len() {
+            lab.configure(i, &url, None);
+            lab.start(i);
+        }
+        lab.ritual(&url).await;
+        lab
+    }
+
+    fn home(&self, seat: usize) -> PathBuf {
+        self.dir.join(self.seats[seat].name)
+    }
+
+    fn configure(&self, seat: usize, relay: &str, workspace: Option<&str>) {
+        let (s, home) = (&self.seats[seat], self.home(seat));
+        fs::create_dir_all(home.join("home")).expect("home");
+        let open = workspace.map(|w| format!("open_on_start = \"{w}\"\n")).unwrap_or_default();
+        let text = format!(
+            "[node]\nheadless = true\n{open}[storage]\nworkspace_dir = \"{}\"\n\
+             [mcp]\nport = {}\nallow = \"127.0.0.1\"\ntoken = \"{}\"\n\
+             [consulate]\nrest = true\nport = {}\n\
+             [transport.nostr]\nclearnet_enabled = true\n[[transport.nostr.relay]]\nurl = \"{relay}\"\nconfirmed = true\n",
+            home.join("ws").display(), s.mcp, s.token, s.door,
+        );
+        fs::write(home.join("config.toml"), text).expect("config");
+    }
+
+    pub fn log(&self, seat: usize) -> PathBuf {
+        self.home(seat).join("log")
+    }
+
+    pub fn start(&mut self, seat: usize) {
+        let home = self.home(seat);
+        let log = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.log(seat)).expect("log");
+        let node = Command::new(&self.moltd)
+            .arg("--config").arg(home.join("config.toml"))
+            .env("HOME", home.join("home"))
+            .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
+            // it ends with this pipe, so with this process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn();
+        self.seats[seat].node = Some(node.expect("moltd"));
+    }
+
+    /// Without a chance to save anything.
+    pub fn kill(&mut self, seat: usize) {
+        end(self.seats[seat].node.as_mut().expect("runs"));
+        self.seats[seat].node = None;
+    }
+
+    /// As an operator stops it.
+    pub async fn stop(&mut self, seat: usize) {
+        let mut node = self.seats[seat].node.take().expect("runs");
+        drop(node.stdin.take());
+        until("node ends", 40, async || node.try_wait().map_err(|e| e.to_string())).await;
+    }
+
+    /// One tool of a seat over its member MCP.
+    pub async fn tool(&self, seat: usize, name: &str, arguments: Value) -> Result<Value, String> {
+        let s = &self.seats[seat];
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let auth = format!("Bearer {}", s.token);
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ];
+        let r = http(s.mcp, Call { method: "POST", path: "/mcp", headers: &headers, body: call.to_string().into_bytes() }).await?;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        // the reply comes as an event or plain
+        let line = text.lines().filter_map(|l| l.strip_prefix("data:")).find(|l| l.contains("\"id\"")).unwrap_or(&text);
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("{name}: {e}: {} {text}", r.status))?;
+        let said = v["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        if v["result"]["isError"] == true || v.get("error").is_some() {
+            return Err(format!("{name}: {said}{}", v["error"]));
+        }
+        Ok(serde_json::from_str(said).unwrap_or_else(|_| json!(said)))
+    }
+
+    async fn session(&self, seat: usize) -> Result<Value, String> {
+        self.tool(seat, "read_session", json!({})).await
+    }
+
+    /// Tries a tool until the node takes it.
+    pub async fn insist(&self, seat: usize, name: &str, arguments: Value) -> Value {
+        until(name, 120, async || self.tool(seat, name, arguments.clone()).await.map(Some)).await
+    }
+
+    async fn ritual(&mut self, relay: &str) {
+        let joiners = 1..self.seats.len();
+        let (name, first) = ("Lab", self.seats[0].name);
+        for i in 0..self.seats.len() {
+            until("relay", 60, async || {
+                let s = self.session(i).await?;
+                let relays = s["settings"]["relays"].as_array().ok_or("no relays")?;
+                Ok(relays.iter().any(|r| r["confirmed"] == true).then_some(()))
+            })
+            .await;
+        }
+        self.insist(0, "create_start", json!({"name": name, "member": first, "threshold": 2, "members": self.seats.len()})).await;
+        for i in joiners.clone() {
+            until("join", 60, async || {
+                let s = self.session(0).await?;
+                let link = s["create"]["seats"][i - 1]["link"].as_str().ok_or("no link")?;
+                self.tool(i, "join_start", json!({"invite": link, "member": self.seats[i].name})).await.map(Some)
+            })
+            .await;
+        }
+        until("all joined", 60, async || Ok((self.session(0).await?["create"]["can_propose"] == true).then_some(()))).await;
+        self.insist(0, "create_propose", json!({"name": name, "agenda": "A test", "features": ["memory"]})).await;
+        for i in joiners.clone() {
+            until("charter", 60, async || Ok((self.session(i).await?["join"]["awaiting_ratify"] == true).then_some(()))).await;
+            self.insist(i, "join_confirm_charter", json!({})).await;
+        }
+        for i in joiners.clone() {
+            until("phrase", 60, async || {
+                let s = self.session(i).await?;
+                let phrase = s["join"]["seed"].as_str().filter(|_| s["join"]["awaiting_backup"] == true).ok_or("no phrase")?;
+                self.tool(i, "confirm_seed_backup", json!({"phrase": phrase})).await.map(Some)
+            })
+            .await;
+        }
+        until("ratified", 60, async || {
+            let s = self.session(0).await?;
+            let seats = s["create"]["seats"].as_array().ok_or("no seats")?;
+            let phrase = s["create"]["seed"].as_str().filter(|p| !p.is_empty()).ok_or("no phrase")?;
+            if !seats.iter().all(|s| s["state"] == 2 || s["state"] == 4) {
+                return Ok(None);
+            }
+            self.tool(0, "confirm_seed_backup", json!({"phrase": phrase})).await.map(Some)
+        })
+        .await;
+        for i in 0..self.seats.len() {
+            let (side, finish) = if i == 0 { ("create", "create_finish") } else { ("join", "join_finish") };
+            until("sealed", 60, async || Ok((self.session(i).await?[side]["outcome"] == 1).then_some(()))).await;
+            self.insist(i, finish, json!({})).await;
+        }
+        for i in 0..self.seats.len() {
+            let w = until("workspace", 60, async || Ok(self.session(i).await?["active_workspace"].as_str().map(str::to_owned))).await;
+            self.configure(i, relay, Some(&w));
+        }
+        self.decide("propose", json!({
+            "surface": "organization", "payload": {"op": "set_features", "value": "memory block-v2 consulate"},
+        }))
+        .await;
+        for i in 0..self.seats.len() {
+            until("consulate", 120, async || Ok(self.tool(i, "consulate_keys", json!({})).await?["mode"].is_object().then_some(()))).await;
+        }
+    }
+
+    /// Seat 1 proposes, seat 0 votes yes: enough. Returns once both have the block.
+    pub async fn decide(&self, tool: &str, arguments: Value) -> Value {
+        let before = self.height(0).await.unwrap_or(0);
+        let proposed = self.insist(1, tool, arguments).await;
+        until("vote", 120, async || {
+            let l = self.tool(0, "list_proposals", json!({})).await?;
+            let open = l["proposals"].as_array().ok_or("no list")?.iter().find(|p| p["state"] == "proposed").cloned();
+            let Some(p) = open else { return Err("no proposal here".into()) };
+            self.tool(0, "approve", json!({"proposal_id": p["id"]})).await.map(Some)
+        })
+        .await;
+        for seat in [0, 1] {
+            until("block", 120, async || Ok((self.height(seat).await? > before).then_some(()))).await;
+        }
+        proposed
+    }
+
+    pub async fn height(&self, seat: usize) -> Result<u64, String> {
+        let c = self.tool(seat, "read_chain", json!({})).await?;
+        Ok(c["blocks"].as_array().into_iter().flatten().filter_map(|b| b["height"].as_u64()).max().unwrap_or(0))
+    }
+
+    /// Votes a key and returns its id and secret.
+    pub async fn key(&self, limits: Value) -> (String, String) {
+        self.decide("consulate_key_create", json!({"desc": "Telegram", "limits": limits})).await;
+        let id = until("key", 60, async || {
+            let k = self.tool(1, "consulate_keys", json!({})).await?;
+            let new = k["keys"].as_array().into_iter().flatten().find(|k| k["to_reveal"] == true);
+            Ok(new.and_then(|k| k["key"].as_str()).map(str::to_owned))
+        })
+        .await;
+        let secret = self.reveal(&id).await;
+        (id, secret)
+    }
+
+    pub async fn reveal(&self, key: &str) -> String {
+        let r = self.insist(1, "consulate_key_reveal", json!({"key": key})).await;
+        r["secret"].as_str().expect("secret").to_owned()
+    }
+
+    /// What the door of this seat says to the key. The call is refused before it counts.
+    async fn probe(&self, seat: usize, key: &str) -> Result<(u16, String), String> {
+        let auth = format!("Bearer {key}");
+        let call = Call { method: "GET", path: "/v1/queue?x", headers: &[("Authorization", &auth)], body: Vec::new() };
+        let r = http(self.seats[seat].door, call).await?;
+        Ok((r.status, String::from_utf8_lossy(&r.body).into_owned()))
+    }
+
+    /// Until the door of this seat takes the key.
+    pub async fn ready(&self, seat: usize, key: &str, within: u64) -> Duration {
+        let start = Instant::now();
+        let mut last = String::new();
+        until("door ready", within, async || {
+            let (status, said) = self.probe(seat, key).await?;
+            if status == 400 {
+                return Ok(Some(()));
+            }
+            if said != last {
+                eprintln!("  door: {status} {said} at {:.1} s", start.elapsed().as_secs_f32());
+            }
+            last.clone_from(&said);
+            Err(said)
+        })
+        .await;
+        start.elapsed()
+    }
+
+    /// Until it takes no key.
+    pub async fn refuses(&self, seat: usize, key: &str, within: u64) {
+        until("door refuses", within, async || Ok((self.probe(seat, key).await?.0 == 503).then_some(()))).await;
+    }
+}
+
+fn hex(bytes: usize) -> String {
+    let mut b = vec![0; bytes];
+    getrandom::getrandom(&mut b).expect("random");
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+

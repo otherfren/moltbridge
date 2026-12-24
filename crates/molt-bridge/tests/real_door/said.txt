@@ -1,0 +1,232 @@
+--- submits
+new: 201 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+repeat: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+repeat with blanks: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+other text: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+without json: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+same text, new name: 201 {"id":"#1","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+json alone: 201 {"id":"#2","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+empty text: 201 {"id":"#3","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the longest name: 201 {"id":"#4","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+status of nobody: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+result of nobody: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+withdrawal of nobody: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message of nobody: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+no id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+--- refusals
+0 []: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+1 ["array","a",null,null]: 201 {"id":"#5","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+2 {: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+3 {"text":"a"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+4 {"idempotency_key":"","text":"a"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+5 {"idempotency_key":"ä","text":"a"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+6 {"idempotency_key":"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+7 {"idempotency_key":"k"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+8 {"idempotency_key":"k","text":"","json":null}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+9 {"idempotency_key":"k","text":"a","extra":1}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+10 {"idempotency_key":"k","text":"a","text":"b"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+11 {"idempotency_key":"k","text":7}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+12 {"idempotency_key":"k","json":{"a":[{"b":1,"b":2}]}}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+13 {"idempotency_key":"k","json":[18446744073709551616]}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+14 {"idempotency_key":"k","json":[-9223372036854775809]}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+15 {"idempotency_key":"k","text":"a\ud800"}: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+16 {"idempotency_key":"k","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxx: 413 {"error":"too_large","message":"words"} | application/json | retry - | allow - | auth -
+17 {"idempotency_key":"k","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxx: 413 {"error":"too_large","message":"words"} | application/json | retry - | allow - | auth -
+18 {"idempotency_key":"k","text":"\u0001\u0001\u0001\u0001\u000: 413 {"error":"too_large","message":"words"} | application/json | retry - | allow - | auth -
+19 {"idempotency_key":"k","text":"a","about":"x"}: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+20 {"idempotency_key":"k","text":"a","about":"bbbbbbbbbbbbbbbbb: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+the most that fits: 201 {"id":"#6","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+--- addresses
+GET /v1/nothing: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+GET /: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+GET /v1/requests: 405 {"error":"bad_request","message":"words"} | application/json | retry - | allow POST | auth -
+GET /v1/requests/: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+POST /v1/queue: 405 {"error":"bad_request","message":"words"} | application/json | retry - | allow GET | auth -
+DELETE /v1/queue: 405 {"error":"bad_request","message":"words"} | application/json | retry - | allow GET | auth -
+OPTIONS /v1/queue: 405 {"error":"bad_request","message":"words"} | application/json | retry - | allow GET, POST | auth -
+GET /v1/queue?x=1: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+GET /v1/queue/: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+POST /v1/queue/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/confirm: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+GET /v1/queue/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/confirm: 405 {"error":"bad_request","message":"words"} | application/json | retry - | allow POST | auth -
+GET /mcp: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+port in the host: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+localhost: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+any case: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+IPv6 name: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+another host: 403 {"error":"forbidden","message":"words"} | application/json | retry - | allow - | auth -
+another port: 403 {"error":"forbidden","message":"words"} | application/json | retry - | allow - | auth -
+two hosts: 403 {"error":"forbidden","message":"words"} | application/json | retry - | allow - | auth -
+a browser: 403 {"error":"forbidden","message":"words"} | application/json | retry - | allow - | auth -
+a browser that hides it: 403 {"error":"forbidden","message":"words"} | application/json | retry - | allow - | auth -
+lower case: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+no key: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+no scheme: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+another scheme: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+two keys: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+a stranger: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+a whole address: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+no type: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+text: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+with a charset: 201 {"id":"#7","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a huge body: 413 {"error":"too_large","message":"words"} | application/json | retry - | allow - | auth -
+--- answers
+a request: 201 {"id":"#8","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#8","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#9","available_until":"time","id":"#8","intake":"taken in","json":{"cartons":5},"received_at":"time","status":"answered","text":"Five 🚚\n"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#9","available_until":"time","id":"#8","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#9","available_until":"time","id":"#8","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+result by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#9"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#9"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#8","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#9","available_until":"time","id":"#8","intake":"taken in","json":{"cartons":5},"received_at":"time","status":"answered","text":"Five 🚚\n"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+too late to withdraw: 200 {"id":"#8","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#10","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#10","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#11","available_until":"time","id":"#10","intake":"taken in","received_at":"time","status":"answered","text":"Five."} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#11","available_until":"time","id":"#10","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#11","available_until":"time","id":"#10","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+result by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#11"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#11"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#10","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#11","available_until":"time","id":"#10","intake":"taken in","received_at":"time","status":"answered","text":"Five."} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+too late to withdraw: 200 {"id":"#10","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#12","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#12","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#13","available_until":"time","id":"#12","intake":"taken in","json":[5],"received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#13","available_until":"time","id":"#12","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#13","available_until":"time","id":"#12","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+result by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message by the answer id: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#13"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#13"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#12","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#13","available_until":"time","id":"#12","intake":"taken in","json":[5],"received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+too late to withdraw: 200 {"id":"#12","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+--- order
+a request: 201 {"id":"#14","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#15","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#16","available_until":"time","id":"#15","type":"answer"},{"available_until":"time","id":"#17","type":"message"},{"answer_id":"#18","available_until":"time","id":"#14","type":"answer"},{"about":"#14","available_until":"time","id":"#19","type":"message"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#16"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#17"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#18"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#19"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+--- messages
+a request: 201 {"id":"#20","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"about":"#20","available_until":"time","id":"#21","type":"message"},{"available_until":"time","id":"#22","type":"message"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+message: 200 {"about":"#20","available_until":"time","id":"#21","text":"Tomorrow."} | application/json | retry - | allow - | auth -
+status of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+result of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+withdrawal of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+message: 200 {"available_until":"time","id":"#22","json":{"n":1}} | application/json | retry - | allow - | auth -
+status of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+result of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+withdrawal of a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+a request as a message: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+a reply: 201 {"id":"#23","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the reply again: 200 {"id":"#23","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+about another: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+about a request: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#22"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"about":"#20","available_until":"time","id":"#21","type":"message"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#21"} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#21"} | application/json | retry - | allow - | auth -
+message, confirmed: 200 {"about":"#20","available_until":"time","id":"#21","text":"Tomorrow."} | application/json | retry - | allow - | auth -
+about a confirmed one: 201 {"id":"#24","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+--- ends
+a request: 201 {"id":"#25","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#25","intake":"taken in","received_at":"time","status":"discarded"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#25","intake":"taken in","received_at":"time","status":"discarded"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 404 {"error":"not_found","message":"words"} | application/json | retry - | allow - | auth -
+repeat of a discarded one: 200 {"id":"#25","intake":"taken in","received_at":"time","status":"discarded"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#26","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+withdraw: 200 {"id":"#26","intake":"taken in","poll_after_seconds":10,"received_at":"time","status":"cancel_requested"} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#26","intake":"taken in","received_at":"time","status":"withdrawn"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#26","intake":"taken in","received_at":"time","status":"withdrawn"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+withdraw again: 200 {"id":"#26","intake":"taken in","received_at":"time","status":"withdrawn"} | application/json | retry - | allow - | auth -
+withdraw with a body: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+--- limits
+one too many: 429 {"error":"limit_open","message":"words"} | application/json | retry - | allow - | auth -
+a repeat takes no place: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a conflict comes first: 409 {"error":"conflict","message":"words"} | application/json | retry - | allow - | auth -
+above the key's size: 413 {"error":"too_large","message":"words"} | application/json | retry - | allow - | auth -
+at the key's size: 201 {"id":"#27","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a repeat above it: 200 {"id":"#6","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+too fast: 429 {"error":"rate_limited","message":"words","retry_after_seconds":"within a minute"} | application/json | retry within a minute | allow - | auth -
+a repeat is not too fast: 200 {"id":"#27","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#28","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status, no polls left: 429 {"error":"rate_limited","message":"words","retry_after_seconds":"within a minute"} | application/json | retry within a minute | allow - | auth -
+result, no polls left: 429 {"error":"rate_limited","message":"words","retry_after_seconds":"within a minute"} | application/json | retry within a minute | allow - | auth -
+queue, no polls left: 429 {"error":"rate_limited","message":"words","retry_after_seconds":"within a minute"} | application/json | retry within a minute | allow - | auth -
+message, no polls left: 429 {"error":"rate_limited","message":"words","retry_after_seconds":"within a minute"} | application/json | retry within a minute | allow - | auth -
+withdrawals do not count: 200 {"id":"#28","intake":"taken in","poll_after_seconds":10,"received_at":"time","status":"cancel_requested"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+--- busy
+the fifth: 503 {"error":"busy","message":"words","retry_after_seconds":10} | application/json | retry 10 | allow - | auth -
+one that waited: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+one that waited: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+one that waited: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+one that waited: 200 {"id":"#0","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a place again: 200 {"entries":[],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+--- modes
+a request: 201 {"id":"#29","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+a request: 201 {"id":"#30","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+new while paused: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+repeat while paused: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+malformed while paused: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+no name while paused: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+status: 200 {"id":"#29","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#29","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#31","available_until":"time","id":"#30","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#30","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#31","available_until":"time","id":"#30","intake":"taken in","received_at":"time","status":"answered","text":"Yes."} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#31","available_until":"time","id":"#30","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+status: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+result: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+queue: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+new while off: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+malformed while off: 400 {"error":"bad_request","message":"words"} | application/json | retry - | allow - | auth -
+confirm: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+withdraw while off: 503 {"error":"paused","message":"words","retry_after_seconds":3600} | application/json | retry 3600 | allow - | auth -
+status: 200 {"id":"#29","intake":"taken in","received_at":"time","status":"discarded"} | application/json | retry - | allow - | auth -
+result: 200 {"id":"#29","intake":"taken in","received_at":"time","status":"discarded"} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#31","available_until":"time","id":"#30","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+status: 200 {"id":"#30","intake":"taken in","received_at":"time","status":"answered"} | application/json | retry - | allow - | auth -
+result: 200 {"answer_id":"#31","available_until":"time","id":"#30","intake":"taken in","received_at":"time","status":"answered","text":"Yes."} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#31","available_until":"time","id":"#30","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+queue: 200 {"entries":[{"answer_id":"#31","available_until":"time","id":"#30","type":"answer"}],"poll_after_seconds":60} | application/json | retry - | allow - | auth -
+confirm: 200 {"id":"#31"} | application/json | retry - | allow - | auth -
+new again: 201 {"id":"#32","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+--- renewal
+before: 201 {"id":"#33","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the new key finds it: 200 {"id":"#33","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the old one too: 200 {"id":"#33","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the old one still submits: 201 {"id":"#34","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+the old one is over: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+what the old one sent: 200 {"id":"#34","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+no overlap: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+twice renewed: 200 {"id":"#33","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+--- revocation
+a request: 201 {"id":"#35","intake":"taken in","poll_after_seconds":60,"received_at":"time","status":"open"} | application/json | retry - | allow - | auth -
+status: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+result: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+queue: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+revoked: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer
+revoked and malformed: 401 {"error":"invalid_key","message":"words"} | application/json | retry - | allow - | auth Bearer

@@ -7,7 +7,6 @@ use molt_bridge::net::{Client, Dialer, Kind, Outcome, Request};
 use molt_bridge::store::Private;
 use molt_bridge::testing::door::{key, Break, FakeDoor, Fault, Limits, Mode, Route};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DAY: Duration = Duration::from_secs(86_400);
 
@@ -237,90 +236,7 @@ async fn no_error_shows_the_key_or_the_text() {
     }
 }
 
-// --- the fake keeps the contract ---
-
-#[tokio::test]
-async fn the_door_refuses_what_the_real_one_refuses() {
-    let d = FakeDoor::start().await;
-    let big = "x".repeat(65_536);
-    let id = "b".repeat(64);
-    let cases = [
-        ("", 400, "bad_request"),
-        ("[]", 400, "bad_request"),
-        (r#"["k","a",null,null]"#, 400, "bad_request"),
-        (r#"{"text":"a"}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"","text":"a"}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"ä","text":"a"}"#, 400, "bad_request"),
-        (&format!(r#"{{"idempotency_key":"{}","text":"a"}}"#, "k".repeat(129)), 400, "bad_request"),
-        (r#"{"idempotency_key":"k"}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","text":"","json":null}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","text":"a","extra":1}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","text":"a","text":"b"}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","text":7}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","json":{"a":[{"b":1,"b":2}]}}"#, 400, "bad_request"),
-        (r#"{"idempotency_key":"k","json":[18446744073709551616]}"#, 400, "bad_request"),
-        (&format!(r#"{{"idempotency_key":"k","text":"{big}","json":1}}"#), 413, "too_large"),
-        (&format!(r#"{{"idempotency_key":"k","text":"{}"}}"#, "\\u0001".repeat(90_000)), 413, "too_large"),
-        (r#"{"idempotency_key":"k","text":"a","about":"x"}"#, 404, "not_found"),
-        (&format!(r#"{{"idempotency_key":"k","text":"a","about":"{id}"}}"#), 404, "not_found"),
-    ];
-    d.set_limits(Limits { polls_per_minute: 1000, ..Limits::default() });
-    for (body, status, code) in cases {
-        let shown: String = body.chars().take(80).collect();
-        assert_eq!(post(&d, body).await, (status, code.into(), None), "{shown}");
-    }
-    assert!(d.requests().is_empty());
-    let fits = format!(r#"{{"idempotency_key":"k","text":"{}","json":{{ "n" : 18446744073709551615 }}}}"#, "x".repeat(65_510));
-    assert_eq!(post(&d, &fits).await.0, 201);
-}
-
-#[tokio::test]
-async fn the_door_checks_path_method_query_and_body() {
-    let d = FakeDoor::start().await;
-    let id = "b".repeat(64);
-    for (request, status, code) in [
-        (Request::get("/v1/nothing"), 404, "not_found"),
-        (Request::get("/v1/requests"), 405, "bad_request"),
-        (Request::post("/v1/queue", ""), 405, "bad_request"),
-        (Request::get("/v1/queue?x=1"), 400, "bad_request"),
-        (Request::post(format!("/v1/queue/{id}/confirm"), "{}"), 400, "bad_request"),
-        (Request::post(format!("/v1/queue/{id}/confirm"), ""), 404, "not_found"),
-        (Request::get(format!("/v1/requests/{id}/status")), 404, "not_found"),
-    ] {
-        let what = format!("{request:?} {status}");
-        assert_eq!(raw(&d, request).await, (status, code.into(), None), "{what}");
-    }
-    let port = d.origin().rsplit(':').next().expect("port").to_owned();
-    let auth = format!("Authorization: Bearer {}", key(0));
-    for (headers, status) in [
-        (format!("Host: 127.0.0.1:{port}\r\n{auth}"), "200"),
-        (format!("Host: localhost\r\n{auth}"), "200"),
-        (format!("Host: example.org\r\n{auth}"), "403"),
-        (format!("Host: 127.0.0.1:1\r\n{auth}"), "403"),
-        (format!("Host: 127.0.0.1\r\nOrigin: null\r\n{auth}"), "403"),
-        ("Host: 127.0.0.1".into(), "401"),
-        (format!("Host: 127.0.0.1\r\n{auth}\r\n{auth}"), "401"),
-    ] {
-        let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.expect("connect");
-        let call = format!("GET /v1/queue HTTP/1.1\r\nConnection: close\r\n{headers}\r\n\r\n");
-        s.write_all(call.as_bytes()).await.expect("write");
-        let mut reply = String::new();
-        s.read_to_string(&mut reply).await.expect("read");
-        assert_eq!(reply.split(' ').nth(1), Some(status), "{headers}");
-    }
-}
-
-#[tokio::test]
-async fn one_name_stands_for_one_content() {
-    let d = FakeDoor::start().await;
-    d.set_limits(Limits { open: 1, ..Limits::default() });
-    let (id, _) = submit(&d, "a", "one").await.expect("submit");
-    assert_eq!(submit(&d, "a", "two").await, Err(Error::Conflict));
-    // before the limits, and whatever the blanks in the JSON
-    assert_eq!(submit(&d, "a", "one").await, Ok((id, false)));
-    assert_eq!(post(&d, r#"{"json": {"v" :1},"text":"one","idempotency_key":"a"}"#).await.0, 200);
-    assert_eq!(submit(&d, "b", "one").await, Err(Error::LimitOpen));
-}
+// --- the fake keeps the contract; more of it in tests/real_door ---
 
 #[tokio::test]
 async fn the_windows_slide() {

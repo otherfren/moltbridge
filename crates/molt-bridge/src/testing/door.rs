@@ -23,7 +23,6 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::json::object_bytes;
 
 pub const KEY_ID: &str = "0123456789abcdef";
 const CONTENT_MAX: usize = 65_536;
@@ -214,6 +213,8 @@ struct Root {
     about: Option<String>,
     digest: [u8; 32],
     closed: Option<(Closed, u64)>,
+    /// Number of the decision that closed it.
+    decision: u64,
     cancel: bool,
     /// Answers let out, the one that holds included.
     released: Vec<String>,
@@ -225,6 +226,7 @@ struct Message {
     content: Content,
     about: Option<String>,
     sent: u64,
+    decision: u64,
     confirmed: bool,
 }
 
@@ -262,6 +264,7 @@ struct State {
     barriers: Vec<Held>,
     calls: Vec<Call>,
     minted: u64,
+    decisions: u64,
 }
 
 pub struct FakeDoor {
@@ -311,6 +314,7 @@ impl FakeDoor {
             barriers: Vec::new(),
             calls: Vec::new(),
             minted: 0,
+            decisions: 0,
         }));
         let server = tokio::spawn(serve(listener, state.clone(), addr.port()));
         FakeDoor { addr, state, server }
@@ -412,12 +416,25 @@ impl FakeDoor {
         self.lock().slow = slow;
     }
 
+    /// How long what is closed stays.
+    pub fn set_retention(&self, keep: Duration) {
+        self.lock().retention = keep.as_secs();
+    }
+
     /// The key now good, and the one before for `overlap` more.
     pub fn renew(&self, secret: &str, overlap: Duration) {
         let mut s = self.lock();
         let until = s.now() + overlap.as_secs();
         let old = std::mem::replace(&mut s.secret, secret.into());
         s.previous = Some((old, until));
+    }
+
+    /// The key is gone for good, and what is open under it.
+    pub fn revoke(&self) {
+        let mut s = self.lock();
+        (s.secret, s.previous) = (String::new(), None);
+        let now = s.now();
+        s.roots.iter_mut().filter(|r| r.closed.is_none()).for_each(|r| r.closed = Some((Closed::Discarded, now)));
     }
 
     pub fn discard(&self, id: &str) {
@@ -458,8 +475,9 @@ impl FakeDoor {
 
     fn close(&self, id: &str, how: Closed) {
         let mut s = self.lock();
-        let now = s.now();
-        s.root(id).closed = Some((how, now));
+        let (now, decision) = (s.now(), s.decide());
+        let r = s.root(id);
+        (r.closed, r.decision) = (Some((how, now)), decision);
     }
 
     /// A message of the DAO's own; returns its id.
@@ -470,8 +488,8 @@ impl FakeDoor {
     pub fn message_with(&self, about: Option<&str>, text: Option<&str>, json: Option<Value>) -> String {
         let content = Content { text: text.map(str::to_owned), json };
         let mut s = self.lock();
-        let (id, sent) = (s.mint("message"), s.now());
-        s.messages.push(Message { id: id.clone(), content, about: about.map(str::to_owned), sent, confirmed: false });
+        let (id, sent, decision) = (s.mint("message"), s.now(), s.decide());
+        s.messages.push(Message { id: id.clone(), content, about: about.map(str::to_owned), sent, decision, confirmed: false });
         id
     }
 
@@ -597,6 +615,11 @@ impl State {
         hex(&hash(&[what.as_bytes(), &self.minted.to_le_bytes()]))
     }
 
+    fn decide(&mut self) -> u64 {
+        self.decisions += 1;
+        self.decisions
+    }
+
     fn root(&mut self, id: &str) -> &mut Root {
         self.roots.iter_mut().find(|r| r.taken.id == id).expect("a request of this door")
     }
@@ -624,7 +647,8 @@ impl State {
     }
 
     fn read(body: &[u8]) -> Done<Submission<'_>> {
-        object_bytes(body).ok_or_else(|| Refusal::malformed("malformed"))
+        // the real one also takes the fields as an array, by position
+        serde_json::from_slice(body).map_err(|_| Refusal::malformed("malformed"))
     }
 
     /// The order of the checks is part of the contract.
@@ -723,7 +747,7 @@ impl State {
         wait_for(times, self.limits.per_hour, HOUR, now)?;
         let taken = Taken { id, idempotency_key: idem, text, json, received_at: now, key: key.into() };
         let about = s.about;
-        self.roots.push(Root { taken, salt: fresh, about, digest, closed: None, cancel: false, released: Vec::new(), confirmed: HashSet::new() });
+        self.roots.push(Root { taken, salt: fresh, about, digest, closed: None, decision: 0, cancel: false, released: Vec::new(), confirmed: HashSet::new() });
         let r = self.roots.last().expect("just added");
         self.held(r).map(|v| (201, v))
     }
@@ -801,7 +825,7 @@ impl State {
                     continue;
                 }
                 let until = at + self.retention;
-                found.push((*at, json!({
+                found.push((r.decision, json!({
                     "answer_id": answer_id, "available_until": until, "id": r.taken.id, "type": "answer",
                 })));
             }
@@ -811,9 +835,9 @@ impl State {
             if let Some(about) = m.about.as_ref().filter(|_| !self.terse) {
                 v["about"] = json!(about);
             }
-            found.push((m.sent, v));
+            found.push((m.decision, v));
         }
-        found.sort_by_key(|(at, _)| *at);
+        found.sort_by_key(|(decision, _)| *decision);
         let entries: Vec<Value> = found.into_iter().map(|(_, v)| v).take(QUEUE_MAX).collect();
         json!({"entries": entries, "poll_after_seconds": self.poll_after})
     }
@@ -852,10 +876,21 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, port: u16) {
 
 type Reply = Result<Response<Full<Bytes>>, io::Error>;
 
+/// For any method anywhere.
+fn wrong_method(allow: &str) -> Reply {
+    let body = Refusal::malformed("method not allowed").body().to_string();
+    let mut r = reply(405, None, body)?;
+    r.headers_mut().insert(header::ALLOW, allow.parse().expect("methods"));
+    Ok(r)
+}
+
 fn reply(status: u16, retry_after: Option<u64>, body: String) -> Reply {
     let mut r = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
     if let Some(secs) = retry_after {
         r = r.header(header::RETRY_AFTER, secs);
+    }
+    if status == 401 {
+        r = r.header(header::WWW_AUTHENTICATE, "Bearer");
     }
     Ok(r.body(Full::from(body)).expect("reply"))
 }
@@ -915,6 +950,9 @@ async fn answer(
     n: usize,
 ) -> Reply {
     let refuse = |r: Refusal| reply(r.status, r.retry_after, r.body().to_string());
+    if head.method == Method::OPTIONS {
+        return wrong_method("GET, POST");
+    }
     if !from_here(head, port) {
         return refuse(Refusal::new(403, "forbidden"));
     }
@@ -923,7 +961,7 @@ async fn answer(
         None => return refuse(Refusal::new(404, "not_found")),
     };
     if head.method != allow {
-        return refuse(Refusal { status: 405, ..Refusal::malformed("method not allowed") });
+        return wrong_method(allow.as_str());
     }
     let fault = lock(state).faults.iter_mut().find(|(r, _)| *r == route).and_then(|(_, all)| all.pop_front());
     let after = match fault {
@@ -1009,15 +1047,19 @@ fn route(path: &str) -> Option<(Method, Route, String)> {
 }
 
 fn from_here(head: &Parts, port: u16) -> bool {
+    let port = format!(":{port}");
     let ours = |name: &str| {
-        let port = format!(":{port}");
+        let name = name.to_ascii_lowercase();
         ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| {
             name.strip_prefix(own).is_some_and(|rest| rest.is_empty() || rest == port)
         })
     };
     let mut hosts = head.headers.get_all(header::HOST).iter();
     let host = hosts.next().filter(|_| hosts.next().is_none()).and_then(|v| v.to_str().ok());
-    host.is_some_and(ours) && head.uri.authority().is_none() && !head.headers.contains_key(header::ORIGIN)
+    host.is_some_and(ours)
+        && head.uri.authority().is_none_or(|a| ours(a.as_str()))
+        && !head.headers.contains_key(header::ORIGIN)
+        && head.headers.get_all("sec-fetch-site").iter().all(|v| v == "none")
 }
 
 /// Whether a whole number in `raw` does not fit 64 bits. `raw` is valid JSON.
