@@ -36,8 +36,10 @@ of the Telegram URL: no URL is ever logged.
 
 **Intake.** Batch and new offset are one commit; Telegram is told only by the
 next poll. Offset = last received + 1, never a maximum: ids restart at random
-after a quiet week. After six quiet days the poll carries no offset until something
-arrives, because one just above the new ids would discard them. Each update is parsed
+after a quiet week. From one hour before six quiet days are over, the poll carries no
+offset until something arrives, because one just above the new ids would discard them:
+the last update may have been a day old when it came, and Telegram applies the offset
+again at the end of a poll. Each update is parsed
 alone. Unknown senders and groups leave nothing on disk but the id and time of the
 update. A customer who blocks the bot is marked as gone until they unblock it or write
 again; an operator's block stays through both.
@@ -52,7 +54,11 @@ with unchanged text is skipped. A message without text is submitted with
 A message is built only once every earlier one of the same customer has its request id
 or was refused for good, so an edit or reply to one of them always finds the id. An
 unknown target is left out. `sent_at` of an edit is the time of the edit. New messages
-of a customer who is blocked or gone wait until they are active again.
+of a customer who is blocked or gone wait until they are active again; that is checked
+in the commit that stores the body.
+
+A message that may be on its way cannot be closed: the wish is stored and carried out
+once the door has said what became of it. If it was taken, its request id is stored too.
 
 **Door replies.**
 
@@ -65,15 +71,30 @@ of a customer who is blocked or gone wait until they are active again.
 | `paused` | hold submits, keep reading the queue |
 | `invalid_key` | stop door calls, alert, keep taking updates |
 | `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
-| 404 to a status | repeat the stored body once and look at once; 404 again is terminal, reported |
+| 404 to a status | repeat the stored body once and look before all else; 404 again is terminal, reported, also after a restart. The request id stays |
 | 404 or 403 to a submit | the door serves no REST here: all calls wait, with backoff |
 | anything unknown | same body, with backoff, reported |
 
+Only JSON objects count as replies; a refusal of Telegram that also carries a result is
+uncertain. Of foreign words no error shows more than a code or reason known to this build.
+
 Discarded requests never appear in the queue: poll open requests in turn, below
-half the poll budget. After a key renewal an unconfirmed body is repeated with
-the secret it was first sent with; once the door refuses that one, with the newest,
-which finds the stored request at the same door. A key with another id is refused.
-After `invalid_key` for the newest key only a newer key, a restart or the operator
+half the poll budget. Submits and due status polls take turns, and so do status and
+queue polls when both wait. A poll budget of 1 or 2 is refused: no status poll would
+stay below half of it.
+
+After a key renewal a body is repeated only with the secret it was first sent with,
+because another one can make a second request. That secret is kept until the message
+is closed. Once the door refuses it:
+
+| The body | Bridge |
+|---|---|
+| was refused for certain at every try | goes with the newest key |
+| may have been taken | `undecided`, alert: the operator closes it or sends it with the newest key. Later messages of the customer wait |
+| was taken, then 404 | closed as lost, reported |
+
+`busy`, `not_synced` and unknown refusals are not certain. A key with another id is
+refused. After `invalid_key` for the newest key only a newer key, a restart or the operator
 starts the calls again.
 
 **Fairness.** One FIFO per customer, round robin, at most 2 open requests and a
@@ -124,7 +145,7 @@ Each step: red tests first, review by Codex, findings fixed, green commit.
 5. **Answers.** Tests: every crash point gives at most one request and one
    message; blocked customer; split at 4095, 4096, 4097 and surrogate pairs.
 6. **Operator commands** over a local socket: setup, run, status, invite, block,
-   resolve. Test: no token or key in any log line.
+   resolve (uncertain parts and undecided messages). Test: no token or key in any log line.
 7. **Real door.** Two `moltd` nodes and `dev_relay`; the fake door's contract
    tests run against it too. Setup guide.
 

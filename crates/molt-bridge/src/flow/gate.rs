@@ -207,6 +207,18 @@ mod tests {
     }
 
     #[test]
+    fn a_free_place_goes_at_once_to_whoever_was_not_last() {
+        let now = Instant::now();
+        let g = gate(3);
+        for (at, what) in [(0, Poll::Status), (1, Poll::Queue), (2, Poll::Queue)] {
+            g.poll(what, now + at * SECOND).expect("free");
+        }
+        assert_eq!(g.poll(Poll::Queue, now + 3 * SECOND), Err(now + WINDOW));
+        assert_eq!(g.poll(Poll::Status, now + 3 * SECOND), Err(now + WINDOW));
+        assert_eq!(g.poll(Poll::Status, now + WINDOW), Ok(()), "though the queue waits as well");
+    }
+
+    #[test]
     fn a_place_kept_for_one_who_never_comes_is_given_back() {
         let now = Instant::now();
         let g = gate(3);
