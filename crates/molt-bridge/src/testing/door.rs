@@ -457,6 +457,10 @@ impl State {
         if !self.synced {
             return Err(Refusal::not_synced());
         }
+        let malformed = |_| Refusal::malformed("malformed");
+        if route == Route::Submit {
+            serde_json::from_slice::<Submission>(body).map_err(malformed)?;
+        }
         if self.mode == Mode::Off || (self.mode == Mode::Paused && route == Route::Submit) {
             return Err(Refusal::after(503, "paused", HOUR));
         }

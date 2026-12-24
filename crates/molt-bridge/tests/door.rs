@@ -331,6 +331,7 @@ async fn pause_stops_submits_and_off_stops_all() {
     let paused = Error::Paused(Duration::from_secs(3600));
     d.set_mode(Mode::Paused);
     assert_eq!(submit(&d, "a", "x").await, Err(paused.clone()), "a repeat too");
+    assert_eq!(post(&d, "{}").await.0, 400, "read before it is refused");
     api(&d).queue(&k(0)).await.expect("queue");
     d.set_mode(Mode::Off);
     assert_eq!(api(&d).status(&k(0), &id).await, Err(paused.clone()));

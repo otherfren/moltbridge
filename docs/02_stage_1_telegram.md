@@ -1,6 +1,6 @@
 # Stage 1: one Telegram bot
 
-Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net) and 3 (Telegram and intake) built, the rest not. Implements the first part of
+Status: PLAN, decided 2026-12-24, steps 1 (store), 2 (net), 3 (Telegram and intake) and 4 (submit) built, the rest not. Implements the first part of
 [MoltBridge](01_moltbridge.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
@@ -49,6 +49,11 @@ kind, customer (name, username, user id), time, and the request an edit or reply
 with unchanged text is skipped. A message without text is submitted with
 `omitted` and its caption.
 
+A message is built only once every earlier one of the same customer has its request id
+or was refused for good, so an edit or reply to one of them always finds the id. An
+unknown target is left out. `sent_at` of an edit is the time of the edit. New messages
+of a customer who is blocked or gone wait until they are active again.
+
 **Door replies.**
 
 | Reply | Bridge |
@@ -60,11 +65,16 @@ with unchanged text is skipped. A message without text is submitted with
 | `paused` | hold submits, keep reading the queue |
 | `invalid_key` | stop door calls, alert, keep taking updates |
 | `too_large`, `bad_request`, `conflict` | terminal, reported; text is never shortened |
-| 404 after submit | repeat the stored body once |
+| 404 to a status | repeat the stored body once and look at once; 404 again is terminal, reported |
+| 404 or 403 to a submit | the door serves no REST here: all calls wait, with backoff |
+| anything unknown | same body, with backoff, reported |
 
 Discarded requests never appear in the queue: poll open requests in turn, below
 half the poll budget. After a key renewal an unconfirmed body is repeated with
-the secret it was first sent with; a key with another id is refused.
+the secret it was first sent with; once the door refuses that one, with the newest,
+which finds the stored request at the same door. A key with another id is refused.
+After `invalid_key` for the newest key only a newer key, a restart or the operator
+starts the calls again.
 
 **Fairness.** One FIFO per customer, round robin, at most 2 open requests and a
 quarter of the hourly budget each, 100 messages or 1 MiB waiting. Anything over
@@ -76,7 +86,8 @@ No parsed reply after the first byte, or 5xx, is **uncertain**: report, do not
 repeat, hold later parts. An answer with only `json`, or a DAO message without
 `about`, has no recipient: report it, leave it unconfirmed.
 
-**Deletion.** Customer text goes once the request is terminal and its answer
+**Deletion.** A request without an answer loses its text and body as it closes; the
+reason stays. Otherwise customer text goes once the request is terminal and its answer
 settled; the request map after 30 days.
 
 ## Crash points
