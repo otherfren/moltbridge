@@ -1,4 +1,4 @@
-//! The seven ignored tests use real moltd nodes. See docs/development.md for programs and commands.
+//! The eight ignored tests use real moltd nodes. See docs/development.md for programs and commands.
 
 #[path = "real_door/bridge.rs"]
 mod bridge;
