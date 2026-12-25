@@ -80,8 +80,13 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
         Standing::Old => return Err(restored()),
     }
 
+    let bridge = Arc::new(bridge(config, store, bot)?);
+    block_on(serve(bridge, marker))?
+}
+
+pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Bridge> {
     let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, bot.token);
-    let bridge = Arc::new(Bridge {
+    Ok(Bridge {
         telegram: Arc::new(telegram.map_err(|e| Fail::new(e.to_string()))?),
         door: Arc::new(consulate::Api::new(config.door_client().map_err(Fail::operator)?)),
         gate: Arc::new(Gate::new(config.limits.polls_per_minute).map_err(|e| Fail::operator(e.to_string()))?),
@@ -91,15 +96,21 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
         waits: Waits::default(),
         node: Default::default(),
         started: Instant::now(),
+        dropped: Default::default(),
+        storage_state: Default::default(),
+        disk: |dir| {
+            let s = rustix::fs::statvfs(dir).ok()?;
+            Some((s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)))
+        },
         config,
-    });
-    block_on(serve(bridge, marker))?
+    })
 }
 
 async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
     let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
     let socket = socket::Socket::bind(&b.config.socket).await?;
+    b.storage();
     log::info("ready")
         .with("version", env!("CARGO_PKG_VERSION"))
         .with("telegram_over", if b.config.tor.is_some() { "tor" } else { "direct" })
@@ -109,7 +120,7 @@ async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     let handler = b.clone();
     let mut all = std::pin::pin!(async {
         tokio::try_join!(
-            telegram_updates(&b, stopped.clone()),
+            telegram_updates(&b, stopped.clone(), Default::default()),
             submits(&b, stopped.clone()),
             answers(&b, stopped.clone()),
             marker.follow(&b.store, stopped.clone()),
@@ -136,7 +147,9 @@ async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
 
 /// Nothing is polled before Telegram has said that the token is this bot's. A renewed one is
 /// checked already: what was asked with the old one no longer counts.
-async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+async fn telegram_updates(
+    b: &Bridge, mut stop: watch::Receiver<bool>, pace: telegram::Pace,
+) -> Result<(), store::Error> {
     let mut pause = Duration::from_secs(1);
     let mut renewed = b.checked.subscribe();
     loop {
@@ -180,16 +193,20 @@ async fn telegram_updates(b: &Bridge, mut stop: watch::Receiver<bool>) -> Result
         pause = (pause * 2).min(Duration::from_secs(60));
     }
     b.waits.clear("bot_check");
-    let poller = telegram::Poller::new(b.telegram.clone(), b.store.clone(), Default::default());
+    let poller = telegram::Poller::new(b.telegram.clone(), b.store.clone(), pace);
     let report = |e: telegram::Event| {
         log::updates(&e).write();
         match &e {
             telegram::Event::Failed { error, pause } => b.waits.telegram("updates", error, *pause),
             telegram::Event::Stuck { pause, .. } => b.waits.telegram("updates", "telegram: unreadable updates", *pause),
-            telegram::Event::Batch { .. } => b.waits.clear("updates"),
+            telegram::Event::Batch { result, .. } => {
+                let dropped = result.dropped.iter().map(|d| d.count).sum();
+                b.dropped.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+                b.waits.clear("updates");
+            }
         }
     };
-    poller.run(stop, report).await
+    poller.run(stop, || b.storage().reason.is_none(), report).await
 }
 
 async fn submits(b: &Bridge, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
@@ -227,3 +244,6 @@ async fn answers(b: &Bridge, stop: watch::Receiver<bool>) -> Result<(), store::E
     };
     answers.run(stop, report).await
 }
+
+#[cfg(test)]
+mod tests;

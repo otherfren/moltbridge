@@ -1786,3 +1786,57 @@ async fn protection_changes_leave_customers_and_links_alone() {
     b.question().await;
     run.stop().await;
 }
+
+#[tokio::test]
+async fn storage_warning_allows_intake() {
+    let mut b = Bench::new().await;
+    b.also("[storage]\nmin_free_mb = 1000000000\n");
+    b.setup().await;
+    let run = b.start("warning").await;
+    b.admit().await;
+    b.question().await;
+    let s = b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    assert_eq!(s["storage"]["state"], "warning");
+    assert_eq!(s["storage"]["budget"], 10240u64 << 20);
+    assert!(s["storage"]["reason"].is_null());
+    let file = s["storage"]["file"].as_u64().expect("blocks");
+    let payload = s["storage"]["payload"].as_u64().expect("payload");
+    assert_eq!(s["storage"]["used"], file.min(2 * payload));
+    assert_eq!(s["storage"]["disk_min_free"], 1000000000u64 << 20);
+    assert!(s["storage"]["disk_free"].is_u64());
+    assert_eq!(s["dropped_since_start"], 0);
+    assert_eq!(s["messages"]["oldest_waiting_s"], Value::Null);
+    let shown = b.good(&["status"]).await;
+    assert!(shown.contains("storage") && shown.contains("warning") && !shown.contains("oldest"));
+    assert_eq!(run.log().matches("storage_warning").count(), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn storage_backlog_and_run_drops() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("first").await;
+    b.admit().await;
+    b.question().await;
+    b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 2).await;
+    let now = b.status().await["now"].as_i64().expect("clock");
+    b.telegram.post(&b.anna(), json!({"date": now + 3600, "text": "later"}));
+    let s = b.until_status("waiting", |s| s["messages"]["new"] == 1).await;
+    assert_eq!(s["messages"]["oldest_waiting_s"], 0);
+    b.telegram.post(&b.anna(), json!({"date": now - 900, "edit_date": now - 60, "text": "edited"}));
+    for _ in 0..99 {
+        b.telegram.post(&b.anna(), json!({"date": now - 10, "text": "waiting"}));
+    }
+    let s = b.until_status("cap", |s| s["dropped"] == 1).await;
+    assert_eq!(s["dropped_since_start"], 1);
+    assert_eq!(s["messages"]["oldest_waiting_s"], s["now"].as_i64().expect("clock") - now + 60);
+    assert!(b.good(&["status"]).await.contains("oldest"));
+    run.stop().await;
+    let run = b.start("second").await;
+    let s = b.status().await;
+    assert_eq!(s["dropped"], 1);
+    assert_eq!(s["dropped_since_start"], 0);
+    run.stop().await;
+}

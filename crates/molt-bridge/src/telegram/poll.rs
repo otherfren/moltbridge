@@ -26,11 +26,15 @@ pub struct Pace {
     /// First pause after a failure; doubles up to `longest`.
     pub first: Duration,
     pub longest: Duration,
+    pub storage: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { poll: Duration::from_secs(45), first: Duration::from_secs(1), longest: Duration::from_secs(60) }
+        Pace {
+            poll: Duration::from_secs(45), first: Duration::from_secs(1),
+            longest: Duration::from_secs(60), storage: Duration::from_secs(10),
+        }
     }
 }
 
@@ -65,10 +69,18 @@ impl Poller {
 
     /// Runs until `stop` is true or its sender is gone. Only the store ends it with an
     /// error; what Telegram does is reported and tried again.
-    pub async fn run(&self, mut stop: watch::Receiver<bool>, mut report: impl FnMut(Event)) -> Result<(), store::Error> {
+    pub async fn run(
+        &self, mut stop: watch::Receiver<bool>, room: impl Fn() -> bool, mut report: impl FnMut(Event),
+    ) -> Result<(), store::Error> {
         let mut limit = LIMIT;
         let mut failures = 0;
         loop {
+            if !room() {
+                if unless(&mut stop, tokio::time::sleep(self.pace.storage)).await.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
             // read back every time: only what is committed can be confirmed
             let cursor = self.store.cursor()?;
             let fresh = |c: &Cursor| (self.clock)().abs_diff(c.received_at) <= QUIET.as_secs();
@@ -87,6 +99,7 @@ impl Poller {
                     let (received, unreadable) = (batch.updates.len() + batch.unreadable, batch.unreadable);
                     limit = limit.saturating_mul(2).min(LIMIT);
                     match batch.next_offset {
+                        Some(_) if !room() => self.pace.storage,
                         Some(next) => {
                             failures = 0;
                             let cursor = Cursor { offset: next, received_at: (self.clock)() };

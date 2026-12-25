@@ -75,7 +75,7 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
 fn fresh(path: &Path, from: &ReadTransaction, sealer: &Sealer, original: Option<Complete>) -> Result<(Lineage, Value)> {
     put_made(path, false, |_, fresh| {
         let copy = builder().create(fresh)?;
-        let tx = Tx { tx: begin_write(&copy)?, sealer, has_news: Cell::new(false) };
+        let tx = Tx { tx: begin_write(&copy)?, sealer, has_news: Cell::new(false), delta: Cell::new(0) };
         let sha256 = rows(from, sealer, Some(&tx.tx))?;
         if let Some(mark) = &original {
             if mark.sha256 != sha256 {

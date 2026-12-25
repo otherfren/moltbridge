@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -53,6 +53,7 @@ pub struct Store {
     // after `db`: fields drop in order, the lock goes last
     pub(super) _lock: Lock,
     commits: watch::Sender<u64>,
+    payload: AtomicU64,
     /// Off while opening: an old copy must not count itself up to date.
     counting: AtomicBool,
     #[cfg(feature = "testing")]
@@ -113,6 +114,7 @@ impl Store {
         let to = begin_write(&copy.db)?;
         backup::rows(&self.db.begin_read()?, &self.sealer, Some(&to))?;
         to.commit()?;
+        copy.payload.store(copy.sum_rows()?, Ordering::Relaxed);
         Ok(copy)
     }
 
@@ -134,13 +136,35 @@ impl Store {
             db,
             _lock: lock,
             commits: watch::Sender::new(0),
+            payload: AtomicU64::new(0),
             counting: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
+        store.payload.store(store.sum_rows()?, Ordering::Relaxed);
         store.settle_interrupted_sends()?;
         store.counting.store(true, Ordering::Relaxed);
         Ok(store)
+    }
+
+    pub fn payload(&self) -> u64 {
+        self.payload.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn sum_rows(&self) -> Result<u64> {
+        let tx = self.db.begin_read()?;
+        let mut bytes = 0;
+        for t in Table::ALL {
+            for row in tx.open_table(definition(t))?.iter()? {
+                let (k, v) = row?;
+                bytes += (k.value().len() + v.value().len()) as u64;
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn file_bytes(dir: &Path) -> Option<u64> {
+        fs::metadata(dir.join(DB_FILE)).ok().map(|m| m.blocks() * 512)
     }
 
     // --- bot and door keys ---
@@ -271,8 +295,7 @@ impl Store {
                 decode::<Invite>(tx.sealer, Table::Invites, k.value(), v.value())?;
                 k.value().to_vec()
             };
-            table.remove(key.as_slice())?;
-            Ok(())
+            tx.remove_key(&mut table, &key)
         })
     }
 
@@ -609,7 +632,7 @@ impl Store {
     }
 
     fn begin(&self) -> Result<Tx<'_>> {
-        Ok(Tx { tx: begin_write(&self.db)?, sealer: &self.sealer, has_news: Cell::new(false) })
+        Ok(Tx { tx: begin_write(&self.db)?, sealer: &self.sealer, has_news: Cell::new(false), delta: Cell::new(0) })
     }
 
     fn commit(&self, tx: Tx) -> Result<()> {
@@ -623,6 +646,7 @@ impl Store {
             unwind();
         }
         tx.tx.commit()?;
+        self.payload.fetch_add(tx.delta.get() as u64, Ordering::Relaxed);
         self.commits.send_modify(|n| *n += 1);
         #[cfg(feature = "testing")]
         if self.crash.commit(true) {
@@ -671,6 +695,7 @@ pub(crate) struct Tx<'a> {
     pub(super) tx: WriteTransaction,
     pub(super) sealer: &'a Sealer,
     has_news: Cell<bool>,
+    delta: Cell<i64>,
 }
 
 /// What a reply can read and change.
@@ -784,14 +809,25 @@ impl Tx<'_> {
         let plain =
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Malformed(t.name()))?);
         let blob = self.sealer.seal(t, &k, &plain)?;
-        self.tx.open_table(definition(t))?.insert(k.as_slice(), blob.as_slice())?;
+        let mut table = self.tx.open_table(definition(t))?;
+        let old = table.insert(k.as_slice(), blob.as_slice())?;
+        let change = match old {
+            Some(v) => blob.len() as i64 - v.value().len() as i64,
+            None => (k.len() + blob.len()) as i64,
+        };
+        self.delta.set(self.delta.get() + change);
         self.has_news.set(true);
         Ok(())
     }
 
     pub(super) fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
         let k = self.sealer.record_key(t, id);
-        if self.tx.open_table(definition(t))?.remove(k.as_slice())?.is_some() {
+        self.remove_key(&mut self.tx.open_table(definition(t))?, &k)
+    }
+
+    fn remove_key(&self, table: &mut redb::Table<&[u8], &[u8]>, k: &[u8]) -> Result<()> {
+        if let Some(v) = table.remove(k)? {
+            self.delta.set(self.delta.get() - (k.len() + v.value().len()) as i64);
             self.has_news.set(true);
         }
         Ok(())
@@ -807,8 +843,7 @@ impl Tx<'_> {
             }
         }
         for k in gone {
-            table.remove(k.as_slice())?;
-            self.has_news.set(true);
+            self.remove_key(&mut table, &k)?;
         }
         Ok(())
     }
@@ -1224,3 +1259,7 @@ fn check_schema(tx: &redb::ReadTransaction, sealer: &Sealer) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/full.rs"]
+mod full;

@@ -1,0 +1,97 @@
+use serde::Serialize;
+
+pub(super) const MB: u64 = 1024 * 1024;
+const RESERVE: u64 = 64 * MB;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum State {
+    #[default]
+    Ok,
+    Warning,
+    Paused(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Reason {
+    Budget,
+    Disk,
+}
+
+#[derive(Serialize)]
+pub(super) struct Storage {
+    #[serde(skip)]
+    pub state: State,
+    #[serde(rename = "state")]
+    name: &'static str,
+    pub reason: Option<Reason>,
+    payload: u64,
+    pub used: u64,
+    file: Option<u64>,
+    budget: u64,
+    remaining: u64,
+    disk_free: Option<u64>,
+    disk_min_free: Option<u64>,
+}
+
+pub(super) fn measure(
+    payload: u64, file: Option<u64>, budget: u64, disk_min_free: Option<u64>, disk_free: Option<u64>, before: State,
+) -> Storage {
+    let used = payload.saturating_mul(2).min(file.unwrap_or(u64::MAX));
+    let at = |percent: u128| u128::from(used) * 100 >= u128::from(budget) * percent;
+    let paused = matches!(before, State::Paused(_));
+    let warned = before != State::Ok;
+    let low = disk_free.zip(disk_min_free).is_some_and(|(free, min)| {
+        if warned { u128::from(free) * 10 <= u128::from(min) * 11 } else { free < min }
+    });
+    let state = if disk_free.is_some_and(|free| free < RESERVE || paused && free <= 80 * MB) {
+        State::Paused(Reason::Disk)
+    } else if at(if paused { 85 } else { 90 }) {
+        State::Paused(Reason::Budget)
+    } else if low || at(if warned { 75 } else { 80 }) {
+        State::Warning
+    } else {
+        State::Ok
+    };
+    let (name, reason) = match state {
+        State::Ok => ("ok", None),
+        State::Warning => ("warning", None),
+        State::Paused(why) => ("paused", Some(why)),
+    };
+    let room = (budget - budget / 10).saturating_sub(used);
+    let remaining = match (reason, disk_free) {
+        (Some(_), _) => 0,
+        (_, Some(free)) => room.min(free.saturating_sub(RESERVE)),
+        _ => room,
+    };
+    Storage { state, name, reason, payload, used, file, budget, remaining, disk_free, disk_min_free }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use State::*;
+
+    #[test]
+    fn storage_edges() {
+        let budget = Paused(Reason::Budget);
+        let disk = Paused(Reason::Disk);
+        for (previous, used, free, next) in [
+            (Ok, 799, 100, Ok), (Ok, 800, 100, Warning),
+            (Ok, 899, 100, Warning), (Ok, 900, 100, budget),
+            (budget, 850, 120, budget), (budget, 849, 120, Warning),
+            (Warning, 750, 120, Warning), (Warning, 749, 120, Ok),
+            (Ok, 0, 99, Warning), (Ok, 0, 64, Warning), (Ok, 0, 63, disk),
+            (disk, 0, 80, disk), (disk, 0, 81, Warning),
+            (Warning, 0, 110, Warning), (Warning, 0, 111, Ok),
+            (disk, 900, 120, budget), (budget, 0, 63, disk), (disk, 0, 120, Ok),
+        ] {
+            let s = measure(used, Some(used), 1000, Some(100 * MB), Some(free * MB), previous);
+            assert_eq!(s.state, next, "{previous:?} {used} {free}");
+        }
+        let s = measure(401, None, 1000, None, None, disk);
+        assert_eq!((s.used, s.remaining, s.state), (802, 98, Warning));
+        let s = measure(20, Some(80), 1000, None, Some(64 * MB + 3), Ok);
+        assert_eq!((s.used, s.remaining), (40, 3));
+    }
+}

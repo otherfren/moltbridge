@@ -1544,6 +1544,7 @@ fn day(seed: u64) -> BTreeMap<&'static str, String> {
     w.run();
     w.judge();
     w.store.check_records().expect("consistent records");
+    assert_eq!(w.store.payload(), w.store.sum_rows().expect("raw sum"));
     w.oracle.broken
 }
 

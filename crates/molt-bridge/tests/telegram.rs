@@ -19,8 +19,10 @@ use tokio::sync::watch;
 const SECOND: Duration = Duration::from_secs(1);
 const DAY: Duration = Duration::from_secs(86_400);
 const SECRET: &str = "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
-const PACE: Pace =
-    Pace { poll: Duration::from_secs(1), first: Duration::from_millis(10), longest: Duration::from_millis(40) };
+const PACE: Pace = Pace {
+    poll: SECOND, first: Duration::from_millis(10), longest: Duration::from_millis(40),
+    storage: Duration::from_millis(10),
+};
 
 struct Place {
     _tmp: tempfile::TempDir,
@@ -104,7 +106,7 @@ async fn run(t: &FakeTelegram, s: &Arc<Store>, done: impl Fn(&[Event]) -> bool) 
     let (stop, stopped) = watch::channel(false);
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let task = tokio::spawn(async move { poller.run(stopped, move |e| sink.lock().expect("events").push(e)).await });
+    let task = tokio::spawn(async move { poller.run(stopped, || true, move |e| sink.lock().expect("events").push(e)).await });
     let start = Instant::now();
     while !done(&events.lock().expect("events")) {
         let so_far = || format!("{:?}", events.lock().expect("events"));
@@ -436,7 +438,7 @@ async fn a_poll_never_carries_the_offset_across_the_quiet_week() {
     let polls = Pace { poll: 45 * SECOND, ..PACE };
     let poller = Poller::new(Arc::new(api(&t)), s.clone(), polls).with_clock(t.clock());
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(async move { poller.run(stopped, |_| {}).await });
+    let task = tokio::spawn(async move { poller.run(stopped, || true, |_| {}).await });
     waiting.notified().await;
     // the week ends during the poll, and the ids start again just below the offset
     t.advance(30 * SECOND);
@@ -776,7 +778,7 @@ async fn a_batch_the_store_refuses_is_never_confirmed() {
     let s = Arc::new(Store::create(&p.data, &p.key).expect("create"));
     t.message(&aurelia(), "one");
     let (_stop, stopped) = watch::channel(false);
-    let ended = Poller::new(Arc::new(api(&t)), s.clone(), PACE).run(stopped, |_| {}).await;
+    let ended = Poller::new(Arc::new(api(&t)), s.clone(), PACE).run(stopped, || true, |_| {}).await;
     assert!(ended.is_err(), "{ended:?}");
     assert_eq!((t.pending().len(), t.polls().len(), t.polls()[0].offset), (1, 1, None));
 }
@@ -813,7 +815,7 @@ async fn a_stop_ends_a_long_poll_and_a_pause_at_once() {
     let (stop, stopped) = watch::channel(false);
     drop(stop);
     let polls = t.polls().len();
-    Poller::new(Arc::new(api(&t)), s, PACE).run(stopped, |_| {}).await.expect("store");
+    Poller::new(Arc::new(api(&t)), s, PACE).run(stopped, || true, |_| {}).await.expect("store");
     assert_eq!(t.polls().len(), polls, "no owner, no poll");
 }
 
@@ -880,4 +882,39 @@ async fn the_fake_keeps_the_queue_rules() {
     tokio::time::timeout(Duration::from_secs(5), arrived).await.expect("the poll never arrived");
     poll(None, 100).await.expect("poll");
     assert_eq!(old.await.expect("task").err(), Some(Error::Conflict));
+}
+
+#[tokio::test]
+async fn pressure_during_a_long_poll_repeats_the_batch() {
+    let (t, p) = (FakeTelegram::start().await, Place::new());
+    let s = Arc::new(p.create());
+    invite(&t, &s, &aurelia());
+    step(&t, &s).await;
+    let offset = s.offset().expect("offset");
+    let (room, available) = watch::channel(true);
+    let (asked, mut checks) = watch::channel(0);
+    let (started, mut polls) = watch::channel(0);
+    t.on_poll(move |_| started.send_modify(|n| *n += 1));
+    let poller = Poller::new(Arc::new(api(&t)), s.clone(), PACE).with_clock(t.clock());
+    let room_left = move || {
+        asked.send_modify(|n| *n += 1);
+        *available.borrow()
+    };
+    let (stop, stopped) = watch::channel(false);
+    let test = async {
+        polls.changed().await.expect("long poll");
+        room.send_replace(false);
+        t.message(&aurelia(), "waiting");
+        drop(checks.wait_for(|n| *n >= 3).await.expect("checked again"));
+        assert_eq!(s.offset().expect("unchanged"), offset);
+        assert!(s.inbox().expect("empty").is_empty());
+        assert_eq!(*polls.borrow(), 1);
+        room.send_replace(true);
+        drop(polls.wait_for(|n| *n >= 3).await.expect("confirmed"));
+        stop.send_replace(true);
+    };
+    let work = async { tokio::join!(poller.run(stopped, room_left, |_| {}), test).0.expect("poller") };
+    tokio::time::timeout(5 * SECOND, work).await.expect("recovery");
+    assert_eq!(t.polls()[2].offset, offset);
+    assert_eq!(texts(&s), ["waiting"]);
 }

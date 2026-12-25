@@ -1,6 +1,8 @@
 //! What the running bridge does for its operator.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,7 @@ use tokio::sync::{watch, Mutex};
 use super::config::Config;
 use super::log::{self, word};
 use super::waits::{Replied, Waits};
-use super::check;
+use super::{check, storage};
 use crate::flow::gate::{Access, Gate, Poll};
 use crate::store::{
     self, is_full, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
@@ -66,6 +68,9 @@ pub(super) struct Bridge {
     /// What the node last said of its check, and when.
     pub node: Mutex<Option<(Instant, i64, Protection)>>,
     pub started: Instant,
+    pub dropped: AtomicU64,
+    pub disk: fn(&Path) -> Option<(u64, u64)>,
+    pub storage_state: std::sync::Mutex<storage::State>,
 }
 
 /// The reply, or why nothing was done.
@@ -127,6 +132,26 @@ impl Bridge {
             }
             Err(why) => json!({"ok": false, "error": why}),
         }
+    }
+
+    pub(super) fn storage(&self) -> storage::Storage {
+        use storage::State::*;
+        let dir = &self.config.data_dir;
+        let (free, total) = (self.disk)(dir).unzip();
+        let min = self.config.min_free.or_else(|| total.map(|n| (n / 10).min(1024 * storage::MB)));
+        let mut state = self.storage_state.lock().expect("storage state");
+        let s = storage::measure(self.store.payload(), Store::file_bytes(dir), self.config.budget, min, free, *state);
+        if *state != s.state {
+            *state = s.state;
+            let line = match s.state {
+                Ok => log::info("storage_ok"),
+                Warning => log::warn("storage_warning"),
+                Paused(reason) => log::alert("storage_paused").with("reason", word(reason)),
+            };
+            let free = free.map_or_else(|| "unknown".into(), |n| n.to_string());
+            line.with("used", s.used).with("free", free).write();
+        }
+        s
     }
 
     /// Read for the operator alone: no message waits for it or depends on it.
@@ -211,7 +236,11 @@ impl Bridge {
                 && states.get(&m.chat_id) == Some(&CustomerState::Blocked)
         };
         let shelf = self.store.shelf()?;
-        let last_hour = unix_now() - 3600;
+        let time = unix_now();
+        let last_hour = time - 3600;
+        let oldest = inbox.iter()
+            .filter(|m| m.report.is_none() && matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided))
+            .map(|m| m.edit_date.unwrap_or(m.date)).min();
         let mut report = node.json();
         report["asked_at"] = json!(asked);
         let warn = !states.is_empty() && !matches!(node, Protection::On { .. });
@@ -220,8 +249,11 @@ impl Bridge {
             "warnings": if warn { json!(["unproven"]) } else { json!([]) },
             "version": env!("CARGO_PKG_VERSION"),
             "up": self.started.elapsed().as_secs(),
-            "now": unix_now(),
+            "now": time,
+            "storage": self.storage(),
+            "dropped_since_start": self.dropped.load(Ordering::Relaxed),
             "messages": {
+                "oldest_waiting_s": oldest.map(|at| time.saturating_sub(at).max(0)),
                 "new": count(InboxState::New),
                 "submitting": count(InboxState::Submitting),
                 "undecided": count(InboxState::Undecided),
