@@ -49,6 +49,13 @@ pub(super) fn text(request: &Request, reply: &Value) -> String {
     }
 }
 
+pub(super) fn setup(reply: &Value) -> String {
+    format!(
+        "{}\nThis node: {}.\nIt speaks for no other: look at every node whose agents read requests.",
+        plain(&reply["done"]), plain(&reply["node"]["text"]),
+    )
+}
+
 fn counts(v: &Value, names: &[&str]) -> String {
     names.iter().map(|n| format!("{} {n}", v[*n])).collect::<Vec<_>>().join(", ")
 }
@@ -63,6 +70,9 @@ fn status(s: &Value) -> String {
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
     rows.push(("telegram", contact("telegram")));
     rows.push(("door", contact("door")));
+    if s["node"].is_object() {
+        rows.push(("this node", plain(&s["node"]["text"])));
+    }
     rows.push(("messages", counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"])));
     rows.push(("requests", format!(
         "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],

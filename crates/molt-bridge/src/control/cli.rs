@@ -155,7 +155,8 @@ fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
         Command::Setup { token_file, api_key_file } => {
-            return setup::setup(&config, token_file.as_deref(), api_key_file.as_deref());
+            let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
+            return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });
         }
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},

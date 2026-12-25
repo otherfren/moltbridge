@@ -71,6 +71,8 @@ pub enum Route {
     Queue,
     Message,
     Confirm,
+    /// Unknown until [`FakeDoor::set_report`], as in an older version.
+    Capabilities,
 }
 
 /// What goes wrong with one call, before or after the door acted on it.
@@ -254,6 +256,7 @@ struct State {
     /// What the queue says.
     poll_after: u64,
     faults: Vec<(Route, VecDeque<Fault>)>,
+    report: Option<Value>,
     roots: Vec<Root>,
     messages: Vec<Message>,
     tombs: Vec<Tomb>,
@@ -304,6 +307,7 @@ impl FakeDoor {
             slow: Duration::ZERO,
             poll_after: 60,
             faults: Vec::new(),
+            report: None,
             roots: Vec::new(),
             messages: Vec::new(),
             tombs: Vec::new(),
@@ -364,6 +368,11 @@ impl FakeDoor {
             let now = s.now();
             s.roots.iter_mut().filter(|r| r.closed.is_none()).for_each(|r| r.closed = Some((Closed::Discarded, now)));
         }
+    }
+
+    /// What the node says of its check. `consulate` follows the mode.
+    pub fn set_report(&self, report: Option<Value>) {
+        self.lock().report = report;
     }
 
     /// Whether REST is served at all; without it every path is unknown.
@@ -641,6 +650,10 @@ impl State {
         self.messages.retain(|m| !over(m.sent));
     }
 
+    fn serves(&self, route: Route) -> bool {
+        self.rest && (route != Route::Capabilities || self.report.is_some())
+    }
+
     fn check_key(&self, key: &str) -> Done<()> {
         let old = self.previous.as_ref().is_some_and(|(k, until)| k == key && self.now() < *until);
         if key == self.secret || old { Ok(()) } else { Err(Refusal::new(401, "invalid_key")) }
@@ -669,7 +682,7 @@ impl State {
             Route::Submit => admit(&mut self.submissions, polls.max(self.limits.per_minute), now)?,
             Route::Confirm => admit(&mut self.confirms, polls, now)?,
             Route::Cancel => {}
-            Route::Status | Route::Result | Route::Queue | Route::Message => admit(&mut self.polls, polls, now)?,
+            Route::Status | Route::Result | Route::Queue | Route::Message | Route::Capabilities => admit(&mut self.polls, polls, now)?,
         }
         match route {
             Route::Submit => self.submit(key, body),
@@ -679,6 +692,13 @@ impl State {
             Route::Queue => Ok((200, self.queue())),
             Route::Message => self.read_message(id).map(|v| (200, v)),
             Route::Confirm => self.confirm(id).map(|v| (200, v)),
+            Route::Capabilities => {
+                let mut v = self.report.clone().ok_or_else(|| Refusal::new(404, "not_found"))?;
+                if self.mode == Mode::Paused {
+                    v["consulate"] = json!("paused");
+                }
+                Ok((200, v))
+            }
         }
     }
 
@@ -956,7 +976,7 @@ async fn answer(
     if !from_here(head, port) {
         return refuse(Refusal::new(403, "forbidden"));
     }
-    let (allow, route, id) = match route(head.uri.path()).filter(|_| lock(state).rest) {
+    let (allow, route, id) = match route(head.uri.path()).filter(|(_, r, _)| lock(state).serves(*r)) {
         Some(found) => found,
         None => return refuse(Refusal::new(404, "not_found")),
     };
@@ -1041,6 +1061,7 @@ fn route(path: &str) -> Option<(Method, Route, String)> {
         ["", "v1", "requests", id, "cancel"] => (Method::POST, Route::Cancel, (*id).into()),
         ["", "v1", "messages", id] => (Method::GET, Route::Message, (*id).into()),
         ["", "v1", "queue"] => (Method::GET, Route::Queue, String::new()),
+        ["", "v1", "capabilities"] => (Method::GET, Route::Capabilities, String::new()),
         ["", "v1", "queue", id, "confirm"] => (Method::POST, Route::Confirm, (*id).into()),
         _ => return None,
     })

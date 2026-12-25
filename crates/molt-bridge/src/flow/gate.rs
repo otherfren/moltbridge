@@ -171,6 +171,18 @@ impl Gate {
         Ok(())
     }
 
+    /// Counts one poll that can be done without; false while it would take the last place.
+    pub fn spare(&self, now: Instant) -> bool {
+        let mut s = self.lock();
+        let used = s.polls.iter().filter(|(at, _)| now.saturating_duration_since(*at) < WINDOW).count();
+        let free = s.until.is_none_or(|t| now >= t) && s.claims.iter().all(|(_, at)| now >= *at + WINDOW);
+        if !free || used + 1 >= self.polls_per_minute {
+            return false;
+        }
+        s.polls.push_back((now, Poll::Queue));
+        true
+    }
+
     /// No poll before `until`.
     pub fn hold(&self, until: Instant) {
         let mut s = self.lock();
@@ -245,6 +257,22 @@ mod tests {
         for (budget, most) in [(3, 1), (4, 1), (5, 2), (6, 2), (7, 3)] {
             assert_eq!(passed(&gate(budget), Poll::Status, 100, now), most, "of {budget}");
         }
+    }
+
+    #[test]
+    fn what_can_be_done_without_takes_no_place_another_needs() {
+        let now = Instant::now();
+        let g = gate(5);
+        assert_eq!((0..9).filter(|_| g.spare(now)).count(), 4);
+        assert_eq!(g.poll(Poll::Queue, now), Ok(()));
+        assert!(g.poll(Poll::Queue, now).is_err());
+        // that one waits, and comes first
+        assert!(!g.spare(now + WINDOW));
+        assert_eq!(g.poll(Poll::Queue, now + WINDOW), Ok(()));
+        assert!(g.spare(now + WINDOW));
+        let held = gate(5);
+        held.hold(now + SECOND);
+        assert!(!held.spare(now) && held.spare(now + SECOND));
     }
 
     #[test]

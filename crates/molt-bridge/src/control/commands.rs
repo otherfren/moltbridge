@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,14 +12,19 @@ use super::config::Config;
 use super::log::{self, word};
 use super::waits::{Replied, Waits};
 use super::check;
-use crate::flow::gate::{Gate, Poll};
+use crate::flow::gate::{Access, Gate, Poll};
 use crate::store::{
     self, is_full, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
 };
+use crate::consulate::{Protection, Why};
 use crate::{consulate, telegram};
 
 /// Ids a reply lists at most of one kind.
 const LISTED: usize = 100;
+/// `status` asks the node again after this.
+const NODE_ASKED: Duration = Duration::from_secs(60);
+/// The same if it did not say.
+const NODE_SILENT: Duration = Duration::from_secs(10);
 const RENEWING: &str = "another renewal is running";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,6 +58,8 @@ pub(super) struct Bridge {
     /// One key or token at a time, or an older one could be stored last.
     pub renewing: Mutex<()>,
     pub waits: Waits,
+    /// What the node last said of its check, and when.
+    pub node: Mutex<Option<(Instant, i64, Protection)>>,
     pub started: Instant,
 }
 
@@ -75,7 +82,14 @@ impl Bridge {
 
     pub async fn answer(self: Arc<Self>, request: Request) -> Value {
         let done = match request {
-            Request::Status {} => self.status().map_err(told),
+            Request::Status {} => {
+                let (asked, node) = self.node().await;
+                self.status().map_err(told).map(|mut s| {
+                    s["node"] = node.json();
+                    s["node"]["asked_at"] = json!(asked);
+                    s
+                })
+            }
             Request::Invite { seconds } => self.invite(seconds),
             Request::Invites {} => self.invites().map_err(told),
             Request::RevokeInvite { id } => self.revoke_invite(id.expose()).map_err(told),
@@ -101,6 +115,33 @@ impl Bridge {
                 reply
             }
             Err(why) => json!({"ok": false, "error": why}),
+        }
+    }
+
+    /// Read for the operator alone: no message waits for it or depends on it.
+    async fn node(&self) -> (i64, Protection) {
+        let mut last = self.node.lock().await;
+        let keep = |p: &Protection| if matches!(p, Protection::Unknown(_)) { NODE_SILENT } else { NODE_ASKED };
+        if let Some((_, asked, p)) = last.as_ref().filter(|(at, _, p)| at.elapsed() < keep(p)) {
+            return (*asked, *p);
+        }
+        let said = self.ask_node().await;
+        *last = Some((Instant::now(), unix_now(), said));
+        (unix_now(), said)
+    }
+
+    async fn ask_node(&self) -> Protection {
+        let Ok(Some(key)) = self.store.current_door_key() else { return Protection::Unknown(Why::InvalidKey) };
+        if self.gate.access(key.generation, Instant::now()) != Access::Free {
+            return Protection::Unknown(Why::InvalidKey);
+        }
+        if !self.gate.spare(Instant::now()) {
+            return Protection::Unknown(Why::RateLimited);
+        }
+        // its own client: a reply to this ends no wait of the others
+        match self.config.door_client() {
+            Ok(http) => consulate::Api::new(http).protection(&key.secret).await,
+            Err(_) => Protection::Unknown(Why::Unreachable),
         }
     }
 

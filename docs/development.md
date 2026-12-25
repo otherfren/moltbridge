@@ -14,6 +14,10 @@ cargo test --locked
 scripts/check-advisories.sh     # before a release; known advisories: deny.toml
 ```
 
+`crates/molt-bridge/tests/capabilities.json` holds the agreed replies of `GET /v1/capabilities` and
+how the bridge reads them. MoltRepublic keeps the same file, byte for byte, as
+`crates/molt-core/tests/capabilities.json`: change both.
+
 ## Real nodes
 
 Run all seven tests before a release and after a Consulate contract change.

@@ -12,7 +12,7 @@ than `/etc/molt-bridge/config.toml`.
 
 | Command, while it runs | |
 |---|---|
-| `status` | counts, waits and why, what needs a decision |
+| `status` | counts, waits and why, what needs a decision, and how this node treats customers' text |
 | `invite --valid 7d` | prints a link that admits one customer. `--json` also gives its id |
 | `invites` | lists open invitation ids and time left, earliest expiry first |
 | `revoke-invite ID` | disables the link. A customer already admitted stays active |
@@ -30,8 +30,13 @@ A command for a part or keys that no longer apply is refused.
 A block does not stop a message already on its way: the door may have it, so it is repeated
 until the door says so, and may reach the DAO only after the block. `status` counts these.
 
-`--json` prints one line for machines. Token and key come from a prompt, from stdin (one line
-each, the token first) or from `--token-file` and `--api-key-file`, never from arguments.
+`--json` prints one line for machines. In `setup` and `status` it holds `node`: `protection`
+is `on`, `off` or `unknown`; beside `on` stands `checker` (`working`, `unavailable`,
+`no_run_yet`, `not_set_up`), beside `unknown` stands `why`. It is about this node only.
+`status` asks the node at most once a minute; `asked_at` says when.
+
+Token and key come from a prompt, from stdin (one line each, the token first) or from
+`--token-file` and `--api-key-file`, never from arguments.
 Such a file must be yours with mode 0600; a pipe is taken as it is, a terminal is asked.
 Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
@@ -46,6 +51,8 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 | `shelf 100 ... Full` | Another program probably uses the same key. Give it its own. Known requests go on |
 | `unclaimed ID unknown request` | Nobody got this text. Tell the members, if it was for one of your customers. Shown only while the DAO still lists it; the log keeps it |
 | `wait ... API key refused` | The key was renewed or revoked: see [below](#renew-the-api-key) |
+
+`this node  protection off` or `unknown`: see [step 4 of the setup](setup_telegram.md#4-set-up-and-start).
 
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
 with exit code 2, you have to change something first, and the log says what; systemd does not
