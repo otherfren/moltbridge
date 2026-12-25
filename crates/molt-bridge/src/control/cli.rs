@@ -139,6 +139,11 @@ pub fn main() -> ExitCode {
         let _ = writeln!(std::io::stderr(), "core dumps cannot be turned off: {e}");
         return ExitCode::from(FAILED);
     }
+    // a library's panic text could quote a record
+    std::panic::set_hook(Box::new(|p| {
+        let at = p.location().map(|l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or_default(), l.line()));
+        super::log::alert("panic").with("at", at.unwrap_or_default()).write();
+    }));
     // key, store and socket are nobody else's
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let cli = match Cli::try_parse() {

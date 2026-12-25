@@ -13,3 +13,7 @@ unwrap_used = "warn"
 # the stores of the tests seal and hash without end
 [profile.test]
 opt-level = 1
+
+# redb's debug allocator walks every page on open, even with quick repair.
+[profile.dev.package.redb]
+debug-assertions = false

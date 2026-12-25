@@ -29,7 +29,7 @@ Three numbers, none of which can stand for another:
 
 | Number | What |
 |---|---|
-| `payload` | bytes of all sealed records. Added up at open, then kept with each commit |
+| `payload` | bytes of all sealed records, kept with each commit. See [Index](#index) |
 | `file` | what the database file takes on the disk. It does not shrink reliably, but reuses what is free inside |
 | `disk_free` | what the filesystem still gives this user |
 
@@ -67,18 +67,23 @@ sealed like the others and written in the same commit as the message:
 
 | Table | Row | For |
 |---|---|---|
-| `unfinished` | each message not closed: all of it but text and body | both loops, `status`, `customers` |
+| `unfinished` | each message neither new nor closed: all of it but text and body | both loops, `status`, `customers` |
+| `waiting` | each chat with new messages: the same of each, in order | the submit loop takes the oldest; `status`, `customers` |
 | `refs` | chat and message id: the requests it became or belongs to | what an edit or a reply refers to |
 | `totals` | one row: messages by state, failed answers, requests taken in the last hour, stored bytes, stamp | limits, `status`, storage |
 
 - Text and body are read for the one message that is sent.
-- The stamp holds the lineage, its commit count, the last sequence number and how many outgoing parts are
-  marked sending and uncertain. If one of them does not match the store at the open, an older build
-  has written: the index is made anew, once, by reading everything. The same if there is none.
-- `payload` counts the rows of all tables but these three.
+- The stamp holds the version of the index, the lineage with its commit count, the last sequence
+  number and how many outgoing parts are marked sending and uncertain. If one of them does not match
+  the store at the open, an older build has written: the index is made anew, once, by reading
+  everything. The same if there is none.
+- `payload` counts the rows of all tables but these four.
 - A backup leaves the index out, so its format stays. A restored store makes it at its first open.
 - `backup` and `doctor` compare it with the messages and name a mismatch. The way out is a backup
   and a restore; a wrong index never stops a backup.
+- Each commit records redb's free pages, so an open reads little, after a kill as well. The check of
+  every page is left to `backup`, `restore` and `doctor`: a start can miss damage on the disk. A
+  damaged newest commit still never brings back the one before.
 
 ## Backup
 
@@ -111,11 +116,12 @@ and no update is read.
 | config, paths, permissions | as `run` would judge them |
 | store | opens, right key, setup finished, marker |
 | storage | the state above |
+| index | matches the messages |
 | telegram | `getMe` over the configured route shows the stored bot |
 | door | takes the key |
 | protection | this node withholds unchecked text |
 
-A running bridge holds the store, so it does the last five itself when asked over its socket.
+A running bridge holds the store, so it does the last six itself when asked over its socket.
 A store that was not closed cleanly is not repaired: its checks are skipped.
 Each result is `ok`, `failed`, or `skipped` with the reason. Exit code 0 if nothing failed, 2 if
 the operator has to change something, else 1.

@@ -67,7 +67,7 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
     if path.try_exists()? {
         return Err(Error::Backup("destination already exists"));
     }
-    let db = builder().open(source)?;
+    let db = checked_builder().open(source)?;
     let tx = db.begin_read()?;
     check_schema(&tx, &sealer)?;
     let index = index::compare(&tx, &sealer, Store::bytes(&tx)?);
@@ -86,7 +86,7 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
 
 fn fresh(path: &Path, from: &ReadTransaction, sealer: &Sealer, original: Option<Complete>) -> Result<(Lineage, Value)> {
     put_made(path, false, |_, fresh| {
-        let copy = builder().create(fresh)?;
+        let copy = checked_builder().create(fresh)?;
         let tx = Tx::new(begin_write(&copy)?, sealer);
         let sha256 = rows(from, sealer, Some(&tx.tx), original.is_none())?;
         if let Some(mark) = &original {
@@ -98,7 +98,7 @@ fn fresh(path: &Path, from: &ReadTransaction, sealer: &Sealer, original: Option<
         }
         tx.tx.commit()?;
         copy.close()?;
-        let db = builder().open_read_only(fresh)?;
+        let db = checked_builder().open_read_only(fresh)?;
         let tx = db.begin_read()?;
         check_schema(&tx, sealer)?;
         let marked = original.is_none();
@@ -118,7 +118,7 @@ pub(crate) fn restore(data: &Path, key: &Path, path: &Path, verify_only: bool) -
     if !fs::metadata(path)?.is_file() {
         return Err(Error::Backup("not a backup"));
     }
-    let db = builder().open_read_only(path)?;
+    let db = checked_builder().open_read_only(path)?;
     let tx = db.begin_read()?;
     check_schema(&tx, &sealer).map_err(|e| match e {
         Error::Unseal(_) => Error::Backup("wrong key"),

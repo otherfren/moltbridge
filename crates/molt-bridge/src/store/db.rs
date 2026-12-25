@@ -5,6 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(test)]
+use std::panic::resume_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -97,7 +100,7 @@ impl Store {
         }
         // redb refuses a half-written file, so a crash must not leave one under the real name
         let made = put_made(&path, false, |_, fresh| {
-            let db = builder().create(fresh)?;
+            let db = startup_builder().create(fresh)?;
             fill(&db, &sealer)?;
             Ok(db.close()?)
         });
@@ -105,14 +108,14 @@ impl Store {
             Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Error::Exists,
             e => e,
         })?;
-        Self::start(sealer, builder().open(path)?, lock)
+        Self::start(sealer, startup_builder().open(path)?, lock)
     }
 
     /// Without files, for tests that write very often.
     #[cfg(test)]
     pub(crate) fn in_memory() -> Result<Self> {
         let sealer = Sealer::new(&[7; 32]);
-        let db = builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let db = startup_builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         fill(&db, &sealer)?;
         Self::start(sealer, db, Lock(File::open("/dev/null")?))
     }
@@ -136,7 +139,16 @@ impl Store {
         }
         let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
-        Self::start(sealer, builder().open(path)?, lock)
+        let open = AssertUnwindSafe(|| Self::start(sealer, startup_builder().open(path)?, lock));
+        catch_unwind(open).unwrap_or_else(|panic| {
+            #[cfg(test)]
+            if panic.is::<super::Killed>() {
+                resume_unwind(panic);
+            }
+            // redb panics on some damaged pages
+            drop(panic);
+            Err(Error::Db(Box::new(redb::Error::Corrupted("damaged page".to_owned()))))
+        })
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
@@ -197,7 +209,7 @@ impl Store {
             Some(store) => store.db.begin_read()?,
             None => {
                 _lock = lock(dir)?;
-                db = builder().open_read_only(path)?;
+                db = checked_builder().open_read_only(path)?;
                 db.begin_read()?
             }
         };
@@ -1256,12 +1268,11 @@ fn fill(db: &Database, sealer: &Sealer) -> Result<()> {
     Ok(tx.commit()?)
 }
 
-/// With one phase redb falls back to the commit before a damaged one, which would
-/// turn `sending` into `pending`; with two it refuses to open. Header byte 9, which
-/// names the newest commit slot, has no checksum: damage there still goes unnoticed.
+/// Two phases prevent fallback from a damaged sending commit to pending. Header byte 9 is still unchecked.
 pub(super) fn begin_write(db: &Database) -> Result<WriteTransaction> {
     let mut tx = db.begin_write()?;
     tx.set_two_phase_commit(true);
+    tx.set_quick_repair(true);
     Ok(tx)
 }
 
@@ -1306,10 +1317,17 @@ pub(super) fn check_data_dir(dir: &Path, me: u32) -> Result<()> {
     Ok(())
 }
 
-fn builder() -> Builder {
+// Use the allocator state saved at commit so a restart need not read every page.
+fn startup_builder() -> Builder {
     let mut b = Database::builder();
-    // without the check a damaged file may panic instead of failing
-    b.set_cache_size(CACHE_BYTES).set_check_integrity_on_open(true);
+    b.set_cache_size(CACHE_BYTES);
+    b
+}
+
+// A backup, restore or stopped doctor must find damage even on pages it would never use.
+fn checked_builder() -> Builder {
+    let mut b = startup_builder();
+    b.set_check_integrity_on_open(true);
     b
 }
 

@@ -991,6 +991,49 @@ async fn paths_that_fall_together_are_refused_before_anything_is_written() {
     b.setup().await;
 }
 
+fn damage_leaf(path: &Path, table: &str) {
+    let rows = sealed_rows(path);
+    let (_, key) = rows.keys().find(|(t, _)| t == table).expect("row");
+    let mut bytes = fs::read(path).expect("file");
+    // A one-record redb leaf has two end offsets before its key. Make the value run off the page.
+    let mut changed = false;
+    for page in bytes.chunks_exact_mut(4096) {
+        if page[12..].starts_with(key) {
+            page[8..12].fill(0xff);
+            changed = true;
+        }
+    }
+    assert!(changed);
+    fs::write(path, bytes).expect("damage");
+}
+
+#[tokio::test]
+async fn damage_at_open_is_an_operator_error() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    damage_leaf(&b.path("data/bridge.redb"), "totals");
+    let out = b.run(&["run"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(find(&out.stderr, "store: database: DB corrupted"));
+    assert!(!find(&out.stderr, "panicked") && !find(&out.stderr, "backtrace"));
+}
+
+#[tokio::test]
+async fn a_late_panic_is_private() {
+    use molt_bridge::store::{Customer, CustomerState, Private, Profile, Store, TelegramId};
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
+    let profile = Profile { first_name: Private::new(FIRST), last_name: None, username: None };
+    store.add_customer(&Customer { user_id: TelegramId(ANNA), state: CustomerState::Active, profile }).expect("add");
+    drop(store);
+    damage_leaf(&b.path("data/bridge.redb"), "customers");
+    let out = b.run(&["run"]).await;
+    assert_eq!(out.status.code(), Some(101));
+    assert!(find(&out.stderr, "level=alert event=panic"));
+    assert!(!find(&out.stderr, "panicked") && !find(&out.stderr, "backtrace"));
+}
+
 #[tokio::test]
 async fn what_only_the_operator_can_repair_ends_with_2() {
     let mut b = Bench::new().await;
@@ -2051,6 +2094,10 @@ async fn doctor_after_crash() {
     assert_eq!(report["store"]["result"], "skipped");
     assert!(report["store"]["detail"].as_str().expect("detail").contains("start the bridge once"));
     assert!(before == fs::read(path).expect("unchanged"));
+    // the way it names: this one checks every page and may repair
+    let file = b.path("archive");
+    let report = b.good(&["backup", file.to_str().expect("path"), "--json"]).await;
+    assert_eq!(serde_json::from_str::<Value>(&report).expect("json")["index"], "ok");
 }
 
 #[tokio::test]

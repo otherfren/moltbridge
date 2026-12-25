@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -415,6 +416,19 @@ fn child() {
             Err(_) => std::process::exit(8),
             Ok(_) => std::process::exit(0),
         },
+        "measure" => {
+            let rchar = || {
+                let io = fs::read_to_string("/proc/self/io").expect("io");
+                io.lines().find_map(|l| l.strip_prefix("rchar: ")).expect("rchar").parse::<u64>().expect("bytes")
+            };
+            let before = rchar();
+            let s = Store::open(&data, &key).expect("open");
+            let read = rchar() - before;
+            let file = fs::metadata(data.join(DB_FILE)).expect("size").len();
+            assert!(s.payload() >= 4 << 20);
+            println!("read={read} file={file}");
+            assert!(read < file / 10, "read={read} file={file}");
+        }
         "short key" => {
             use rustix::process::{setrlimit, Resource, Rlimit};
             // the write past it kills, as a crash in the middle
@@ -435,15 +449,50 @@ fn child() {
     }
 }
 
-fn run_child(p: &Place, step: &str) -> std::process::ExitStatus {
-    Command::new(std::env::current_exe().expect("exe"))
+fn child_command(p: &Place, step: &str) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().expect("exe"));
+    cmd
         .args(["--exact", "store::tests::child", "--ignored"])
         .env("MB_DATA", &p.data)
         .env("MB_KEY", &p.key)
-        .env("MB_STEP", step)
+        .env("MB_STEP", step);
+    cmd
+}
+
+fn run_child(p: &Place, step: &str) -> std::process::ExitStatus {
+    child_command(p, step)
         .output()
         .expect("child")
         .status
+}
+
+fn large_store() -> Place {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a1", &["part"])).expect("answer");
+    let text = "x".repeat(256 << 10);
+    let batch: Vec<_> = (11..27).map(|i| msg(i, &text)).collect();
+    s.commit_batch(27, &batch).expect("batch");
+    p
+}
+
+fn measure_open(p: &Place) {
+    let status = child_command(p, "measure").arg("--nocapture").status().expect("child");
+    assert!(status.success());
+}
+
+#[test]
+fn open_after_stop_reads_little() {
+    measure_open(&large_store());
+}
+
+#[test]
+fn open_after_kill_reads_little() {
+    let p = large_store();
+    let status = run_child(&p, "sending");
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(6));
+    measure_open(&p);
 }
 
 #[test]
@@ -475,7 +524,9 @@ fn a_damaged_newest_commit_never_brings_back_the_one_before() {
         let mut bad = new.clone();
         bad[at] ^= 0xff;
         fs::write(&file, &bad).expect("damage");
-        Store::open(&p.data, &p.key).ok().map(|s| marks(&s, "a1")[0])
+        let s = Store::open(&p.data, &p.key).ok()?;
+        // a read may only now meet the damage
+        catch_unwind(AssertUnwindSafe(|| s.answer("a1"))).ok()?.ok()?.map(|o| o.parts[0].mark)
     };
 
     assert_eq!(marks(&p.open(), "a1"), [PartMark::Uncertain], "undamaged");

@@ -13,6 +13,10 @@ Restart the service after installing the binary. An older running bridge rejects
 client's `invite` with `malformed request`, even without the option. The upgraded service
 checks requests from older clients as usual, with no override.
 
+The first start after the upgrade reads the whole store once and makes an index; at 1 GB that takes
+minutes. To go back, stop the service, install the older binary and start it: it opens the same
+store. The next upgrade makes the index anew.
+
 ## Commands
 
 | Command | |
@@ -69,7 +73,11 @@ Use `--offline` to skip network checks. A running bridge answers over its local 
 
 Read the report on stdout, or use `--json`. Exit code 2 means you need to change something,
 1 means try again later and 0 means no check failed. Look for `skipped` too. Before setup
-there is no store to check. After an unclean stop, start the bridge once to recover the store.
+there is no store to check.
+
+A normal start does not read the whole store, so it can miss damage on the disk. `backup` reads
+and checks every page, `doctor` too if the bridge was stopped cleanly; after a kill or a power cut
+it says `skipped`. If the bridge does not stay up, make a [backup](#backup-and-restore): it names damage.
 
 ## What `status` may ask you for
 

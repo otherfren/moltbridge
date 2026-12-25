@@ -34,7 +34,7 @@ async fn full_disk_replays_only_uncommitted_updates() {
     let file = File::options().read(true).write(true).open(data.join(DB_FILE)).expect("file");
     let full = Arc::new(AtomicBool::new(false));
     let backend = Failing { file: redb::backends::FileBackend::new(file), full: full.clone() };
-    let db = builder().create_with_backend(backend).expect("database");
+    let db = startup_builder().create_with_backend(backend).expect("database");
     let s = Store::start(unlock(&data, &key).expect("unlock"), db, lock(&data).expect("lock")).expect("start");
     let s = Arc::new(s);
     t.message(&who, "one");

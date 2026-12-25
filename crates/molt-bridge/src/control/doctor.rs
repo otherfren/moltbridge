@@ -56,7 +56,7 @@ impl Report {
                 self.skip("not set up yet");
             }
             Err(Error::Db(e)) if matches!(*e, redb::Error::RepairAborted) => {
-                self.skip("store not closed cleanly - start the bridge once");
+                self.skip("store not closed cleanly - start the bridge once, or make a backup, which checks it");
             }
             Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
             other => self.inspect(&config, None, marker, other?, offline).await?,
