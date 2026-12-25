@@ -1,3 +1,5 @@
+pub(crate) mod backup;
+
 use std::cell::Cell;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
@@ -108,14 +110,8 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn copy(&self) -> Result<Self> {
         let copy = Self::in_memory()?;
-        let (from, to) = (self.db.begin_read()?, begin_write(&copy.db)?);
-        for t in Table::ALL {
-            let mut table = to.open_table(definition(t))?;
-            for row in from.open_table(definition(t))?.iter()? {
-                let (k, v) = row?;
-                table.insert(k.value(), v.value())?;
-            }
-        }
+        let to = begin_write(&copy.db)?;
+        backup::rows(&self.db.begin_read()?, &self.sealer, Some(&to))?;
         to.commit()?;
         Ok(copy)
     }
@@ -132,7 +128,7 @@ impl Store {
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
-        check_schema(&db, &sealer)?;
+        check_schema(&db.begin_read()?, &sealer)?;
         let store = Self {
             sealer,
             db,
@@ -1180,9 +1176,9 @@ fn schema_value(sealer: &Sealer) -> Result<Vec<u8>> {
     Ok([version.as_slice(), &sealer.seal(Table::Meta, SCHEMA_KEY, &version)?].concat())
 }
 
-fn check_schema(db: &Database, sealer: &Sealer) -> Result<()> {
+fn check_schema(tx: &redb::ReadTransaction, sealer: &Sealer) -> Result<()> {
     let bad = Error::Malformed("meta");
-    let table = db.begin_read()?.open_table(definition(Table::Meta))?;
+    let table = tx.open_table(definition(Table::Meta))?;
     let Some(value) = table.get(SCHEMA_KEY)? else { return Err(bad) };
     let Some((version, sealed)) = value.value().split_first_chunk::<4>() else { return Err(bad) };
     let found = u32::from_le_bytes(*version);

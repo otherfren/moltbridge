@@ -14,10 +14,10 @@ use super::records::{
 use super::seal::{Private, Table, TelegramId};
 use super::{Error, Result};
 
-const LINEAGE: &[u8] = b"lineage";
+pub(super) const LINEAGE: &[u8] = b"lineage";
 /// Of a setup that has not got to its end.
 const FIRST_LINEAGE: &[u8] = b"first_lineage";
-const BOT_NAME: &[u8] = b"bot_name";
+pub(super) const BOT_NAME: &[u8] = b"bot_name";
 
 /// Tells one state from an older copy of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

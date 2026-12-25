@@ -165,7 +165,7 @@ impl Config {
 }
 
 /// Without links and dots, also if its end does not exist yet.
-fn real(path: &Path) -> PathBuf {
+pub(super) fn real(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     for part in path.components() {

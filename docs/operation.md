@@ -77,26 +77,43 @@ a key with another id. Stop the bridge, move `/var/lib/molt-bridge` and
 
 ## Backup and restore
 
-Back up `/var/lib/molt-bridge` while the bridge is stopped, and
-`/var/lib/molt-bridge-key/store.key` at another place. One is useless without the other.
-Leave out the file `marker`: by it the bridge notices an old state.
+Choose a new file outside the data directory, writable by the bridge user.
 
 ```sh
 sudo systemctl stop molt-bridge
-sudo tar -C /var/lib -czf bridge-state.tar.gz molt-bridge
-sudo install -m 600 /var/lib/molt-bridge-key/store.key store.key.backup
+sudo -u molt-bridge molt-bridge backup FILE
 sudo systemctl start molt-bridge
 ```
 
-To restore, put both back with owner `molt-bridge` and mode 0600 for the key. The bridge
-refuses to start, because an old state can send messages and requests a second time. If you
-accept that:
+Keep a copy of `key_file` in a separate safe place. If you lose the key, you lose the entire backup
+and must set up a new bridge and invite every customer again. Leave the marker out of backups.
+Restoring it with the store can hide a rollback.
+
+Verify regularly, including with the separately stored key. This works while the bridge runs
+and needs no network. Omit `--key-file KEY` to use the configured key.
 
 ```sh
-sudo systemctl stop molt-bridge
-sudo -u molt-bridge molt-bridge run --accept-restored-state    # Ctrl-C once it is ready
-sudo systemctl start molt-bridge
+sudo -u molt-bridge molt-bridge restore FILE --verify --key-file KEY
 ```
+
+### Recovery after losing the host
+
+1. Make sure the old bridge cannot start again. Install MoltBridge on the new machine and
+   leave the service stopped.
+2. Recreate the config with an empty data directory. Put the key at `key_file`, owned by
+   `molt-bridge` with mode 0600. Skip `setup`.
+3. Run `sudo -u molt-bridge molt-bridge restore FILE`. Check the age and the counts under
+   `may repeat`. Requests and deliveries can repeat. Telegram updates older than 24 hours are gone.
+4. With a missing marker, an older backup or another lineage, accept the risk explicitly with
+   `sudo -u molt-bridge molt-bridge run --accept-restored-state`. Press Ctrl-C once ready.
+   Skip this step for a current backup.
+5. Run `sudo systemctl start molt-bridge`, then `sudo -u molt-bridge molt-bridge status`
+   and check uncertain deliveries and undecided messages.
+
+For earlier tar archives, unpack the stopped store into the empty data directory by hand, then
+follow steps 4 and 5.
+
+### Copies
 
 Never run two copies of one bridge. A second bridge, for another bot, needs its own config with
 its own `data_dir`, `key_file` and `marker_file`: `setup` refuses a marker that exists.

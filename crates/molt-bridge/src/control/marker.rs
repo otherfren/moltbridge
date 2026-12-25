@@ -68,10 +68,14 @@ impl Marker {
         }
     }
 
+    pub fn marked(&self) -> Done<Option<Lineage>> {
+        Ok(self.read().map_err(failed)?.as_deref().and_then(parse))
+    }
+
     /// Before the first commit after the open.
     pub fn standing(&self, store: &Store) -> Done<Standing> {
         let Some(stored) = store.lineage()? else { return Ok(Standing::New) };
-        let marked = self.read().map_err(failed)?.as_deref().and_then(parse);
+        let marked = self.marked()?;
         let current = marked.is_some_and(|m| m.id == stored.id && m.commits <= stored.commits);
         Ok(if current { Standing::Current } else { Standing::Old })
     }
@@ -143,4 +147,27 @@ fn failed(e: io::Error) -> Fail {
 fn parse(text: &str) -> Option<Lineage> {
     let (id, commits) = text.strip_prefix(HEAD)?.strip_prefix(' ')?.strip_suffix('\n')?.split_once(' ')?;
     Some(Lineage { id: id.to_owned(), commits: commits.parse().ok()? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lagging_marker_still_counts_as_current() {
+        let dir = tempfile::tempdir().expect("directory");
+        let marker = Marker::new(&dir.path().join("marker")).expect("marker");
+        let store = Store::in_memory().expect("store");
+        marker.start(&store).expect("start");
+        marker.update(&store).expect("mark");
+        assert_eq!(marker.standing(&store).expect("equal"), Standing::Current);
+        store.create_invite(1, 2).expect("commit");
+        assert_eq!(marker.standing(&store).expect("ahead"), Standing::Current);
+        let earlier = store.copy().expect("copy");
+        store.create_invite(2, 3).expect("commit");
+        marker.update(&store).expect("mark");
+        assert_eq!(marker.standing(&earlier).expect("behind"), Standing::Old);
+        marker.start(&earlier).expect("accept");
+        assert_eq!(marker.standing(&store).expect("other lineage"), Standing::Old);
+    }
 }

@@ -1546,3 +1546,158 @@ fn the_cap_counts_bytes_and_goes_with_the_customer() {
 
 mod answers;
 mod operator;
+
+#[test]
+fn backup_accepts_a_closed_body_without_its_old_generation() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("bridge_bot").expect("bot name");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    let key = open_request(&s);
+    s.store_answer(&answer("a", &["pending"])).expect("answer");
+    for key in ["second", "third"] {
+        s.add_door_key(&door_key(key)).expect("renew");
+    }
+    assert!(s.door_key(1).expect("generation").is_none());
+    let m = s.message(&key).expect("read").expect("message");
+    assert_eq!(m.state, InboxState::Closed);
+    assert_eq!(m.body.expect("body").key_generation, 1);
+    s.check_records().expect("retired generation");
+}
+
+#[test]
+fn backup_checks_links_counts_and_setup() {
+    let s = Store::in_memory().expect("store");
+    s.set_up(&Bot { id: 42, token: Private::new(TOKEN) }, "bot", &Private::new(KEY), false).expect("setup");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    s.add_customer(&customer(CHAT)).expect("customer");
+    let key = open_request(&s);
+    s.store_answer(&answer("a", &["pending"])).expect("answer");
+    s.commit_batch(12, &[msg(2, TEXT)]).expect("waiting");
+    let waiting = s.inbox().expect("inbox").pop().expect("waiting");
+    s.store_body(&waiting.key, &Private::new("{}"), 1).expect("body");
+    s.create_invite(1, 2).expect("invite");
+    s.shelve(&NewAnswer { request_id: "unknown".into(), ..answer("b", &["later"]) }).expect("shelf");
+    s.check_records().expect("valid");
+    let id = CHAT.to_le_bytes();
+    for (table, name) in [
+        (Table::Inbox, key.as_str().as_bytes()), (Table::Requests, b"r1"), (Table::Outbox, b"a"),
+        (Table::Customers, &id), (Table::Meta, b"outgoing"), (Table::Meta, b"lineage"),
+        (Table::Meta, b"bot_name"), (Table::Meta, b"bot"), (Table::Meta, b"door_keys"),
+    ] {
+        let copy = s.copy().expect("copy");
+        copy.write(|tx| tx.remove(table, name)).expect("remove");
+        assert!(copy.check_records().is_err(), "missing {table:?}");
+    }
+    for table in Table::ALL {
+        let copy = s.copy().expect("copy");
+        let (k, _) = raw_get(&copy, table).pop().expect("row");
+        let blob = copy.sealer.seal(table, &k, b"false").expect("seal");
+        raw_put(&copy, table, &k, &blob);
+        assert!(copy.check_records().is_err(), "malformed {table:?}");
+    }
+    let change = |f: fn(&Tx) -> Result<()>| {
+        let copy = s.copy().expect("copy");
+        copy.write(f).expect("change");
+        assert!(copy.check_records().is_err());
+    };
+    change(|tx| {
+        let id = CHAT.to_le_bytes();
+        let mut c: CustomerRecord = tx.need(Table::Customers, &id, "customer")?;
+        c.waiting_bytes += 1;
+        tx.put(Table::Customers, &id, &c)
+    });
+    change(|tx| {
+        let mut r: RequestRecord = tx.need(Table::Requests, b"r1", "request")?;
+        r.answers.clear();
+        tx.put(Table::Requests, b"r1", &r)
+    });
+    change(|tx| {
+        let inbox = tx.all::<InboxRecord>(Table::Inbox)?;
+        let mut m = inbox.into_iter().find(|m| m.state == InboxState::Submitting).expect("body");
+        m.body.as_mut().expect("body").key_generation = 8;
+        tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)
+    });
+    change(|tx| tx.put(Table::Meta, b"outgoing", &["a", "a"]));
+}
+
+#[test]
+fn backup_allows_reports_to_outlive_their_customer_and_request() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("bridge_bot").expect("bot name");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    let key = open_request(&s);
+    s.end_request(&key, Ended::Expired).expect("expire");
+    let report = s.inbox().expect("messages").pop().expect("report");
+    assert!(report.report.is_some());
+    s.store_body(&report.key, &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&report.key, "r2", 9).expect("taken");
+    assert_eq!(s.clean_up(i64::MAX, &mut Sweep::default(), 10).expect("clean up"), 1);
+    s.check_records().expect("version and report left");
+    s.remove_customer(TelegramId(CHAT)).expect("remove");
+    s.check_records().expect("report left");
+}
+
+#[test]
+fn backup_requires_a_finished_setup_and_a_known_format() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_up(&s.bot().expect("read").expect("bot"), "bot", &Private::new(KEY), false).expect("setup");
+    let file = p.key.with_file_name("archive");
+    drop(s);
+    assert!(backup::make(&p.data, &p.key, &file).is_err());
+    assert!(!file.exists());
+    let s = p.open();
+    s.start_lineage(&s.first_lineage().expect("read").expect("first")).expect("finish");
+    let future = serde_json::json!({"version": 2, "made_at": 1});
+    s.write(|tx| tx.put(Table::Meta, b"backup", &future)).expect("future mark");
+    drop(s);
+    let source = p.data.join(DB_FILE);
+    let err = backup::restore(&p.data, &p.key, &source, true).expect_err("newer format");
+    assert!(err.to_string().contains("newer version"));
+    let (_, report) = backup::make(&p.data, &p.key, &file).expect("fresh mark");
+    assert_ne!(report["made_at"], 1);
+}
+
+#[test]
+fn backup_seals_the_digest_and_detects_a_missing_invite_or_version() {
+    use sha2::{Digest, Sha256};
+
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("bridge_bot").expect("bot name");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    open_request(&s);
+    s.create_invite(1, 2).expect("invite");
+    let mut hash = Sha256::new();
+    for t in Table::ALL {
+        for (k, v) in raw_get(&s, t) {
+            hash.update(t.name());
+            for bytes in [k, v] {
+                hash.update((bytes.len() as u32).to_le_bytes());
+                hash.update(bytes);
+            }
+        }
+    }
+    drop(s);
+    let file = p.key.with_file_name("archive");
+    backup::make(&p.data, &p.key, &file).expect("backup");
+    let original = fs::read(&file).expect("archive");
+    fs::remove_file(p.data.join(DB_FILE)).expect("lose original");
+    for table in [Table::Invites, Table::Versions] {
+        let db = redb::Database::open(&file).expect("open archive");
+        let tx = begin_write(&db).expect("write");
+        tx.open_table(definition(table)).expect("table").pop_first().expect("remove").expect("row");
+        tx.commit().expect("commit");
+        db.close().expect("close");
+        for verify in [true, false] {
+            assert!(backup::restore(&p.data, &p.key, &file, verify).is_err(), "missing {table:?}");
+            assert!(!p.data.join(DB_FILE).exists());
+        }
+        fs::write(&file, &original).expect("reset");
+    }
+    fs::rename(&file, p.data.join(DB_FILE)).expect("inspect archive");
+    let mark: serde_json::Value = p.open().get(Table::Meta, b"backup").expect("read").expect("mark");
+    assert_eq!(mark["sha256"], serde_json::json!(hash.finalize().as_slice()));
+}

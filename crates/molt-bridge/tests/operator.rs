@@ -1300,3 +1300,265 @@ mod prompt {
         assert!(!b.path("data").exists());
     }
 }
+
+fn sealed_rows(path: &Path) -> std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>> {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+    let db = redb::ReadOnlyDatabase::open(path).expect("database");
+    let tx = db.begin_read().expect("read");
+    let mut rows = std::collections::BTreeMap::new();
+    for t in tx.list_tables().expect("tables") {
+        let table: TableDefinition<&[u8], &[u8]> = TableDefinition::new(t.name());
+        for row in tx.open_table(table).expect("table").iter().expect("rows") {
+            let (k, v) = row.expect("row");
+            rows.insert((t.name().to_owned(), k.value().to_vec()), v.value().to_vec());
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn backup_verification_is_isolated() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let archive = b.path("archive");
+    let file = archive.to_str().expect("path");
+    let verify = ["restore", file, "--verify", "--json"];
+    b.bad(&["backup", b.path("data/copy").to_str().expect("path")], 2, "outside").await;
+    b.good(&["backup", file]).await;
+    assert_eq!(archive.metadata().expect("archive").permissions().mode() & 0o777, 0o600);
+    let paths = [b.path("data/bridge.redb"), b.path("keys/store.key"), b.path("keys/store.key.state"), archive.clone()];
+    let snapshot = || paths.each_ref().map(|p| {
+        let modified = p.metadata().expect("file").modified().expect("time");
+        (fs::read(p).expect("read"), modified)
+    });
+    let before = snapshot();
+    let live = sealed_rows(&paths[0]);
+    let report: Value = serde_json::from_str(&b.good(&verify).await).expect("report");
+    assert_eq!(report["state"], "current");
+    assert!(report["made_at"].as_i64().expect("time") > 0);
+    let wrong = b.path("wrong");
+    molt_bridge::store::create_key_file(&wrong).expect("other key");
+    b.bad(&["restore", file, "--verify", "--key-file", wrong.to_str().expect("path")], 2, "wrong key").await;
+    assert!(before == snapshot());
+    fs::remove_dir_all(b.path("data")).expect("lose original");
+    let restored: Value = serde_json::from_str(&b.good(&["restore", file, "--json"]).await).expect("restore");
+    assert_eq!(restored["next"], "molt-bridge run");
+    assert!(sealed_rows(&paths[0]) == live, "restore must leave out the completion record");
+    b.bad(&["backup", file], 2, "exists").await;
+    b.bad(&["restore", file], 2, "exists").await;
+    assert!(fs::read(file).expect("kept") == before[3].0);
+    let run = b.start("live.log").await;
+    b.bad(&["backup", file], 1, "already running").await;
+    b.bad(&["restore", file], 1, "already running").await;
+    b.good(&verify).await;
+    run.stop().await;
+    fs::remove_dir_all(b.path("data")).expect("lose store");
+    fs::remove_file(&paths[2]).expect("lose marker");
+    fs::rename(&paths[1], &wrong).expect("separate key");
+    let checked = b.good(&["restore", file, "--verify", "--key-file", wrong.to_str().expect("path")]).await;
+    assert!(checked.contains("no marker"));
+    assert!(!b.path("data").exists());
+    fs::set_permissions(&wrong, fs::Permissions::from_mode(0o644)).expect("mode");
+    b.bad(&["restore", file, "--verify", "--key-file", wrong.to_str().expect("path")], 2, "0600").await;
+}
+
+#[tokio::test]
+async fn backup_damage_is_never_silent() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    b.admit().await;
+    b.good(&["invite"]).await;
+    let request = b.question().await;
+    b.good(&["block", &ANNA.to_string()]).await;
+    b.door.answer(&request);
+    b.until_status("held", |s| s["answers"]["waiting"] == 1).await;
+    run.stop().await;
+    let file = b.path("archive");
+    let name = file.to_str().expect("path");
+    let verify = ["restore", name, "--verify", "--json"];
+    fs::copy(b.path("data/bridge.redb"), &file).expect("ordinary store");
+    b.bad(&verify, 2, "not a backup").await;
+    fs::remove_file(&file).expect("remove");
+    b.good(&["backup", name]).await;
+    let expected = b.good(&verify).await;
+    let rows = sealed_rows(&file);
+    let mut bytes = fs::read(&file).expect("archive");
+    for n in [0, 9, 320, bytes.len() / 2, bytes.len() - 1] {
+        fs::write(&file, &bytes[..n]).expect("truncate");
+        b.bad(&verify, 2, "damaged").await;
+    }
+    let mut offsets = vec![0, 9, 12, 64, 319, 512, bytes.len() - 1];
+    offsets.extend((0..bytes.len()).step_by(bytes.len() / 24));
+    let samples = offsets.len();
+    for value in rows.values() {
+        let start = bytes.windows(value.len()).position(|v| v == value).expect("sealed value");
+        offsets.push(start + value.len() / 2);
+    }
+    for (n, i) in offsets.into_iter().enumerate() {
+        bytes[i] ^= 1;
+        fs::write(&file, &bytes).expect("change");
+        bytes[i] ^= 1;
+        let out = b.run(&verify).await;
+        if out.status.success() {
+            assert!(n < samples, "accepted a changed row at {i}");
+            assert_eq!(out.stdout, expected.as_bytes(), "report at {i}");
+            assert!(sealed_rows(&file) == rows, "rows at {i}");
+        } else {
+            assert_eq!(out.status.code(), Some(2), "byte {i}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(["damaged", "not a backup", "wrong key", "newer"].iter().any(|e| err.contains(e)), "byte {i}: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn backup_drill_repeats_one_delivery() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("first.log").await;
+    b.admit().await;
+    let request = b.question().await;
+    b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 2).await;
+    let anna = ANNA.to_string();
+    b.good(&["block", &anna]).await;
+    b.door.answer(&request);
+    b.until_status("held", |s| s["answers"]["waiting"] == 1).await;
+    run.stop().await;
+    let archive = b.path("archive");
+    let file = archive.to_str().expect("path");
+    let current: Value = serde_json::from_str(&b.good(&["backup", file, "--json"]).await).expect("backup");
+    assert_eq!(current["may_repeat"]["answers"], 0);
+    let run = b.start("original.log").await;
+    b.good(&["unblock", &anna]).await;
+    until("first delivery", || b.sent() == 1).await;
+    run.stop().await;
+    let marker = b.path("keys/store.key.state");
+    let saved = fs::read(&marker).expect("marker");
+    fs::remove_dir_all(b.path("data")).expect("loss");
+    let old: Value = serde_json::from_str(&b.good(&["restore", file, "--json"]).await).expect("recovery");
+    assert_eq!(old["state"], "older");
+    assert!(old["commits"].as_u64().expect("behind") > 0);
+    assert_eq!(old["customers"], 1);
+    assert_eq!(old["messages"]["open"], 1);
+    assert_eq!(old["may_repeat"], json!({"answers": 1, "messages": 0}));
+    assert_eq!(old["next"], "molt-bridge run --accept-restored-state");
+    assert_eq!(fs::read(&marker).expect("unchanged"), saved);
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+    let run = b.spawn("accepted.log", &["run", "--accept-restored-state"]);
+    until("ready", || run.log().contains("event=ready")).await;
+    b.good(&["unblock", &anna]).await;
+    until("duplicate", || b.sent() == 2).await;
+    let sent = b.telegram.sent();
+    assert!(sent[0].text == sent[1].text && sent[0].chat_id == sent[1].chat_id);
+    run.stop().await;
+    let other: Value = serde_json::from_str(&b.good(&["restore", file, "--verify", "--json"]).await).expect("check");
+    assert_eq!(other["state"], "other");
+    b.good(&["backup", b.path("second").to_str().expect("path")]).await;
+}
+
+#[tokio::test]
+async fn backup_killed_while_writing_never_appears() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let file = b.path("archive");
+    let command = b.command(&["backup", file.to_str().expect("path")]);
+    let out = Command::new("bash").args(["-c", "ulimit -f 8; exec \"$@\"", "child"])
+        .arg(command.get_program()).args(command.get_args()).output().expect("child");
+    assert_eq!(out.status.signal(), Some(Signal::XFSZ.as_raw()), "{}", text(&out));
+    assert!(!file.exists());
+    for entry in fs::read_dir(b.tmp.path()).expect("directory") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|e| e == "new") {
+            b.bad(&["restore", path.to_str().expect("path"), "--verify"], 2, "damaged").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn backup_preserves_sending_and_lineage() {
+    use molt_bridge::store::{Customer, CustomerState, NewAnswer, NewMessage, PartMark, Private, Profile, Store, TelegramId};
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let data = b.path("data");
+    let key = b.path("keys/store.key");
+    let store = Store::open(&data, &key).expect("open");
+    let chat = TelegramId(ANNA);
+    let profile = Profile { first_name: Private::new(FIRST), last_name: None, username: None };
+    store.add_customer(&Customer { user_id: chat, state: CustomerState::Active, profile }).expect("customer");
+    let message = |id| NewMessage {
+        update_id: id, chat_id: chat, message_id: id, date: 1, edit_date: None, reply_to: None,
+        text: Some(Private::new(QUESTION)), omitted: None,
+    };
+    store.commit_batch(4, &[message(1), message(2), message(3)]).expect("batch");
+    let inbox = store.inbox().expect("messages");
+    for m in &inbox[..2] {
+        store.store_body(&m.key, &Private::new("{}"), 1).expect("body");
+    }
+    store.store_request_id(&inbox[0].key, "request", 2).expect("taken");
+    store.store_answer(&NewAnswer {
+        id: "answer".into(), request_id: "request".into(), closes_request: true, parts: vec![Private::new(ANSWER)],
+    }).expect("answer");
+    store.mark_part("answer", 0, PartMark::Sending).expect("sending");
+    let lineage = store.lineage().expect("lineage");
+    drop(store);
+    fs::remove_file(b.path("keys/store.key.state")).expect("lose marker");
+    let file = b.path("archive");
+    let report = b.good(&["backup", file.to_str().expect("path"), "--json"]).await;
+    let report: Value = serde_json::from_str(&report).expect("json");
+    assert_eq!(report["answers"]["uncertain"], 1);
+    assert_eq!(report["state"], "no_marker");
+    assert_eq!(report["messages"]["new"], 1);
+    assert_eq!(report["may_repeat"], json!({"answers": 1, "messages": 2}));
+    for path in [file, data.join("bridge.redb")] {
+        use redb::{ReadableDatabase, ReadableTableMetadata, TableDefinition};
+        let db = redb::ReadOnlyDatabase::open(path).expect("read only");
+        let table: TableDefinition<&[u8], &[u8]> = TableDefinition::new("inbox");
+        assert_eq!(db.begin_read().expect("read").open_table(table).expect("inbox").len().expect("rows"), 3);
+    }
+    assert_eq!(Store::open(&data, &key).expect("open").lineage().expect("lineage"), lineage);
+}
+
+#[tokio::test]
+async fn backup_missing_inputs_need_an_operator() {
+    let mut b = Bench::new().await;
+    let path = b.path("archive");
+    let file = path.to_str().expect("path");
+    b.bad(&["backup", file], 2, "no store").await;
+    b.setup().await;
+    b.bad(&["restore", file, "--verify"], 2, "missing").await;
+    b.good(&["backup", file]).await;
+    fs::remove_file(b.path("keys/store.key")).expect("remove");
+    b.bad(&["restore", file, "--verify"], 2, "key file is missing").await;
+}
+
+#[tokio::test]
+async fn backup_reports_live_store_errors() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let file = b.path("archive");
+    let args = ["backup", file.to_str().expect("path")];
+    let key = b.path("keys/store.key");
+    fs::remove_file(&key).expect("remove");
+    molt_bridge::store::create_key_file(&key).expect("other key");
+    b.bad(&args, 2, "store: record in meta does not open").await;
+    let db = b.path("data/bridge.redb");
+    let mut bytes = fs::read(&db).expect("read");
+    bytes[0] ^= 1;
+    fs::write(&db, bytes).expect("damage");
+    b.bad(&args, 2, "store: database").await;
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn backup_names_inconsistent_live_records() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let file = b.path("archive");
+    fs::remove_file(b.path("data/bridge.redb")).expect("remove");
+    drop(molt_bridge::store::Store::create(&b.path("data"), &b.path("keys/store.key")).expect("unfinished"));
+    b.bad(&["backup", file.to_str().expect("path")], 2, "store: records do not fit together").await;
+    assert!(!file.exists());
+}

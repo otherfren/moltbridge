@@ -19,27 +19,28 @@ pub(crate) fn put(path: &Path, content: &[u8], replace: bool) -> io::Result<()> 
 }
 
 /// The same with what `make` writes, through the open file or its name for now.
-pub(crate) fn put_made<E: From<io::Error>>(
+pub(crate) fn put_made<T, E: From<io::Error>>(
     path: &Path,
     replace: bool,
-    make: impl FnOnce(&File, &Path) -> Result<(), E>,
-) -> Result<(), E> {
+    make: impl FnOnce(&File, &Path) -> Result<T, E>,
+) -> Result<T, E> {
     // nobody else's, whatever lies there
     let mut random = [0u8; 8];
     getrandom::getrandom(&mut random).map_err(io::Error::other)?;
     let new = beside(path, &format!(".{:016x}.new", u64::from_ne_bytes(random)));
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
     let put = || {
-        make(&file, &new)?;
+        let made = make(&file, &new)?;
         file.sync_all()?;
         // no link: a crash before the other name is gone would leave two
         let flags = if replace { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
         renameat_with(CWD, &new, CWD, path, flags).map_err(io::Error::from)?;
-        Ok(())
+        Ok(made)
     };
-    put().inspect_err(|_: &E| drop(fs::remove_file(&new)))?;
+    let made = put().inspect_err(|_: &E| drop(fs::remove_file(&new)))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    Ok(File::open(parent)?.sync_all()?)
+    File::open(parent)?.sync_all()?;
+    Ok(made)
 }
 
 /// Opens or makes a lock file. One of ours is empty: nothing is ever written to it.

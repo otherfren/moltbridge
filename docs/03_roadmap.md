@@ -83,10 +83,10 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 
 Today the operator stops the service to back up the store. The [marker](../crates/molt-bridge/src/control/marker.rs) detects many older states but cannot detect a matching marker restored with the data. See the [operating guide](operation.md).
 
-- [ ] Initially support `backup` with the service stopped. Take an exclusive lock, write to a new destination and mark the archive complete only after verification. Exclude the key and marker.
-- [ ] Run `restore --verify` on an isolated copy. Check format, readability with a separately supplied key, related records and pending deliveries. Leave live files and the marker untouched.
-- [ ] Before activation show counts of pending, uncertain and potentially repeated operations. Keep explicit acceptance of an older state as a separate decision.
-- [ ] Document recovery after losing the host, including separate key storage. Explain the limits of recovery without the key.
+- [x] Initially support `backup` with the service stopped. Take an exclusive lock, write to a new destination and mark the archive complete only after verification. Exclude the key and marker.
+- [x] Run `restore --verify` on an isolated copy. Check format, readability with a separately supplied key, related records and pending deliveries. Leave live files and the marker untouched.
+- [x] Before activation show counts of pending, uncertain and potentially repeated operations. Keep explicit acceptance of an older state as a separate decision.
+- [x] Document recovery after losing the host, including separate key storage. Explain the limits of recovery without the key.
 
 **Acceptance.** Cover correct and incorrect keys, a truncated archive, an older state, a missing marker and a running instance. Verification opens no network connection. Record potential duplicate deliveries during a recovery drill.
 

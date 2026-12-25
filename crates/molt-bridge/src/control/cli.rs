@@ -6,9 +6,10 @@ use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use super::commands::Request;
-use super::config::Config;
+use super::config::{real, Config};
+use super::marker::Marker;
 use super::{log, run, secret, setup, show, socket, Done, Fail, FAILED, OPERATOR};
-use crate::store::Keys;
+use crate::store::{backup, Error, Keys};
 
 /// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
 #[derive(Parser)]
@@ -33,6 +34,18 @@ enum Command {
         /// Read the API key from this file, not from a prompt or stdin
         #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
+    },
+    /// Copy the stopped bridge to a new file
+    Backup { file: PathBuf },
+    /// Restore a backup into an empty data directory
+    Restore {
+        file: PathBuf,
+        /// Check the backup without restoring it
+        #[arg(long)]
+        verify: bool,
+        /// Check with a separate copy of the key
+        #[arg(long, requires = "verify", value_name = "KEY")]
+        key_file: Option<PathBuf>,
     },
     /// Run the bridge until SIGTERM or Ctrl-C
     Run {
@@ -147,11 +160,40 @@ fn usage(e: &clap::Error) -> ExitCode {
     if help { ExitCode::SUCCESS } else { ExitCode::from(OPERATOR) }
 }
 
+fn backup_failed(e: Error) -> Fail {
+    use std::io::ErrorKind::{AlreadyExists, InvalidData, UnexpectedEof};
+    match e {
+        Error::Io(e) if e.kind() == AlreadyExists => Fail::operator("Destination already exists."),
+        Error::Db(e) => match *e {
+            redb::Error::Io(e) if !matches!(e.kind(), InvalidData | UnexpectedEof) => Fail::io("backup", e),
+            redb::Error::DatabaseAlreadyOpen => Fail::new("File in use."),
+            _ => Fail::operator("Backup incomplete or damaged."),
+        },
+        Error::Unseal(_) | Error::Malformed(_) | Error::Inconsistent => Fail::operator("Backup incomplete or damaged."),
+        e => e.into(),
+    }
+}
+
 fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
         Command::Setup { token_file, api_key_file } => {
             return setup::setup(&config, token_file.as_deref(), api_key_file.as_deref());
+        }
+        Command::Backup { file } => {
+            let path = real(&file);
+            if path.starts_with(real(&config.data_dir)) || path == real(&config.marker_file) {
+                return Err(Fail::operator("Choose a new file outside the data directory, separate from the marker."));
+            }
+            let marked = Marker::new(&config.marker_file)?.marked()?;
+            let report = backup::make(&config.data_dir, &config.key_file, &file)?;
+            return Ok(show::backup(report, marked, false, cli.json));
+        }
+        Command::Restore { file, verify, key_file } => {
+            let marked = Marker::new(&config.marker_file)?.marked()?;
+            let key = key_file.as_deref().unwrap_or(&config.key_file);
+            let report = backup::restore(&config.data_dir, key, &file, verify).map_err(backup_failed)?;
+            return Ok(show::backup(report, marked, !verify, cli.json));
         }
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},

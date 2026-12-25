@@ -68,7 +68,7 @@ The caps per customer are another thing. What they drop is counted as `dropped`,
 | `restore FILE` | the same, then puts it into the empty data directory |
 
 - One file: a fresh database with every record as it is sealed, and last a sealed record that
-  says when it was made. It gets its name only after it was read back whole, and replaces nothing.
+  says when it was made and holds a digest of all the others. It gets its name only after it was read back whole, and replaces nothing.
   Key and marker are never in it.
 - `backup` holds the store's own lock, so it refuses a running bridge. It settles nothing: a part
   just being sent stays so.

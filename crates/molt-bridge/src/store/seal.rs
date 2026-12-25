@@ -266,7 +266,7 @@ pub(crate) fn check_private(path: &Path, meta: &Metadata) -> std::result::Result
 
 pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key> {
     let path = fs::canonicalize(path)?;
-    if path.starts_with(fs::canonicalize(data_dir)?) {
+    if data_dir.try_exists()? && path.starts_with(fs::canonicalize(data_dir)?) {
         return Err(Error::KeyFile("inside the data directory"));
     }
     // checked before the open, which would block on a pipe

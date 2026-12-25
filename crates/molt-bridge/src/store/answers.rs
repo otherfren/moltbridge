@@ -14,9 +14,9 @@ use super::records::{
 use super::seal::{IdempotencyKey, Private, Table, TelegramId};
 use super::{Error, Result};
 
-const OUTGOING: &[u8] = b"outgoing";
-const NOTES: &[u8] = b"notes";
-const PLACES: &[u8] = b"places";
+pub(super) const OUTGOING: &[u8] = b"outgoing";
+pub(super) const NOTES: &[u8] = b"notes";
+pub(super) const PLACES: &[u8] = b"places";
 
 /// Seconds a closed request stays known.
 pub const MAP_KEPT: i64 = 30 * 24 * 60 * 60;

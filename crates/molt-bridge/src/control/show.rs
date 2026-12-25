@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::commands::Request;
+use crate::store::{unix_now, Lineage};
 
 /// Characters that steer a terminal or turn the reading direction.
 fn steers(c: char) -> bool {
@@ -50,6 +51,56 @@ pub(super) fn text(request: &Request, reply: &Value) -> String {
 
 fn counts(v: &Value, names: &[&str]) -> String {
     names.iter().map(|n| format!("{} {n}", v[*n])).collect::<Vec<_>>().join(", ")
+}
+
+pub(super) fn backup(
+    (stored, mut report): (Lineage, Value),
+    marked: Option<Lineage>,
+    install: bool,
+    as_json: bool,
+) -> String {
+    let state = match marked {
+        None => "no_marker",
+        Some(m) if m.id != stored.id => "other",
+        Some(m) if m.commits > stored.commits => {
+            report["commits"] = (m.commits - stored.commits).into();
+            "older"
+        }
+        Some(_) => {
+            report["may_repeat"] = serde_json::json!({"messages": 0, "answers": 0});
+            "current"
+        }
+    };
+    report["state"] = state.into();
+    if install {
+        let next = if state == "current" {
+            "molt-bridge run"
+        } else {
+            "molt-bridge run --accept-restored-state"
+        };
+        report["next"] = next.into();
+    }
+    if as_json {
+        return json(&report);
+    }
+    let s = &report;
+    let state = match state {
+        "older" => format!("older by {} commits", s["commits"]),
+        "other" => "other lineage".into(),
+        "no_marker" => "no marker".into(),
+        _ => "current".into(),
+    };
+    let mut text = format!(
+        "made {} ago - {state}\ncustomers {}\nmessages {}\nanswers {}\nmay repeat {}",
+        age(unix_now() - s["made_at"].as_i64().unwrap_or_default()), s["customers"],
+        counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"]),
+        counts(&s["answers"], &["waiting", "uncertain", "failed", "unconfirmed"]),
+        counts(&s["may_repeat"], &["messages", "answers"]),
+    );
+    if let Some(next) = s["next"].as_str() {
+        let _ = write!(text, "\nNext: {next}");
+    }
+    text
 }
 
 fn status(s: &Value) -> String {
@@ -115,6 +166,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn backup_shows_the_age() {
+        let made = unix_now() - 3 * 3600;
+        let report = (Lineage::new().expect("lineage"), json!({"made_at": made}));
+        assert!(backup(report, None, false, false).starts_with("made 3 h ago"));
+    }
 
     #[test]
     fn a_full_shelf_is_said() {

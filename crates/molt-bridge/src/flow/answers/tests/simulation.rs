@@ -319,8 +319,9 @@ fn body() -> Private {
 
 fn new_store(chats: &[TelegramId], messages: usize, rng: &mut Rng) -> (Store, Vec<(TelegramId, IdempotencyKey)>) {
     let store = Store::in_memory().expect("store");
-    store.set_bot(&Bot { id: 42, token: Private::new("42:x") }).expect("bot");
-    store.add_door_key(&Private::new("mrk_0123456789abcdef_first")).expect("door key");
+    let bot = Bot { id: 42, token: Private::new("42:x") };
+    store.set_up(&bot, "bridge_bot", &Private::new("mrk_0123456789abcdef_first"), false).expect("setup");
+    store.start_lineage(&store.first_lineage().expect("read").expect("lineage")).expect("finish");
     for chat in chats {
         let profile = Profile { first_name: Private::new("A"), last_name: None, username: None };
         store.add_customer(&Customer { user_id: *chat, profile, state: CustomerState::Active }).expect("customer");
@@ -1542,6 +1543,7 @@ fn day(seed: u64) -> BTreeMap<&'static str, String> {
     let mut w = World::new(seed);
     w.run();
     w.judge();
+    w.store.check_records().expect("consistent records");
     w.oracle.broken
 }
 

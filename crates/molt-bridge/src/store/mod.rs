@@ -13,7 +13,7 @@ mod tests;
 pub(crate) use answers::Killed;
 pub use answers::{is_full, Sweep, MAP_KEPT, SHELF_BYTES, SHELF_KEPT, SHELF_MAX};
 pub use db::Store;
-pub(crate) use db::{unix_now, Tx};
+pub(crate) use db::{backup, unix_now, Tx};
 pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
@@ -32,6 +32,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("database: {0}")]
     Db(Box<redb::Error>),
+    #[error("{0}")]
+    Backup(&'static str),
     #[error("no randomness from the system")]
     Random,
     #[error("key file refused: {0}")]
@@ -50,6 +52,8 @@ pub enum Error {
     Unseal(&'static str),
     #[error("record in {0} is malformed")]
     Malformed(&'static str),
+    #[error("records do not fit together")]
+    Inconsistent,
     #[error("unknown {0}")]
     Unknown(&'static str),
     #[error("store belongs to another bot")]
@@ -74,7 +78,8 @@ impl Error {
                 redb::Error::Corrupted(_) | redb::Error::UpgradeRequired(_) | redb::Error::RepairAborted => true,
                 _ => false,
             },
-            Error::KeyFile(_) | Error::DataDir(_) | Error::Exists | Error::Missing | Error::Schema { .. } => true,
+            Error::Inconsistent | Error::Backup(_) | Error::KeyFile(_) | Error::DataDir(_) => true,
+            Error::Exists | Error::Missing | Error::Schema { .. } => true,
             Error::Unseal(_) | Error::Malformed(_) | Error::OtherBot | Error::OtherDoorKey => true,
             Error::Random | Error::Locked | Error::Unknown(_) | Error::Illegal(_) | Error::Stale(_) => false,
         }
