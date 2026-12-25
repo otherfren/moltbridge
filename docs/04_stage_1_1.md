@@ -55,7 +55,9 @@ that runs well on a rather full disk gets a warning from an upgrade and goes on.
 The last 10 % of the budget serve the same end. The state is
 looked at before a poll and again before its batch is stored. A batch that finds no room is not
 stored and the offset stays, so Telegram gives it again, for 24 hours. A failed write ends the
-bridge with code 1 as before: the store cannot be trusted until it is opened again.
+bridge with code 1 as before: the store cannot be trusted until it is opened again. If the disk is
+full, the process first waits for more than 80 MB, so that the service's limit of 5 starts in 10
+minutes does not keep it down.
 
 The caps per customer are another thing. What they drop is counted as `dropped`, and
 `dropped_since_start` for this run.

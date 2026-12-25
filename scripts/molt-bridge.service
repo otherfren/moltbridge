@@ -4,6 +4,9 @@
 Description=MoltBridge, a Telegram bot for a MoltRepublic DAO
 Wants=network-online.target
 After=network-online.target tor.service
+# damage or a wrong setup: stays down as failed. Undo: systemctl reset-failed molt-bridge
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=exec

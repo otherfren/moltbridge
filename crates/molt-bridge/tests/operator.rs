@@ -1020,15 +1020,18 @@ async fn damage_at_open_is_an_operator_error() {
     assert!(!find(&out.stderr, "panicked") && !find(&out.stderr, "backtrace"));
 }
 
-#[tokio::test]
-async fn a_late_panic_is_private() {
+fn add_anna(b: &Bench) {
     use molt_bridge::store::{Customer, CustomerState, Private, Profile, Store, TelegramId};
-    let mut b = Bench::new().await;
-    b.setup().await;
     let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
     let profile = Profile { first_name: Private::new(FIRST), last_name: None, username: None };
     store.add_customer(&Customer { user_id: TelegramId(ANNA), state: CustomerState::Active, profile }).expect("add");
-    drop(store);
+}
+
+#[tokio::test]
+async fn a_late_panic_is_private() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    add_anna(&b);
     damage_leaf(&b.path("data/bridge.redb"), "customers");
     let out = b.run(&["run"]).await;
     assert_eq!(out.status.code(), Some(101));
@@ -2181,4 +2184,77 @@ async fn an_older_program_and_back() {
     assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
     run.stop().await;
     assert_eq!(b.door.requests().len(), 2);
+}
+
+struct Unit(&'static str, PathBuf);
+
+impl Unit {
+    fn systemctl(&self, args: &[&str]) -> Output {
+        Command::new("systemctl").arg("--user").args(args).output().expect("systemctl")
+    }
+
+    fn show(&self, property: &str) -> String {
+        text(&self.systemctl(&["show", "--value", "-p", property, self.0])).trim().to_owned()
+    }
+}
+
+impl Drop for Unit {
+    fn drop(&mut self) {
+        self.systemctl(&["stop", self.0]);
+        self.systemctl(&["reset-failed", self.0]);
+        let _ = fs::remove_file(&self.1);
+        self.systemctl(&["daemon-reload"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a systemd user session, takes minutes"]
+async fn the_service_outlasts_an_outage_and_stays_down_on_damage() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    add_anna(&b);
+    // nobody listens there
+    b.configure("http://127.0.0.1:9", "http://127.0.0.1:9", "off");
+    // what only root's systemd can do
+    let root = ["User=", "StateDirectory", "IPAddress", "CapabilityBoundingSet", "ProtectHome", "WantedBy"];
+    let run = format!("ExecStart={} --config {} run", b.program.display(), b.path("config.toml").display());
+    let unit = include_str!("../../../scripts/molt-bridge.service").lines().filter(|l| !root.iter().any(|r| l.starts_with(r)));
+    let unit = unit.map(|l| match l {
+        "ExecStart=/usr/local/bin/molt-bridge run" => format!("{run}\nReadWritePaths={}", b.tmp.path().display()),
+        l => l.to_owned(),
+    });
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR")).join("systemd/user");
+    fs::create_dir_all(&dir).expect("directory");
+    let s = Unit("molt-bridge-rehearsal.service", dir.join("molt-bridge-rehearsal.service"));
+    fs::write(&s.1, unit.collect::<Vec<_>>().join("\n")).expect("unit");
+    s.systemctl(&["daemon-reload"]);
+
+    let started = s.systemctl(&["start", s.0]);
+    assert!(started.status.success(), "{}", text(&started));
+    until("socket", || UnixStream::connect(b.socket()).is_ok()).await;
+    b.until_status("both down", |s| s["waits"].as_array().is_some_and(|w| w.len() >= 2)).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!((s.show("ActiveState"), s.show("NRestarts")), ("active".into(), "0".into()));
+    s.systemctl(&["stop", s.0]);
+    assert_eq!(s.show("Result"), "success");
+
+    let whole = fs::read(b.path("data/bridge.redb")).expect("store");
+    damage_leaf(&b.path("data/bridge.redb"), "customers");
+    s.systemctl(&["reset-failed", s.0]);
+    s.systemctl(&["start", s.0]);
+    let start = Instant::now();
+    while s.show("ActiveState") != "failed" {
+        assert!(start.elapsed() < Duration::from_secs(120), "{} {}", s.show("ActiveState"), s.show("NRestarts"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!((s.show("NRestarts"), s.show("ExecMainStatus")), ("5".into(), "101".into()));
+    let to = b.path("copy").to_string_lossy().into_owned();
+    b.bad(&["backup", &to], 2, "DB corrupted").await;
+
+    fs::write(b.path("data/bridge.redb"), whole).expect("repair");
+    assert!(!s.systemctl(&["start", s.0]).status.success());
+    s.systemctl(&["reset-failed", s.0]);
+    assert!(s.systemctl(&["start", s.0]).status.success());
+    until("socket", || UnixStream::connect(b.socket()).is_ok()).await;
+    b.until_status("up again", |s| s["ok"] == true).await;
 }

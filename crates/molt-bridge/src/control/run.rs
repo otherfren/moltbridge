@@ -20,6 +20,9 @@ use crate::{consulate, telegram};
 /// Above the grace that answers on their way get. The service file allows more.
 const STOP_MAX: Duration = Duration::from_secs(25);
 
+/// Between looks at a full disk.
+const FULL: Duration = Duration::from_secs(10);
+
 pub(super) fn restored() -> Fail {
     Fail::operator(
         "The state was restored or copied. Starting it can repeat messages and requests.\n\
@@ -73,6 +76,20 @@ pub(super) fn unfinished() -> Fail {
 }
 
 pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
+    let places = [Some(config.data_dir.clone()), config.marker_file.parent().map(Into::into)];
+    let free = || places.iter().flatten().filter_map(|p| super::storage::disk(p)).map(|(free, _)| free).min();
+    let ended = run_once(config, accept_restored);
+    if let Err(Fail { code: super::FAILED, text }) = &ended {
+        // systemd gives up after a few quick restarts
+        if free().is_some_and(super::storage::is_full) {
+            log::alert("disk_full").with("error", text.replace('\n', " ")).write();
+            let _ = unless_ended(super::storage::room(free, FULL));
+        }
+    }
+    ended
+}
+
+fn run_once(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {

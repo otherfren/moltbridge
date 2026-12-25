@@ -2,6 +2,7 @@ use serde::Serialize;
 
 pub(super) const MB: u64 = 1024 * 1024;
 const RESERVE: u64 = 64 * MB;
+const RESUME: u64 = 80 * MB;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum State {
@@ -39,6 +40,17 @@ pub(super) fn disk(dir: &std::path::Path) -> Option<(u64, u64)> {
     Some((s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)))
 }
 
+pub(super) fn is_full(free: u64) -> bool {
+    free < RESERVE
+}
+
+/// Until intake would resume.
+pub(super) async fn room(mut free: impl FnMut() -> Option<u64>, pause: std::time::Duration) {
+    while free().is_some_and(|free| free <= RESUME) {
+        tokio::time::sleep(pause).await;
+    }
+}
+
 pub(super) fn current(config: &super::config::Config, payload: u64, disk: Option<(u64, u64)>, before: State) -> Storage {
     let (free, total) = disk.unzip();
     let min = config.min_free.or_else(|| total.map(|n| (n / 10).min(1024 * MB)));
@@ -56,7 +68,7 @@ pub(super) fn measure(
     let low = disk_free.zip(disk_min_free).is_some_and(|(free, min)| {
         if warned { u128::from(free) * 10 <= u128::from(min) * 11 } else { free < min }
     });
-    let state = if disk_free.is_some_and(|free| free < RESERVE || paused && free <= 80 * MB) {
+    let state = if disk_free.is_some_and(|free| is_full(free) || paused && free <= RESUME) {
         State::Paused(Reason::Disk)
     } else if at(if paused { 85 } else { 90 }) {
         State::Paused(Reason::Budget)
@@ -83,6 +95,17 @@ pub(super) fn measure(
 mod tests {
     use super::*;
     use State::*;
+
+    #[tokio::test]
+    async fn a_full_disk_is_waited_out() {
+        let wait = |frees: &'static [Option<u64>]| async move {
+            let mut left = frees.iter().copied();
+            room(|| left.next().expect("asked too often"), std::time::Duration::ZERO).await;
+            left.count()
+        };
+        assert_eq!(wait(&[Some(0), Some(70 * MB), Some(81 * MB)]).await, 0);
+        assert_eq!(wait(&[None, Some(0)]).await, 1);
+    }
 
     #[test]
     fn storage_edges() {

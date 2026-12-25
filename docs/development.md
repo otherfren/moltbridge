@@ -65,6 +65,12 @@ used by the regular suite.
 Before a release, `OLD_BRIDGE=/path/to/molt-bridge cargo test --locked -p molt-bridge --test operator
 -- --ignored an_older_program` upgrades a store of the version before, goes back and upgrades again.
 
+## The service file
+
+`cargo test --locked -p molt-bridge --test operator -- --ignored the_service_outlasts` runs it under
+`systemctl --user`, without what only root's systemd can do: two minutes without Telegram and DAO,
+then a damaged store until systemd gives up.
+
 ## Load runs
 
 `cargo test --locked --release -p molt-bridge --lib -- --ignored --nocapture storage_load` fills a

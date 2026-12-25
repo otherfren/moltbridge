@@ -9,7 +9,8 @@ Beside MoltRepublic up to v0.2.1, the bridge refuses `invite` after the upgrade 
 the node cannot report protection. Existing customers, messages, answers and open links
 continue to work. Use `invite --unproven` for one invitation if you accept the risk.
 
-Restart the service after installing the binary. An older running bridge rejects the new
+Install the new `scripts/molt-bridge.service` with the binary, run `sudo systemctl daemon-reload`,
+then restart the service. An older running bridge rejects the new
 client's `invite` with `malformed request`, even without the option. The upgraded service
 checks requests from older clients as usual, with no override.
 
@@ -77,7 +78,7 @@ there is no store to check.
 
 A normal start does not read the whole store, so it can miss damage on the disk. `backup` reads
 and checks every page, `doctor` too if the bridge was stopped cleanly; after a kill or a power cut
-it says `skipped`. If the bridge does not stay up, make a [backup](#backup-and-restore): it names damage.
+it says `skipped`.
 
 ## What `status` may ask you for
 
@@ -97,7 +98,23 @@ it says `skipped`. If the bridge does not stay up, make a [backup](#backup-and-r
 
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
 with exit code 2, you have to change something first, and the log says what; systemd does not
-start it again. After code 1, such as for a missing config, systemd tries again every 10 seconds.
+start it again. After any other end, such as code 1 for a missing config, systemd starts it again
+after 10 seconds, up to 5 starts in 10 minutes.
+
+Telegram, Tor or the DAO being away never ends the bridge. On a full disk it logs `disk_full`,
+answers no commands, and starts again by itself once more than 80 MB are free.
+
+### The service stays down
+
+`systemctl status molt-bridge` shows `failed`, the log perhaps `Start request repeated too quickly`.
+
+1. Read the last lines of the log. `panic` or `damaged page` points to a damaged store.
+2. Make a [backup](#backup-and-restore). It reads every page and names the damage. If it finds
+   any, [restore](#recovery-after-losing-the-host) the last good backup into an empty data directory.
+3. Once the cause is gone: `sudo systemctl reset-failed molt-bridge`, then
+   `sudo systemctl start molt-bridge`.
+
+Your own quick restarts count too: after more than 5 in 10 minutes `reset-failed` helps as well.
 
 ## Storage
 
