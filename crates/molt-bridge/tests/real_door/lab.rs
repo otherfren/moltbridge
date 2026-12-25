@@ -3,10 +3,11 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{access, Access};
 use serde_json::{json, Value};
 
 use super::model::{marks, Model};
@@ -20,13 +21,13 @@ pub struct Seat {
     /// Its read-only key and its checker's.
     read: String,
     check: String,
-    node: Option<Child>,
+    node: Option<Running>,
 }
 
 pub struct Lab {
     dir: PathBuf,
     moltd: PathBuf,
-    relay: Child,
+    _relay: Running,
     pub checked: Option<Checked>,
     pub seats: Vec<Seat>,
 }
@@ -39,22 +40,69 @@ pub struct Checked {
     set_up: bool,
 }
 
-impl Checked {
-    /// With the checker of `MOLT_CHECK`; without it, it is a moltd that knows no check.
-    pub async fn from_env(set_up: bool) -> Option<Checked> {
-        let script = std::env::var_os("MOLT_CHECK")?.into();
-        Some(Checked { script, model: Model::start().await, set_up })
-    }
+pub enum Checker {
+    Optional,
+    Required { set_up: bool },
+}
 
-    pub async fn needed(set_up: bool) -> Option<Checked> {
-        Some(Checked::from_env(set_up).await.expect("MOLT_CHECK names no program"))
+fn check_programs(
+    moltd: Option<&Path>, relay: Option<&Path>, script: Option<&Path>, required: bool, path: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let usable = |p: &Path, mode| p.is_file() && access(p, mode).is_ok();
+    let mut errors = Vec::new();
+    let mut check = |name: &str, file: Option<&Path>, mode| match file {
+        None => errors.push(format!("{name} is unset")),
+        Some(p) if !usable(p, mode) => {
+            let need = if mode == Access::READ_OK { "readable" } else { "executable" };
+            errors.push(format!("{name}={} - {need} file required", p.display()));
+        }
+        Some(_) => (),
+    };
+    check("MOLTD", moltd, Access::EXEC_OK);
+    check("DEV_RELAY", relay, Access::EXEC_OK);
+    if required || script.is_some() {
+        check("MOLT_CHECK", script, Access::READ_OK);
+        if !path.is_some_and(|p| std::env::split_paths(p).any(|d| usable(&d.join("python3"), Access::EXEC_OK))) {
+            errors.push("python3 needs to be executable on PATH".into());
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
-/// The paths of the programs. Without them a test that needs them fails.
-pub fn programs() -> (PathBuf, PathBuf) {
-    let get = |name| PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} names no program")));
-    (get("MOLTD"), get("DEV_RELAY"))
+fn start_relay(path: &Path, timeout: Duration) -> Result<(Running, String), String> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let mut cmd = Command::new(path);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut relay = Running(cmd.spawn().map_err(|e| format!("DEV_RELAY={} - {e}", path.display()))?);
+    let mut said = BufReader::new(relay.0.stdout.take().expect("stdout"));
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while let Ok(1..) = said.read_line(&mut line) {
+            if let Some(at) = line.find("ws://127.0.0.1:").filter(|_| line.ends_with('\n')) {
+                let url = line[at..].split_whitespace().next().expect("url").to_owned();
+                let _ = send.send(url);
+                let _ = std::io::copy(&mut said, &mut std::io::sink());
+                break;
+            }
+            line.clear();
+        }
+    });
+    let url = receive.recv_timeout(timeout).map_err(|e| match e {
+        RecvTimeoutError::Timeout => format!("dev_relay address timed out after {timeout:?}"),
+        RecvTimeoutError::Disconnected => "dev_relay closed stdout without an address".to_owned(),
+    })?;
+    Ok((relay, url))
 }
 
 fn free_port() -> u16 {
@@ -62,15 +110,9 @@ fn free_port() -> u16 {
     l.local_addr().expect("addr").port()
 }
 
-fn end(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 impl Drop for Lab {
     fn drop(&mut self) {
-        self.seats.iter_mut().filter_map(|s| s.node.as_mut()).for_each(end);
-        end(&mut self.relay);
+        self.seats.clear();
         if !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -93,27 +135,33 @@ pub async fn until<T>(what: &str, within: u64, mut ask: impl AsyncFnMut() -> Res
 
 impl Lab {
     /// Founds it with two votes needed, the Consulate switched on and every door open.
-    pub async fn found(names: &[&'static str], (moltd, dev_relay): (PathBuf, PathBuf), checked: Option<Checked>) -> Lab {
+    pub async fn found(names: &[&'static str], checker: Checker) -> Lab {
+        let get = |name| std::env::var_os(name).map(PathBuf::from);
+        let (moltd, relay, script) = (get("MOLTD"), get("DEV_RELAY"), get("MOLT_CHECK"));
+        let (required, set_up) = match checker {
+            Checker::Optional => (false, true),
+            Checker::Required { set_up } => (true, set_up),
+        };
+        let path = std::env::var_os("PATH");
+        check_programs(moltd.as_deref(), relay.as_deref(), script.as_deref(), required, path.as_deref())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let moltd = std::path::absolute(moltd.expect("MOLTD")).expect("moltd path");
+        let dev_relay = std::path::absolute(relay.expect("DEV_RELAY")).expect("relay path");
+        let checked = if let Some(script) = script {
+            let script = std::path::absolute(script).expect("checker path");
+            Some(Checked { script, model: Model::start().await, set_up })
+        } else {
+            None
+        };
         let root = std::env::var_os("REAL_DOOR_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
         let dir = root.join(format!("real-door-{}-{}", std::process::id(), names.concat()));
         // removed at the end, so it has to be new
         fs::create_dir_all(&root).and_then(|()| fs::create_dir(&dir)).expect("lab folder");
-        let mut relay = Command::new(dev_relay);
-        let mut relay = relay.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("dev_relay");
-        let mut said = BufReader::new(relay.stdout.take().expect("stdout"));
-        let url = loop {
-            let mut line = String::new();
-            assert!(said.read_line(&mut line).expect("dev_relay") > 0, "dev_relay said no address");
-            if let Some(at) = line.find("ws://127.0.0.1:") {
-                break line[at..].split_whitespace().next().expect("url").to_owned();
-            }
-        };
-        // it must be able to go on writing
-        std::thread::spawn(move || std::io::copy(&mut said, &mut std::io::sink()));
+        let (relay, url) = start_relay(&dev_relay, Duration::from_secs(30)).unwrap_or_else(|e| panic!("{e}"));
         let seat = |name: &&'static str| Seat {
             name, mcp: free_port(), door: free_port(), token: hex(24), read: hex(24), check: hex(24), node: None,
         };
-        let mut lab = Lab { dir, moltd, relay, checked, seats: names.iter().map(seat).collect() };
+        let mut lab = Lab { dir, moltd, _relay: relay, checked, seats: names.iter().map(seat).collect() };
         for i in 0..names.len() {
             lab.configure(i, &url, None);
             lab.start(i);
@@ -227,20 +275,19 @@ impl Lab {
             .stdout(Stdio::null())
             .stderr(log)
             .spawn();
-        self.seats[seat].node = Some(node.expect("moltd"));
+        self.seats[seat].node = Some(Running(node.expect("moltd")));
     }
 
     /// Without a chance to save anything.
     pub fn kill(&mut self, seat: usize) {
-        end(self.seats[seat].node.as_mut().expect("runs"));
-        self.seats[seat].node = None;
+        drop(self.seats[seat].node.take().expect("runs"));
     }
 
     /// As an operator stops it.
     pub async fn stop(&mut self, seat: usize) {
         let mut node = self.seats[seat].node.take().expect("runs");
-        drop(node.stdin.take());
-        until("node ends", 40, async || node.try_wait().map_err(|e| e.to_string())).await;
+        drop(node.0.stdin.take());
+        until("node ends", 40, async || node.0.try_wait().map_err(|e| e.to_string())).await;
     }
 
     /// One tool of a seat over its member MCP.
@@ -439,3 +486,105 @@ fn hex(bytes: usize) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use rustix::process::{test_kill_process, Pid};
+
+    #[test]
+    fn missing_programs_are_listed_together() {
+        let err = check_programs(None, None, None, true, None).expect_err("missing programs");
+        for name in ["MOLTD", "DEV_RELAY", "MOLT_CHECK", "python3", "PATH"] {
+            assert!(err.contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn unusable_programs_include_their_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let node = tmp.path().join("node");
+        let script = tmp.path().join("missing");
+        fs::write(&node, "").expect("non-executable");
+        let err = check_programs(Some(&node), Some(tmp.path()), Some(&script), false, None).expect_err("bad paths");
+        for (name, path) in [("MOLTD", node.as_path()), ("DEV_RELAY", tmp.path()), ("MOLT_CHECK", &script)] {
+            assert!(err.contains(&format!("{name}={}", path.display())), "{err}");
+        }
+    }
+
+    #[test]
+    fn optional_checker_needs_python_only_when_set() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe().expect("exe");
+        let script = tmp.path().join("check.py");
+        fs::write(&script, "").expect("readable script");
+        let check = |script: Option<&Path>| {
+            check_programs(Some(&exe), Some(&exe), script, false, Some(tmp.path().as_os_str()))
+        };
+        check(None).expect("no checker");
+        let err = check(Some(&script)).expect_err("missing interpreter");
+        assert!(err.contains("python3") && err.contains("PATH"), "{err}");
+        std::os::unix::fs::symlink(exe.as_path(), tmp.path().join("python3")).expect("interpreter");
+        check(Some(&script)).expect("script need not be executable");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o000)).expect("unreadable");
+        // A privileged test runner can still read a mode 000 file.
+        if fs::File::open(&script).is_err() {
+            let err = check(Some(&script)).expect_err("unreadable optional checker");
+            assert!(err.contains("MOLT_CHECK"), "{err}");
+        }
+    }
+
+    fn relay_script(body: &str, timeout: Duration) -> Result<String, String> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (text, path) = (tmp.path().join("text"), tmp.path().join("dev_relay"));
+        fs::write(&text, format!("#!/bin/sh\necho $$ > \"$0.pid\"\n{body}\n")).expect("relay script");
+        fs::set_permissions(&text, fs::Permissions::from_mode(0o700)).expect("executable");
+        // written here, a fork of another test could hold it open: "text file busy"
+        assert!(Command::new("cp").arg(&text).arg(&path).status().expect("cp").success());
+        let start = Instant::now();
+        let result = start_relay(&path, timeout).map(|(_, url)| url);
+        let pid = fs::read_to_string(path.with_extension("pid")).expect("relay pid");
+        let pid = Pid::from_raw(pid.trim().parse().expect("number")).expect("pid");
+        assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+        assert!(start.elapsed() < Duration::from_secs(20), "relay deadline missed");
+        result
+    }
+
+    const SHORT: Duration = Duration::from_millis(500);
+    const LONG: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn silent_relay_times_out() {
+        assert_eq!(relay_script("exec sleep 60", SHORT).expect_err("silent"), "dev_relay address timed out after 500ms");
+    }
+
+    #[test]
+    fn partial_relay_line_times_out() {
+        let err = relay_script("printf 'ws://127.0.0.1:12'; exec sleep 60", SHORT).expect_err("partial");
+        assert_eq!(err, "dev_relay address timed out after 500ms");
+    }
+
+    #[test]
+    fn noisy_relay_times_out() {
+        let err = relay_script("while :; do echo waiting; done", SHORT).expect_err("no address");
+        assert_eq!(err, "dev_relay address timed out after 500ms");
+    }
+
+    #[test]
+    fn relay_eof_fails() {
+        assert_eq!(relay_script("exit 0", LONG).expect_err("early exit"), "dev_relay closed stdout without an address");
+    }
+
+    #[test]
+    fn half_an_address_at_the_end_fails() {
+        let err = relay_script("printf 'ws://127.0.0.1:12'", LONG).expect_err("half a line");
+        assert_eq!(err, "dev_relay closed stdout without an address");
+    }
+
+    #[test]
+    fn relay_address_is_read() {
+        let url = relay_script("echo 'ready ws://127.0.0.1:1234 now'; exec sleep 60", LONG).expect("address");
+        assert_eq!(url, "ws://127.0.0.1:1234");
+    }
+}

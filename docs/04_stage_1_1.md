@@ -29,7 +29,7 @@ Three numbers, none of which can stand for another:
 | Number | What |
 |---|---|
 | `payload` | bytes of all sealed records. Added up at open, then kept with each commit |
-| `file` | size of the database file. It does not shrink reliably, but reuses what is free inside |
+| `file` | what the database file takes on the disk. It does not shrink reliably, but reuses what is free inside |
 | `disk_free` | what the filesystem still gives this user |
 
 `used` = the smaller of `file` and twice `payload`: a record takes at most about twice its size,
@@ -38,17 +38,20 @@ and what the file holds beyond that is free inside. The load test checks the fac
 ```toml
 [storage]            # may be left out
 budget_mb = 10240    # at least 100
-min_free_mb = 2048   # default: 10 % of the filesystem, at most the budget
+min_free_mb = 1024   # below it: a warning. Default: 10 % of the filesystem, at most 1024
 ```
 
-| State | When | Effect |
-|---|---|---|
-| ok | | |
-| warning | `used` from 80 % of the budget, or `disk_free` below 1.25 times the minimum | log, `status` |
-| paused | `used` from 90 % of the budget, or `disk_free` below the minimum | no `getUpdates`; all else goes on |
-| ok or warning again | `used` below 85 % and `disk_free` above 1.1 times the minimum | polls again by itself |
+| State | From | Until | Effect |
+|---|---|---|---|
+| warning | `used` at 80 % of the budget, or `disk_free` below `min_free_mb` | below 75 %, and above 1.1 times `min_free_mb` | log, `status` |
+| paused | `used` at 90 % of the budget, or `disk_free` below 64 MB | below 85 %, and above 80 MB | no `getUpdates`; all else goes on. It polls again by itself |
 
-The last 10 % are for bodies, answers and delivery reports of what was accepted. The state is
+The 64 MB are fixed: what finishing accepted work may need. The largest commit, a batch of 100
+messages of 4096 characters, takes about 5 MB with its copies; a full shelf 4 MB; the bodies of
+two requests each of 1,000 customers about 25 MB; the rest is for reports and marks. So a bridge
+that runs well on a rather full disk gets a warning from an upgrade and goes on.
+
+The last 10 % of the budget serve the same end. The state is
 looked at before a poll and again before its batch is stored. A batch that finds no room is not
 stored and the offset stays, so Telegram gives it again, for 24 hours. A failed write ends the
 bridge with code 1 as before: the store cannot be trusted until it is opened again.
@@ -96,5 +99,17 @@ the operator has to change something, else 1.
 
 ## Going to real customers
 
-How the bridge learns whether a node withholds unchecked text, and what it does then, is
-section 1.1-B of the roadmap and follows from the contract with MoltRepublic.
+The node says over its door whether it withholds unchecked text from agents. It speaks for itself
+only, never for the other nodes of the DAO.
+
+| The node | `invite` | Customers already in |
+|---|---|---|
+| withholds | works | |
+| does not withhold | refused | go on, warning in `status` |
+| says nothing: older version, unreadable reply, no reply | refused | go on, warning in `status` |
+
+- `invite --unproven` makes one invitation all the same. It says on stderr, and in the JSON as
+  `unproven`, what is not proven; stdout stays the bare link.
+- A model that is down is no reason to refuse: the text stays withheld meanwhile.
+- After the upgrade `invite` is refused beside a node that cannot answer yet. The release notes
+  say so.

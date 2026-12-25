@@ -32,9 +32,9 @@ Today one instance connects one bot to a local Consulate door with one API key. 
 
 See the [development guide](development.md), [test setup](../crates/molt-bridge/tests/real_door/lab.rs) and [integration tests](../crates/molt-bridge/tests/real_door.rs).
 
-- [ ] Document prerequisites for each of the seven long-running tests. All need `MOLTD` and `DEV_RELAY`. Four also need `MOLT_CHECK` pointing to `molt-check.py`.
-- [ ] Check the programs before starting. Set a deadline for the relay address even if the process never writes a line. Stop and reap child processes on failure.
-- [ ] Run the regular suite with locked dependencies for each change. Local socket tests require loopback and Unix sockets.
+- [x] Document prerequisites for each of the seven long-running tests. All need `MOLTD` and `DEV_RELAY`. Four also need `MOLT_CHECK` pointing to `molt-check.py`.
+- [x] Check the programs before starting. Set a deadline for the relay address even if the process never writes a line. Stop and reap child processes on failure.
+- [x] Run the regular suite with locked dependencies for each change. Local socket tests require loopback and Unix sockets.
 - [ ] Run the long tests separately before releases and after changes to the Consulate contract. Record both revisions, selected tests, durations and results. Review differences before updating recorded replies.
 
 Example for adjacent checkouts with the debug binaries already built:

@@ -6,18 +6,50 @@
 - [Stage 1.1](04_stage_1_1.md): what its operation gets next, as designed
 - [Roadmap](03_roadmap.md): what comes after stage 1, and what is done
 
-MoltBridge and MoltRepublic release independently; between them is the versioned Consulate API.
+MoltBridge and MoltRepublic release independently. They share the versioned Consulate API.
+The regular suite uses a fake Telegram and a fake door. It needs loopback and Unix sockets.
 
 ```sh
-cargo test                      # against a fake Telegram and a fake door
+cargo test --locked
 scripts/check-advisories.sh     # before a release; known advisories: deny.toml
 ```
 
-Tests against real nodes take the programs from the environment:
+## Real nodes
+
+Run all seven tests before a release and after a Consulate contract change.
+Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
+name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
+
+| Test | MOLTD and DEV_RELAY | MOLT_CHECK | Duration |
+|---|---|---|---|
+| `the_real_door_says_what_was_recorded` | required | optional | 6 min |
+| `the_real_door_alone_and_after_the_retention` | required | optional | 80 min |
+| `a_bridge_lives_with_a_real_dao` | required | optional | 1 hour |
+| `no_agent_reads_a_customer_before_the_check` | required | required | 15 min |
+| `a_model_that_is_down_lets_nothing_through` | required | required | 2 hours |
+| `a_verdict_outlives_a_killed_node` | required | required | 30 min |
+| `many_texts_of_another_client_do_not_crowd_out_customers` | required | required | 15 min |
+
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all seven.
 
 ```sh
-MOLTD=... DEV_RELAY=... cargo test -p molt-bridge --test real_door -- --ignored --nocapture --test-threads 1
+(cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)
+export MOLTD="$PWD/../moltrepublic/target/debug/moltd"
+export DEV_RELAY="$PWD/../moltrepublic/target/debug/examples/dev_relay"
+export MOLT_CHECK="$PWD/../moltrepublic/scripts/molt-check.py"
+cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --test-threads 1
 ```
 
-`dev_relay` is an example of MoltRepublic's `molt-net`. `RECORD=1` rewrites what the fake door is
-compared with.
+To run just one, use its exact name.
+
+```sh
+cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --exact the_real_door_says_what_was_recorded
+```
+
+Leave `RECORD` unset to review differences first. `RECORD=1` replaces the recorded replies
+used by the regular suite.
+
+## Recorded runs
+
+| Bridge revision | MoltRepublic revision | Tests | Duration | Result |
+|---|---|---|---|---|
