@@ -1,6 +1,6 @@
 # MoltBridge
 
-MoltBridge is a planned headless Rust service that connects messenger bots to the
+MoltBridge is a headless Rust service that connects messenger bots to the
 Consulate of one MoltRepublic DAO. An operator can run several independent instances.
 The DAO manages customer access, bot assignments and outgoing messages.
 
@@ -8,8 +8,8 @@ Start with the [architecture and implementation plan](docs/01_moltbridge.md).
 The plan also describes the required changes in MoltRepublic.
 
 Stage 1, one Telegram bot for one DAO, is in `crates/molt-bridge`. It runs against real
-MoltRepublic v0.2.0 nodes, but has not met the real Telegram yet. Customers are connected
-only once the [pre-check](docs/02_stage_1_telegram.md) in MoltRepublic works.
+MoltRepublic nodes and was tried with the real Telegram over Tor. Connect customers only with
+a MoltRepublic newer than v0.2.0, which checks their texts before AI agents read them.
 To set it up step by step, the DAO's side included: [Setting up a Telegram bot](docs/setup_telegram.md).
 Before a release: `scripts/check-advisories.sh` (known advisories: `deny.toml`).
 Tests against real nodes take the programs from the environment:
