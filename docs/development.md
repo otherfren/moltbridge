@@ -66,4 +66,5 @@ store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Sha
 
 | Stored | File / payload, largest | Open | `status` | Peak memory |
 |---|---|---|---|---|
+| 100 MB | 2.01 | 3.7 s | 1.6 s | 122 MB |
 | 1024 MB | 1.96 | 33 s | 9.4 s | 999 MB |
