@@ -46,7 +46,7 @@ until the door says so, and may reach the DAO only after the block. `status` cou
 is `on`, `off` or `unknown`; beside `on` stands `checker` (`working`, `unavailable`,
 `no_run_yet`, `not_set_up`), beside `unknown` stands `why`. It is about this node only.
 `status` and `invite` share the answer for a minute, or ten seconds for `unknown`.
-If delivery needs the poll budget, they keep the last answer and its `asked_at` for up to
+If delivery needs the poll budget or the door counted too many calls, they keep the last answer and its `asked_at` for up to
 ten minutes. A failed call replaces the answer.
 
 `invite` requires `on` even if there are already customers. A checker outage leaves text

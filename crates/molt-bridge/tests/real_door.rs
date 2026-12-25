@@ -67,7 +67,7 @@ fn without_the_programs_the_real_door_fails() {
     let mut c = std::process::Command::new(std::env::current_exe().expect("exe"));
     let out = c.arg("--ignored").env_remove("MOLTD").env_remove("DEV_RELAY").env_remove("MOLT_CHECK").env_remove("RECORD").output().expect("run");
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains(" 0 passed; 7 failed;"), "{said}");
+    assert!(!out.status.success() && said.contains(" 0 passed; 8 failed;"), "{said}");
 }
 
 async fn real() -> Contract {
@@ -145,4 +145,10 @@ async fn a_verdict_outlives_a_killed_node() {
 #[ignore = "needs moltd, dev_relay and molt-check.py, a quarter of an hour"]
 async fn many_texts_of_another_client_do_not_crowd_out_customers() {
     checked(true).await.beside_another().await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd, dev_relay and molt-check.py, a quarter of an hour"]
+async fn the_bridge_says_how_a_real_node_checks() {
+    checked(false).await.reported().await;
 }

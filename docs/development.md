@@ -20,7 +20,7 @@ how the bridge reads them. MoltRepublic keeps the same file, byte for byte, as
 
 ## Real nodes
 
-Run all seven tests before a release and after a Consulate contract change.
+Run all eight tests before a release and after a Consulate contract change.
 Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
 name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
 
@@ -33,8 +33,9 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `a_model_that_is_down_lets_nothing_through` | required | required | 2 hours |
 | `a_verdict_outlives_a_killed_node` | required | required | 30 min |
 | `many_texts_of_another_client_do_not_crowd_out_customers` | required | required | 15 min |
+| `the_bridge_says_how_a_real_node_checks` | required, newer than v0.2.1 | required | 15 min |
 
-From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all seven.
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all eight.
 
 ```sh
 (cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)

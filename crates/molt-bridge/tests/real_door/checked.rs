@@ -277,6 +277,50 @@ impl Whole {
         self.leaves().await;
     }
 
+    /// Until `status` says so of seat 0. It asks the node once a minute.
+    async fn says(&self, what: &str, within: u64, want: Value) {
+        let s = self.bridge.until_status(what, within, |s| {
+            want.as_object().expect("words").iter().all(|(k, v)| s["node"][k] == *v)
+        });
+        eprintln!("  {what}: {}", s.await["node"]);
+    }
+
+    /// Each state of the check and the Consulate, as the bridge reads it off a real node.
+    pub async fn reported(mut self) {
+        let a = aurelia();
+        self.says("not set up", 90, json!({"protection": "on", "checker": "not_set_up", "consulate": "active"})).await;
+        self.lab.set_up_check().await;
+        self.says("tested", 90, json!({"protection": "on", "checker": "working"})).await;
+
+        self.lab.model().mind().down = true;
+        let mark = self.mark();
+        let stuck = self.asks_marked(&a, &format!("Is it raining? {mark}")).await;
+        self.on_all(&stuck, "failed", 200).await;
+        self.says("model down", 90, json!({"protection": "on", "checker": "unavailable"})).await;
+        self.sweep(&stuck, &mark).await;
+
+        // now its agent may read it
+        self.lab.model().mind().passed.insert((0, mark.clone()));
+        self.lab.insist(0, "patch_settings", json!({"consulate_check": false})).await;
+        self.says("switched off by its member", 90, json!({"protection": "off", "consulate": "active"})).await;
+        let rows = self.rows(0).await.expect("rows");
+        assert!(rows.iter().any(|r| r.to_string().contains(&mark)), "{rows:?}");
+        self.lab.model().mind().passed.remove(&(0, mark));
+        self.lab.model().mind().down = false;
+        self.lab.insist(0, "patch_settings", json!({"consulate_check": true})).await;
+        self.says("on again", 200, json!({"protection": "on", "checker": "working"})).await;
+
+        self.lab.decide("consulate_mode", json!({"value": "paused"})).await;
+        self.says("paused", 200, json!({"protection": "on", "consulate": "paused"})).await;
+        self.lab.decide("consulate_mode", json!({"value": "off"})).await;
+        self.says("Consulate off", 200, json!({"protection": "unknown", "why": "paused"})).await;
+        self.lab.decide("consulate_mode", json!({"value": "on"})).await;
+        self.says("Consulate on", 200, json!({"protection": "on", "consulate": "active"})).await;
+        let key = self.key.0.clone();
+        self.lab.decide("consulate_key_revoke", json!({"key": key})).await;
+        self.says("key revoked", 200, json!({"protection": "unknown", "why": "invalid_key"})).await;
+    }
+
     /// Nothing open, all in order and once, and no text in any log.
     async fn leaves(mut self) {
         self.settled(300).await;

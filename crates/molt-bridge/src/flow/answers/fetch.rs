@@ -450,7 +450,7 @@ impl Fetch {
             }
             Error::RateLimited(t) => {
                 let pause = told(*t, WAIT_MAX);
-                pass.gate.hold(now + pause);
+                pass.gate.limited(now + pause);
                 pause
             }
             Error::Busy(t) => self.hold(told(*t, WAIT_MAX), pass.gate, now),
