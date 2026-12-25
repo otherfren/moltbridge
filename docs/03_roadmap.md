@@ -55,7 +55,7 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 
 - [x] Agree with MoltRepublic on what a local node can reliably report. Distinguish support for the check, enforcement of withholding and current availability of the checker.
 - [x] Show the scope of each result. A successful local check cannot speak for every agent in the DAO. Until a DAO-wide report exists, document verification on each reading node in the [setup guide](setup_telegram.md).
-- [ ] Design `molt-bridge doctor` to check configuration, file permissions, paths, transport, bot identity, Consulate and text checks. Allow offline local checks. Never send a test message to a customer.
+- [x] Design `molt-bridge doctor` to check configuration, file permissions, paths, transport, bot identity, Consulate and text checks. Allow offline local checks. Never send a test message to a customer.
 - [x] Announce the effect on existing installations before upgrade. Distinguish a missing feature, an unreachable DAO and an unavailable model.
 
 | Observation | Proposed behavior with real customers |
