@@ -135,6 +135,12 @@ impl Protection {
         v
     }
 
+    pub(crate) fn temporary(self) -> bool {
+        matches!(self, Protection::Unknown(
+            Why::Unreachable | Why::Busy | Why::NotSynced | Why::RateLimited | Why::SwitchedOff
+        ))
+    }
+
     /// For the operator, in one line.
     pub fn text(self) -> String {
         let (said, paused) = match self {

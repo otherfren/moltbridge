@@ -133,6 +133,8 @@ struct Queued {
 }
 
 struct State {
+    connections: usize,
+    sends: usize,
     token: String,
     bot: i64,
     now: i64,
@@ -184,6 +186,8 @@ impl FakeTelegram {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = State {
+            connections: 0,
+            sends: 0,
             token: TOKEN.into(),
             bot: BOT_ID,
             now: 1_790_000_000,
@@ -205,6 +209,10 @@ impl FakeTelegram {
         let shared = Shared { watcher: Arc::default(), state: Arc::new(Mutex::new(state)), news: Arc::new(Notify::new()) };
         let server = tokio::spawn(serve(listener, shared.clone()));
         FakeTelegram { addr, shared, server }
+    }
+
+    pub fn connections(&self) -> usize {
+        self.shared.lock().connections
     }
 
     pub fn origin(&self) -> String {
@@ -256,6 +264,10 @@ impl FakeTelegram {
 
     pub fn polls(&self) -> Vec<Poll> {
         self.shared.lock().polls.clone()
+    }
+
+    pub fn send_calls(&self) -> usize {
+        self.shared.lock().sends
     }
 
     pub fn sent(&self) -> Vec<Sent> {
@@ -431,6 +443,7 @@ async fn serve(listener: TcpListener, shared: Shared) {
     // dropped with this task, and every connection with it
     let mut open = JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
+        shared.lock().connections += 1;
         let shared = shared.clone();
         open.spawn(async move {
             let service = service_fn(move |r| call(shared.clone(), r));
@@ -473,6 +486,7 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let method = method.to_ascii_lowercase();
     let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
     if method == "sendmessage" {
+        shared.lock().sends += 1;
         let chat_id = params["chat_id"].as_i64();
         shared.pass(|s| chat_id.is_some_and(|id| s.stalled.contains(&id))).await;
     }

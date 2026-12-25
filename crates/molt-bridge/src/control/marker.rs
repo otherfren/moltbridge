@@ -74,7 +74,11 @@ impl Marker {
 
     /// Before the first commit after the open.
     pub fn standing(&self, store: &Store) -> Done<Standing> {
-        let Some(stored) = store.lineage()? else { return Ok(Standing::New) };
+        self.compare(store.lineage()?)
+    }
+
+    pub fn compare(&self, lineage: Option<Lineage>) -> Done<Standing> {
+        let Some(stored) = lineage else { return Ok(Standing::New) };
         let marked = self.marked()?;
         let current = marked.is_some_and(|m| m.id == stored.id && m.commits <= stored.commits);
         Ok(if current { Standing::Current } else { Standing::Old })

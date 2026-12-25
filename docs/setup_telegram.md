@@ -130,6 +130,9 @@ If you accept the risk for one invitation, use `invite --unproven` once.
 A config at another place than `/etc/molt-bridge/config.toml` goes with every command:
 `molt-bridge --config PATH setup`.
 
+Run `sudo -u molt-bridge molt-bridge doctor` before starting the service.
+Check each [result](operation.md#checking-the-installation), including any skipped checks.
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now molt-bridge

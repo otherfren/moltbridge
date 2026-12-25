@@ -30,8 +30,20 @@ pub(super) struct Storage {
     file: Option<u64>,
     budget: u64,
     remaining: u64,
-    disk_free: Option<u64>,
+    pub disk_free: Option<u64>,
     disk_min_free: Option<u64>,
+}
+
+pub(super) fn disk(dir: &std::path::Path) -> Option<(u64, u64)> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    Some((s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)))
+}
+
+pub(super) fn current(config: &super::config::Config, payload: u64, disk: Option<(u64, u64)>, before: State) -> Storage {
+    let (free, total) = disk.unzip();
+    let min = config.min_free.or_else(|| total.map(|n| (n / 10).min(1024 * MB)));
+    let file = crate::store::Store::file_bytes(&config.data_dir);
+    measure(payload, file, config.budget, min, free, before)
 }
 
 pub(super) fn measure(
