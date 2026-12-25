@@ -60,6 +60,11 @@ used by the regular suite.
 |---|---|---|---|---|
 | `ff176a7` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 4 min 33 s | passed |
 
+## An older program
+
+Before a release, `OLD_BRIDGE=/path/to/molt-bridge cargo test --locked -p molt-bridge --test operator
+-- --ignored an_older_program` upgrades a store of the version before, goes back and upgrades again.
+
 ## Load runs
 
 `cargo test --locked --release -p molt-bridge --lib -- --ignored --nocapture storage_load` fills a

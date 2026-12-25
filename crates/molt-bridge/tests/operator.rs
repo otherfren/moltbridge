@@ -24,6 +24,7 @@ const ANSWER: &str = "It waits in the vermilion hall.";
 const MANY: usize = 100_000;
 
 struct Bench {
+    program: PathBuf,
     tmp: tempfile::TempDir,
     door: FakeDoor,
     telegram: FakeTelegram,
@@ -84,7 +85,8 @@ fn text(o: &Output) -> String {
 impl Bench {
     async fn new() -> Bench {
         let (door, telegram) = (open_door("127.0.0.1:0").await, FakeTelegram::start().await);
-        let b = Bench { tmp: tempfile::tempdir().expect("tempdir"), door, telegram, printed: Vec::new() };
+        let program = env!("CARGO_BIN_EXE_molt-bridge").into();
+        let b = Bench { program, tmp: tempfile::tempdir().expect("tempdir"), door, telegram, printed: Vec::new() };
         b.configure(&b.door.origin(), &b.telegram.origin(), "off");
         b.write("token", TOKEN);
         b.write("api-key", &key(0));
@@ -115,7 +117,7 @@ impl Bench {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_molt-bridge"));
+        let mut c = Command::new(&self.program);
         c.arg("--config").arg(self.path("config.toml")).args(args).stdin(Stdio::null());
         c
     }
@@ -2142,4 +2144,41 @@ async fn doctor_does_not_repeat_a_credential_as_a_config_field() {
         b.doctor(true, 2).await;
         b.configure(&b.door.origin(), &b.telegram.origin(), "off");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs OLD_BRIDGE, the program of an earlier version"]
+async fn an_older_program_and_back() {
+    let old: PathBuf = std::env::var_os("OLD_BRIDGE").expect("OLD_BRIDGE").into();
+    let mut b = Bench::new().await;
+    let new = std::mem::replace(&mut b.program, old.clone());
+    b.setup().await;
+    let run = b.start("old.log").await;
+    b.admit().await;
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("first", |s| s["messages"]["open"] == 1).await;
+    run.stop().await;
+
+    b.program = new.clone();
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "made anew at the next start");
+    let run = b.start("new.log").await;
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("second", |s| s["messages"]["open"] == 2).await;
+    run.stop().await;
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
+
+    b.program = old;
+    let mut run = b.start("back.log").await;
+    // a customer has two places, so this one waits
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("third", |s| s["messages"]["open"] == 2 && s["messages"]["new"] == 1).await;
+    run.child.kill().expect("kill");
+    run.child.wait().expect("wait");
+
+    b.program = new;
+    let run = b.start("again.log").await;
+    b.until_status("all three", |s| s["messages"]["open"] == 2 && s["messages"]["new"] == 1).await;
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
+    run.stop().await;
+    assert_eq!(b.door.requests().len(), 2);
 }
