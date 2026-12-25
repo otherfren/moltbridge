@@ -1,7 +1,4 @@
-//! The bridge and its fake door against real `moltd` nodes. The ignored tests need the
-//! programs, each a path in the environment:
-//! MOLTD=.. DEV_RELAY=.. cargo test --test real_door -- --ignored --nocapture --test-threads 1
-//! MOLT_CHECK=..molt-check.py: this moltd checks what clients write; the last four tests need one.
+//! The seven ignored tests use real moltd nodes. See docs/development.md for programs and commands.
 
 #[path = "real_door/bridge.rs"]
 mod bridge;
@@ -20,7 +17,7 @@ mod wire;
 
 use contract::Contract;
 use door::Door;
-use lab::{Checked, Lab};
+use lab::{Checker, Lab};
 
 /// What the real door said when this was last recorded.
 const FAST: &str = include_str!("real_door/said.txt");
@@ -74,9 +71,8 @@ fn without_the_programs_the_real_door_fails() {
 }
 
 async fn real() -> Contract {
-    let programs = lab::programs();
     let start = std::time::Instant::now();
-    let lab = Lab::found(&["anna", "ben"], programs, Checked::from_env(true).await).await;
+    let lab = Lab::found(&["anna", "ben"], Checker::Optional).await;
     eprintln!("founded after {} s", start.elapsed().as_secs());
     Contract::new(Door::real(lab).await)
 }
@@ -100,8 +96,7 @@ async fn the_real_door_alone_and_after_the_retention() {
 #[tokio::test]
 #[ignore = "needs moltd and dev_relay, an hour"]
 async fn a_bridge_lives_with_a_real_dao() {
-    let programs = lab::programs();
-    let mut w = whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], programs, Checked::from_env(true).await).await).await;
+    let mut w = whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await;
     let start = std::time::Instant::now();
     let at = |what: &str| eprintln!("[{:>5} s] {what}", start.elapsed().as_secs());
     at("talk");
@@ -125,9 +120,7 @@ async fn a_bridge_lives_with_a_real_dao() {
 }
 
 async fn checked(set_up: bool) -> whole::Whole {
-    let programs = lab::programs();
-    let check = Checked::needed(set_up).await;
-    whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], programs, check).await).await
+    whole::Whole::begin(Lab::found(&["anna", "ben", "cora"], Checker::Required { set_up }).await).await
 }
 
 #[tokio::test]
