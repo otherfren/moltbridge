@@ -1,6 +1,6 @@
 # Customer export, version 1
 
-Status: PROPOSED to MoltRepublic, not built. The list that `molt-bridge export` writes and a vote of the
+Status: AGREED with MoltRepublic 2026-12-25, not built. The list that `molt-bridge export` writes and a vote of the
 DAO binds by its digest (MoltRepublic `docs/17_bots_and_customers.md`, "Migration").
 
 ## Digest
