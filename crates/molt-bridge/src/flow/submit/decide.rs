@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::consulate::{Accepted, Error, RequestStatus, Status};
 use crate::flow::fair::{self, Item, Limits, Next, Place, Turns};
 use crate::flow::gate::{Gate, Pass, Poll, PAUSED_MAX};
-use crate::store::{Ended, IdempotencyKey, InboxRecord, InboxState, TelegramId};
+use crate::store::{Ended, IdempotencyKey, Unfinished, InboxState, TelegramId};
 
 /// Longer waits than the door ever asks for are cut to this.
 const WAIT_MAX: Duration = Duration::from_secs(3600);
@@ -141,18 +141,21 @@ impl Submits {
         }
     }
 
-    fn answered(&self, m: &InboxRecord) -> bool {
+    fn answered(&self, m: &Unfinished) -> bool {
         self.looks.get(&m.key).is_some_and(|l| l.answered)
     }
 
-    fn open(&self, inbox: &[InboxRecord]) -> usize {
+    fn open(&self, inbox: &[Unfinished]) -> usize {
         inbox.iter().filter(|m| m.state == InboxState::Open && !self.answered(m)).count()
     }
 
     /// `inbox` in arrival order; new messages of customers outside `active` are held.
     /// Submits and due polls take turns; a request that was missing is looked at first, until that
     /// fails.
-    pub fn next(&mut self, inbox: &[InboxRecord], active: &HashSet<TelegramId>, gate: &Gate, now: Now) -> Step {
+    pub fn next(
+        &mut self, inbox: &[Unfinished], recent: &[(TelegramId, i64)],
+        active: &HashSet<TelegramId>, gate: &Gate, now: Now,
+    ) -> Step {
         self.forget(inbox);
         let mut wake: Option<Instant> = None;
         let mut at = |t: Instant| wake = Some(wake.map_or(t, |w| w.min(t)));
@@ -161,7 +164,10 @@ impl Submits {
         match self.held(inbox, now.mono) {
             Some(until) => at(until),
             None => {
-                let items: Vec<Item> = inbox.iter().map(|m| self.item(m, active, now.mono)).collect();
+                let mut items: Vec<Item> = inbox.iter().map(|m| self.item(m, active, now.mono)).collect();
+                items.extend(recent.iter().map(|&(customer, at)| Item {
+                    customer, place: Place::Done, received_at: Some(at),
+                }));
                 match fair::next(&items, &self.turns, &self.limits, now.wall) {
                     Next::Go(i) => submit = Some(i),
                     // short, because the wall clock can be set
@@ -172,11 +178,11 @@ impl Submits {
             }
         }
 
-        let due = |m: &InboxRecord| self.looks.get(&m.key).map(|l| l.due);
+        let due = |m: &Unfinished| self.looks.get(&m.key).map(|l| l.due);
         let open = || inbox.iter().enumerate().filter(|(_, m)| m.state == InboxState::Open);
         open().filter_map(|(_, m)| due(m)).filter(|t| *t > now.mono).for_each(&mut at);
         // one that cannot be read must not use up the polls of all others
-        let first = |m: &InboxRecord| m.missing && self.looks.get(&m.key).is_none_or(|l| l.failures == 0);
+        let first = |m: &Unfinished| m.missing && self.looks.get(&m.key).is_none_or(|l| l.failures == 0);
         // never looked at comes before the one waiting longest
         let ask = open().filter(|(_, m)| due(m).is_none_or(|t| t <= now.mono)).min_by_key(|(_, m)| (!first(m), due(m)));
         if let Some((i, _)) = ask.filter(|(_, m)| first(m) || self.asks_turn || submit.is_none()) {
@@ -188,14 +194,14 @@ impl Submits {
         submit.map_or(Step::Wait(wake), Step::Submit)
     }
 
-    fn held(&mut self, inbox: &[InboxRecord], now: Instant) -> Option<Instant> {
+    fn held(&mut self, inbox: &[Unfinished], now: Instant) -> Option<Instant> {
         self.until = self.until.filter(|t| now < *t);
         let open = self.open(inbox);
         self.full = self.full.filter(|(t, then)| now < *t && open >= *then);
         self.until.max(self.full.map(|(t, _)| t))
     }
 
-    fn item(&self, m: &InboxRecord, active: &HashSet<TelegramId>, now: Instant) -> Item {
+    fn item(&self, m: &Unfinished, active: &HashSet<TelegramId>, now: Instant) -> Item {
         let new = Place::New { held: m.report.is_none() && !active.contains(&m.chat_id) };
         let place = match m.state {
             // no report builds on an earlier one
@@ -212,7 +218,7 @@ impl Submits {
         Item { customer: m.chat_id, place, received_at: m.received_at }
     }
 
-    fn forget(&mut self, inbox: &[InboxRecord]) {
+    fn forget(&mut self, inbox: &[Unfinished]) {
         let keys = |state| -> HashSet<&IdempotencyKey> {
             inbox.iter().filter(|m| m.state == state).map(|m| &m.key).collect()
         };
@@ -225,10 +231,10 @@ impl Submits {
     /// newest one.
     pub fn submitted(
         &mut self,
-        (m, sent_with): (&InboxRecord, u32),
+        (m, sent_with): (&Unfinished, u32),
         result: Result<Accepted, Error>,
         pass: &Pass,
-        inbox: &[InboxRecord],
+        inbox: &[Unfinished],
         now: Now,
     ) -> (Act, Event) {
         let current = pass.generation;
@@ -299,7 +305,7 @@ impl Submits {
 
     pub fn asked(
         &mut self,
-        m: &InboxRecord,
+        m: &Unfinished,
         result: Result<RequestStatus, Error>,
         pass: &Pass,
         now: Now,
@@ -396,8 +402,8 @@ impl Submits {
 }
 
 /// Whether an earlier try may have reached the door.
-fn maybe_taken(m: &InboxRecord) -> bool {
-    m.request_id.is_some() || m.body.as_ref().is_some_and(|b| b.maybe_taken)
+fn maybe_taken(m: &Unfinished) -> bool {
+    m.request_id.is_some() || m.maybe_taken
 }
 
 /// Whether no answer can come any more.

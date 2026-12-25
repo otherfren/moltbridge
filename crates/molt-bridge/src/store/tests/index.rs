@@ -1,0 +1,192 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use redb::ReadableDatabase;
+
+use super::*;
+
+impl Store {
+    pub(crate) fn assert_index(&self) {
+        assert_eq!(self.compare_index().expect("compare"), Vec::<&str>::new());
+        assert_eq!(self.payload(), self.sum_rows().expect("bytes"));
+    }
+}
+
+#[test]
+fn index_survives_each_commit() {
+    for n in 1..=10 {
+        for after in [false, true] {
+            let p = Place::new();
+            let s = p.create();
+            s.start_lineage(&Lineage::new().expect("random")).expect("lineage");
+            s.kill_at(n, after);
+            let stop = catch_unwind(AssertUnwindSafe(|| {
+                let key = open_request(&s);
+                s.store_answer(&NewAnswer { closes_request: false, ..answer("a", &["part"]) }).expect("answer");
+                s.mark_part("a", 0, PartMark::Sending).expect("sending");
+                s.mark_part("a", 0, SENT).expect("sent");
+                s.reply(|tx| tx.set_confirmed("a")).expect("confirmed");
+                s.close_request(&key, Ended::Discarded).expect("closed");
+                assert_eq!(s.clean_up(i64::MAX, &mut Sweep::default(), 100).expect("sweep"), 1);
+                s.remove(TelegramId(CHAT), false).expect("remove");
+            }));
+            assert!(stop.expect_err("kill").is::<Killed>());
+            s.assert_index();
+            drop(s);
+            p.open().assert_index();
+        }
+    }
+}
+
+#[test]
+fn index_stamp() {
+    let p = Place::new();
+    let s = p.create();
+    s.start_lineage(&Lineage::new().expect("random")).expect("lineage");
+    open_request(&s);
+    let tx = begin_write(&s.db).expect("write");
+    for table in Table::INDEX {
+        tx.delete_table(definition(table)).expect("drop");
+    }
+    tx.commit().expect("commit");
+    let lineage = s.lineage().expect("lineage");
+    s.kill_at(1, false);
+    let stopped = catch_unwind(AssertUnwindSafe(|| s.rebuild()));
+    assert!(stopped.expect_err("rebuild killed").is::<Killed>());
+    assert!(s.db.begin_read().expect("read").open_table(definition(Table::Totals)).is_err());
+    drop(s);
+    let s = p.open();
+    assert_eq!(s.lineage().expect("unchanged"), lineage);
+    s.assert_index();
+    let rows = index_rows(&s);
+    drop(s);
+    assert!(rows == index_rows(&p.open()), "second open did not reseal");
+}
+
+#[test]
+fn index_mismatch_does_not_stop_backup() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("bridge_bot").expect("bot name");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    open_request(&s);
+    s.assert_index();
+    for (table, field, value) in [
+        (Table::Unfinished, "date", 1),
+        (Table::Totals, "payload", 0),
+    ] {
+        let (k, v) = raw_get(&s, table).pop().expect("row");
+        let plain = s.sealer.open(table, &k, &v).expect("open");
+        let mut row: serde_json::Value = serde_json::from_slice(&plain).expect("row");
+        row[field] = value.into();
+        let blob = s.sealer.seal(table, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
+        raw_put(&s, table, &k, &blob);
+        assert_eq!(s.compare_index().expect("compare"), [table.name()]);
+        raw_put(&s, table, &k, &v);
+    }
+    let tx = begin_write(&s.db).expect("write");
+    tx.delete_table(definition(Table::Refs)).expect("drop");
+    tx.open_table(definition(Table::Refs)).expect("empty");
+    tx.commit().expect("commit");
+    assert_eq!(s.compare_index().expect("compare"), ["refs"]);
+    drop(s);
+    let file = p.data.with_extension("backup");
+    let (_, report) = backup::make(&p.data, &p.key, &file).expect("backup");
+    assert_eq!(report["index"], "mismatch");
+    let restored = p.data.with_extension("restored");
+    backup::restore(&restored, &p.key, &file, false).expect("restore");
+    let db = redb::Database::open(restored.join(DB_FILE)).expect("db");
+    assert_eq!(db.begin_read().expect("read").list_tables().expect("tables").count(), Table::ALL.len());
+    drop(db);
+    Store::open(&restored, &p.key).expect("rebuild").assert_index();
+    let file = p.data.with_extension("good");
+    assert_eq!(backup::make(&restored, &p.key, &file).expect("backup").1["index"], "ok");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn index_writes_cannot_be_bypassed() {
+    for table in [Table::Inbox, Table::Outbox] {
+        for put in [true, false] {
+            let s = Store::in_memory().expect("store");
+            let result = catch_unwind(AssertUnwindSafe(|| s.write(|tx| {
+                if put { tx.put(table, b"x", &false) } else { tx.remove(table, b"x") }
+            })));
+            assert!(result.is_err(), "generic write accepted");
+        }
+    }
+}
+
+#[test]
+fn older_build_changes_the_stamp() {
+    let p = Place::new();
+    let s = p.create();
+    s.start_lineage(&Lineage::new().expect("random")).expect("start");
+    open_request(&s);
+    s.store_answer(&answer("a", &["first", "second"])).expect("answer");
+    s.mark_part("a", 0, PartMark::Sending).expect("sending");
+    s.mark_part("a", 0, PartMark::Uncertain).expect("report");
+    s.resolve("a", 0, true).expect("resolve");
+    s.mark_part("a", 1, PartMark::Sending).expect("second");
+    let lineage = s.lineage().expect("lineage");
+    assert!(!raw_get(&s, Table::Totals).is_empty(), "missing stamp before settlement");
+    // Already reported, so the older settlement changes neither seq nor lineage.
+    let mut o = s.answer("a").expect("read").expect("answer");
+    assert!(o.reported);
+    o.parts[1].mark = PartMark::Uncertain;
+    let k = s.sealer.record_key(Table::Outbox, b"a");
+    let v = s.sealer.seal(Table::Outbox, &k, &serde_json::to_vec(&o).expect("answer")).expect("seal");
+    raw_put(&s, Table::Outbox, &k, &v);
+    drop(s);
+    let s = p.open();
+    assert_eq!(s.lineage().expect("lineage"), lineage);
+    s.assert_index();
+    let mut next = lineage.expect("lineage");
+    next.commits += 1;
+    let k = s.sealer.record_key(Table::Meta, b"lineage");
+    let v = s.sealer.seal(Table::Meta, &k, &serde_json::to_vec(&next).expect("lineage")).expect("seal");
+    raw_put(&s, Table::Meta, &k, &v);
+    drop(s);
+    p.open().assert_index();
+}
+
+fn index_rows(s: &Store) -> [Vec<(Vec<u8>, Vec<u8>)>; 3] {
+    Table::INDEX.map(|t| raw_get(s, t))
+}
+
+#[test]
+fn closed_versions_and_sent_parts_leave_with_their_request() {
+    let p = Place::new();
+    let s = p.create();
+    let now = unix_now();
+    for i in 1..=6 {
+        let version = NewMessage {
+            update_id: i, edit_date: (i > 1).then_some(now + i), reply_to: Some(900), ..msg(1, &format!("v{i}"))
+        };
+        s.commit_batch(i + 1, &[version]).expect("version");
+        if i == 6 {
+            break;
+        }
+        let key = s.inbox().expect("read").pop().expect("version").key;
+        s.store_body(&key, &Private::new("{}"), 1).expect("body");
+        s.store_request_id(&key, &format!("r{i}"), now - 120).expect("taken");
+        if i == 1 {
+            s.store_answer(&answer("a", &["part"])).expect("answer");
+            s.mark_part("a", 0, PartMark::Sending).expect("sending");
+            s.mark_part("a", 0, SENT).expect("sent");
+            s.reply(|tx| tx.set_confirmed("a")).expect("confirmed");
+        } else {
+            s.close_request(&key, Ended::Discarded).expect("close");
+        }
+    }
+    let edit = s.inbox().expect("read").pop().expect("edit");
+    assert_eq!(s.request_of(&edit, 1).expect("edit").as_deref(), Some("r5"));
+    assert_eq!(s.request_of(&edit, 900).expect("reply").as_deref(), Some("r1"));
+    assert_eq!(s.submissions().expect("recent").1.len(), 5);
+    crate::flow::submit::check_decisions(&s);
+    assert_eq!(s.clean_up(i64::MAX, &mut Sweep::default(), 100).expect("sweep"), 5);
+    s.assert_index();
+    crate::flow::submit::check_decisions(&s);
+    assert!(s.submissions().expect("recent").1.is_empty());
+    assert_eq!(s.request_of(&edit, 900).expect("reply"), None);
+    assert_eq!(s.request_of(&edit, 1).expect("edit"), None);
+}

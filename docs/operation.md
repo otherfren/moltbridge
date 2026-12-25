@@ -139,6 +139,8 @@ sudo -u molt-bridge molt-bridge backup FILE
 sudo systemctl start molt-bridge
 ```
 
+If `backup --json` reports `"index": "mismatch"`, restore the backup to rebuild the index on first open.
+
 Keep a copy of `key_file` in a separate safe place. If you lose the key, you lose the entire backup
 and must set up a new bridge and invite every customer again. Leave the marker out of backups.
 Restoring it with the store can hide a rollback.

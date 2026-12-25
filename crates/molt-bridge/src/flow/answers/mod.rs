@@ -88,3 +88,12 @@ pub enum Event {
     /// Alert, see `submit::Event::KeyRefused`.
     KeyRefused { generation: u32 },
 }
+
+#[cfg(test)]
+pub(crate) fn round(store: std::sync::Arc<crate::store::Store>) {
+    let now = std::time::Instant::now();
+    let mut desk = desk::Desk::new(store, Pace::default());
+    let view = desk.view(now, &|_| ()).expect("view");
+    let gate = super::gate::Gate::new(60).expect("gate");
+    desk.next(&view, &gate, now);
+}

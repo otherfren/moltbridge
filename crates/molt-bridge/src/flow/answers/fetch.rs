@@ -121,6 +121,7 @@ struct Trouble {
 const QUEUE: &str = "";
 
 /// All of it may be forgotten: after a restart the queue is read again.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub(super) struct Fetch {
     pace: Pace,

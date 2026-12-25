@@ -1693,7 +1693,10 @@ fn backup_checks_links_counts_and_setup() {
         (Table::Meta, b"bot_name"), (Table::Meta, b"bot"), (Table::Meta, b"door_keys"),
     ] {
         let copy = s.copy().expect("copy");
-        copy.write(|tx| tx.remove(table, name)).expect("remove");
+        let tx = begin_write(&copy.db).expect("write");
+        let k = copy.sealer.record_key(table, name);
+        tx.open_table(definition(table)).expect("table").remove(k.as_slice()).expect("remove");
+        tx.commit().expect("commit");
         assert!(copy.check_records().is_err(), "missing {table:?}");
     }
     for table in Table::ALL {
@@ -1723,7 +1726,7 @@ fn backup_checks_links_counts_and_setup() {
         let inbox = tx.all::<InboxRecord>(Table::Inbox)?;
         let mut m = inbox.into_iter().find(|m| m.state == InboxState::Submitting).expect("body");
         m.body.as_mut().expect("body").key_generation = 8;
-        tx.put(Table::Inbox, m.key.as_str().as_bytes(), &m)
+        tx.put_message(&m)
     });
     change(|tx| tx.put(Table::Meta, b"outgoing", &["a", "a"]));
 }
@@ -1839,3 +1842,5 @@ fn payload_tracks_only_committed_rows() {
     drop(s);
     assert_eq!(p.open().payload(), end);
 }
+
+mod index;

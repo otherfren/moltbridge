@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::store::{InboxRecord, Outcome, OutboxRecord, PartMark, Private, Profile};
+use crate::store::{InboxRecord, Outcome, Private, Profile};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -37,8 +37,7 @@ struct Customer<'a> {
 }
 
 /// The body for the door. Built once: what is known later does not change it.
-pub(super) fn build(m: &InboxRecord, who: &Profile, inbox: &[InboxRecord], outbox: &[OutboxRecord]) -> Private {
-    let request = |message_id| request_of(m, message_id, inbox, outbox);
+pub(super) fn build(m: &InboxRecord, who: &Profile, edits: Option<&str>, reply_to: Option<&str>) -> Private {
     let body = Body {
         idempotency_key: m.key.as_str(),
         text: m.text.as_ref().map(Private::expose),
@@ -53,27 +52,12 @@ pub(super) fn build(m: &InboxRecord, who: &Profile, inbox: &[InboxRecord], outbo
                 username: who.username.as_ref().map(Private::expose),
             },
             sent_at: m.edit_date.unwrap_or(m.date),
-            edits: m.edit_date.and_then(|_| request(m.message_id)),
-            reply_to: m.reply_to.and_then(request),
+            edits,
+            reply_to,
             omitted: m.omitted.as_deref(),
         },
     };
     Private::new(serde_json::to_string(&body).expect("strings and numbers"))
-}
-
-/// The request that a message of this chat became, or that it answered. Of several
-/// versions the newest before `m`; refused ones never became a request.
-fn request_of<'a>(
-    m: &InboxRecord,
-    message_id: i64,
-    inbox: &'a [InboxRecord],
-    outbox: &'a [OutboxRecord],
-) -> Option<&'a str> {
-    let earlier = inbox.iter().filter(|o| o.chat_id == m.chat_id && o.message_id == message_id && o.seq < m.seq);
-    let newest = earlier.filter(|o| o.request_id.is_some()).max_by_key(|o| o.seq);
-    let sent = PartMark::Sent { message_id: Some(message_id) };
-    let answer = || outbox.iter().find(|o| o.chat_id == m.chat_id && o.parts.iter().any(|p| p.mark == sent));
-    newest.and_then(|o| o.request_id.as_deref()).or_else(|| answer().map(|o| o.request_id.as_str()))
 }
 
 #[derive(Serialize)]

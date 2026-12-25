@@ -196,7 +196,7 @@ impl Store {
             if news {
                 (m.state, m.body, m.closed_at) = (InboxState::Closed, None, Some(unix_now()));
                 (m.closing, m.missing, m.answered) = (None, false, false);
-                tx.put(Table::Inbox, key, &m)?;
+                tx.put_message(&m)?;
             }
             Ok(news)
         })
@@ -239,11 +239,11 @@ impl Store {
                 if let Some(request_id) = &m.request_id {
                     let request: Option<RequestRecord> = tx.get(Table::Requests, request_id.as_bytes())?;
                     for answer in request.iter().flat_map(|r| &r.answers) {
-                        tx.remove(Table::Outbox, answer.as_bytes())?;
+                        tx.remove_answer(answer)?;
                     }
                     tx.remove(Table::Requests, request_id.as_bytes())?;
                 }
-                tx.remove(Table::Inbox, id)?;
+                tx.remove_message(&m)?;
                 removed += 1;
             }
             Ok(removed)
@@ -387,7 +387,7 @@ impl Tx<'_> {
             m.report.is_none() && self.report_expired(request_id)?
         } else {
             self.close(&mut m, Ended::Expired)?;
-            self.put(Table::Inbox, key, &m)?;
+            self.put_message(&m)?;
             m.report.is_none()
         };
         self.drop_replaced(&request, "").map(|()| news)
@@ -414,7 +414,7 @@ impl Tx<'_> {
             // without its body it could not be sent once more
             if m.state == InboxState::Closed && m.body.is_some() {
                 (m.state, m.closed_at, m.answered) = (InboxState::Open, None, false);
-                self.put(Table::Inbox, key, &m)?;
+                self.put_message(&m)?;
             }
         }
         self.put_answer(o)
@@ -430,7 +430,7 @@ impl Tx<'_> {
         (m.state, m.ended, m.closed_at) = (InboxState::Closed, Some(Ended::NoText), Some(unix_now()));
         (m.closing, m.missing, m.answered) = (None, false, false);
         (m.text, m.body) = (None, None);
-        self.put(Table::Inbox, key, &m)
+        self.put_message(&m)
     }
 
     /// Remembers a queue entry without a recipient. False if it is known for this reason.
@@ -510,7 +510,7 @@ impl Tx<'_> {
         if settled {
             o.parts.iter_mut().for_each(|p| p.text = None);
         }
-        self.put(Table::Outbox, o.id.as_bytes(), &o)?;
+        self.write_answer(&o)?;
         self.track(&o.id, !o.is_settled() || o.to_confirm())?;
         if !settled {
             return Ok(());
@@ -527,7 +527,7 @@ impl Tx<'_> {
             }
         }
         (m.text, m.body) = (None, None);
-        self.put(Table::Inbox, key, &m)
+        self.put_message(&m)
     }
 
     /// `old`: the same answer, dropped in part, which holds again.
@@ -634,7 +634,7 @@ impl Tx<'_> {
             closed_at: None,
             report: Some(report),
         };
-        self.put(Table::Inbox, record.key.as_str().as_bytes(), &record)
+        self.put_message(&record)
     }
 }
 

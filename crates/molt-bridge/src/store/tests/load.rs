@@ -72,6 +72,46 @@ async fn storage_load() {
     let start = Instant::now();
     s.commit_batch(n + 2, &[msg(n + 1, TEXT)]).expect("commit");
     let commit = start.elapsed();
-    let status = crate::control::time_status(s, &p.data).await;
-    println!("open={open:?} commit={commit:?} status={status:?}");
+    let s = std::sync::Arc::new(s);
+    let start = Instant::now();
+    crate::flow::submit::round(s.clone());
+    let submit = start.elapsed();
+    let start = Instant::now();
+    crate::flow::answers::round(s.clone());
+    let answers = start.elapsed();
+    let status = crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
+    println!("open={open:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?}");
+}
+
+#[tokio::test]
+async fn closed_history_does_not_add_reads() {
+    async fn reads(n: i64) -> [usize; 3] {
+        let p = Place::new();
+        let s = p.create();
+        let batch: Vec<_> = (1..=n+5).map(|id| msg(id, TEXT)).collect();
+        s.commit_batch(n + 6, &batch).expect("batch");
+        s.write(|tx| {
+            let mut rows: Vec<InboxRecord> = tx.all(Table::Inbox)?;
+            assert_eq!(rows.len(), n as usize + 5);
+            for m in rows.iter_mut().take(n as usize) {
+                tx.close(m, Ended::Withdrawn)?;
+                tx.put_message(m)?;
+            }
+            Ok(())
+        }).expect("close");
+        let s = std::sync::Arc::new(s);
+        let count = || seal::READS.with(|n| n.replace(0));
+        count();
+        crate::flow::submit::round(s.clone());
+        let submit = count();
+        crate::flow::answers::round(s.clone());
+        let answers = count();
+        crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
+        let status = count();
+        println!("closed={n} submit={submit} answers={answers} status={status}");
+        [submit, answers, status]
+    }
+    let small = reads(500).await;
+    assert!(small.iter().all(|&n| (5..20).contains(&n)));
+    assert_eq!(small, reads(5000).await);
 }

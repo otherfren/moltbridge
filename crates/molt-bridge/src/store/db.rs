@@ -1,6 +1,7 @@
 pub(crate) mod backup;
+pub(crate) mod index;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -24,6 +25,7 @@ use super::records::{
 };
 use super::seal::{invite_code, invite_id, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
+use index::Totals;
 use crate::file::{open_lock, put_made};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
@@ -112,9 +114,9 @@ impl Store {
     pub(crate) fn copy(&self) -> Result<Self> {
         let copy = Self::in_memory()?;
         let to = begin_write(&copy.db)?;
-        backup::rows(&self.db.begin_read()?, &self.sealer, Some(&to))?;
+        backup::rows(&self.db.begin_read()?, &self.sealer, Some(&to), true)?;
         to.commit()?;
-        copy.payload.store(copy.sum_rows()?, Ordering::Relaxed);
+        copy.rebuild()?;
         Ok(copy)
     }
 
@@ -141,8 +143,9 @@ impl Store {
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
-        store.payload.store(store.sum_rows()?, Ordering::Relaxed);
-        store.settle_interrupted_sends()?;
+        if store.open_index()? {
+            store.settle_interrupted_sends()?;
+        }
         store.counting.store(true, Ordering::Relaxed);
         Ok(store)
     }
@@ -151,8 +154,12 @@ impl Store {
         self.payload.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn sum_rows(&self) -> Result<u64> {
-        let tx = self.db.begin_read()?;
+        Self::bytes(&self.db.begin_read()?)
+    }
+
+    fn bytes(tx: &redb::ReadTransaction) -> Result<u64> {
         let mut bytes = 0;
         for t in Table::ALL {
             for row in tx.open_table(definition(t))?.iter()? {
@@ -527,7 +534,7 @@ impl Store {
         self.write(|tx| {
             let mut m: InboxRecord = tx.need(Table::Inbox, id, "message")?;
             let out = f(tx, &mut m)?;
-            tx.put(Table::Inbox, id, &m)?;
+            tx.put_message(&m)?;
             Ok(out)
         })
     }
@@ -598,12 +605,12 @@ impl Store {
                         return Err(Error::Illegal("text of an unsettled answer"));
                     }
                     o.parts.iter_mut().for_each(|p| p.text = None);
-                    tx.put(Table::Outbox, answer.as_bytes(), &o)?;
+                    tx.put_answer(o)?;
                 }
             }
             m.text = None;
             m.body = None;
-            tx.put(Table::Inbox, id, &m)
+            tx.put_message(&m)
         })
     }
 
@@ -632,13 +639,20 @@ impl Store {
     }
 
     fn begin(&self) -> Result<Tx<'_>> {
-        Ok(Tx { tx: begin_write(&self.db)?, sealer: &self.sealer, has_news: Cell::new(false), delta: Cell::new(0) })
+        let tx = Tx::new(begin_write(&self.db)?, &self.sealer);
+        tx.totals.replace(tx.need(Table::Totals, b"totals", "totals")?);
+        Ok(tx)
     }
 
     fn commit(&self, tx: Tx) -> Result<()> {
         if self.counting.load(Ordering::Relaxed) {
             tx.count_commit()?;
         }
+        tx.finish_index()?;
+        self.persist(tx)
+    }
+
+    fn persist(&self, tx: Tx) -> Result<()> {
         #[cfg(feature = "testing")]
         if self.crash.commit(false) {
             // redb does not roll back while unwinding
@@ -696,6 +710,13 @@ pub(crate) struct Tx<'a> {
     pub(super) sealer: &'a Sealer,
     has_news: Cell<bool>,
     delta: Cell<i64>,
+    totals: RefCell<Totals>,
+}
+
+impl<'a> Tx<'a> {
+    fn new(tx: WriteTransaction, sealer: &'a Sealer) -> Self {
+        Self { tx, sealer, has_news: Cell::new(false), delta: Cell::new(0), totals: Default::default() }
+    }
 }
 
 /// What a reply can read and change.
@@ -717,7 +738,7 @@ impl Tx<'_> {
         let id = key.as_str().as_bytes();
         let mut m: InboxRecord = self.need(Table::Inbox, id, "message")?;
         (m.missing, m.answered) = (false, answered && m.state == InboxState::Open);
-        self.put(Table::Inbox, id, &m)
+        self.put_message(&m)
     }
 }
 
@@ -767,7 +788,7 @@ impl Tx<'_> {
             for m in &mut inbox {
                 let Some(body) = m.body.as_mut().filter(|b| b.key_generation == old) else { continue };
                 body.key_generation = generation;
-                self.put(Table::Inbox, m.key.as_str().as_bytes(), m)?;
+                self.put_message(m)?;
             }
         }
         let in_use: Vec<u32> = inbox
@@ -805,6 +826,11 @@ impl Tx<'_> {
     }
 
     pub(super) fn put<T: Serialize>(&self, t: Table, id: &[u8], value: &T) -> Result<()> {
+        debug_assert!(!matches!(t, Table::Inbox | Table::Outbox));
+        self.insert(t, id, value)
+    }
+
+    fn insert<T: Serialize>(&self, t: Table, id: &[u8], value: &T) -> Result<()> {
         let k = self.sealer.record_key(t, id);
         let plain =
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Malformed(t.name()))?);
@@ -815,14 +841,26 @@ impl Tx<'_> {
             Some(v) => blob.len() as i64 - v.value().len() as i64,
             None => (k.len() + blob.len()) as i64,
         };
-        self.delta.set(self.delta.get() + change);
+        if !Table::INDEX.contains(&t) {
+            self.delta.set(self.delta.get() + change);
+        }
         self.has_news.set(true);
         Ok(())
     }
 
     pub(super) fn remove(&self, t: Table, id: &[u8]) -> Result<()> {
+        debug_assert!(!matches!(t, Table::Inbox | Table::Outbox));
+        self.delete(t, id)
+    }
+
+    fn delete(&self, t: Table, id: &[u8]) -> Result<()> {
         let k = self.sealer.record_key(t, id);
-        self.remove_key(&mut self.tx.open_table(definition(t))?, &k)
+        let mut table = self.tx.open_table(definition(t))?;
+        if Table::INDEX.contains(&t) {
+            table.remove(k.as_slice())?;
+            return Ok(());
+        }
+        self.remove_key(&mut table, &k)
     }
 
     fn remove_key(&self, table: &mut redb::Table<&[u8], &[u8]>, k: &[u8]) -> Result<()> {
@@ -966,7 +1004,7 @@ impl Tx<'_> {
             m.state = InboxState::Closed;
             (m.ended, m.closing, m.missing, m.answered) = (None, None, false, false);
             m.closed_at = Some(unix_now());
-            self.put(Table::Inbox, id, &m)?;
+            self.put_message(&m)?;
         }
         self.remove(Table::Shelf, answer.id.as_bytes())?;
         self.give_place(&answer.id)?;
@@ -1088,7 +1126,7 @@ impl Tx<'_> {
             closed_at: None,
             report: None,
         };
-        self.put(Table::Inbox, id, &record)?;
+        self.put_message(&record)?;
         Ok(added)
     }
 

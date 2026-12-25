@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::body::{build, report_body};
+use super::body::{self, report_body};
 use super::decide::{Act, Now, Step, Submits};
 use super::{Call, Event, Pace};
 use crate::consulate::{Accepted, Doubt, Error, RequestStatus, Status};
@@ -12,7 +12,7 @@ use crate::flow::gate::{Gate, Poll};
 use crate::net::{self, Kind};
 use crate::store::{
     Ended, IdempotencyKey, InboxRecord, InboxState, Outcome, OutboxRecord, Part, PartMark, Private, Profile, Report,
-    StoredBody, TelegramId, NOBODY,
+    StoredBody, TelegramId, Unfinished, NOBODY,
 };
 
 const WALL: i64 = 1_790_000_000;
@@ -51,6 +51,26 @@ fn who() -> Profile {
 }
 
 // --- body ---
+
+/// The request that a message of this chat became, or that it answered. Of several
+/// versions the newest before `m`; refused ones never became a request.
+fn request_of<'a>(
+    m: &InboxRecord,
+    message_id: i64,
+    inbox: &'a [InboxRecord],
+    outbox: &'a [OutboxRecord],
+) -> Option<&'a str> {
+    let earlier = inbox.iter().filter(|o| o.chat_id == m.chat_id && o.message_id == message_id && o.seq < m.seq);
+    let newest = earlier.filter(|o| o.request_id.is_some()).max_by_key(|o| o.seq);
+    let sent = PartMark::Sent { message_id: Some(message_id) };
+    let answer = || outbox.iter().find(|o| o.chat_id == m.chat_id && o.parts.iter().any(|p| p.mark == sent));
+    newest.and_then(|o| o.request_id.as_deref()).or_else(|| answer().map(|o| o.request_id.as_str()))
+}
+
+fn build(m: &InboxRecord, who: &Profile, inbox: &[InboxRecord], outbox: &[OutboxRecord]) -> Private {
+    let request = |id| request_of(m, id, inbox, outbox);
+    body::build(m, who, m.edit_date.and_then(|_| request(m.message_id)), m.reply_to.and_then(request))
+}
 
 fn details(m: &InboxRecord, inbox: &[InboxRecord], outbox: &[OutboxRecord]) -> Value {
     let v: Value = serde_json::from_str(build(m, &who(), inbox, outbox).expose()).expect("json");
@@ -146,6 +166,31 @@ struct Desk {
 
 const SECOND: Duration = Duration::from_secs(1);
 
+pub(crate) fn check_decisions(s: &crate::store::Store) {
+    let now = super::run::now();
+    let active = s.customers().expect("customers").into_iter()
+        .filter(|c| c.state == crate::store::CustomerState::Active).map(|c| c.user_id).collect();
+    let decide = |rows: &[Unfinished], recent: &[(TelegramId, i64)]| {
+        let mut submits = Submits::new(Limits::default(), Pace::default());
+        let gate = Gate::new(60).expect("gate");
+        match submits.next(rows, recent, &active, &gate, now) {
+            Step::Submit(i) => Step::Submit(rows[i].seq as usize),
+            Step::Ask(i) => Step::Ask(rows[i].seq as usize),
+            wait => wait,
+        }
+    };
+    let (rows, recent) = s.submissions().expect("index");
+    let inbox = s.inbox().expect("inbox");
+    let full: Vec<_> = inbox.iter().map(Unfinished::from).collect();
+    assert_eq!(decide(&rows, &recent), decide(&full, &[]));
+    let outbox = s.outbox().expect("outbox");
+    for m in &inbox {
+        for id in [Some(m.message_id), m.reply_to].into_iter().flatten() {
+            assert_eq!(s.request_of(m, id).expect("refs").as_deref(), request_of(m, id, &inbox, &outbox));
+        }
+    }
+}
+
 fn desk() -> Desk {
     let limits = Limits { open: 100, per_minute: 100, per_hour: 400, polls_per_minute: 60 };
     Desk {
@@ -159,15 +204,17 @@ fn desk() -> Desk {
 
 impl Desk {
     fn next(&mut self, inbox: &[InboxRecord]) -> Step {
-        self.submits.next(inbox, &self.active, &self.gate, self.now)
+        let rows: Vec<_> = inbox.iter().map(Unfinished::from).collect();
+        self.submits.next(&rows, &[], &self.active, &self.gate, self.now)
     }
     fn submitted(&mut self, inbox: &[InboxRecord], i: usize, result: Result<Accepted, Error>) -> (Act, Event) {
         let pass = self.gate.enter(self.current, self.now.mono).expect("free");
-        self.submits.submitted((&inbox[i], 1), result, &pass, inbox, self.now)
+        let rows: Vec<_> = inbox.iter().map(Unfinished::from).collect();
+        self.submits.submitted((&rows[i], 1), result, &pass, &rows, self.now)
     }
     fn asked(&mut self, m: &InboxRecord, result: Result<RequestStatus, Error>) -> (Act, Option<Event>) {
         let pass = self.gate.enter(self.current, self.now.mono).expect("free");
-        self.submits.asked(m, result, &pass, self.now)
+        self.submits.asked(&Unfinished::from(m), result, &pass, self.now)
     }
     fn pass(&mut self, by: Duration) {
         self.now.mono += by;

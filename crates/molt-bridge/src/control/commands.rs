@@ -16,7 +16,7 @@ use super::waits::{Replied, Waits};
 use super::{check, storage};
 use crate::flow::gate::{Access, Gate, Poll};
 use crate::store::{
-    self, is_full, unix_now, Bot, CustomerState, InboxRecord, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId,
+    self, is_full, unix_now, Bot, CustomerState, InboxState, Keys, PartMark, Private, Removal, Store, TelegramId, Unfinished,
 };
 use crate::consulate::{Protection, Why};
 use crate::{consulate, telegram};
@@ -195,11 +195,11 @@ impl Bridge {
         let (inbox, outbox) = (&all.inbox, &all.outbox);
         let states: HashMap<TelegramId, CustomerState> = all.customers.iter().map(|(c, _)| (c.user_id, c.state)).collect();
         let key = self.store.current_door_key()?.map_or(0, |k| k.generation);
-        let count = |state| inbox.iter().filter(|m| m.report.is_none() && m.state == state).count();
+        let count = |state: InboxState| all.totals.states[state as usize];
         let open = inbox.iter().filter(|m| m.state == InboxState::Open).count();
         let reports = inbox.iter().filter(|m| m.report.is_some() && m.state != InboxState::Closed).count();
         let parts = |mark: fn(PartMark) -> bool| outbox.iter().filter(move |o| o.parts.iter().any(|p| mark(p.mark)));
-        let failed = || parts(|m| m == PartMark::Failed);
+        let failed = &all.totals.failed;
         let undecided: HashSet<TelegramId> =
             inbox.iter().filter(|m| m.state == InboxState::Undecided).map(|m| m.chat_id).collect();
         let doubtful: HashSet<TelegramId> = parts(|m| m == PartMark::Uncertain).map(|o| o.chat_id).collect();
@@ -231,8 +231,8 @@ impl Bridge {
         }
 
         // possibly taken, so it is repeated until the door says what became of it
-        let on_the_way = |m: &&InboxRecord| {
-            m.state == InboxState::Submitting && m.body.as_ref().is_some_and(|b| b.maybe_taken)
+        let on_the_way = |m: &&Unfinished| {
+            m.state == InboxState::Submitting && m.maybe_taken
                 && states.get(&m.chat_id) == Some(&CustomerState::Blocked)
         };
         let shelf = self.store.shelf()?;
@@ -263,7 +263,8 @@ impl Bridge {
             "requests": {
                 "open": open,
                 "open_limit": self.config.limits.open,
-                "last_hour": inbox.iter().filter(|m| m.received_at.is_some_and(|at| at > last_hour)).count(),
+                "last_hour": inbox.iter().filter_map(|m| m.received_at)
+                    .chain(all.totals.received.values().map(|&(_, at)| at)).filter(|&at| at > last_hour).count(),
                 "hour_limit": self.config.limits.per_hour,
                 "reports_unfinished": reports,
             },
@@ -271,13 +272,13 @@ impl Bridge {
                 "waiting": parts(|m| m == PartMark::Pending).count(),
                 "sending": parts(|m| m == PartMark::Sending).count(),
                 "uncertain": parts(|m| m == PartMark::Uncertain).count(),
-                "failed": failed().count(),
+                "failed": failed.len(),
                 "unconfirmed": outbox.iter().filter(|o| o.to_confirm()).count(),
             },
             "uncertain": outbox.iter()
                 .filter_map(|o| Some(json!({"answer": o.id, "part": o.uncertain_part()? + 1, "parts": o.parts.len()})))
                 .take(LISTED).collect::<Vec<_>>(),
-            "failed": failed().rev().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
+            "failed": failed.values().rev().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
             "untold": all.untold().take(LISTED).map(|o| &o.id).collect::<Vec<_>>(),
             "undecided": inbox.iter()
                 .filter_map(|m| Some(json!({"message": m.key.as_str(), "keys": m.undecided_keys(key)?})))

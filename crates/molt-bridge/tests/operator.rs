@@ -1344,7 +1344,9 @@ async fn backup_verification_is_isolated() {
         (fs::read(p).expect("read"), modified)
     });
     let before = snapshot();
-    let live = sealed_rows(&paths[0]);
+    let mut live = sealed_rows(&paths[0]);
+    assert!(live.keys().any(|(t, _)| t == "totals"));
+    live.retain(|(t, _), _| !matches!(t.as_str(), "totals" | "unfinished" | "refs"));
     let report: Value = serde_json::from_str(&b.good(&verify).await).expect("report");
     assert_eq!(report["state"], "current");
     assert!(report["made_at"].as_i64().expect("time") > 0);
@@ -1520,6 +1522,7 @@ async fn backup_preserves_sending_and_lineage() {
     let file = b.path("archive");
     let report = b.good(&["backup", file.to_str().expect("path"), "--json"]).await;
     let report: Value = serde_json::from_str(&report).expect("json");
+    assert_eq!(report["index"], "ok");
     assert_eq!(report["answers"]["uncertain"], 1);
     assert_eq!(report["state"], "no_marker");
     assert_eq!(report["messages"]["new"], 1);

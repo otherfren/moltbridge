@@ -74,9 +74,13 @@ pub(super) enum Table {
     Invites,
     /// Texts read before the request they are about is known.
     Shelf,
+    Unfinished,
+    Refs,
+    Totals,
 }
 
 impl Table {
+    pub(super) const INDEX: [Table; 3] = [Table::Unfinished, Table::Refs, Table::Totals];
     pub(super) const ALL: [Table; 8] = [
         Table::Meta,
         Table::Customers,
@@ -98,6 +102,9 @@ impl Table {
             Table::Versions => "versions",
             Table::Invites => "invites",
             Table::Shelf => "shelf",
+            Table::Unfinished => "unfinished",
+            Table::Refs => "refs",
+            Table::Totals => "totals",
         }
     }
 }
@@ -110,7 +117,7 @@ struct TableKeys {
 }
 
 pub(super) struct Sealer {
-    tables: [TableKeys; 8],
+    tables: [TableKeys; 11],
     idempotency: Key,
     fingerprint: Key,
 }
@@ -124,10 +131,14 @@ impl Sealer {
                 .expect("32 bytes is a valid HKDF length");
             out
         };
+        let mut tables = Table::ALL.into_iter().chain(Table::INDEX);
         Self {
-            tables: Table::ALL.map(|t| TableKeys {
-                seal: derive(&format!("seal/{}", t.name())),
-                index: derive(&format!("index/{}", t.name())),
+            tables: std::array::from_fn(|_| {
+                let t = tables.next().expect("table");
+                TableKeys {
+                    seal: derive(&format!("seal/{}", t.name())),
+                    index: derive(&format!("index/{}", t.name())),
+                }
             }),
             idempotency: derive("idempotency"),
             fingerprint: derive("fingerprint"),
@@ -150,6 +161,8 @@ impl Sealer {
     }
 
     pub(super) fn open(&self, t: Table, record_key: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        #[cfg(test)]
+        READS.with(|n| n.set(n.get() + 1));
         let (nonce, ct) = blob.split_at_checked(NONCE_LEN).ok_or(Error::Unseal(t.name()))?;
         self.cipher(t)
             .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &aad(t, record_key) })
@@ -288,4 +301,9 @@ pub(super) fn load_key_file(path: &Path, data_dir: &Path, me: u32) -> Result<Key
     file.take(33).read_to_end(&mut bytes)?;
     let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| Error::KeyFile("not 32 bytes"))?;
     Ok(Zeroizing::new(key))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

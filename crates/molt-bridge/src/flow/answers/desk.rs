@@ -11,7 +11,7 @@ use super::{Call, Event, Pace};
 use crate::consulate::{DaoMessage, Entry, Error, Queue, RequestResult, Status};
 use crate::flow::gate::{Gate, Pass};
 use crate::store::{
-    self, is_full, CustomerState, InboxRecord, InboxState, NewAnswer, OutboxRecord, PartMark, Private, RequestRecord, Shelved, Store,
+    self, is_full, CustomerState, Unfinished, InboxState, NewAnswer, OutboxRecord, PartMark, Private, RequestRecord, Shelved, Store,
     TelegramId, Tx, Unclaimed, NOBODY,
 };
 use crate::telegram::{self, split::split};
@@ -40,20 +40,33 @@ pub(super) struct View {
 pub(super) struct Desk {
     store: Arc<Store>,
     fetch: Fetch,
+    #[cfg(test)]
+    full_read: bool,
 }
 
 impl Desk {
     pub fn new(store: Arc<Store>, pace: Pace) -> Desk {
-        Desk { store, fetch: Fetch::new(pace) }
+        Desk {
+            store, fetch: Fetch::new(pace),
+            #[cfg(test)]
+            full_read: false,
+        }
     }
 
     /// Found anew each time from the store and what the door said.
     pub fn view(&mut self, now: Instant, report: Report) -> Stored<View> {
         // first: an answer from there closes its request
         let shelf = self.unpack(report)?;
-        let inbox = self.store.inbox()?;
+        #[cfg(not(test))]
+        let inbox = self.store.unfinished()?;
+        #[cfg(test)]
+        let inbox = if self.full_read {
+            self.store.inbox()?.iter().map(Unfinished::from).collect()
+        } else {
+            self.store.unfinished()?
+        };
         // the id of a message in any other state comes later, if at all
-        let on_its_way = |m: &&InboxRecord| m.state == InboxState::Submitting && m.request_id.is_none();
+        let on_its_way = |m: &&Unfinished| m.state == InboxState::Submitting && m.request_id.is_none();
         let submitting: Vec<TelegramId> = inbox.iter().filter(on_its_way).map(|m| m.chat_id).collect();
         let (notes, places) = (self.store.notes()?, self.store.places()?);
         let place_of = |id: &str| places.get(id).copied().unwrap_or(u64::MAX);
@@ -85,9 +98,7 @@ impl Desk {
                     Entry::Message { .. } => add(Task::ReadMessage { id }, of),
                 },
                 Place::Report => {
-                    let message = request.map(|r| self.store.message(&r.key)).transpose()?.flatten();
-                    // a message about it is no answer yet
-                    let is_open = message.is_some_and(|m| m.state != InboxState::Closed);
+                    let is_open = request.map(|r| self.store.is_unfinished(&r.key)).transpose()?.unwrap_or(false);
                     if let (Entry::Answer { request_id, .. }, true) = (entry, is_open) {
                         self.store.close_report(request_id)?;
                         report(Event::ReportAnswered { id: id.clone(), request_id: request_id.clone() });
@@ -107,6 +118,18 @@ impl Desk {
         }
         let outgoing = self.store.outgoing()?;
         Ok(View { works: self.fetch.works(listed, &outgoing, now), outgoing, places })
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_decisions(&self, now: Instant) {
+        let decide = |full_read| {
+            let store = Arc::new(self.store.copy().expect("copy"));
+            let mut desk = Desk { store, fetch: self.fetch.clone(), full_read };
+            let view = desk.view(now, &|_| ()).expect("view");
+            let gate = Gate::new(60).expect("gate");
+            (desk.next(&view, &gate, now), desk.standing(&view, now), view.works)
+        };
+        assert_eq!(decide(false), decide(true));
     }
 
     /// Takes from the shelf what has got its request. Returns the rest.

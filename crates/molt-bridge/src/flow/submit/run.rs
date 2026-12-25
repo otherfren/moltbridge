@@ -10,7 +10,7 @@ use crate::consulate::{Api, Doubt, Error};
 use crate::flow::{at, unless};
 use crate::flow::fair::Limits;
 use crate::flow::gate::{Access, Gate, Pass};
-use crate::store::{self, CustomerState, DoorKey, InboxRecord, InboxState, Store, TelegramId};
+use crate::store::{self, CustomerState, DoorKey, InboxRecord, InboxState, Store, TelegramId, Unfinished};
 
 /// Sends what is stored and follows it until it ends or is answered.
 pub struct Submitter {
@@ -23,8 +23,9 @@ pub struct Submitter {
 
 /// The stored state between two commits.
 pub(super) struct Snapshot {
-    pub inbox: Vec<InboxRecord>,
-    active: HashSet<TelegramId>,
+    pub inbox: Vec<Unfinished>,
+    pub(super) recent: Vec<(TelegramId, i64)>,
+    pub(super) active: HashSet<TelegramId>,
     pub key: Option<DoorKey>,
 }
 
@@ -57,7 +58,7 @@ impl Submitter {
             let access = s.key.as_ref().map(|k| self.gate.access(k.generation, Instant::now()));
             let step = match &s.key {
                 Some(key) if access == Some(Access::Free) => {
-                    (submits.next(&s.inbox, &s.active, &self.gate, now()), key)
+                    (submits.next(&s.inbox, &s.recent, &s.active, &self.gate, now()), key)
                 }
                 // without a key there is nothing to do but wait
                 _ => {
@@ -117,24 +118,29 @@ impl Submitter {
     pub(super) fn read(&self) -> Result<Snapshot, store::Error> {
         let customers = self.store.customers()?;
         let active = customers.into_iter().filter(|c| c.state == CustomerState::Active).map(|c| c.user_id).collect();
-        Ok(Snapshot { inbox: self.store.inbox()?, active, key: self.store.current_door_key()? })
+        let (inbox, recent) = self.store.submissions()?;
+        Ok(Snapshot { inbox, recent, active, key: self.store.current_door_key()? })
     }
 
     pub(super) async fn submit(
         &self,
         s: &Snapshot,
-        m: &InboxRecord,
+        m: &Unfinished,
         pass: &Pass<'_>,
         submits: &mut Submits,
         report: &mut impl FnMut(Event),
     ) -> Result<(), store::Error> {
+        let Some(full) = self.store.message(&m.key)? else { return Ok(()) };
+        if Unfinished::from(&full) != *m {
+            return Ok(());
+        }
         let stored;
-        let body = match &m.body {
+        let body = match &full.body {
             Some(body) if body.maybe_taken => body,
             refused => {
                 let ready = match refused {
                     Some(_) => self.store.send_again(&m.key),
-                    None => self.build(s, m, pass.generation),
+                    None => self.build(&full, pass.generation),
                 };
                 match ready {
                     Ok(true) => {}
@@ -164,24 +170,25 @@ impl Submitter {
     }
 
     /// The id of another message, or another than the door gave for this one before.
-    fn is_foreign(&self, m: &InboxRecord, id: &str) -> Result<bool, store::Error> {
+    fn is_foreign(&self, m: &Unfinished, id: &str) -> Result<bool, store::Error> {
         let other = self.store.request(id)?.is_some_and(|r| r.key != m.key);
         Ok(other || m.request_id.as_deref().is_some_and(|known| known != id))
     }
 
     /// Commits the body. False if the customer is no longer active.
-    fn build(&self, s: &Snapshot, m: &InboxRecord, generation: u32) -> Result<bool, store::Error> {
+    fn build(&self, m: &InboxRecord, generation: u32) -> Result<bool, store::Error> {
         if let Some(json) = body::report_body(m) {
             return self.store.store_body(&m.key, &json, generation);
         }
         let Some(customer) = self.store.customer(m.chat_id)? else { return Ok(false) };
-        let outbox = if m.reply_to.is_some() { self.store.outbox()? } else { Vec::new() };
-        let json = body::build(m, &customer.profile, &s.inbox, &outbox);
+        let edits = m.edit_date.map(|_| self.store.request_of(m, m.message_id)).transpose()?.flatten();
+        let reply = m.reply_to.map(|id| self.store.request_of(m, id)).transpose()?.flatten();
+        let json = body::build(m, &customer.profile, edits.as_deref(), reply.as_deref());
         self.store.store_body(&m.key, &json, generation)
     }
 
     /// Returns what there is to report: nothing if the message has ended elsewhere since.
-    fn carry_out(&self, m: &InboxRecord, act: Act, event: Option<Event>) -> Result<Vec<Event>, store::Error> {
+    fn carry_out(&self, m: &Unfinished, act: Act, event: Option<Event>) -> Result<Vec<Event>, store::Error> {
         let none = |()| None;
         // what these report does not happen to a message that is closed instead
         let instead = matches!(act, Act::Undecided | Act::Rekey);
@@ -215,7 +222,7 @@ impl Submitter {
     }
 
     /// An answer or an operator can end a message while a call about it runs.
-    fn unless_ended(&self, m: &InboxRecord, e: store::Error) -> Result<(), store::Error> {
+    fn unless_ended(&self, m: &Unfinished, e: store::Error) -> Result<(), store::Error> {
         match self.store.message(&m.key)?.map(|m| m.state) {
             None | Some(InboxState::Closed) => Ok(()),
             Some(_) => Err(e),
@@ -223,7 +230,7 @@ impl Submitter {
     }
 }
 
-fn now() -> Now {
+pub(super) fn now() -> Now {
     let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     Now { wall: i64::try_from(wall).unwrap_or(i64::MAX), mono: Instant::now() }
 }

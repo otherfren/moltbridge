@@ -7,12 +7,12 @@ use std::str::FromStr;
 use redb::ReadableDatabase;
 use serde::{Deserialize, Serialize};
 
-use super::db::{definition, read_all, version_id, Store, Tx, BOT};
+use super::db::{index, definition, read_all, version_id, Store, Tx, BOT};
 use super::records::{
     Bot, Customer, CustomerRecord, Ended, InboxRecord, InboxState, Outcome, OutboxRecord, PartMark, RequestRecord, Version,
 };
 use super::seal::{Private, Table, TelegramId};
-use super::{Error, Result};
+use super::{Error, Result, Unfinished};
 
 pub(super) const LINEAGE: &[u8] = b"lineage";
 /// Of a setup that has not got to its end.
@@ -89,18 +89,16 @@ impl Store {
         })
     }
 
-    /// Every message, answer and customer, each table read once.
+    /// Unfinished work, totals and customers at one commit.
     pub fn overview(&self) -> Result<Overview> {
         let tx = self.db.begin_read()?;
-        let mut inbox: Vec<InboxRecord> = read_all(&self.sealer, Table::Inbox, &tx.open_table(definition(Table::Inbox))?)?;
-        let mut outbox: Vec<OutboxRecord> =
-            read_all(&self.sealer, Table::Outbox, &tx.open_table(definition(Table::Outbox))?)?;
+        let inbox = index::unfinished(&tx, &self.sealer)?;
+        let outbox = index::outgoing(&tx, &self.sealer)?;
+        let totals = index::totals(&tx, &self.sealer)?;
         let customers: Vec<CustomerRecord> =
             read_all(&self.sealer, Table::Customers, &tx.open_table(definition(Table::Customers))?)?;
-        inbox.sort_by_key(|m| m.seq);
-        outbox.sort_by_key(|o| o.seq);
         let customers = customers.into_iter().map(|r| (r.customer, r.dropped)).collect();
-        Ok(Overview { inbox, outbox, customers })
+        Ok(Overview { inbox, outbox, customers, totals })
     }
 
     /// Removes everything about a customer. Refused, and nothing changed, while anything
@@ -129,7 +127,7 @@ impl Store {
             let mut done = Removal::default();
             for m in messages.iter_mut().filter(|m| m.state != InboxState::Closed) {
                 tx.close(m, Ended::Withdrawn)?;
-                tx.put(Table::Inbox, m.key.as_str().as_bytes(), m)?;
+                tx.put_message(m)?;
                 done.messages += 1;
             }
             for o in answers.iter_mut().filter(|o| o.has_pending()) {
@@ -142,11 +140,10 @@ impl Store {
                 return Ok(done);
             }
             for m in &messages {
-                tx.remove(Table::Inbox, m.key.as_str().as_bytes())?;
+                tx.remove_message(m)?;
             }
             for o in &answers {
-                tx.remove(Table::Outbox, o.id.as_bytes())?;
-                tx.track(&o.id, false)?;
+                tx.remove_answer(&o.id)?;
             }
             for r in &requests {
                 tx.remove(Table::Requests, r.request_id.as_bytes())?;
@@ -206,10 +203,10 @@ impl Store {
             }
             if again {
                 tx.rekey(&mut m, keys.next)?;
-                return tx.put(Table::Inbox, id, &m);
+                return tx.put_message(&m);
             }
             tx.close(&mut m, Ended::Lost)?;
-            tx.put(Table::Inbox, id, &m)?;
+            tx.put_message(&m)?;
             match m.report.and_then(|r| r.answer_id) {
                 Some(answer) => tx.report_taken(&answer),
                 None => Ok(()),
@@ -219,10 +216,10 @@ impl Store {
 }
 
 /// What the operator's lists are made of.
-#[derive(Debug)]
 pub struct Overview {
     /// In the order of arrival.
-    pub inbox: Vec<InboxRecord>,
+    pub inbox: Vec<Unfinished>,
+    pub(crate) totals: index::Totals,
     pub outbox: Vec<OutboxRecord>,
     /// With the number of messages dropped over the cap.
     pub customers: Vec<(Customer, u64)>,
@@ -231,10 +228,10 @@ pub struct Overview {
 impl Overview {
     /// Failed answers the DAO will not be told of, because their report ended as well. The
     /// door lists them until an operator settles them.
-    pub fn untold(&self) -> impl Iterator<Item = &OutboxRecord> {
+    pub(crate) fn untold(&self) -> impl Iterator<Item = &index::Failure> {
         let reports = self.inbox.iter().filter(|m| m.state != InboxState::Closed).filter_map(|m| m.report.as_ref());
         let on_their_way: HashSet<&str> = reports.filter_map(|r| r.answer_id.as_deref()).collect();
-        self.outbox.iter().filter(move |o| o.is_untold() && !on_their_way.contains(o.id.as_str()))
+        self.totals.failed.values().filter(move |o| o.untold && !on_their_way.contains(o.id.as_str()))
     }
 }
 
@@ -283,6 +280,12 @@ impl FromStr for Keys {
     fn from_str(text: &str) -> std::result::Result<Keys, &'static str> {
         let keys = text.split_once('-').and_then(|(a, b)| Some(Keys { sent: a.parse().ok()?, next: b.parse().ok()? }));
         keys.ok_or("two key numbers as status shows them, such as 1-2")
+    }
+}
+
+impl Unfinished {
+    pub fn undecided_keys(&self, newest: u32) -> Option<Keys> {
+        (self.state == InboxState::Undecided).then_some(Keys { sent: self.key_generation?, next: newest })
     }
 }
 

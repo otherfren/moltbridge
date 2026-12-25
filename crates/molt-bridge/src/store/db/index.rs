@@ -1,0 +1,365 @@
+use std::collections::{BTreeMap, HashMap};
+
+use redb::{ReadTransaction, ReadableTableMetadata};
+use serde::Deserialize;
+
+use super::*;
+use crate::store::answers::OUTGOING;
+use crate::store::operator::LINEAGE;
+use crate::store::{Lineage, Report};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unfinished {
+    pub seq: u64,
+    pub key: IdempotencyKey,
+    pub chat_id: TelegramId,
+    pub message_id: i64,
+    pub date: i64,
+    pub edit_date: Option<i64>,
+    pub reply_to: Option<i64>,
+    pub omitted: Option<String>,
+    pub key_generation: Option<u32>,
+    pub maybe_taken: bool,
+    pub request_id: Option<String>,
+    pub received_at: Option<i64>,
+    pub missing: bool,
+    pub answered: bool,
+    pub state: InboxState,
+    pub closing: Option<Ended>,
+    pub ended: Option<Ended>,
+    pub closed_at: Option<i64>,
+    pub report: Option<Report>,
+}
+
+impl From<&InboxRecord> for Unfinished {
+    fn from(m: &InboxRecord) -> Self {
+        Self {
+            seq: m.seq, key: m.key.clone(), chat_id: m.chat_id, message_id: m.message_id, date: m.date,
+            edit_date: m.edit_date, reply_to: m.reply_to, omitted: m.omitted.clone(),
+            key_generation: m.body.as_ref().map(|b| b.key_generation),
+            maybe_taken: m.body.as_ref().is_some_and(|b| b.maybe_taken),
+            request_id: m.request_id.clone(), received_at: m.received_at, missing: m.missing, answered: m.answered,
+            state: m.state, closing: m.closing, ended: m.ended, closed_at: m.closed_at, report: m.report.clone(),
+        }
+    }
+}
+
+fn unfinished_id(key: &IdempotencyKey) -> String {
+    format!("message:{}", key.as_str())
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    lineage: Option<Lineage>,
+    seq: u64,
+    sending: usize,
+    uncertain: usize,
+}
+
+impl Stamp {
+    fn parts(&mut self, o: &OutboxRecord, add: bool) {
+        for p in &o.parts {
+            let count = match p.mark {
+                PartMark::Sending => &mut self.sending,
+                PartMark::Uncertain => &mut self.uncertain,
+                _ => continue,
+            };
+            if add { *count += 1 } else { *count -= 1 }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Failure {
+    pub id: String,
+    pub untold: bool,
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Totals {
+    stamp: Stamp,
+    payload: u64,
+    pub states: [usize; 5],
+    pub failed: BTreeMap<u64, Failure>,
+    // Unfinished requests carry their own time, including those being resubmitted.
+    pub received: BTreeMap<u64, Received>,
+}
+
+pub(crate) type Received = (TelegramId, i64);
+
+impl Totals {
+    fn message(&mut self, m: &InboxRecord, add: bool) {
+        if m.report.is_none() {
+            let count = &mut self.states[m.state as usize];
+            if add { *count += 1 } else { *count -= 1 }
+        }
+        if m.state == InboxState::Closed {
+            if let Some(at) = m.received_at {
+                if add {
+                    self.received.insert(m.seq, (m.chat_id, at));
+                } else {
+                    self.received.remove(&m.seq);
+                }
+            }
+        }
+    }
+
+    fn answer(&mut self, o: &OutboxRecord, add: bool) {
+        self.stamp.parts(o, add);
+        if o.parts.iter().any(|p| p.mark == PartMark::Failed) {
+            if add {
+                self.failed.insert(o.seq, Failure { id: o.id.clone(), untold: o.is_untold() });
+            } else {
+                self.failed.remove(&o.seq);
+            }
+        }
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.received.retain(|_, (_, at)| *at > now - 3600);
+    }
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Refs {
+    messages: BTreeMap<u64, String>,
+    answers: BTreeMap<u64, String>,
+}
+
+fn sent(o: &OutboxRecord) -> impl Iterator<Item = [u8; 16]> + '_ {
+    o.parts.iter().filter_map(|p| match p.mark {
+        PartMark::Sent { message_id: Some(id) } => Some(version_id(o.chat_id, id)),
+        _ => None,
+    })
+}
+
+impl Tx<'_> {
+    pub(in crate::store) fn put_message(&self, m: &InboxRecord) -> Result<()> {
+        let old = self.message(&m.key)?;
+        if let Some(before) = &old {
+            self.totals.borrow_mut().message(before, false);
+        }
+        self.totals.borrow_mut().message(m, true);
+        if old.as_ref().and_then(|b| b.request_id.as_ref()) != m.request_id.as_ref() {
+            self.reference(version_id(m.chat_id, m.message_id), false, m.seq, m.request_id.as_ref())?;
+        }
+        if m.state != InboxState::Closed {
+            self.put(Table::Unfinished, unfinished_id(&m.key).as_bytes(), &Unfinished::from(m))?;
+        } else if old.is_some_and(|b| b.state != InboxState::Closed) {
+            self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes())?;
+        }
+        self.insert(Table::Inbox, m.key.as_str().as_bytes(), m)
+    }
+
+    pub(in crate::store) fn remove_message(&self, m: &InboxRecord) -> Result<()> {
+        self.totals.borrow_mut().message(m, false);
+        if m.request_id.is_some() {
+            self.reference(version_id(m.chat_id, m.message_id), false, m.seq, None)?;
+        }
+        self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes())?;
+        self.delete(Table::Inbox, m.key.as_str().as_bytes())
+    }
+
+    pub(in crate::store) fn write_answer(&self, o: &OutboxRecord) -> Result<()> {
+        if let Some(old) = self.answer(&o.id)? {
+            self.unindex_answer(&old)?;
+        }
+        self.totals.borrow_mut().answer(o, true);
+        for id in sent(o) {
+            self.reference(id, true, o.seq, Some(&o.request_id))?;
+        }
+        self.insert(Table::Outbox, o.id.as_bytes(), o)
+    }
+
+    fn unindex_answer(&self, o: &OutboxRecord) -> Result<()> {
+        self.totals.borrow_mut().answer(o, false);
+        for id in sent(o) {
+            self.reference(id, true, o.seq, None)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn remove_answer(&self, id: &str) -> Result<()> {
+        if let Some(old) = self.answer(id)? {
+            self.unindex_answer(&old)?;
+            self.track(id, false)?;
+            self.delete(Table::Outbox, id.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn reference(&self, id: [u8; 16], answer: bool, seq: u64, request: Option<&String>) -> Result<()> {
+        let mut refs: Refs = self.get(Table::Refs, &id)?.unwrap_or_default();
+        let versions = if answer { &mut refs.answers } else { &mut refs.messages };
+        match request {
+            Some(r) => versions.insert(seq, r.clone()),
+            None => versions.remove(&seq),
+        };
+        if refs.messages.is_empty() && refs.answers.is_empty() {
+            self.remove(Table::Refs, &id)
+        } else {
+            self.put(Table::Refs, &id, &refs)
+        }
+    }
+
+    pub(super) fn finish_index(&self) -> Result<()> {
+        let mut totals = self.totals.borrow_mut();
+        totals.stamp.lineage = self.get(Table::Meta, LINEAGE)?;
+        totals.stamp.seq = self.get(Table::Meta, SEQ)?.unwrap_or_default();
+        totals.payload = totals.payload.checked_add_signed(self.delta.get()).ok_or(Error::Inconsistent)?;
+        totals.prune(unix_now());
+        self.put(Table::Totals, b"totals", &*totals)
+    }
+}
+
+fn get<T: DeserializeOwned>(tx: &ReadTransaction, s: &Sealer, t: Table, id: &[u8]) -> Result<Option<T>> {
+    read_one(s, t, &tx.open_table(definition(t))?, &s.record_key(t, id))
+}
+
+fn stamp(tx: &ReadTransaction, s: &Sealer) -> Result<Stamp> {
+    let mut stamp = Stamp {
+        lineage: get(tx, s, Table::Meta, LINEAGE)?,
+        seq: get(tx, s, Table::Meta, SEQ)?.unwrap_or_default(),
+        ..Stamp::default()
+    };
+    // Older builds settle sends without counting a commit, even if a report already exists.
+    for o in outgoing(tx, s)? {
+        stamp.parts(&o, true);
+    }
+    Ok(stamp)
+}
+
+pub(in crate::store) fn outgoing(tx: &ReadTransaction, s: &Sealer) -> Result<Vec<OutboxRecord>> {
+    let ids: Vec<String> = get(tx, s, Table::Meta, OUTGOING)?.unwrap_or_default();
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(get(tx, s, Table::Outbox, id.as_bytes())?.ok_or(Error::Inconsistent)?);
+    }
+    out.sort_by_key(|o: &OutboxRecord| o.seq);
+    Ok(out)
+}
+
+pub(in crate::store) fn unfinished(tx: &ReadTransaction, s: &Sealer) -> Result<Vec<Unfinished>> {
+    let mut rows: Vec<Unfinished> = read_all(s, Table::Unfinished, &tx.open_table(definition(Table::Unfinished))?)?;
+    rows.sort_by_key(|m| m.seq);
+    Ok(rows)
+}
+
+pub(in crate::store) fn totals(tx: &ReadTransaction, s: &Sealer) -> Result<Totals> {
+    get(tx, s, Table::Totals, b"totals")?.ok_or(Error::Inconsistent)
+}
+
+impl Store {
+    pub(crate) fn unfinished(&self) -> Result<Vec<Unfinished>> {
+        unfinished(&self.db.begin_read()?, &self.sealer)
+    }
+
+    pub(crate) fn is_unfinished(&self, key: &IdempotencyKey) -> Result<bool> {
+        Ok(self.get::<Unfinished>(Table::Unfinished, unfinished_id(key).as_bytes())?.is_some())
+    }
+
+    pub(crate) fn submissions(&self) -> Result<(Vec<Unfinished>, Vec<Received>)> {
+        let tx = self.db.begin_read()?;
+        let recent = totals(&tx, &self.sealer)?.received.into_values().collect();
+        Ok((unfinished(&tx, &self.sealer)?, recent))
+    }
+
+    pub(crate) fn request_of(&self, m: &InboxRecord, id: i64) -> Result<Option<String>> {
+        let refs: Refs = self.get(Table::Refs, &version_id(m.chat_id, id))?.unwrap_or_default();
+        let newest = refs.messages.range(..m.seq).next_back();
+        Ok(newest.or_else(|| refs.answers.first_key_value()).map(|(_, r)| r.clone()))
+    }
+
+    pub(super) fn open_index(&self) -> Result<bool> {
+        let tx = self.db.begin_read()?;
+        if Table::INDEX.iter().all(|&t| tx.open_table(definition(t)).is_ok()) {
+            if let Ok(t) = totals(&tx, &self.sealer) {
+                if t.stamp == stamp(&tx, &self.sealer)? {
+                    self.payload.store(t.payload, Ordering::Relaxed);
+                    return Ok(t.stamp.sending > 0);
+                }
+            }
+        }
+        self.rebuild()
+    }
+
+    pub(in crate::store) fn rebuild(&self) -> Result<bool> {
+        let tx = Tx::new(begin_write(&self.db)?, &self.sealer);
+        for t in Table::INDEX {
+            tx.tx.delete_table(definition(t))?;
+            tx.tx.open_table(definition(t))?;
+        }
+        let read = self.db.begin_read()?;
+        let mut totals = build(&read, &self.sealer, |id, m| tx.put(Table::Unfinished, id, m),
+            |id, refs| tx.put(Table::Refs, id, refs))?;
+        totals.prune(unix_now());
+        tx.put(Table::Totals, b"totals", &totals)?;
+        self.persist(tx)?;
+        self.payload.store(totals.payload, Ordering::Relaxed);
+        Ok(totals.stamp.sending > 0)
+    }
+
+    /// Names the index tables that differ from a fresh build.
+    pub fn compare_index(&self) -> Result<Vec<&'static str>> {
+        compare(&self.db.begin_read()?, &self.sealer)
+    }
+}
+
+fn build(
+    tx: &ReadTransaction, s: &Sealer,
+    mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
+    mut references: impl FnMut(&[u8], &Refs) -> Result<()>,
+) -> Result<Totals> {
+    let mut totals = Totals { payload: Store::bytes(tx)?, ..Totals::default() };
+    totals.stamp.lineage = get(tx, s, Table::Meta, LINEAGE)?;
+    totals.stamp.seq = get(tx, s, Table::Meta, SEQ)?.unwrap_or_default();
+    let mut refs: HashMap<[u8; 16], Refs> = HashMap::new();
+    backup::each(tx, s, Table::Inbox, |m: InboxRecord, _| {
+        totals.message(&m, true);
+        if m.state != InboxState::Closed {
+            message(unfinished_id(&m.key).as_bytes(), &Unfinished::from(&m))?;
+        }
+        if let Some(r) = m.request_id {
+            refs.entry(version_id(m.chat_id, m.message_id)).or_default().messages.insert(m.seq, r);
+        }
+        Ok(())
+    })?;
+    backup::each(tx, s, Table::Outbox, |o: OutboxRecord, _| {
+        totals.answer(&o, true);
+        for id in sent(&o) {
+            refs.entry(id).or_default().answers.insert(o.seq, o.request_id.clone());
+        }
+        Ok(())
+    })?;
+    for (id, row) in refs {
+        references(&id, &row)?;
+    }
+    Ok(totals)
+}
+
+pub(super) fn compare(tx: &ReadTransaction, s: &Sealer) -> Result<Vec<&'static str>> {
+    let mut diff = Vec::new();
+    let len = |t| tx.open_table(definition(t)).ok()?.len().ok();
+    let mut messages = len(Table::Unfinished);
+    let mut refs = len(Table::Refs);
+    let mut want = build(tx, s, |id, m| {
+        let row: Option<Unfinished> = get(tx, s, Table::Unfinished, id).ok().flatten();
+        messages = messages.filter(|_| row.as_ref() == Some(m)).and_then(|n| n.checked_sub(1));
+        Ok(())
+    }, |id, r| {
+        let row: Option<Refs> = get(tx, s, Table::Refs, id).ok().flatten();
+        refs = refs.filter(|_| row.as_ref() == Some(r)).and_then(|n| n.checked_sub(1));
+        Ok(())
+    })?;
+    if messages != Some(0) { diff.push("unfinished"); }
+    if refs != Some(0) { diff.push("refs"); }
+    let now = unix_now();
+    want.prune(now);
+    if len(Table::Totals) != Some(1) || !totals(tx, s).is_ok_and(|mut got| {
+        got.prune(now);
+        got == want
+    }) {
+        diff.push("totals");
+    }
+    Ok(diff)
+}

@@ -559,6 +559,7 @@ impl World {
                 Fate::Done(done)
             }
             Err(e) if e.is::<Killed>() => {
+                self.check_index();
                 self.kills.draw();
                 self.is_dead = true;
                 Fate::Killed(commits > 0)
@@ -854,6 +855,12 @@ impl World {
         if waits && self.reports_of(request) > before {
             self.oracle.breaks("reported as expired while it waits", request.to_owned());
         }
+    }
+
+    fn check_index(&self) {
+        self.store.assert_index();
+        self.desk.check_decisions(self.now);
+        crate::flow::submit::check_decisions(&self.store);
     }
 
     fn restart(&mut self) {
@@ -1543,6 +1550,7 @@ fn day(seed: u64) -> BTreeMap<&'static str, String> {
     let mut w = World::new(seed);
     w.run();
     w.judge();
+    w.check_index();
     w.store.check_records().expect("consistent records");
     assert_eq!(w.store.payload(), w.store.sum_rows().expect("raw sum"));
     w.oracle.broken

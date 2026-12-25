@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use redb::{ReadTransaction, ReadableTableMetadata};
+use redb::{ReadTransaction, ReadableTableMetadata, TableHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -22,8 +22,9 @@ struct Complete {
     sha256: [u8; 32],
 }
 
-pub(super) fn rows(from: &ReadTransaction, sealer: &Sealer, to: Option<&WriteTransaction>) -> Result<[u8; 32]> {
-    if from.list_tables()?.count() != Table::ALL.len() || from.list_multimap_tables()?.next().is_some() {
+pub(super) fn rows(from: &ReadTransaction, sealer: &Sealer, to: Option<&WriteTransaction>, live: bool) -> Result<[u8; 32]> {
+    let tables = from.list_tables()?.filter(|h| !live || !Table::INDEX.iter().any(|t| t.name() == h.name()));
+    if tables.count() != Table::ALL.len() || from.list_multimap_tables()?.next().is_some() {
         return Err(Error::Inconsistent);
     }
     let skip = sealer.record_key(Table::Meta, COMPLETE);
@@ -69,14 +70,17 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
     let db = builder().open(source)?;
     let tx = db.begin_read()?;
     check_schema(&tx, &sealer)?;
-    fresh(path, &tx, &sealer, None)
+    let ok = index::compare(&tx, &sealer).is_ok_and(|diff| diff.is_empty());
+    let (lineage, mut report) = fresh(path, &tx, &sealer, None)?;
+    report["index"] = json!(if ok { "ok" } else { "mismatch" });
+    Ok((lineage, report))
 }
 
 fn fresh(path: &Path, from: &ReadTransaction, sealer: &Sealer, original: Option<Complete>) -> Result<(Lineage, Value)> {
     put_made(path, false, |_, fresh| {
         let copy = builder().create(fresh)?;
-        let tx = Tx { tx: begin_write(&copy)?, sealer, has_news: Cell::new(false), delta: Cell::new(0) };
-        let sha256 = rows(from, sealer, Some(&tx.tx))?;
+        let tx = Tx::new(begin_write(&copy)?, sealer);
+        let sha256 = rows(from, sealer, Some(&tx.tx), original.is_none())?;
         if let Some(mark) = &original {
             if mark.sha256 != sha256 {
                 return Err(DAMAGED);
@@ -141,7 +145,7 @@ fn completion(tx: &ReadTransaction, sealer: &Sealer) -> Result<Complete> {
 }
 
 fn verify(tx: &ReadTransaction, sealer: &Sealer, mark: Complete, marked: bool) -> Result<(Lineage, Value)> {
-    if rows(tx, sealer, None)? != mark.sha256 {
+    if rows(tx, sealer, None, false)? != mark.sha256 {
         return Err(DAMAGED);
     }
     let (lineage, mut report) = records(tx, sealer, marked)?;
@@ -158,7 +162,7 @@ impl Store {
     }
 }
 
-fn each<T: DeserializeOwned>(
+pub(super) fn each<T: DeserializeOwned>(
     tx: &ReadTransaction,
     sealer: &Sealer,
     t: Table,
