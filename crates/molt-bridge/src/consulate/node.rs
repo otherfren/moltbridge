@@ -155,8 +155,9 @@ impl Protection {
 impl Checker {
     fn of(configured: bool, last: LastRun) -> Checker {
         match last {
-            _ if !configured => Checker::NotSetUp,
+            // `configured` is of the command the node starts; a checker may connect by itself
             LastRun::Ok => Checker::Working,
+            _ if !configured => Checker::NotSetUp,
             LastRun::Unavailable => Checker::Unavailable,
             LastRun::Unknown => Checker::NoRunYet,
         }
@@ -176,7 +177,7 @@ impl Checker {
             Checker::Working => "the checker works",
             Checker::Unavailable => "but the checker gave no answer the last time: texts wait",
             Checker::NoRunYet => "no run of the checker seen yet",
-            Checker::NotSetUp => "but no checker is set up: texts wait",
+            Checker::NotSetUp => "but no checker is set up: texts wait until one connects",
         }
     }
 }
