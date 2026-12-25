@@ -1651,4 +1651,36 @@ fn the_cap_counts_bytes_and_goes_with_the_customer() {
 }
 
 mod answers;
+mod load;
 mod operator;
+
+#[test]
+fn payload_tracks_only_committed_rows() {
+    let p = Place::new();
+    let s = p.create();
+    let check = || assert_eq!(s.payload(), s.sum_rows().expect("raw sum"));
+    check();
+    let before = s.payload();
+    let aborted: Result<()> = s.write(|tx| {
+        tx.remove(Table::Customers, &CHAT.to_le_bytes())?;
+        Err(Error::Illegal("abort"))
+    });
+    assert!(aborted.is_err());
+    assert_eq!(before, s.payload());
+    s.create_invite(1, 2).expect("short");
+    let (_, id) = s.create_invite(2, 4).expect("replace");
+    check();
+    s.revoke_invite(&id).expect("revoke");
+    check();
+    let key = open_request(&s);
+    s.renew_door_key(&Private::new("mrk_0123456789abcdef_second"), false).expect("renew");
+    check();
+    s.close_request(&key, Ended::Discarded).expect("close");
+    s.clean_up(i64::MAX, &mut Sweep::default(), 100).expect("sweep");
+    check();
+    s.remove_customer(TelegramId(CHAT)).expect("remove");
+    check();
+    let end = s.payload();
+    drop(s);
+    assert_eq!(p.open().payload(), end);
+}

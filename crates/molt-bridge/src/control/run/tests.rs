@@ -1,0 +1,110 @@
+use super::*;
+use crate::control::{commands::Request, show, storage::MB};
+use crate::store::{create_key_file, Bot, CustomerState, Private, TelegramId};
+use crate::testing::door::{key, FakeDoor};
+use crate::testing::telegram::{FakeTelegram, Person, BOT_ID, TOKEN};
+
+fn setup(dir: &std::path::Path, t: &FakeTelegram, d: &FakeDoor) -> Bridge {
+    let path = dir.join("config.toml");
+    let config = format!(
+        "door = '{}'\ntelegram = '{}'\ntor = 'off'\ndata_dir = '{}/data'\nkey_file = '{}/key'",
+        d.origin(), t.origin(), dir.display(), dir.display(),
+    );
+    std::fs::write(&path, config).expect("config");
+    let config = Config::load(&path).expect("load");
+    create_key_file(&config.key_file).expect("key");
+    let store = Store::create(&config.data_dir, &config.key_file).expect("create");
+    let bot = Bot { id: BOT_ID, token: Private::new(TOKEN) };
+    store.set_bot(&bot).expect("bot");
+    store.add_door_key(&Private::new(key(0))).expect("door");
+    bridge(config, store, bot).expect("bridge")
+}
+
+const SHORT: Duration = Duration::from_millis(10);
+
+#[tokio::test]
+async fn disk_pause_stops_intake_and_shows_in_status() {
+    let dir = tempfile::tempdir().expect("directory");
+    let (t, d) = (FakeTelegram::start().await, FakeDoor::start().await);
+    let mut b = setup(dir.path(), &t, &d);
+    b.disk = |_| Some((63 * MB, 1000 * MB));
+    let b = Arc::new(b);
+    let (stop, stopped) = watch::channel(false);
+    let test = async {
+        let mut checked = b.checked.subscribe();
+        drop(checked.wait_for(|v| *v).await.expect("checked"));
+        tokio::time::sleep(3 * SHORT).await;
+        assert!(t.polls().is_empty());
+        let s = b.clone().answer(Request::Status {}).await;
+        assert_eq!(s["storage"]["state"], "paused");
+        assert_eq!(s["storage"]["reason"], "disk");
+        assert_eq!(s["storage"]["disk_min_free"], 100 * MB);
+        assert_eq!(s["storage"]["remaining"], 0);
+        let text = show::text(&Request::Status {}, &s);
+        assert!(text.contains("paused (disk) - 0 of 10240 MB used, 63 MB free - Telegram keeps updates for 24 hours"), "{text}");
+        stop.send_replace(true);
+    };
+    let pace = telegram::Pace { storage: SHORT, ..Default::default() };
+    let work = async { tokio::join!(telegram_updates(&b, stopped, pace), test).0.expect("updates") };
+    tokio::time::timeout(Duration::from_secs(5), work).await.expect("pause");
+}
+
+#[tokio::test]
+async fn budget_pause_allows_answers_and_resumes_at_the_same_offset() {
+    let dir = tempfile::tempdir().expect("directory");
+    let (t, d) = (FakeTelegram::start().await, FakeDoor::start().await);
+    let mut b = setup(dir.path(), &t, &d);
+    b.config.budget = 500_000;
+    b.disk = |_| None;
+    let b = Arc::new(b);
+    let (a, other) = (Person::new(7, "Mira"), Person::new(8, "Kai"));
+    for who in [&a, &other] {
+        let (code, _) = b.store.create_invite(t.now(), t.now() + 100).expect("invite");
+        t.message(who, &format!("/start {}", code.expose()));
+    }
+    for _ in 0..110 {
+        t.message(&a, &"a".repeat(1000));
+    }
+    for _ in 0..30 {
+        t.message(&other, &"b".repeat(4096));
+    }
+    let (stop, stopped) = watch::channel(false);
+    let test = async {
+        let mut commits = b.store.commits();
+        drop(commits.wait_for(|_| b.store.inbox().expect("inbox").len() == 130).await.expect("both batches"));
+        tokio::time::sleep(3 * SHORT).await;
+        let s = b.clone().answer(Request::Status {}).await;
+        assert_eq!(s["storage"]["reason"], "budget");
+        assert!(s["storage"]["disk_free"].is_null());
+        assert_eq!(s["dropped_since_start"], 10);
+        let offset = b.store.offset().expect("paused offset");
+        assert_eq!(t.polls().len(), 2);
+        let last = t.message(&other, "during pause");
+        b.store.set_customer_state(TelegramId(a.id), CustomerState::Blocked).expect("block");
+        let taken = async {
+            drop(commits.wait_for(|_| !d.requests().is_empty()).await.expect("submitted"));
+            d.answer(&d.requests()[0].id);
+            let sent = async {
+                drop(commits.wait_for(|_| !t.sent().is_empty()).await.expect("sent"));
+                assert_eq!(t.sent()[0].chat_id, other.id);
+                assert!(!t.sent()[0].text.is_empty());
+                assert_eq!(t.polls().len(), 2);
+                assert_eq!(b.store.offset().expect("same"), offset);
+                b.store.remove(TelegramId(a.id), true).expect("remove");
+                drop(commits.wait_for(|_| b.store.offset().expect("advanced") != offset).await.expect("resumed"));
+                assert_eq!(t.polls()[2].offset, offset);
+                let s = b.clone().answer(Request::Status {}).await;
+                assert_eq!(s["storage"]["state"], "ok");
+                assert_eq!(s["dropped"], 0);
+                assert_eq!(s["dropped_since_start"], 10);
+                assert_eq!(b.store.inbox().expect("inbox").iter().filter(|m| m.message_id == last).count(), 1);
+                stop.send_replace(true);
+            };
+            tokio::join!(answers(&b, stopped.clone()), sent).0.expect("answers");
+        };
+        tokio::join!(submits(&b, stopped.clone()), taken).0.expect("submits");
+    };
+    let pace = telegram::Pace { storage: SHORT, ..Default::default() };
+    let work = async { tokio::join!(telegram_updates(&b, stopped.clone(), pace), test).0.expect("updates") };
+    tokio::time::timeout(Duration::from_secs(10), work).await.expect("recovery");
+}

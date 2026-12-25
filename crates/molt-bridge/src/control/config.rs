@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::storage::MB;
 use super::{Done, Fail};
 use crate::file::beside;
 use crate::flow::fair::Limits;
@@ -24,6 +25,8 @@ pub(super) struct Config {
     pub marker_file: PathBuf,
     pub socket: PathBuf,
     pub limits: Limits,
+    pub budget: u64,
+    pub min_free: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,15 @@ struct Raw {
     socket: Option<PathBuf>,
     #[serde(default)]
     limits: RawLimits,
+    #[serde(default)]
+    storage: RawStorage,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStorage {
+    budget_mb: Option<u64>,
+    min_free_mb: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -97,6 +109,12 @@ impl Config {
                 None => format!("line {line} is not valid"),
             }
         })?;
+        let bytes = |mb: u64| mb.checked_mul(MB).ok_or("storage value too large");
+        let budget = bytes(raw.storage.budget_mb.unwrap_or(10240))?;
+        if budget < 100 * MB {
+            return Err("storage.budget_mb: at least 100 is needed".into());
+        }
+        let min_free = raw.storage.min_free_mb.map(bytes).transpose()?;
         let default = Limits::default();
         let limits = Limits {
             open: raw.limits.open.unwrap_or(default.open),
@@ -126,6 +144,8 @@ impl Config {
             key_file: raw.key_file,
             marker_file,
             limits,
+            budget,
+            min_free,
         };
         let paths = [("data_dir", &config.data_dir), ("key_file", &config.key_file), ("marker_file", &config.marker_file), ("socket", &config.socket)];
         for (name, path) in paths {
@@ -182,6 +202,16 @@ fn real(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_config() {
+        let example = include_str!("../../../../scripts/molt-bridge.example.toml");
+        let read = |s: &str| Config::read(&format!("{example}\n[storage]\n{s}"));
+        assert!(read("budget_mb = 99").is_err());
+        assert!(read("unknown = 1").is_err());
+        assert_eq!(read("budget_mb = 100").expect("minimum").budget, 100 << 20);
+        assert_eq!(read("").expect("defaults").min_free, None);
+    }
 
     #[test]
     fn the_example_is_valid_and_uses_the_defaults() {

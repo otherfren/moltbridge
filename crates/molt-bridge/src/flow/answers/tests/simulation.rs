@@ -1542,6 +1542,7 @@ fn day(seed: u64) -> BTreeMap<&'static str, String> {
     let mut w = World::new(seed);
     w.run();
     w.judge();
+    assert_eq!(w.store.payload(), w.store.sum_rows().expect("raw sum"));
     w.oracle.broken
 }
 

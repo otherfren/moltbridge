@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::commands::Request;
+use super::storage::MB;
 
 /// Characters that steer a terminal or turn the reading direction.
 fn steers(c: char) -> bool {
@@ -64,6 +65,20 @@ fn status(s: &Value) -> String {
     rows.push(("telegram", contact("telegram")));
     rows.push(("door", contact("door")));
     rows.push(("messages", counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"])));
+    if let Some(seconds) = s["messages"]["oldest_waiting_s"].as_i64() {
+        rows.push(("oldest", age(seconds)));
+    }
+    let disk = &s["storage"];
+    let mb = |name: &str| disk[name].as_u64().map_or_else(|| "?".into(), |n| (n / MB).to_string());
+    let mut storage = plain(&disk["state"]);
+    if let Some(reason) = disk["reason"].as_str() {
+        let _ = write!(storage, " ({reason})");
+    }
+    let _ = write!(storage, " - {} of {} MB used, {} MB free", mb("used"), mb("budget"), mb("disk_free"));
+    if disk["state"] == "paused" {
+        storage.push_str(" - Telegram keeps updates for 24 hours");
+    }
+    rows.push(("storage", storage));
     rows.push(("requests", format!(
         "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],
     )));

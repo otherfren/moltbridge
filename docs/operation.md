@@ -39,6 +39,8 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
 | It shows | Do |
 |---|---|
+| `storage` | State, MB used of the budget and MB free on the disk. See [Storage](#storage) |
+| `oldest` | Age of the oldest waiting customer message, from its send or edit time. Shown only while messages wait |
 | `uncertain ANSWER part 1 of 2` | The connection broke during a send. Ask the customer or look at the chat, then `resolve ANSWER 1 sent` or `resolve ANSWER 1 failed`. Later answers to this customer wait until you do |
 | `undecided MESSAGE 1-2` | Nobody knows whether the DAO got this message before the key changed. `decide MESSAGE 1-2 again` sends it, perhaps twice; `decide MESSAGE 1-2 close` gives it up. `1-2`: it went with the first API key and would now go with the second; `1-1` is a harmless repeat |
 | `untold ANSWER` | A send failed and the DAO could not be told. Tell the members, then `settle ANSWER` |
@@ -50,6 +52,30 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
 with exit code 2, you have to change something first, and the log says what; systemd does not
 start it again. After code 1, such as for a missing config, systemd tries again every 10 seconds.
+
+## Storage
+
+`warning` leaves intake running. It starts at 80% of the budget or below the free space
+warning level. It clears below 75% with free space above 110% of that level.
+
+`paused` stops fetching updates at 90% of the budget (`budget`) or below 64 MB free
+(`disk`). Accepted work and operator commands continue. The bridge checks every 10 seconds
+and resumes automatically below 85% with more than 80 MB free.
+
+**Telegram keeps updates for 24 hours from arrival.** Free disk space promptly. For a budget
+pause, remove customers whose data you no longer need with `remove ID`, or raise
+`[storage]` `budget_mb` and restart the bridge. Removing records frees room inside the
+database. The file may stay the same size.
+
+The default budget is 10240 MB, minimum 100 MB. The optional `min_free_mb` sets the warning
+level only. It defaults to 10% of the filesystem, capped at 1024 MB. One MB is 1048576 bytes.
+
+In `status --json`, `storage.payload` counts stored keys and sealed values. `file` counts
+allocated bytes. `used` is the smaller of `file` and twice `payload`. `remaining` estimates
+bytes until the nearer pause limit. If `disk_free` is null, only the budget applies.
+`messages.oldest_waiting_s` includes new, submitting and undecided messages, or is null
+when none wait. `dropped` counts messages over the individual caps of current customers.
+`dropped_since_start` counts all such drops in this run.
 
 ## Keys and token
 

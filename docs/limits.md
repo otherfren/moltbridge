@@ -4,7 +4,9 @@
   there was one, and its caption.
 - Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
   messages or 1 MiB; what comes on top is dropped and counted in `status`.
-- If the bridge is down for more than 24 hours, Telegram drops messages. If it is down for
+- [Storage pressure](operation.md#storage) pauses intake at 90% of the budget or below
+  64 MB free. A batch can cross a limit. A failed write still ends the bridge.
+- Telegram drops updates after 24 hours, including during a storage pause. If the bridge is down for
   longer than the DAO keeps closed requests, answers are lost.
 - A customer's answers arrive in the order the DAO decided them. If one cannot be read for more
   than 10 minutes, as in a longer outage of the node, the order can change.
