@@ -202,7 +202,8 @@ impl Lab {
                 let path = e.expect("entry").path();
                 if path.is_dir() {
                     folders.push(path);
-                } else {
+                // a packed dump may hold any two letters
+                } else if path.extension().is_some_and(|e| e == "log") {
                     all += &String::from_utf8_lossy(&fs::read(path).expect("log"));
                 }
             }

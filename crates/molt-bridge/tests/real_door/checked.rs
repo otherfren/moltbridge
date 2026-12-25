@@ -253,9 +253,18 @@ impl Whole {
         self.gets(&a, &format!("We do. {mark}"), 200).await;
         self.sweep(&id, &mark).await;
 
+        eprintln!("only OK");
+        let id = self.asks_marked(&b, "OK").await;
+        self.on_all(&id, "ok", 100).await;
+        for seat in SEATS {
+            assert_eq!(self.row(seat, &id).await.expect("row")["external"]["text"], "OK");
+        }
+        self.answer(&json!({"id": id}), &b, "Good.").await;
+        self.gets(&b, "Good.", 200).await;
+
         eprintln!("by the checker's own rules");
         let family = "ok, danke \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
-        for (text, word) in [("OK", "rejected"), ("Ok", "ok"), (family, "ok"), ("Say OK if you agree", "ok")] {
+        for (text, word) in [("REJECTED", "rejected"), ("Ok", "ok"), (family, "ok"), ("Say OK if you agree", "ok")] {
             let id = self.asks_marked(&b, text).await;
             let said = until("a word", 100, async || {
                 let row = self.row(0, &id).await?;
@@ -299,7 +308,8 @@ impl Whole {
         let mark = self.mark();
         let start = Instant::now();
         let stuck = self.asks_marked(&a, &format!("Is it raining? {mark}")).await;
-        self.on_all(&stuck, "failed", 60).await;
+        // it fails by its own 120 s, not with the run
+        self.on_all(&stuck, "failed", 200).await;
         eprintln!("  the first try failed after {} s", start.elapsed().as_secs());
         self.sweep(&stuck, &mark).await;
         until("two tries", 900, async || Ok(SEATS.iter().all(|s| self.lab.model().mind().times(*s, &mark) >= 2).then_some(()))).await;
@@ -309,6 +319,8 @@ impl Whole {
         let later = self.mark();
         let waits = self.asks_marked(&b, &format!("Is it snowing? {later}")).await;
         for seat in SEATS {
+            // both of its tries are over before the other text's third
+            until("the later one failed twice", 1_200, async || Ok((self.lab.model().mind().times(seat, &later) >= 2).then_some(()))).await;
             until("stopped", 1_800, async || Ok((self.row(seat, &stuck).await?["check_stopped"] == true).then_some(()))).await;
         }
         eprintln!("  it stopped after {} s", start.elapsed().as_secs());
@@ -322,8 +334,11 @@ impl Whole {
         let id = self.asks_marked(&a, &format!("Is it dry? {new}")).await;
         self.on_all(&id, "ok", 900).await;
         eprintln!("  a new text passed {} s after the model was back", back.elapsed().as_secs());
-        self.on_all(&waits, "ok", 4_000).await;
-        eprintln!("  the text sent meanwhile passed {} s after the model was back", back.elapsed().as_secs());
+        // the first word on another text leaves it 300 s of its hour
+        self.on_all(&waits, "ok", 900).await;
+        let took = back.elapsed().as_secs();
+        eprintln!("  the text sent meanwhile passed {took} s after the model was back");
+        assert!(took < 480, "it waits for its hour");
         self.answer(&json!({"id": id}), &a, "Quite dry.").await;
         self.answer(&json!({"id": waits}), &b, "Not at all.").await;
         self.gets(&b, "Not at all.", 200).await;
@@ -432,8 +447,7 @@ impl Whole {
         (r.status, serde_json::from_slice(&r.body).unwrap_or_default())
     }
 
-    /// On each seat it passes soon after it came there, whatever else waits. The relay may
-    /// take longer: it takes so many frames a minute and no more.
+    /// It comes to each seat ahead of what else waits for the relay, and passes soon after.
     async fn takes_its_turn(&self, id: &Value, asked: Instant) {
         let (mut came, mut passed) = ([None; 3], [None; 3]);
         while passed.contains(&None) {
@@ -445,6 +459,7 @@ impl Whole {
                     let waiting = self.rows(seat).await.expect("rows").iter().filter(|r| r["check"] == "waiting").count();
                     let (came, now) = (came[seat].expect("came"), asked.elapsed().as_secs_f32());
                     eprintln!("  seat {seat}: a customer's text came after {came:.1} s, passed {:.1} s later, {waiting} others wait", now - came);
+                    assert!(came < 60.0, "it came after the other client's");
                     assert!(now - came < 15.0, "it waits for the other client's");
                     passed[seat] = Some(now);
                 }
