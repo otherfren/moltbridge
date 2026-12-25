@@ -34,7 +34,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option
     let telegram = telegram.map_err(|e| Fail::new(e.to_string()))?;
     let door = consulate::Api::new(config.door_client().map_err(Fail::operator)?);
     let ((id, name), current_dead) = run::unless_ended(async {
-        let bot = check::bot(&telegram).await?;
+        let bot = check::bot(&telegram).await.map_err(|e| e.text)?;
         check::key(&door, &key).await.map_err(|e| e.to_string())?;
         let dead = match &existing {
             Some(store) => check::current_is_dead(&door, store, &key).await.map_err(|e| e.to_string())?,

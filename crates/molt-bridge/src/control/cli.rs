@@ -35,6 +35,12 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
     },
+    /// Check this installation without sending messages or reading updates
+    Doctor {
+        /// Skip Telegram and the door
+        #[arg(long)]
+        offline: bool,
+    },
     /// Copy the stopped bridge to a new file
     Backup { file: PathBuf },
     /// Restore a backup into an empty data directory
@@ -139,6 +145,11 @@ pub fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => return usage(&e),
     };
+    if let Command::Doctor { offline } = cli.command {
+        let (code, text) = super::doctor::report(Config::load(&cli.config), offline, cli.json);
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return ExitCode::from(code);
+    }
     let running = matches!(cli.command, Command::Run { .. });
     match act(cli) {
         Ok(text) => {
@@ -184,6 +195,7 @@ fn backup_failed(e: Error) -> Fail {
 fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
+        Command::Doctor { .. } => unreachable!(),
         Command::Setup { token_file, api_key_file } => {
             let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });

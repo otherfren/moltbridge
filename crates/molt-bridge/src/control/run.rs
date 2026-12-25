@@ -33,7 +33,7 @@ pub(super) fn open(config: &Config) -> Done<Option<Store>> {
         Ok(store) => Ok(Some(store)),
         Err(store::Error::Missing) => Ok(None),
         Err(store::Error::Io(_)) if !config.key_file.exists() => {
-            Err(Fail::operator("The key file is missing. Without it the state cannot be read."))
+            Err(missing_key())
         }
         Err(e) => Err(e.into()),
     }
@@ -64,15 +64,23 @@ pub(super) fn unless_ended<T>(work: impl Future<Output = T>) -> Done<T> {
     })?
 }
 
+pub(super) fn missing_key() -> Fail {
+    Fail::operator("The key file is missing. Without it the state cannot be read.")
+}
+
+pub(super) fn unfinished() -> Fail {
+    Fail::operator("The setup is not finished: run setup again.")
+}
+
 pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
-        return Err(Fail::operator("The setup is not finished: run setup again."));
+        return Err(unfinished());
     };
     match marker.standing(&store)? {
         Standing::Current => marker.update(&store)?,
-        Standing::New => return Err(Fail::operator("The setup is not finished: run setup again.")),
+        Standing::New => return Err(unfinished()),
         Standing::Old if accept_restored => {
             marker.start(&store)?;
             log::warn("restored_state_accepted").write();
@@ -98,10 +106,7 @@ pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Brid
         started: Instant::now(),
         dropped: Default::default(),
         storage_state: Default::default(),
-        disk: |dir| {
-            let s = rustix::fs::statvfs(dir).ok()?;
-            Some((s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)))
-        },
+        disk: super::storage::disk,
         config,
     })
 }

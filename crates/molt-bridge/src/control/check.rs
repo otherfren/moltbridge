@@ -1,13 +1,17 @@
 //! A token or key is asked about before it is stored.
 
+use super::{Done, Fail};
 use crate::consulate;
 use crate::store::{self, Private, Store};
 use crate::telegram::{self, User};
 
 /// Id and user name of the token's bot.
-pub(super) async fn bot(api: &telegram::Api) -> Result<(i64, String), String> {
-    let me = api.get_me().await.map_err(|e| e.to_string())?;
-    let name = name(&me).ok_or("telegram: the bot has no readable user name")?;
+pub(super) async fn bot(api: &telegram::Api) -> Done<(i64, String)> {
+    let me = api.get_me().await.map_err(|e| match e {
+        telegram::Error::BadToken => Fail::operator(e.to_string()),
+        _ => Fail::new(e.to_string()),
+    })?;
+    let name = name(&me).ok_or_else(|| Fail::operator("telegram: the bot has no readable user name"))?;
     Ok((me.id.0, name))
 }
 
@@ -17,11 +21,15 @@ pub(super) fn name(me: &User) -> Option<String> {
     fits.then(|| name.to_owned())
 }
 
-pub(super) async fn key(api: &consulate::Api, key: &Private) -> Result<(), consulate::Error> {
+pub(super) async fn key(api: &consulate::Api, key: &Private) -> Result<&'static str, consulate::Error> {
     use consulate::Error::{Busy, NotSynced, Paused, RateLimited};
     match api.queue(key).await {
         // the door looks at the key before any of these
-        Ok(_) | Err(Busy(_) | NotSynced(_) | Paused(_) | RateLimited(_)) => Ok(()),
+        Ok(_) => Ok("key accepted"),
+        Err(Busy(_)) => Ok("busy"),
+        Err(NotSynced(_)) => Ok("not_synced"),
+        Err(Paused(_)) => Ok("paused"),
+        Err(RateLimited(_)) => Ok("rate_limited"),
         Err(e) => Err(e),
     }
 }
