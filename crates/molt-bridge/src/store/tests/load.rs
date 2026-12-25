@@ -71,6 +71,14 @@ async fn storage_load() {
         }
     }
     let bytes = s.payload();
+    // what a kill leaves
+    let (file, copy) = (p.data.join(DB_FILE), p.data.with_extension("copy"));
+    fs::copy(&file, &copy).expect("copy");
+    drop(s);
+    fs::rename(&copy, &file).expect("replace");
+    let start = Instant::now();
+    let s = p.open();
+    let killed = start.elapsed();
     drop(s);
     let start = Instant::now();
     let s = p.open();
@@ -111,7 +119,7 @@ async fn storage_load() {
     let rebuild = start.elapsed();
     assert_eq!(s.payload(), bytes);
     assert_eq!(count(&s), unfinished);
-    println!("open={open:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?} \
+    println!("open={open:?} killed={killed:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?} \
         unfinished={unfinished} rebuild={rebuild:?}");
 }
 
