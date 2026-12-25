@@ -513,3 +513,67 @@ async fn a_result_or_message_that_does_not_fit_is_a_doubt() {
         assert_eq!(api(&d).message(&k(0), &id).await, Err(doubt.clone()), "{body}");
     }
 }
+
+// --- what the node says of its check ---
+
+/// Contract A1. The same file is tested in MoltRepublic, which keeps it as
+/// `crates/molt-core/tests/capabilities.json`.
+fn examples() -> Vec<Value> {
+    let all: Value = serde_json::from_str(include_str!("capabilities.json")).expect("json");
+    all["examples"].as_array().expect("examples").clone()
+}
+
+fn example(name: &str) -> Value {
+    examples().into_iter().find(|e| e["name"] == name).expect("an example")
+}
+
+#[tokio::test]
+async fn every_shared_example_reads_as_agreed() {
+    let d = FakeDoor::start().await;
+    d.set_report(Some(json!({})));
+    let all = examples();
+    assert!(all.len() > 15);
+    for e in all {
+        let body = e["raw"].as_str().map_or_else(|| e["body"].to_string(), str::to_owned);
+        let status = u16::try_from(e["status"].as_u64().expect("status")).expect("status");
+        d.fault(Route::Capabilities, Fault::Before(Break::Reply { status, retry_after: None, body }));
+        let mut said = api(&d).protection(&k(0)).await.json();
+        let said = said.as_object_mut().expect("an object");
+        assert_eq!(said.remove("scope"), Some(json!("this_node")));
+        let text = said.remove("text").expect("text");
+        assert_eq!(Value::Object(said.clone()), e["reads"], "{}", e["name"]);
+        let begins = format!("protection {}", e["reads"]["protection"].as_str().expect("a word"));
+        assert!(text.as_str().is_some_and(|t| t.starts_with(&begins)), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn the_fake_door_reports_as_the_examples_do() {
+    let d = FakeDoor::start().await;
+    let reads = async |name: &str, key: u8| {
+        let said = api(&d).protection(&k(key)).await.json();
+        let want = example(name)["reads"].clone();
+        assert_eq!((&said["protection"], &said["why"], &said["consulate"]), (&want["protection"], &want["why"], &want["consulate"]), "{name}");
+    };
+    reads("older node without the route", 0).await;
+    d.set_report(Some(example("protection active")["body"].clone()));
+    reads("protection active", 0).await;
+    reads("bad key", 3).await;
+    d.set_mode(Mode::Paused);
+    reads("paused", 0).await;
+    d.set_mode(Mode::Off);
+    reads("switched off by the DAO", 0).await;
+    d.set_synced(false);
+    reads("catching up", 0).await;
+    d.set_synced(true);
+    d.set_mode(Mode::On);
+    d.set_limits(Limits { polls_per_minute: 0, ..Limits::default() });
+    reads("too many calls", 0).await;
+    d.fault(Route::Capabilities, Fault::Before(Break::Cut));
+    assert_eq!(api(&d).protection(&k(0)).await.json()["why"], "unreachable");
+    d.set_slow(Duration::from_secs(60));
+    d.set_limits(Limits::default());
+    let since = std::time::Instant::now();
+    assert_eq!(api(&d).protection(&k(0)).await.json()["why"], "unreachable");
+    assert!(since.elapsed() < Duration::from_secs(10), "an operator waits");
+}

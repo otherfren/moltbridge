@@ -5,11 +5,14 @@ use std::path::Path;
 use super::config::Config;
 use super::marker::{Marker, Standing};
 use super::{check, run, secret, Done, Fail};
+use serde_json::{json, Value};
+
 use crate::store::{create_key_file, Bot, Private, Store};
+use crate::consulate::{Protection, Why};
 use crate::{consulate, telegram};
 
 /// Creates nothing before both secrets are checked. Again on an existing store it renews them.
-pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option<&Path>) -> Done<String> {
+pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option<&Path>) -> Done<Value> {
     let existing = run::open(config)?;
     let marker = Marker::new(&config.marker_file)?;
     if let Some(store) = &existing {
@@ -61,7 +64,9 @@ pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option
     };
     finish(&store, &marker, &Bot { id, token }, &name, &key, current_dead)?;
     drop(claim);
-    Ok(format!("Bot @{name} and API key checked and stored."))
+    // stored either way: this only tells the operator
+    let node = run::unless_ended(door.protection(&key)).unwrap_or(Protection::Unknown(Why::Unreachable));
+    Ok(json!({"ok": true, "done": format!("Bot @{name} and API key checked and stored."), "node": node.json()}))
 }
 
 /// After a crash in here setup can be repeated.

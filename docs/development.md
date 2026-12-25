@@ -17,5 +17,9 @@ Tests against real nodes take the programs from the environment:
 MOLTD=... DEV_RELAY=... cargo test -p molt-bridge --test real_door -- --ignored --nocapture --test-threads 1
 ```
 
+`crates/molt-bridge/tests/capabilities.json` holds the agreed replies of `GET /v1/capabilities` and
+how the bridge reads them. MoltRepublic keeps the same file, byte for byte, as
+`crates/molt-core/tests/capabilities.json`: change both.
+
 `dev_relay` is an example of MoltRepublic's `molt-net`. `RECORD=1` rewrites what the fake door is
 compared with.

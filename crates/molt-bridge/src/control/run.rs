@@ -89,6 +89,7 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
         checked: watch::Sender::new(false),
         renewing: Default::default(),
         waits: Waits::default(),
+        node: Default::default(),
         started: Instant::now(),
         config,
     });

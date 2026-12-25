@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::node::{Protection, Why};
 use super::types::{is_id, Accepted, DaoMessage, Queue, RequestResult, RequestStatus};
 use crate::json::object_bytes;
 use crate::net::{self, Client, Kind, Limits, Outcome, Reply, Request};
@@ -66,6 +67,9 @@ pub struct Api {
 const LIMITS: Limits =
     Limits { connect: Duration::from_secs(5), total: Duration::from_secs(20), reply: 1 << 20 };
 
+/// An operator waits for it.
+const PROTECTION: Duration = Duration::from_secs(3);
+
 #[derive(Deserialize)]
 struct Refusal {
     error: String,
@@ -123,6 +127,16 @@ impl Api {
         let reply = self.call(key, Request::post(format!("/v1/queue/{}/confirm", fit(id)?), "")).await?;
         let confirmed = object_bytes::<Confirmed>(&reply.body).filter(|c| reply.status == 200 && c.id == id);
         confirmed.map(|_| ()).ok_or(unreadable(&reply))
+    }
+
+    /// How this one node treats customers' text. Whatever goes wrong reads as unknown.
+    pub async fn protection(&self, key: &Private) -> Protection {
+        let call = self.call(key, Request::get("/v1/capabilities"));
+        match tokio::time::timeout(PROTECTION, call).await {
+            Ok(Ok(reply)) => Protection::read(reply.status, &reply.body),
+            Ok(Err(e)) => Protection::of_error(&e),
+            Err(_) => Protection::Unknown(Why::Unreachable),
+        }
     }
 
     /// Any reply that is no error.
