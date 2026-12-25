@@ -339,7 +339,8 @@ impl Submits {
             }
             Error::RateLimited(told) | Error::Busy(told) | Error::Paused(told) => {
                 let pause = self.told(&error, *told);
-                pass.gate.hold(now.mono + pause);
+                let until = now.mono + pause;
+                if matches!(error, Error::RateLimited(_)) { pass.gate.limited(until) } else { pass.gate.hold(until) }
                 // said of a status, the Consulate is off, and submits are refused as well
                 if matches!(error, Error::Paused(_)) {
                     self.until = self.until.max(Some(now.mono + pause));

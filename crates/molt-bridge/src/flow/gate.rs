@@ -67,6 +67,8 @@ struct State {
     /// When whoever was told to wait may ask again. A place is kept for one window from then.
     claims: Vec<(Poll, Instant)>,
     until: Option<Instant>,
+    /// The time the door named after too many calls.
+    limited: Option<Instant>,
 }
 
 impl State {
@@ -172,10 +174,11 @@ impl Gate {
     }
 
     /// Counts one poll that can be done without; false while it would take the last place.
+    /// It does not heed `hold`: it finds out what the others wait for.
     pub fn spare(&self, now: Instant) -> bool {
         let mut s = self.lock();
         let used = s.polls.iter().filter(|(at, _)| now.saturating_duration_since(*at) < WINDOW).count();
-        let free = s.until.is_none_or(|t| now >= t) && s.claims.iter().all(|(_, at)| now >= *at + WINDOW);
+        let free = s.limited.is_none_or(|t| now >= t) && s.claims.iter().all(|(_, at)| now >= *at + WINDOW);
         if !free || used + 1 >= self.polls_per_minute {
             return false;
         }
@@ -183,7 +186,14 @@ impl Gate {
         true
     }
 
-    /// No poll before `until`.
+    /// No poll of any kind before `until`: the door counts too many.
+    pub fn limited(&self, until: Instant) {
+        self.hold(until);
+        let mut s = self.lock();
+        s.limited = s.limited.max(Some(until));
+    }
+
+    /// No `poll` before `until`.
     pub fn hold(&self, until: Instant) {
         let mut s = self.lock();
         s.until = s.until.max(Some(until));
@@ -220,7 +230,7 @@ impl Gate {
     /// An operator wants the door asked again with the same key. A hold on submits stays.
     pub fn resume(&self) {
         let mut s = self.lock();
-        (s.refused, s.until) = (None, None);
+        (s.refused, s.until, s.limited) = (None, None, None);
         drop(s);
         self.changes.send_modify(|n| *n += 1);
     }
@@ -272,7 +282,11 @@ mod tests {
         assert!(g.spare(now + WINDOW));
         let held = gate(5);
         held.hold(now + SECOND);
-        assert!(!held.spare(now) && held.spare(now + SECOND));
+        assert!(held.poll(Poll::Queue, now).is_err());
+        assert!(held.spare(now), "the operator is told why the others wait");
+        held.limited(now + SECOND);
+        assert!(held.poll(Poll::Queue, now).is_err() && !held.spare(now));
+        assert!(held.spare(now + SECOND));
     }
 
     #[test]
