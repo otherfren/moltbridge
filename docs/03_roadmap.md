@@ -92,10 +92,10 @@ Today the operator stops the service to back up the store. The [marker](../crate
 
 ### 1.1-E · Manage invitations
 
-- [ ] Assign a public management ID separate from the secret redemption code. Preserve the current output format for scripts.
-- [ ] List active invitations and expiry times with `invites`. Revoke an open invitation with `revoke-invite ID`. Display the link only at creation.
-- [ ] Resolve revocation and redemption atomically in the store. Revoking a redeemed invitation must leave the existing customer relationship intact.
-- [ ] Support old invitations until expiry or explicitly mark them invalid before migration.
+- [x] Assign a public management ID separate from the secret redemption code. Preserve the current output format for scripts.
+- [x] List active invitations and expiry times with `invites`. Revoke an open invitation with `revoke-invite ID`. Display the link only at creation.
+- [x] Resolve revocation and redemption atomically in the store. Revoking a redeemed invitation must leave the existing customer relationship intact.
+- [x] Support old invitations until expiry or explicitly mark them invalid before migration.
 
 **Acceptance.** Two simultaneous redemptions admit at most one customer. If revocation wins, the link stays invalid after restart. Lists and logs omit the code.
 
