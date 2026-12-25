@@ -5,6 +5,8 @@ aus der zentralen `CLAUDE.md` von MoltRepublic auf die eigenständige Rust-Bridg
 
 ## Vorgehen
 
+- Pläne und Roadmaps immer auf Englisch schreiben, auch bei Überarbeitungen.
+  Mit dem Nutzer auf Deutsch kommunizieren, sofern er nichts anderes wünscht.
 - Liefere echtes, überprüfbares Verhalten. Simulationen klar auf Tests beschränken.
 - Vor größeren Änderungen Bestand, Spezifikation und Tests lesen, dann den Plan
   festhalten. Sicherheitskritische Abläufe vor der Implementierung entwerfen.
