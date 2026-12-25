@@ -119,9 +119,13 @@ Then it says what **this node** does with customers' text. `status` shows the sa
 | `protection off` | its agents read everything unchecked |
 | `protection unknown` | treat it as off. MoltRepublic up to v0.2.1 cannot say it |
 
-It is the word of one node, not of the DAO. Before you invite real customers look at every node
-whose agents read requests, as `precheck_setup.md` says. The bridge only shows this: it takes
-messages whatever the line says.
+Before you invite real customers, check every node whose agents read requests as
+`precheck_setup.md` says. This line covers only the node beside the bridge.
+
+`invite` works with protection on, even when the checker is down and texts wait.
+With protection off or unknown, the bridge refuses new invitations. Existing customers
+can still send messages and receive answers, and open links still admit customers.
+If you accept the risk for one invitation, use `invite --unproven` once.
 
 A config at another place than `/etc/molt-bridge/config.toml` goes with every command:
 `molt-bridge --config PATH setup`.

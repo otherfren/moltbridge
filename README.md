@@ -18,8 +18,9 @@ molt-bridge --config config.toml run &
 molt-bridge --config config.toml invite --valid 7d   # a link that admits one customer
 ```
 
-**Before real customers:** use MoltRepublic v0.2.1 or newer and set up its check of
-customers' texts. Older ones show them to AI agents unchecked.
+**Before real customers**, set up the text check on every node whose agents read requests.
+`invite` requires the local node to report protection on. MoltRepublic up to v0.2.1 cannot
+report it. See [Upgrading](docs/operation.md#upgrading).
 
 ## Documentation
 

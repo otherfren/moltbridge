@@ -73,6 +73,9 @@ fn status(s: &Value) -> String {
     if s["node"].is_object() {
         rows.push(("this node", plain(&s["node"]["text"])));
     }
+    if list(&s["warnings"]).any(|w| w == "unproven") {
+        rows.push(("warning", "existing customers continue - new invitations refused".into()));
+    }
     rows.push(("messages", counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"])));
     rows.push(("requests", format!(
         "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],

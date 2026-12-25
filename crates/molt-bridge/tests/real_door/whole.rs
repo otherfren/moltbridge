@@ -62,7 +62,12 @@ impl Whole {
     }
 
     async fn admit(&self, who: &Person) {
-        let link = self.bridge.say(&["invite", "--valid", "1h"]).await;
+        let mut args = vec!["invite", "--valid", "1h"];
+        if self.bridge.status().await["node"]["why"] == "not_reported" {
+            args.push("--unproven");
+        }
+        let link = self.bridge.say(&args).await;
+        let link = link.lines().next().expect("link");
         let code = link.trim().split("?start=").nth(1).expect("link").to_owned();
         self.telegram.message(who, &format!("/start {code}"));
         until("admitted", 30, async || Ok(self.bridge.say(&["customers"]).await.contains(&who.first_name).then_some(()))).await;

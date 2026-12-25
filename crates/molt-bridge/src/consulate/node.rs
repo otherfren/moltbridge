@@ -176,7 +176,7 @@ impl Checker {
 }
 
 impl Why {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Why::NotReported => "not_reported",
             Why::UnknownSchema => "unknown_schema",

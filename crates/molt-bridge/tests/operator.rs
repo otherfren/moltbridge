@@ -148,8 +148,8 @@ impl Bench {
 
     async fn bad(&mut self, args: &[&str], code: i32, says: &str) {
         let out = self.run(args).await;
-        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", text(&out));
         let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {said}");
         assert!(said.contains(says), "{args:?}: {said}");
         assert!(!said.contains('\u{2014}'), "{said}");
     }
@@ -226,6 +226,10 @@ impl Bench {
 
     async fn admit(&mut self) {
         let link = self.good(&["invite"]).await;
+        self.redeem(&link).await;
+    }
+
+    async fn redeem(&mut self, link: &str) {
         let code = link.trim().strip_prefix("https://t.me/bridge_bot?start=").expect("link").to_owned();
         self.telegram.message(&self.anna(), &format!("/start {code}"));
         let start = Instant::now();
@@ -248,8 +252,15 @@ impl Bench {
     }
 }
 
+fn example(name: &str) -> Value {
+    let examples: Value = serde_json::from_str(include_str!("capabilities.json")).expect("json");
+    let all = examples["examples"].as_array().expect("examples");
+    all.iter().find(|e| e["name"] == name).expect("an example")["body"].clone()
+}
+
 async fn open_door(addr: &str) -> FakeDoor {
     let door = FakeDoor::start_at(addr).await;
+    door.set_report(Some(example("protection active")));
     door.set_poll_after(1);
     door.set_limits(door::Limits { per_minute: MANY, per_hour: MANY, polls_per_minute: MANY, ..Default::default() });
     door
@@ -711,10 +722,11 @@ async fn it_starts_without_telegram_and_door_and_goes_on_once_they_are_there() {
     assert_eq!((&s["telegram"]["last_contact"], &s["door"]["last_contact"]), (&Value::Null, &Value::Null));
     assert!(b.good(&["status"]).await.contains("connection failed"));
     // the link needs no Telegram: the name is known since the setup
-    b.good(&["invite", "--valid", "2h"]).await;
+    b.bad(&["invite"], 1, "--unproven").await;
+    let link = b.good(&["invite", "--valid", "2h", "--unproven"]).await;
     forward(&at_telegram, &b.telegram.origin()).await;
     b.door = open_door(at_door.strip_prefix("http://").expect("http")).await;
-    b.admit().await;
+    b.redeem(&link).await;
     b.question().await;
     let start = Instant::now();
     let s = loop {
@@ -1330,15 +1342,11 @@ async fn revoke_invitation_before_start() {
     run.stop().await;
 }
 
-/// What the node says is shown, of this node alone, and stops nothing.
+/// Setup works even when the node does not withhold.
 #[tokio::test]
 async fn setup_and_status_say_how_this_node_treats_customers_text() {
     let mut b = Bench::new().await;
-    let examples: Value = serde_json::from_str(include_str!("capabilities.json")).expect("json");
-    let example = |name: &str| {
-        let all = examples["examples"].as_array().expect("examples");
-        all.iter().find(|e| e["name"] == name).expect("an example")["body"].clone()
-    };
+    b.door.set_report(None);
     let said = b.setup().await;
     assert!(said.starts_with("Bot @") && said.contains("checked and stored.\nThis node: protection unknown: "), "{said}");
     assert!(said.contains("speaks for no other"), "{said}");
@@ -1354,8 +1362,8 @@ async fn setup_and_status_say_how_this_node_treats_customers_text() {
     let node = b.status().await["node"].clone();
     assert_eq!((&node["protection"], node["asked_at"].is_i64()), (&json!("off"), true), "{node}");
     assert!(b.good(&["status"]).await.contains("this node  protection off: "));
-    // off or unknown, messages go on
-    b.admit().await;
+    let link = b.good(&["invite", "--unproven"]).await;
+    b.redeem(&link).await;
     b.question().await;
     b.until_status("open", |s| s["messages"]["open"] == 1).await;
     // asked once a minute however often the operator looks
@@ -1363,5 +1371,156 @@ async fn setup_and_status_say_how_this_node_treats_customers_text() {
     assert_eq!(asked, 4, "three setups, one status");
     let node = b.status().await["node"].clone();
     assert_eq!(node["protection"], "off");
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn protection_socket() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.door.set_report(None);
+    let run = b.start("run.log").await;
+    let new = b.ask(json!({"command": "invite", "seconds": 3600, "unproven": false})).await;
+    assert_eq!(b.ask(json!({"command": "invite", "seconds": 3600, "future": false})).await["error"], "malformed request");
+    let old = b.ask(json!({"command": "invite", "seconds": 3600})).await;
+    assert_eq!(old["ok"], false);
+    assert!(new == old);
+    let before = b.status().await["node"].clone();
+    assert_eq!(before["why"], "not_reported");
+    b.door.set_report(Some(example("protection active")));
+    b.door.fault(door::Route::Capabilities, door::Fault::Before(door::Break::Cut));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    b.bad(&["invite"], 1, "no reply from the node").await;
+    let after = b.status().await["node"].clone();
+    assert_eq!(after["why"], "unreachable");
+    assert_ne!(before["asked_at"], after["asked_at"]);
+    assert_eq!(b.ask(json!({"command": "invites"})).await["invites"], json!([]));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn protection_refusals() {
+    for (status, error, code) in [
+        (401, "invalid_key", 2), (403, "forbidden", 2), (503, "busy", 1), (503, "not_synced", 1),
+        (429, "rate_limited", 1), (503, "paused", 1),
+    ] {
+        let mut b = Bench::new().await;
+        b.setup().await;
+        b.door.fault(door::Route::Capabilities, door::Fault::refusal(status, error, None));
+        let run = b.start("run.log").await;
+        b.bad(&["invite"], code, "--unproven").await;
+        assert_eq!(b.ask(json!({"command": "invites"})).await["invites"], json!([]));
+        run.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn protection_override_is_for_one_link() {
+    for (report, why) in [
+        (None, "not_reported"), (Some(example("check switched off")), "off"),
+        (Some(example("unknown schema")), "unknown_schema"), (Some(json!({})), "unreadable"),
+    ] {
+        let mut b = Bench::new().await;
+        b.setup().await;
+        b.door.set_report(report);
+        let run = b.start("run.log").await;
+        let made = b.run(&["invite", "--unproven"]).await;
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let link = String::from_utf8(made.stdout).expect("link");
+        assert!(link.starts_with("https://t.me/bridge_bot?start=") && link.split_whitespace().count() == 1);
+        let s = b.status().await;
+        assert_eq!(s["warnings"], json!([]));
+        let line = s["node"]["text"].as_str().expect("node");
+        let warning = String::from_utf8(made.stderr).expect("warning");
+        assert!(warning.contains(line) && warning.lines().count() == 1);
+        let out = b.run(&["invite", "--unproven", "--json"]).await;
+        assert_eq!(out.stderr, warning.as_bytes());
+        let reply: Value = serde_json::from_slice(&out.stdout).expect("reply");
+        assert_eq!(reply["unproven"], why);
+        assert!(reply["link"].is_string());
+        let log = run.log();
+        let invited = log.lines().filter(|l| l.contains("event=invited ") && l.contains(&format!("unproven={why}")));
+        assert_eq!(invited.count(), 2);
+        assert!(!log.contains(link.trim()));
+        let out = b.run(&["invite"]).await;
+        assert_eq!(out.status.code(), Some(2));
+        let error = String::from_utf8(out.stderr).expect("error");
+        assert!(out.stdout.is_empty() && error.contains(line) && error.lines().count() == 1);
+        assert_eq!(error.matches("--unproven").count(), 1);
+        run.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn protection_withholds_even_without_a_checker() {
+    for name in ["model unavailable", "checker missing", "no run seen yet", "paused"] {
+        let mut b = Bench::new().await;
+        b.setup().await;
+        b.door.set_report(Some(example(name)));
+        let run = b.start("run.log").await;
+        b.admit().await;
+        let out = b.run(&["invite", "--unproven", "--json"]).await;
+        assert!(out.status.success() && out.stderr.is_empty());
+        let reply: Value = serde_json::from_slice(&out.stdout).expect("reply");
+        assert!(reply.get("unproven").is_none() && !run.log().contains("unproven"));
+        assert_eq!(b.status().await["warnings"], json!([]));
+        run.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn protection_keeps_the_answer_without_a_spare_poll() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let config = fs::read_to_string(b.path("config.toml")).expect("config");
+    b.write("config.toml", &config.replace(&format!("polls_per_minute = {MANY}"), "polls_per_minute = 3"));
+    b.door.set_report(None);
+    let mut queue = b.door.barrier(door::Route::Queue, door::Point::Before);
+    let run = b.start("run.log").await;
+    queue.reached().await;
+    let node = b.status().await["node"].clone();
+    assert_eq!(node["why"], "not_reported");
+    queue.open();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(b.status().await["node"], node);
+    b.bad(&["invite"], 2, "--unproven").await;
+    assert_eq!(b.door.calls().iter().filter(|c| c.path == "/v1/queue").count(), 3, "setup and two polls");
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn protection_changes_leave_customers_and_links_alone() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("first.log").await;
+    b.admit().await;
+    let link = b.good(&["invite"]).await;
+    run.stop().await;
+    b.door.set_report(Some(example("check switched off")));
+    let run = b.start("off.log").await;
+    let mut submit = b.door.barrier(door::Route::Submit, door::Point::Before);
+    b.telegram.message(&b.anna(), QUESTION);
+    submit.reached().await;
+    b.bad(&["invite"], 2, "protection off").await;
+    submit.open();
+    until("submitted", || !b.door.requests().is_empty()).await;
+    b.door.answer(&b.door.requests()[0].id);
+    until("delivered", || b.sent() == 1).await;
+    let code = link.trim().split_once("?start=").expect("link").1;
+    b.telegram.message(&Person::new(72, "Beryl"), &format!("/start {code}"));
+    until("redeemed", || b.telegram.pending().is_empty()).await;
+    let customers = b.ask(json!({"command": "customers"})).await;
+    assert_eq!(customers["customers"].as_array().expect("customers").len(), 2);
+    assert_eq!(b.status().await["warnings"], json!(["unproven"]));
+    assert!(b.good(&["status"]).await.contains("existing customers continue - new invitations refused"));
+    b.door.set_report(Some(example("protection active")));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    b.good(&["invite"]).await;
+    assert_eq!(b.status().await["warnings"], json!([]));
+    run.stop().await;
+    b.door.set_report(None);
+    let run = b.start("unknown.log").await;
+    assert_eq!(b.status().await["warnings"], json!(["unproven"]));
+    b.question().await;
     run.stop().await;
 }

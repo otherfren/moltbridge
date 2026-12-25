@@ -177,7 +177,8 @@ pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
     if reply["ok"] == true {
         return Ok(reply);
     }
-    Err(Fail::new(reply["error"].as_str().unwrap_or("refused")))
+    let why = reply["error"].as_str().unwrap_or("refused");
+    Err(if reply["operator"] == true { Fail::operator(why) } else { Fail::new(why) })
 }
 
 #[cfg(test)]
@@ -187,6 +188,13 @@ mod tests {
 
     use super::*;
     use crate::control::FAILED;
+
+    #[test]
+    fn even_a_plain_invite_sends_the_field_an_old_bridge_refuses() {
+        let old = json!({"command": "invite", "seconds": 3600});
+        let request: Request = serde_json::from_value(old).expect("old invite");
+        assert_eq!(serde_json::to_value(request).expect("new invite")["unproven"], false);
+    }
 
     async fn ask(owner: u32) -> (String, usize) {
         let tmp = tempfile::tempdir().expect("tempdir");
