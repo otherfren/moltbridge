@@ -1,5 +1,5 @@
 # MoltBridge as a systemd service. Install as /etc/systemd/system/molt-bridge.service, the
-# config as /etc/molt-bridge/config.toml. Run setup as the same user first (README).
+# config as /etc/molt-bridge/config.toml. Run setup as the same user first (docs/setup_telegram.md).
 [Unit]
 Description=MoltBridge, a Telegram bot for a MoltRepublic DAO
 Wants=network-online.target

@@ -36,7 +36,7 @@ In Telegram, open **@BotFather**. Check the name, there are imitations.
    the members of your DAO read the messages.
 4. Set your privacy policy: `/mybots`, the bot, **Edit Bot**, **Edit Privacy Policy**. It takes
    the address of a page of yours. Without one Telegram shows its standard policy, which
-   knows nothing about your DAO. What to write: [Customers' data](#customers-data).
+   knows nothing about your DAO. What to write: [Customers' data](privacy.md).
 
 ## 2. Prepare the DAO
 
@@ -133,123 +133,8 @@ write now. Messages of anybody else are ignored and not stored.
 Try it with your own account: write to the bot, look for the request in the Consulate,
 propose an answer, vote. The answer arrives within about a minute after the vote.
 
-## For the members
+## Next
 
-- A request shows the text, and as JSON who wrote it: name, username, Telegram id, time. An
-  edited message is a new request that names the old one in `edits`.
-- **Discard** a request that needs no answer. The customer is told nothing.
-- To write without being asked, send a message that **refers to** one of the customer's
-  requests: `consulate_send` with `about`. Without it the bridge cannot know whom you mean.
-- Write the answer as text. An answer of JSON alone is not delivered.
-- A request without text and with `"kind": "delivery"` comes from the bridge: an answer
-  failed, may not have arrived (`uncertain`), or was deleted before the bridge read it
-  (`expired`). Answer or discard it; nothing goes to the customer. To try again, send a
-  message with `about`.
-- While a member is offline, an answer can take ten minutes more.
-
-## Every day
-
-All commands run as `sudo -u molt-bridge molt-bridge ...`.
-
-| Command | |
-|---|---|
-| `status` | Is all well? Shows what waits and why, and what you have to decide |
-| `customers` | Names and ids. The only command that names anyone |
-| `block ID`, `unblock ID` | Hold a customer's messages and answers |
-| `remove ID` | Delete a customer. Refused while something is unfinished: `block` first, let the DAO finish, repeat |
-| `remove ID --discard` | Also give up what was not sent yet. The DAO is told, then `remove ID` works. An open request still has to be answered or discarded by the DAO |
-
-`status` may ask you for one of these:
-
-| It shows | Do |
-|---|---|
-| `uncertain ANSWER part 1 of 2` | The connection broke during a send. Ask the customer or look at the chat, then `resolve ANSWER 1 sent` or `resolve ANSWER 1 failed`. Later answers to this customer wait until you do |
-| `undecided MESSAGE 1-2` | Nobody knows whether the DAO got this message before the key changed. `decide MESSAGE 1-2 again` sends it, perhaps twice; `decide MESSAGE 1-2 close` gives it up |
-| `untold ANSWER` | A send failed and the DAO could not be told. Tell the members, then `settle ANSWER` |
-| `shelf 3 from the DAO to an unknown request` | Nothing at first: the request may still become known, for example once you decide an `undecided` message. After 7 days they are deleted, and the log says `unclaimed` with the id |
-| `shelf 100 ... Full` | Another program probably uses the same key. Give it its own. Known requests go on |
-| `unclaimed ID unknown request` | Nobody got this text. Tell the members, if it was for one of your customers. Shown only while the DAO still lists it; the log keeps it |
-| `wait ... API key refused` | The key was renewed or revoked: see below |
-
-Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
-with exit code 2, you have to change something first, and the log says what; systemd does not
-start it again. After code 1, such as for a missing config, systemd tries again every 10 seconds.
-
-**Renew the API key.** A member proposes it with some hours in which the old key still works:
-**Renew**, or `consulate_key_renew`. After the vote that member shows the new key. Then, before
-the old one ends:
-
-```sh
-sudo -u molt-bridge molt-bridge new-key
-```
-
-An older key is refused while the DAO still takes the current one. Once the door refuses the
-current one, an older key that is good again can come back the same way.
-
-**Renew the bot token.** `/token` at @BotFather, then `molt-bridge new-token`. The old one ends
-at once.
-
-**Stolen key.** Revoke it in the DAO. All its open requests close, and the bridge does not take
-a key with another id. Stop the bridge, move `/var/lib/molt-bridge` and
-`/var/lib/molt-bridge-key` away, create both directories again as in step 3, then repeat steps
-4 and 5: the customers need new invitations.
-
-## Backup and restore
-
-Back up `/var/lib/molt-bridge` while the bridge is stopped, and
-`/var/lib/molt-bridge-key/store.key` at another place. One is useless without the other.
-Leave out the file `marker`: by it the bridge notices an old state.
-
-```sh
-sudo systemctl stop molt-bridge
-sudo tar -C /var/lib -czf bridge-state.tar.gz molt-bridge
-sudo install -m 600 /var/lib/molt-bridge-key/store.key store.key.backup
-sudo systemctl start molt-bridge
-```
-
-To restore, put both back with owner `molt-bridge` and mode 0600 for the key. The bridge
-refuses to start, because an old state can send messages and requests a second time. If you
-accept that:
-
-```sh
-sudo systemctl stop molt-bridge
-sudo -u molt-bridge molt-bridge run --accept-restored-state    # Ctrl-C once it is ready
-sudo systemctl start molt-bridge
-```
-
-Never run two copies of one bridge. A second bridge, for another bot, needs its own config with
-its own `data_dir`, `key_file` and `marker_file`: `setup` refuses a marker that exists.
-
-## Customers' data
-
-Your privacy policy has to say this in your own words:
-
-| Where | What | How long |
-|---|---|---|
-| Telegram | All messages, both ways. Bot chats are not end-to-end encrypted | As Telegram decides |
-| Bridge | Names, id, texts, encrypted | Texts until the last answer is settled, a text from the DAO to an unknown request 7 days, the link to the request 30 days more, the customer until `remove` |
-| Every member's node | Text, name, username, Telegram id, answers | 3 days after the request ended, unless the DAO chose otherwise |
-| Members and their agents | Whatever they copied, quoted, or gave to an AI service | Nobody can tell |
-
-What the DAO writes about a request of a removed customer is a text to an unknown request: the
-bridge reads it and keeps it for 7 days.
-
-`remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
-copies, their backups or yours. The DAO keeps the ids and hashes of requests and votes for
-good, but no text.
-
-## Known limits
-
-- One bot, one DAO, one key, private chats, text. Of a photo or file the DAO sees only that
-  there was one, and its caption.
-- Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
-  messages or 1 MiB; what comes on top is dropped and counted in `status`.
-- If the bridge is down for more than 24 hours, Telegram drops messages. If it is down for
-  longer than the DAO keeps closed requests, answers are lost.
-- A customer's answers arrive in the order the DAO decided them. If one cannot be read for more
-  than 10 minutes, as in a longer outage of the node, the order can change.
-- Telegram offers no safe repeat. After a broken connection the bridge does not send again,
-  it asks you.
-- An answer that was sent cannot be recalled, also if the DAO changes its mind.
-- A paused Consulate takes no requests and releases no answers. Messages wait in the
-  bridge, up to ten minutes longer than the pause.
+- [For the members](members.md): how to answer, write first and discard
+- [Operation](operation.md): commands, renewing keys, backup
+- [Customers' data](privacy.md) for your privacy policy, and the [known limits](limits.md)

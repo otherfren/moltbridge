@@ -1,0 +1,15 @@
+# Known limits
+
+- One bot, one DAO, one key, private chats, text. Of a photo or file the DAO sees only that
+  there was one, and its caption.
+- Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
+  messages or 1 MiB; what comes on top is dropped and counted in `status`.
+- If the bridge is down for more than 24 hours, Telegram drops messages. If it is down for
+  longer than the DAO keeps closed requests, answers are lost.
+- A customer's answers arrive in the order the DAO decided them. If one cannot be read for more
+  than 10 minutes, as in a longer outage of the node, the order can change.
+- Telegram offers no safe repeat. After a broken connection the bridge does not send again,
+  it asks you.
+- An answer that was sent cannot be recalled, also if the DAO changes its mind.
+- A paused Consulate takes no requests and releases no answers. Messages wait in the
+  bridge, up to ten minutes longer than the pause.

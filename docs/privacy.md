@@ -1,0 +1,17 @@
+# Customers' data
+
+Your privacy policy has to say this in your own words:
+
+| Where | What | How long |
+|---|---|---|
+| Telegram | All messages, both ways. Bot chats are not end-to-end encrypted | As Telegram decides |
+| Bridge | Names, id, texts, encrypted | Texts until the last answer is settled, a text from the DAO to an unknown request 7 days, the link to the request 30 days more, the customer until `remove` |
+| Every member's node | Text, name, username, Telegram id, answers | 3 days after the request ended, unless the DAO chose otherwise |
+| Members and their agents | Whatever they copied, quoted, or gave to an AI service | Nobody can tell |
+
+What the DAO writes about a request of a removed customer is a text to an unknown request: the
+bridge reads it and keeps it for 7 days.
+
+`remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
+copies, their backups or yours. The DAO keeps the ids and hashes of requests and votes for
+good, but no text.
