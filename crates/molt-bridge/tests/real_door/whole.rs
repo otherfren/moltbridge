@@ -1,5 +1,8 @@
 //! A bridge's whole life between the fake Telegram and a real DAO.
 
+#[path = "checked.rs"]
+mod checked;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -23,6 +26,7 @@ pub struct Whole {
     /// What each customer has to get, in this order.
     due: BTreeMap<i64, Vec<String>>,
     asked: Vec<String>,
+    marks: usize,
 }
 
 fn aurelia() -> Person {
@@ -48,7 +52,7 @@ impl Whole {
         assert!(done.contains("@bridge_bot"), "{done}");
         let keys = vec![key.1.clone()];
         let mut w = Whole {
-            lab, telegram, bridge, between, key, keys, texts: Vec::new(), due: BTreeMap::new(), asked: Vec::new(),
+            lab, telegram, bridge, between, key, keys, texts: Vec::new(), due: BTreeMap::new(), asked: Vec::new(), marks: 0,
         };
         w.bridge.start().await;
         for who in [aurelia(), bruno()] {
@@ -354,7 +358,7 @@ impl Whole {
                 self.clear_up(u).await;
             }
             for r in self.requests().await.expect("requests") {
-                if r["external"]["text"].is_null() && r["state"] == "waiting" {
+                if r["external"]["text"].is_null() && r["state"] == "waiting" && r["withheld"] != true {
                     self.lab.decide(ANSWER, json!({"request": r["id"], "text": "Thank you."})).await;
                 }
             }
@@ -491,10 +495,14 @@ impl Whole {
         assert_eq!(texts, self.asked, "one request for each message");
         eprintln!("{} messages, {reports} reports, {} sends", texts.len(), self.telegram.sent().len());
 
+        self.no_word_in_logs();
+    }
+
+    fn no_word_in_logs(&self) {
         let (public, mut secrets) = (self.bridge.public(), self.texts.clone());
         secrets.extend(self.keys.iter().flat_map(|k| [k.clone(), k.rsplit('_').next().expect("secret").to_owned()]));
         secrets.extend([TOKEN.to_owned(), TOKEN.split(':').nth(1).expect("secret").to_owned()]);
-        let nodes: Vec<String> = (0..self.lab.seats.len()).map(|i| std::fs::read_to_string(self.lab.log(i)).expect("log")).collect();
+        let nodes: Vec<String> = (0..self.lab.seats.len()).map(|i| self.lab.logs(i)).collect();
         for (i, s) in secrets.iter().enumerate() {
             assert!(!public.contains(s.as_str()), "secret {i} in the bridge's log");
             assert!(!nodes.iter().any(|n| n.contains(s.as_str())), "secret {i} in a node's log");

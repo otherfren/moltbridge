@@ -1,7 +1,7 @@
 //! A republic of real `moltd` nodes on this machine: headless, own ports, one local relay.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::model::{marks, Model};
 use super::wire::{http, Call};
 
 pub struct Seat {
@@ -16,6 +17,9 @@ pub struct Seat {
     mcp: u16,
     pub door: u16,
     token: String,
+    /// Its read-only key and its checker's.
+    read: String,
+    check: String,
     node: Option<Child>,
 }
 
@@ -23,7 +27,28 @@ pub struct Lab {
     dir: PathBuf,
     moltd: PathBuf,
     relay: Child,
+    pub checked: Option<Checked>,
     pub seats: Vec<Seat>,
+}
+
+/// A moltd that checks what clients write before an agent reads it.
+pub struct Checked {
+    script: PathBuf,
+    pub model: Model,
+    /// Whether the seats are founded with a checker.
+    set_up: bool,
+}
+
+impl Checked {
+    /// With the checker of `MOLT_CHECK`; without it, it is a moltd that knows no check.
+    pub async fn from_env(set_up: bool) -> Option<Checked> {
+        let script = std::env::var_os("MOLT_CHECK")?.into();
+        Some(Checked { script, model: Model::start().await, set_up })
+    }
+
+    pub async fn needed(set_up: bool) -> Option<Checked> {
+        Some(Checked::from_env(set_up).await.expect("MOLT_CHECK names no program"))
+    }
 }
 
 /// The paths of the programs. Without them a test that needs them fails.
@@ -68,7 +93,7 @@ pub async fn until<T>(what: &str, within: u64, mut ask: impl AsyncFnMut() -> Res
 
 impl Lab {
     /// Founds it with two votes needed, the Consulate switched on and every door open.
-    pub async fn found(names: &[&'static str], (moltd, dev_relay): (PathBuf, PathBuf)) -> Lab {
+    pub async fn found(names: &[&'static str], (moltd, dev_relay): (PathBuf, PathBuf), checked: Option<Checked>) -> Lab {
         let root = std::env::var_os("REAL_DOOR_DIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
         let dir = root.join(format!("real-door-{}-{}", std::process::id(), names.concat()));
         // removed at the end, so it has to be new
@@ -85,8 +110,10 @@ impl Lab {
         };
         // it must be able to go on writing
         std::thread::spawn(move || std::io::copy(&mut said, &mut std::io::sink()));
-        let seat = |name: &&'static str| Seat { name, mcp: free_port(), door: free_port(), token: hex(24), node: None };
-        let mut lab = Lab { dir, moltd, relay, seats: names.iter().map(seat).collect() };
+        let seat = |name: &&'static str| Seat {
+            name, mcp: free_port(), door: free_port(), token: hex(24), read: hex(24), check: hex(24), node: None,
+        };
+        let mut lab = Lab { dir, moltd, relay, checked, seats: names.iter().map(seat).collect() };
         for i in 0..names.len() {
             lab.configure(i, &url, None);
             lab.start(i);
@@ -103,14 +130,84 @@ impl Lab {
         let (s, home) = (&self.seats[seat], self.home(seat));
         fs::create_dir_all(home.join("home")).expect("home");
         let open = workspace.map(|w| format!("open_on_start = \"{w}\"\n")).unwrap_or_default();
+        let (mut wake, mut keys, mut check) = (String::new(), String::new(), String::new());
+        if let Some(c) = &self.checked {
+            wake = format!(
+                "poke_wake_command = '''echo \"$MOLT_WAKE_REASON\" >> '{}' '''\nwake_on = [\"vote_pending\", \"external\"]\n\
+                 wake_min_interval_secs = 0\nwake_external_min_interval_secs = 0\nwake_external_daily_max = 1440\n",
+                home.join("wakes").display(),
+            );
+            keys = format!("read_token = \"{}\"\n", s.read);
+            if c.set_up {
+                keys += &format!("check_token = \"{}\"\n", s.check);
+                check = format!("check_command = '''{} '''\n", self.check_command(seat));
+            }
+        }
         let text = format!(
-            "[node]\nheadless = true\n{open}[storage]\nworkspace_dir = \"{}\"\n\
-             [mcp]\nport = {}\nallow = \"127.0.0.1\"\ntoken = \"{}\"\n\
-             [consulate]\nrest = true\nport = {}\n\
+            "[node]\nheadless = true\n{open}{wake}[storage]\nworkspace_dir = \"{}\"\n\
+             [mcp]\nport = {}\nallow = \"127.0.0.1\"\ntoken = \"{}\"\n{keys}\
+             [consulate]\nrest = true\nport = {}\n{check}\
              [transport.nostr]\nclearnet_enabled = true\n[[transport.nostr.relay]]\nurl = \"{relay}\"\nconfirmed = true\n",
             home.join("ws").display(), s.mcp, s.token, s.door,
         );
         fs::write(home.join("config.toml"), text).expect("config");
+    }
+
+    /// Writes the checker's config and says how it is started.
+    fn check_command(&self, seat: usize) -> String {
+        let (s, c, path) = (&self.seats[seat], self.checked.as_ref().expect("checked"), self.home(seat).join("check.json"));
+        let url = format!("http://127.0.0.1:{}/{seat}/v1/chat/completions", c.model.port);
+        let config = json!({
+            "mcp": format!("127.0.0.1:{}", s.mcp), "checker_key": s.check, "backend": "openai", "model": "fake", "url": url,
+        });
+        let _ = fs::remove_file(&path);
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
+        file.and_then(|mut f| f.write_all(config.to_string().as_bytes())).expect("check.json");
+        format!("python3 -I '{}' --config '{}'", c.script.display(), path.display())
+    }
+
+    /// Sets the checker up as an operator without a window does, and tries it.
+    pub async fn set_up_check(&mut self) {
+        self.checked.as_mut().expect("checked").set_up = true;
+        for i in 0..self.seats.len() {
+            let patch = json!({"mcp_check_token": self.seats[i].check, "consulate_check_command": self.check_command(i)});
+            self.insist(i, "patch_settings", patch).await;
+            self.insist(i, "test_check", json!({})).await;
+        }
+        for i in 0..self.seats.len() {
+            until("check tried", 60, async || {
+                let s = self.session(i).await?;
+                if s["check_test"] == "OK" { Ok(Some(())) } else { Err(s["check_test"].to_string()) }
+            })
+            .await;
+        }
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.checked.as_ref().expect("checked").model
+    }
+
+    /// The reasons this seat's agent was woken for, one line for each wake.
+    pub fn wakes(&self, seat: usize) -> Vec<String> {
+        let all = fs::read_to_string(self.home(seat).join("wakes")).unwrap_or_default();
+        all.lines().map(str::to_owned).collect()
+    }
+
+    /// All this node ever logged.
+    pub fn logs(&self, seat: usize) -> String {
+        let mut all = fs::read_to_string(self.log(seat)).expect("log");
+        let mut folders = vec![self.home(seat).join("logs")];
+        while let Some(f) = folders.pop() {
+            for e in fs::read_dir(f).into_iter().flatten() {
+                let path = e.expect("entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    all += &String::from_utf8_lossy(&fs::read(path).expect("log"));
+                }
+            }
+        }
+        all
     }
 
     pub fn log(&self, seat: usize) -> PathBuf {
@@ -147,9 +244,27 @@ impl Lab {
 
     /// One tool of a seat over its member MCP.
     pub async fn tool(&self, seat: usize, name: &str, arguments: Value) -> Result<Value, String> {
+        self.tool_as(seat, &self.seats[seat].token, name, arguments).await
+    }
+
+    /// The same with its read-only key.
+    pub async fn reads(&self, seat: usize, name: &str, arguments: Value) -> Result<Value, String> {
+        self.tool_as(seat, &self.seats[seat].read, name, arguments).await
+    }
+
+    /// No reply shows a mark the model did not let through for this seat, and a log none at all.
+    pub fn look(&self, seat: usize, name: &str, said: &str) {
+        let Some(c) = &self.checked else { return };
+        for mark in marks(said) {
+            let passed = c.model.mind().passed.contains(&(seat, mark.clone()));
+            assert!(passed && !name.ends_with("_log"), "LEAK seat {seat} {name} {mark}: {said}");
+        }
+    }
+
+    async fn tool_as(&self, seat: usize, key: &str, name: &str, arguments: Value) -> Result<Value, String> {
         let s = &self.seats[seat];
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
-        let auth = format!("Bearer {}", s.token);
+        let auth = format!("Bearer {key}");
         let headers = [
             ("Authorization", auth.as_str()),
             ("Content-Type", "application/json"),
@@ -157,6 +272,7 @@ impl Lab {
         ];
         let r = http(s.mcp, Call { method: "POST", path: "/mcp", headers: &headers, body: call.to_string().into_bytes() }).await?;
         let text = String::from_utf8_lossy(&r.body).into_owned();
+        self.look(seat, name, &text);
         // the reply comes as an event or plain
         let line = text.lines().filter_map(|l| l.strip_prefix("data:")).find(|l| l.contains("\"id\"")).unwrap_or(&text);
         let v: Value = serde_json::from_str(line).map_err(|e| format!("{name}: {e}: {} {text}", r.status))?;
@@ -167,7 +283,7 @@ impl Lab {
         Ok(serde_json::from_str(said).unwrap_or_else(|_| json!(said)))
     }
 
-    async fn session(&self, seat: usize) -> Result<Value, String> {
+    pub async fn session(&self, seat: usize) -> Result<Value, String> {
         self.tool(seat, "read_session", json!({})).await
     }
 
@@ -242,6 +358,12 @@ impl Lab {
     pub async fn decide(&self, tool: &str, arguments: Value) -> Value {
         let before = self.height(0).await.unwrap_or(0);
         let proposed = self.insist(1, tool, arguments).await;
+        self.vote(before).await;
+        proposed
+    }
+
+    /// Seat 0 votes yes, and both have a block above `before`.
+    pub async fn vote(&self, before: u64) {
         until("vote", 120, async || {
             let l = self.tool(0, "list_proposals", json!({})).await?;
             let open = l["proposals"].as_array().ok_or("no list")?.iter().find(|p| p["state"] == "proposed").cloned();
@@ -252,7 +374,6 @@ impl Lab {
         for seat in [0, 1] {
             until("block", 120, async || Ok((self.height(seat).await? > before).then_some(()))).await;
         }
-        proposed
     }
 
     pub async fn height(&self, seat: usize) -> Result<u64, String> {
