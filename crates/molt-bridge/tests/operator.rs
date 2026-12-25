@@ -1562,3 +1562,68 @@ async fn backup_names_inconsistent_live_records() {
     b.bad(&["backup", file.to_str().expect("path")], 2, "store: records do not fit together").await;
     assert!(!file.exists());
 }
+
+#[tokio::test]
+async fn revoke_invitation_before_start() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    let made: Value = serde_json::from_str(&b.good(&["invite", "--json"]).await).expect("invitation");
+    let id = made["id"].as_str().expect("public id");
+    let code = made["link"].as_str().expect("link").split_once("?start=").expect("start").1;
+    let text = b.good(&["invites"]).await;
+    assert!(!text.contains(code));
+    assert!(text.starts_with(id) && text.contains("left") && text.lines().count() == 1);
+    let list = b.good(&["invites", "--json"]).await;
+    assert!(!list.contains(code));
+    let list: Value = serde_json::from_str(&list).expect("list");
+    let now = list["now"].as_i64().expect("now");
+    assert_eq!(list, json!({"ok": true, "now": now, "invites": [{"id": id, "expires_at": made["expires_at"]}]}));
+    assert_eq!(b.good(&["revoke-invite", id]).await.trim(), "Revoked. The link admits nobody any more.");
+    assert_eq!(b.good(&["invites"]).await.trim(), "No open invitations.");
+    b.bad(&["revoke-invite", id], 1, "used, revoked or has expired").await;
+    b.telegram.message(&b.anna(), &format!("/start {code}"));
+    until("start processed", || b.telegram.pending().is_empty()).await;
+    assert_eq!(b.ask(json!({"command": "customers"})).await["customers"], json!([]));
+    b.admit().await;
+    let log = run.log();
+    assert!(!log.contains(code));
+    assert!(log.lines().any(|l| l.contains("event=invite_revoked") && l.contains(&format!("id={id}"))));
+    run.stop().await;
+}
+
+/// What the node says is shown, of this node alone, and stops nothing.
+#[tokio::test]
+async fn setup_and_status_say_how_this_node_treats_customers_text() {
+    let mut b = Bench::new().await;
+    let examples: Value = serde_json::from_str(include_str!("capabilities.json")).expect("json");
+    let example = |name: &str| {
+        let all = examples["examples"].as_array().expect("examples");
+        all.iter().find(|e| e["name"] == name).expect("an example")["body"].clone()
+    };
+    let said = b.setup().await;
+    assert!(said.starts_with("Bot @") && said.contains("checked and stored.\nThis node: protection unknown: "), "{said}");
+    assert!(said.contains("speaks for no other"), "{said}");
+    b.door.set_report(Some(example("check switched off")));
+    let said = b.setup().await;
+    assert!(said.contains("This node: protection off: "), "{said}");
+    let (token, api_key) = (b.path("token").display().to_string(), b.path("api-key").display().to_string());
+    let line = b.good(&["setup", "--json", "--token-file", &token, "--api-key-file", &api_key]).await;
+    let line: Value = serde_json::from_str(&line).expect("json");
+    assert_eq!((&line["ok"], &line["node"]["scope"], &line["node"]["protection"]), (&json!(true), &json!("this_node"), &json!("off")));
+
+    let run = b.start("a.log").await;
+    let node = b.status().await["node"].clone();
+    assert_eq!((&node["protection"], node["asked_at"].is_i64()), (&json!("off"), true), "{node}");
+    assert!(b.good(&["status"]).await.contains("this node  protection off: "));
+    // off or unknown, messages go on
+    b.admit().await;
+    b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    // asked once a minute however often the operator looks
+    let asked = b.door.calls().iter().filter(|c| c.path == "/v1/capabilities").count();
+    assert_eq!(asked, 4, "three setups, one status");
+    let node = b.status().await["node"].clone();
+    assert_eq!(node["protection"], "off");
+    run.stop().await;
+}

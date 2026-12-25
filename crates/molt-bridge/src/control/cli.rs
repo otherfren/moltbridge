@@ -9,7 +9,7 @@ use super::commands::Request;
 use super::config::{real, Config};
 use super::marker::Marker;
 use super::{log, run, secret, setup, show, socket, Done, Fail, FAILED, OPERATOR};
-use crate::store::{backup, Error, Keys};
+use crate::store::{backup, Error, Keys, Private};
 
 /// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
 #[derive(Parser)]
@@ -61,6 +61,10 @@ enum Command {
         #[arg(long, value_name = "TIME", default_value = "7d", value_parser = valid)]
         valid: u32,
     },
+    /// List open invitations and time left
+    Invites,
+    /// Disable an invitation link
+    RevokeInvite { id: String },
     /// List the customers with names and ids
     Customers,
     /// Hold a customer's messages and answers, but for a message already on its way to the DAO
@@ -178,7 +182,8 @@ fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
         Command::Setup { token_file, api_key_file } => {
-            return setup::setup(&config, token_file.as_deref(), api_key_file.as_deref());
+            let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
+            return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });
         }
         Command::Backup { file } => {
             let path = real(&file);
@@ -198,6 +203,8 @@ fn act(cli: Cli) -> Done<String> {
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},
         Command::Invite { valid } => Request::Invite { seconds: valid },
+        Command::Invites => Request::Invites {},
+        Command::RevokeInvite { id } => Request::RevokeInvite { id: Private::new(id) },
         Command::Customers => Request::Customers {},
         Command::Block { customer } => Request::Block { customer },
         Command::Unblock { customer } => Request::Unblock { customer },

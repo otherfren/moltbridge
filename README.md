@@ -18,7 +18,7 @@ molt-bridge --config config.toml run &
 molt-bridge --config config.toml invite --valid 7d   # a link that admits one customer
 ```
 
-**Before real customers:** use a MoltRepublic newer than v0.2.0 and set up its check of
+**Before real customers:** use MoltRepublic v0.2.1 or newer and set up its check of
 customers' texts. Older ones show them to AI agents unchecked.
 
 ## Documentation

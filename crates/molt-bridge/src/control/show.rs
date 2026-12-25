@@ -44,9 +44,17 @@ pub(super) fn text(request: &Request, reply: &Value) -> String {
     match request {
         Request::Status {} => status(reply),
         Request::Customers {} => customers(reply),
+        Request::Invites {} => invites(reply),
         Request::Invite { .. } => plain(&reply["link"]),
         _ => plain(&reply["done"]),
     }
+}
+
+pub(super) fn setup(reply: &Value) -> String {
+    format!(
+        "{}\nThis node: {}.\nIt speaks for no other: look at every node whose agents read requests.",
+        plain(&reply["done"]), plain(&reply["node"]["text"]),
+    )
 }
 
 fn counts(v: &Value, names: &[&str]) -> String {
@@ -113,6 +121,9 @@ fn status(s: &Value) -> String {
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
     rows.push(("telegram", contact("telegram")));
     rows.push(("door", contact("door")));
+    if s["node"].is_object() {
+        rows.push(("this node", plain(&s["node"]["text"])));
+    }
     rows.push(("messages", counts(&s["messages"], &["new", "submitting", "undecided", "open", "closed"])));
     rows.push(("requests", format!(
         "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],
@@ -140,6 +151,16 @@ fn status(s: &Value) -> String {
     }
     rows.extend(list(&s["unclaimed"]).map(|n| ("unclaimed", format!("{} {}", plain(&n["id"]), plain(&n["why"]).replace('_', " ")))));
     rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
+}
+
+fn invites(reply: &Value) -> String {
+    let now = reply["now"].as_i64().unwrap_or_default();
+    let mut lines = Vec::new();
+    for i in list(&reply["invites"]) {
+        let left = i["expires_at"].as_i64().unwrap_or_default() - now;
+        lines.push(format!("{}  {} left", plain(&i["id"]), age(left)));
+    }
+    if lines.is_empty() { "No open invitations.".into() } else { lines.join("\n") }
 }
 
 fn customers(reply: &Value) -> String {
@@ -172,6 +193,13 @@ mod tests {
         let made = unix_now() - 3 * 3600;
         let report = (Lineage::new().expect("lineage"), json!({"made_at": made}));
         assert!(backup(report, None, false, false).starts_with("made 3 h ago"));
+    }
+
+    #[test]
+    fn invitation_code_in_place_of_an_id_is_hidden_in_debug() {
+        let code = "0123456789abcdef0123456789abcdef";
+        let request: Request = serde_json::from_value(json!({"command": "revoke_invite", "id": code})).expect("request");
+        assert!(!format!("{request:?}").contains(code));
     }
 
     #[test]

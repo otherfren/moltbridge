@@ -14,6 +14,10 @@ cargo test --locked
 scripts/check-advisories.sh     # before a release; known advisories: deny.toml
 ```
 
+`crates/molt-bridge/tests/capabilities.json` holds the agreed replies of `GET /v1/capabilities` and
+how the bridge reads them. MoltRepublic keeps the same file, byte for byte, as
+`crates/molt-core/tests/capabilities.json`: change both.
+
 ## Real nodes
 
 Run all seven tests before a release and after a Consulate contract change.
@@ -53,3 +57,4 @@ used by the regular suite.
 
 | Bridge revision | MoltRepublic revision | Tests | Duration | Result |
 |---|---|---|---|---|
+| `ff176a7` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 4 min 33 s | passed |
