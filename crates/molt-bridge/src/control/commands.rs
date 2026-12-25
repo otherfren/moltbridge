@@ -34,6 +34,7 @@ const RENEWING: &str = "another renewal is running";
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Status {},
+    Doctor { offline: bool },
     Invite {
         seconds: u32,
         #[serde(default)]
@@ -92,6 +93,7 @@ impl Bridge {
 
     pub async fn answer(self: Arc<Self>, request: Request) -> Value {
         let done = match request {
+            Request::Doctor { offline } => return super::doctor::running(&self, offline).await,
             Request::Status {} => {
                 let (asked, node) = self.node().await;
                 self.status(asked, node).map_err(told)
@@ -99,9 +101,7 @@ impl Bridge {
             Request::Invite { seconds, unproven } => {
                 let (_, node) = self.node().await;
                 if !matches!(node, Protection::On { .. }) && !unproven {
-                    let temporary = matches!(node, Protection::Unknown(
-                        Why::Unreachable | Why::Busy | Why::NotSynced | Why::RateLimited | Why::SwitchedOff
-                    ));
+                    let temporary = node.temporary();
                     let error = format!("This node: {}. Use --unproven for one invitation.", node.text());
                     return json!({"ok": false, "error": error, "operator": !temporary});
                 }
@@ -137,10 +137,8 @@ impl Bridge {
     pub(super) fn storage(&self) -> storage::Storage {
         use storage::State::*;
         let dir = &self.config.data_dir;
-        let (free, total) = (self.disk)(dir).unzip();
-        let min = self.config.min_free.or_else(|| total.map(|n| (n / 10).min(1024 * storage::MB)));
         let mut state = self.storage_state.lock().expect("storage state");
-        let s = storage::measure(self.store.payload(), Store::file_bytes(dir), self.config.budget, min, free, *state);
+        let s = storage::current(&self.config, self.store.payload(), (self.disk)(dir), *state);
         if *state != s.state {
             *state = s.state;
             let line = match s.state {
@@ -148,14 +146,14 @@ impl Bridge {
                 Warning => log::warn("storage_warning"),
                 Paused(reason) => log::alert("storage_paused").with("reason", word(reason)),
             };
-            let free = free.map_or_else(|| "unknown".into(), |n| n.to_string());
+            let free = s.disk_free.map_or_else(|| "unknown".into(), |n| n.to_string());
             line.with("used", s.used).with("free", free).write();
         }
         s
     }
 
     /// Read for the operator alone: no message waits for it or depends on it.
-    async fn node(&self) -> (i64, Protection) {
+    pub(super) async fn node(&self) -> (i64, Protection) {
         let mut last = self.node.lock().await;
         let keep = |p: &Protection| if matches!(p, Protection::Unknown(_)) { NODE_SILENT } else { NODE_ASKED };
         if let Some((_, asked, p)) = last.as_ref().filter(|(at, _, p)| at.elapsed() < keep(p)) {
@@ -427,22 +425,26 @@ impl Bridge {
         }}))
     }
 
-    async fn new_key(&self, key: Private) -> Reply {
-        // counted as one of the door's polls, but not held back by them
+    pub(super) async fn check_current(&self, key: &store::DoorKey) -> Result<&'static str, consulate::Error> {
+        let pass = self.gate.enter(key.generation, Instant::now()).ok_or(consulate::Error::InvalidKey)?;
         let _ = self.gate.poll(Poll::Queue, Instant::now());
+        let checked = check::key(&self.door, &key.secret).await;
+        match &checked {
+            Ok(_) => pass.accepted(key.generation),
+            Err(consulate::Error::InvalidKey) => { pass.refused(Instant::now()); }
+            _ => {}
+        }
+        checked
+    }
+
+    async fn new_key(&self, key: Private) -> Reply {
         let current = self.store.current_door_key().map_err(told)?;
         if let Some(current) = current.filter(|k| k.secret == key) {
             self.gate.resume();
-            let pass = self.gate.enter(current.generation, Instant::now());
-            let checked = check::key(&self.door, &key).await;
-            match (&checked, pass) {
-                (Ok(()), Some(pass)) => pass.accepted(current.generation),
-                (Err(consulate::Error::InvalidKey), Some(pass)) => drop(pass.refused(Instant::now())),
-                _ => {}
-            }
-            checked.map_err(|e| e.to_string())?;
+            self.check_current(&current).await.map_err(|e| e.to_string())?;
             return Ok(json!({"done": "This key is already in use. Calls to the door go on."}));
         }
+        let _ = self.gate.poll(Poll::Queue, Instant::now());
         check::key(&self.door, &key).await.map_err(|e| e.to_string())?;
         let current_dead = check::current_is_dead(&self.door, &self.store, &key).await.map_err(told)?;
         let generation = self.store.renew_door_key(&key, current_dead).map_err(told)?;
@@ -452,7 +454,7 @@ impl Bridge {
 
     async fn new_token(&self, token: Private) -> Reply {
         let api = telegram::Api::new(self.config.telegram_client()?, token.clone()).map_err(|e| e.to_string())?;
-        let (id, name) = check::bot(&api).await?;
+        let (id, name) = check::bot(&api).await.map_err(|e| e.text)?;
         self.store.renew_bot(&Bot { id, token: token.clone() }, &name).map_err(told)?;
         self.telegram.set_token(token).map_err(|e| e.to_string())?;
         // ends the check at the start, whatever it waits for

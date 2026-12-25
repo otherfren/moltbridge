@@ -18,6 +18,7 @@ checks requests from older clients as usual, with no override.
 | Command | |
 |---|---|
 | `setup` | asks for token and key, checks both, creates key file and store |
+| `doctor [--offline]` | checks the installation, stopped or running |
 | `run` | until SIGTERM or Ctrl-C |
 
 | Command, while it runs | |
@@ -58,6 +59,17 @@ Token and key come from a prompt, from stdin (one line each, the token first) or
 `--token-file` and `--api-key-file`, never from arguments.
 Such a file must be yours with mode 0600; a pipe is taken as it is, a terminal is asked.
 Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
+
+## Checking the installation
+
+Run `molt-bridge doctor` to check the config, paths, permissions, store and storage limits.
+It asks Telegram which bot the token belongs to, checks the API key at the door and reports
+text protection on this node only. It sends no message and reads no updates.
+Use `--offline` to skip network checks. A running bridge answers over its local socket.
+
+Read the report on stdout, or use `--json`. Exit code 2 means you need to change something,
+1 means try again later and 0 means no check failed. Look for `skipped` too. Before setup
+there is no store to check. After an unclean stop, start the bridge once to recover the store.
 
 ## What `status` may ask you for
 

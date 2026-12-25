@@ -1843,3 +1843,215 @@ async fn storage_backlog_and_run_drops() {
     assert_eq!(s["dropped_since_start"], 0);
     run.stop().await;
 }
+
+impl Bench {
+    async fn doctor(&mut self, offline: bool, code: i32) -> Value {
+        let mut args = vec!["doctor", "--json"];
+        if offline {
+            args.push("--offline");
+        }
+        let out = self.run(&args).await;
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out));
+        assert!(out.stderr.is_empty(), "{}", text(&out));
+        for secret in [TOKEN, &key(0), &BOT_ID.to_string(), FIRST, LAST, USERNAME, QUESTION, ANSWER, "https://t.me/"] {
+            assert!(!find(&out.stdout, secret));
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).expect("doctor report");
+        assert_eq!(report["ok"], code == 0);
+        let mut checks = json!({});
+        for row in report["checks"].as_array().expect("checks") {
+            assert!(!row["detail"].as_str().expect("detail").is_empty());
+            checks[row["check"].as_str().expect("name")] = row.clone();
+        }
+        assert_eq!(checks.as_object().expect("checks").len(), 8);
+        checks
+    }
+}
+
+#[tokio::test]
+async fn doctor_stopped() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let files = ["data/bridge.redb", "keys/store.key", "keys/store.key.state"].map(|p| b.path(p));
+    let read = || files.each_ref().map(|p| fs::read(p).expect("state"));
+    let before = read();
+    let report = b.good(&["doctor"]).await;
+    assert_eq!(report.lines().count(), 8);
+    assert!(report.lines().all(|l| l.starts_with("ok ")), "{report}");
+    assert!(report.contains("@bridge_bot") && report.contains("this node only"));
+    let counts = (b.telegram.connections(), b.door.connections());
+    let checks = b.doctor(true, 0).await;
+    for name in ["telegram", "door", "protection"] {
+        assert_eq!(checks[name]["result"], "skipped");
+    }
+    assert_eq!(counts, (b.telegram.connections(), b.door.connections()));
+    assert!(b.telegram.polls().is_empty() && b.telegram.send_calls() == 0);
+    assert!(before == read());
+}
+
+#[tokio::test]
+async fn doctor_running() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.door.set_poll_after(60);
+    let run = b.start("doctor.log").await;
+    until("first poll", || !b.telegram.polls().is_empty() && b.door.calls().len() > 2).await;
+    let polls = b.telegram.polls().len();
+    let checks = b.doctor(false, 0).await;
+    for name in ["store", "storage", "telegram", "door", "protection"] {
+        assert_eq!(checks[name]["result"], "ok", "{checks}");
+    }
+    let counts = (b.telegram.connections(), b.door.connections());
+    assert_eq!(b.doctor(true, 0).await["door"]["result"], "skipped");
+    assert_eq!(counts, (b.telegram.connections(), b.door.connections()));
+    b.door.revoke();
+    assert_eq!(b.doctor(false, 2).await["door"]["result"], "failed");
+    let calls = b.door.calls().len();
+    b.doctor(false, 2).await;
+    assert_eq!(calls, b.door.calls().len());
+    assert_eq!(polls, b.telegram.polls().len());
+    assert_eq!(b.telegram.send_calls(), 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn doctor_before_setup() {
+    let mut b = Bench::new().await;
+    let checks = b.doctor(false, 0).await;
+    assert_eq!(checks["store"]["detail"], "not set up yet");
+    assert!(!b.path("data").exists());
+    fs::create_dir(b.path("data")).expect("data");
+    fs::set_permissions(b.path("data"), fs::Permissions::from_mode(0o755)).expect("mode");
+    assert_eq!(b.doctor(true, 2).await["permissions"]["result"], "failed");
+    b.write("config.toml", "invalid");
+    let report = b.doctor(false, 2).await;
+    let run = b.run(&["run"]).await;
+    assert!(text(&run).contains(&format!("error={}", report["config"]["detail"])));
+    assert_eq!(report["paths"]["result"], "skipped");
+    fs::remove_file(b.path("config.toml")).expect("remove");
+    assert_eq!(b.doctor(false, 1).await["config"]["result"], "failed");
+    assert_eq!((b.telegram.connections(), b.door.connections()), (0, 0));
+}
+
+#[tokio::test]
+async fn doctor_local_failures() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let lock = fs::File::open(b.path("data/lock")).expect("lock");
+    lock.try_lock().expect("free");
+    assert_eq!(b.doctor(true, 1).await["store"]["result"], "failed");
+    drop(lock);
+    let key = b.path("keys/store.key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("mode");
+    assert_eq!(b.doctor(true, 2).await["permissions"]["result"], "failed");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("mode");
+    let old = fs::read(&key).expect("key");
+    fs::write(&key, [9; 32]).expect("replace");
+    assert_eq!(b.doctor(true, 2).await["store"]["result"], "failed");
+    fs::write(&key, old).expect("put back");
+    fs::remove_file(b.path("keys/store.key.state")).expect("marker");
+    let report = b.doctor(false, 2).await;
+    assert!(report["store"]["detail"].as_str().expect("detail").contains("restored"));
+    assert!(!b.path("keys/store.key.state").exists());
+}
+
+#[tokio::test]
+async fn doctor_remote_failures() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    for why in ["busy", "paused", "not_synced"] {
+        b.door.fault(door::Route::Queue, door::Fault::refusal(503, why, None));
+        assert_eq!(b.doctor(false, 0).await["door"]["detail"], why);
+    }
+    b.door.fault(door::Route::Capabilities, door::Fault::refusal(503, "busy", None));
+    assert_eq!(b.doctor(false, 1).await["protection"]["result"], "failed");
+    b.door.set_report(None);
+    assert_eq!(b.doctor(false, 2).await["protection"]["result"], "failed");
+    b.door.set_report(Some(example("check switched off")));
+    assert_eq!(b.doctor(false, 2).await["protection"]["result"], "failed");
+    b.door.set_report(Some(example("protection active")));
+    b.telegram.set_token(TOKEN, BOT_ID + 1);
+    assert_eq!(b.doctor(false, 2).await["telegram"]["result"], "failed");
+    b.telegram.set_token(TOKEN, BOT_ID);
+    let addr = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("address");
+    b.configure(&format!("http://{addr}"), &b.telegram.origin(), "off");
+    let report = b.doctor(false, 1).await;
+    assert_eq!(report["door"]["result"], "failed");
+    assert_eq!(report["protection"]["result"], "failed");
+    b.configure(&b.door.origin(), &b.telegram.origin(), "off");
+    b.door.revoke();
+    assert_eq!(b.doctor(false, 2).await["door"]["result"], "failed");
+    assert!(b.telegram.polls().is_empty() && b.telegram.send_calls() == 0);
+}
+
+#[tokio::test]
+async fn doctor_proxy_down() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let before = b.telegram.connections();
+    let (addr, targets) = proxy();
+    b.configure(&b.door.origin(), "https://api.telegram.org", &addr.to_string());
+    assert_eq!(b.doctor(false, 1).await["telegram"]["result"], "failed");
+    assert_eq!(targets.try_recv().expect("proxy"), "api.telegram.org:443");
+    assert_eq!(before, b.telegram.connections());
+}
+
+#[tokio::test]
+async fn doctor_after_crash() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let mut run = b.start("crash.log").await;
+    b.good(&["invite"]).await;
+    run.child.kill().expect("kill");
+    run.child.wait().expect("wait");
+    let path = b.path("data/bridge.redb");
+    let before = fs::read(&path).expect("dirty");
+    let report = b.doctor(true, 0).await;
+    assert_eq!(report["store"]["result"], "skipped");
+    assert!(report["store"]["detail"].as_str().expect("detail").contains("start the bridge once"));
+    assert!(before == fs::read(path).expect("unchanged"));
+}
+
+#[tokio::test]
+async fn doctor_old_bridge() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let lock = fs::File::open(b.path("data/lock")).expect("lock");
+    lock.try_lock().expect("free");
+    let listener = tokio::net::UnixListener::bind(b.socket()).expect("socket");
+    let old = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut client, _) = listener.accept().await.expect("client");
+        let mut line = String::new();
+        BufReader::new(&mut client).read_line(&mut line).await.expect("request");
+        client.write_all(b"{\"ok\":false,\"error\":\"malformed request\"}\n").await.expect("reply");
+    });
+    let report = b.doctor(true, 0).await;
+    assert_eq!(report["store"]["result"], "skipped");
+    assert!(report["store"]["detail"].as_str().expect("detail").contains("older"));
+    old.await.expect("reply");
+}
+
+#[tokio::test]
+async fn doctor_unlocks_before_dialling() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    b.telegram.stall_check(true);
+    let mut child = b.command(&["doctor"]).stdout(Stdio::null()).spawn().expect("spawn");
+    until("getMe", || b.telegram.held() > 0 || child.try_wait().expect("wait").is_some()).await;
+    assert!(b.telegram.held() > 0);
+    let lock = fs::File::open(b.path("data/lock")).expect("lock");
+    lock.try_lock().expect("released");
+    b.telegram.stall_check(false);
+    assert!(tokio::task::spawn_blocking(move || child.wait().expect("wait")).await.expect("join").success());
+}
+
+#[tokio::test]
+async fn doctor_does_not_repeat_a_credential_as_a_config_field() {
+    let mut b = Bench::new().await;
+    for field in [TOKEN, &key(0)] {
+        b.also(&format!("{field:?} = true"));
+        b.doctor(true, 2).await;
+        b.configure(&b.door.origin(), &b.telegram.origin(), "off");
+    }
+}

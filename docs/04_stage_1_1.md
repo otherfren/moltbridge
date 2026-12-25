@@ -113,8 +113,10 @@ and no update is read.
 | storage | the state above |
 | telegram | `getMe` over the configured route shows the stored bot |
 | door | takes the key |
+| protection | this node withholds unchecked text |
 
-A running bridge holds the store, so it does the last four itself when asked over its socket.
+A running bridge holds the store, so it does the last five itself when asked over its socket.
+A store that was not closed cleanly is not repaired: its checks are skipped.
 Each result is `ok`, `failed`, or `skipped` with the reason. Exit code 0 if nothing failed, 2 if
 the operator has to change something, else 1.
 

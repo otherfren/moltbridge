@@ -105,8 +105,8 @@ impl Config {
             let named = ["unknown field", "missing field"].iter().any(|w| e.message().starts_with(w));
             match e.message().split(',').next().filter(|_| named) {
                 Some(what) if what.starts_with("missing") => what.to_owned(),
-                Some(what) => format!("line {line}: {what}"),
-                None => format!("line {line} is not valid"),
+                Some(what) if !what.contains("mrk_") && !what.contains(':') => format!("line {line}: {what}"),
+                _ => format!("line {line} is not valid"),
             }
         })?;
         let bytes = |mb: u64| mb.checked_mul(MB).ok_or("storage value too large");

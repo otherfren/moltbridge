@@ -240,6 +240,7 @@ struct Tomb {
 }
 
 struct State {
+    connections: usize,
     ahead: u64,
     secret: String,
     /// Good until then.
@@ -293,6 +294,7 @@ impl FakeDoor {
         let listener = TcpListener::bind(addr).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = Arc::new(Mutex::new(State {
+            connections: 0,
             ahead: 0,
             secret: key(0),
             previous: None,
@@ -326,6 +328,10 @@ impl FakeDoor {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    pub fn connections(&self) -> usize {
+        self.lock().connections
     }
 
     pub fn origin(&self) -> String {
@@ -883,6 +889,7 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, port: u16) {
     // dropped with this task, and every connection with it
     let mut open = JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
+        lock(&state).connections += 1;
         let state = state.clone();
         open.spawn(async move {
             let service = service_fn(move |r| call(state.clone(), r, port));

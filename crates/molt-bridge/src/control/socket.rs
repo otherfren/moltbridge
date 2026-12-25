@@ -20,6 +20,8 @@ use super::{log, Done, Fail};
 use crate::json::object_bytes;
 use crate::store;
 
+pub(super) const NOT_RUNNING: &str = "The bridge is not running.";
+pub(super) const MALFORMED: &str = "malformed request";
 const REQUEST_MAX: u64 = 8 * 1024;
 const REPLY_MAX: u64 = 64 << 20;
 const READ: Duration = Duration::from_secs(5);
@@ -147,13 +149,13 @@ async fn read(stream: &mut UnixStream) -> Result<Request, &'static str> {
     if line.len() as u64 > REQUEST_MAX {
         return Err("too large");
     }
-    object_bytes(&line).ok_or("malformed request")
+    object_bytes(&line).ok_or(MALFORMED)
 }
 
 /// The operator's side.
 pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
     let stream = UnixStream::connect(&config.socket).await.map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Fail::new("The bridge is not running."),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Fail::new(NOT_RUNNING),
         io::ErrorKind::PermissionDenied => Fail::operator("No access: use the bridge's own user."),
         kind => Fail::new(format!("socket: {kind}")),
     })?;
@@ -174,7 +176,7 @@ pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
     };
     let reply = tokio::time::timeout(REPLY, talk).await.map_err(|_| io::ErrorKind::TimedOut.into()).and_then(|r| r);
     let reply = reply.map_err(lost)?;
-    if reply["ok"] == true {
+    if reply["ok"] == true || matches!(request, Request::Doctor { .. }) && reply["checks"].is_array() {
         return Ok(reply);
     }
     let why = reply["error"].as_str().unwrap_or("refused");

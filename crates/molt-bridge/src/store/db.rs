@@ -48,6 +48,13 @@ pub(super) fn definition(t: Table) -> TableDefinition<'static, &'static [u8], &'
     TableDefinition::new(t.name())
 }
 
+pub(crate) struct Snapshot {
+    pub bot: Option<Bot>,
+    pub key: Option<DoorKey>,
+    pub lineage: Option<super::Lineage>,
+    pub payload: u64,
+}
+
 /// Every method that writes is one durable commit.
 pub struct Store {
     pub(super) sealer: Sealer,
@@ -168,6 +175,44 @@ impl Store {
             }
         }
         Ok(bytes)
+    }
+
+    /// Check the key on disk even when the running bridge has its own copy.
+    pub(crate) fn inspect(dir: &Path, key: &Path, live: Option<&Store>) -> Result<Snapshot> {
+        let path = dir.join(DB_FILE);
+        if !path.try_exists()? {
+            let me = rustix::process::geteuid().as_raw();
+            if dir.try_exists()? {
+                check_data_dir(dir, me)?;
+            }
+            if key.try_exists()? {
+                load_key_file(key, dir, me)?;
+            }
+            return Err(Error::Missing);
+        }
+        let sealer = unlock(dir, key)?;
+        let (_lock, db);
+        let tx = match live {
+            Some(store) => store.db.begin_read()?,
+            None => {
+                _lock = lock(dir)?;
+                db = builder().open_read_only(path)?;
+                db.begin_read()?
+            }
+        };
+        check_schema(&tx, &sealer)?;
+        let meta = tx.open_table(definition(Table::Meta))?;
+        let key = |id| sealer.record_key(Table::Meta, id);
+        let keys: Option<Vec<DoorKey>> = read_one(&sealer, Table::Meta, &meta, &key(DOOR_KEYS))?;
+        Ok(Snapshot {
+            bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
+            key: keys.and_then(|mut keys| keys.pop()),
+            lineage: read_one(&sealer, Table::Meta, &meta, &key(super::operator::LINEAGE))?,
+            payload: match live {
+                Some(store) => store.payload(),
+                None => Self::bytes(&tx)?,
+            },
+        })
     }
 
     pub(crate) fn file_bytes(dir: &Path) -> Option<u64> {
