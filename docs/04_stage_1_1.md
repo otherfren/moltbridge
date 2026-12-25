@@ -4,8 +4,9 @@ Status: DESIGN, being built. Covers section 2 of the [roadmap](03_roadmap.md); t
 [stage 1](02_stage_1_telegram.md) stay as they are. A part counts as built once its box in the
 roadmap is ticked.
 
-No change here alters a stored record or the store's schema. So any build of stage 1 opens the
-store again, and going back means installing the older binary.
+No change here alters a stored record or the schema number. So any build of stage 1 opens the
+store again, and going back means installing the older binary. The [index](#index) is extra: an
+older build leaves it alone, and it is made anew after that.
 
 ## Invitations
 
@@ -58,6 +59,26 @@ bridge with code 1 as before: the store cannot be trusted until it is opened aga
 
 The caps per customer are another thing. What they drop is counted as `dropped`, and
 `dropped_since_start` for this run.
+
+## Index
+
+Without it every round of the two loops and every `status` read all messages. Tables of their own,
+sealed like the others and written in the same commit as the message:
+
+| Table | Row | For |
+|---|---|---|
+| `unfinished` | each message not closed: all of it but text and body | both loops, `status`, `customers` |
+| `refs` | chat and message id: the requests it became or belongs to | what an edit or a reply refers to |
+| `totals` | one row: messages by state, failed answers, requests taken in the last hour, stored bytes, stamp | limits, `status`, storage |
+
+- Text and body are read for the one message that is sent.
+- The stamp holds the lineage, its commit count, the last sequence number and how many outgoing parts are
+  marked sending and uncertain. If one of them does not match the store at the open, an older build
+  has written: the index is made anew, once, by reading everything. The same if there is none.
+- `payload` counts the rows of all tables but these three.
+- A backup leaves the index out, so its format stays. A restored store makes it at its first open.
+- `backup` and `doctor` compare it with the messages and name a mismatch. The way out is a backup
+  and a restore; a wrong index never stops a backup.
 
 ## Backup
 
