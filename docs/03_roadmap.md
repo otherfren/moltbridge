@@ -56,7 +56,7 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 - [x] Agree with MoltRepublic on what a local node can reliably report. Distinguish support for the check, enforcement of withholding and current availability of the checker.
 - [x] Show the scope of each result. A successful local check cannot speak for every agent in the DAO. Until a DAO-wide report exists, document verification on each reading node in the [setup guide](setup_telegram.md).
 - [ ] Design `molt-bridge doctor` to check configuration, file permissions, paths, transport, bot identity, Consulate and text checks. Allow offline local checks. Never send a test message to a customer.
-- [ ] Announce the effect on existing installations before upgrade. Distinguish a missing feature, an unreachable DAO and an unavailable model.
+- [x] Announce the effect on existing installations before upgrade. Distinguish a missing feature, an unreachable DAO and an unavailable model.
 
 | Observation | Proposed behavior with real customers |
 |---|---|
@@ -71,11 +71,11 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 
 [Intake](../crates/molt-bridge/src/flow/intake.rs) limits each customer to 100 waiting messages or 1 MiB. These counters cover only part of the database footprint.
 
-- [ ] Measure logical payload size, database size and free filesystem space separately in the [store](../crates/molt-bridge/src/store/db.rs). Reserve room for transactions, delivery reports and finishing pending work.
+- [x] Measure logical payload size, database size and free filesystem space separately in the [store](../crates/molt-bridge/src/store/db.rs). Reserve room for transactions, delivery reports and finishing pending work.
 - [ ] Load-test the proposed 10 GB per instance, warning at 80% and 10% free disk reserve. Allow smaller budgets on small disks.
-- [ ] Check the reserve before accepting a Telegram batch. Pause polling on global storage pressure. Advance the offset only after durable processing. Count drops from individual customer queue limits separately.
-- [ ] Extend `status --json` with the age of the oldest waiting message, space used, remaining reserve, pause reason and newly dropped messages. Preserve existing fields.
-- [ ] Log transitions into and out of warning states. Explain how to respond before Telegram's 24-hour retention window closes.
+- [x] Check the reserve before accepting a Telegram batch. Pause polling on global storage pressure. Advance the offset only after durable processing. Count drops from individual customer queue limits separately.
+- [x] Extend `status --json` with the age of the oldest waiting message, space used, remaining reserve, pause reason and newly dropped messages. Preserve existing fields.
+- [x] Log transitions into and out of warning states. Explain how to respond before Telegram's 24-hour retention window closes.
 
 **Acceptance.** Test two active customers under a small budget and inject a write failure. While global capacity remains, one flooding customer cannot stall the other. A restart preserves acknowledged data. Once enough space is available, polling resumes without manual offset changes.
 

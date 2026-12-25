@@ -58,3 +58,12 @@ used by the regular suite.
 | Bridge revision | MoltRepublic revision | Tests | Duration | Result |
 |---|---|---|---|---|
 | `ff176a7` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 4 min 33 s | passed |
+
+## Load runs
+
+`cargo test --locked --release -p molt-bridge --lib -- --ignored --nocapture storage_load` fills a
+store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Shared machine:
+
+| Stored | File / payload, largest | Open | `status` | Peak memory |
+|---|---|---|---|---|
+| 1024 MB | 1.96 | 33 s | 9.4 s | 999 MB |
