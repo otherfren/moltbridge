@@ -20,7 +20,7 @@ use super::records::{
     IntakeOp, IntakeResult, IntakeStep, Invite, NewAnswer, NewMessage, Outcome, OutboxRecord, PartMark, Profile,
     Redeemed, RequestRecord, Seen, StoredBody, Version, WaitingCap,
 };
-use super::seal::{invite_code, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
+use super::seal::{invite_code, invite_id, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
 use crate::file::{open_lock, put_made};
 
@@ -235,15 +235,49 @@ impl Store {
 
     // --- invitations ---
 
-    /// Returns a new single-use code, which cannot be read again. Times are Unix
-    /// seconds; expired invitations are dropped on the way.
-    pub fn create_invite(&self, now: i64, expires_at: i64) -> Result<Private> {
+    /// Returns the single-use code and its public id. Drops expired invitations.
+    pub fn create_invite(&self, now: i64, expires_at: i64) -> Result<(Private, String)> {
         let code = invite_code()?;
+        let key = self.sealer.record_key(Table::Invites, code.expose().as_bytes());
+        let id = invite_id(&key)?;
         self.write(|tx| {
             tx.retain::<Invite>(Table::Invites, |i| now < i.expires_at)?;
             tx.put(Table::Invites, code.expose().as_bytes(), &Invite { expires_at })
         })?;
-        Ok(code)
+        Ok((code, id))
+    }
+
+    pub fn invites(&self, now: i64) -> Result<Vec<(String, i64)>> {
+        let table = self.db.begin_read()?.open_table(definition(Table::Invites))?;
+        let mut open = Vec::new();
+        for row in table.iter()? {
+            let (k, v) = row?;
+            let i: Invite = decode(&self.sealer, Table::Invites, k.value(), v.value())?;
+            if now < i.expires_at {
+                open.push((invite_id(k.value())?, i.expires_at));
+            }
+        }
+        open.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(open)
+    }
+
+    /// Even after expiry a /start sent in time could still arrive.
+    pub fn revoke_invite(&self, id: &str) -> Result<()> {
+        let unknown = || Error::Unknown("invitation");
+        let prefix = u64::from_str_radix(id, 16).map_err(|_| unknown())?.to_be_bytes();
+        self.write(|tx| {
+            let mut table = tx.tx.open_table(definition(Table::Invites))?;
+            let key = {
+                let (k, v) = table.range(prefix.as_slice()..)?.next().transpose()?.ok_or_else(unknown)?;
+                if invite_id(k.value())? != id {
+                    return Err(unknown());
+                }
+                decode::<Invite>(tx.sealer, Table::Invites, k.value(), v.value())?;
+                k.value().to_vec()
+            };
+            table.remove(key.as_slice())?;
+            Ok(())
+        })
     }
 
     /// Uses up the code and admits the sender in one commit. A customer who had left

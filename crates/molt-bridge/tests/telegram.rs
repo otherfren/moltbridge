@@ -69,7 +69,7 @@ fn met(t: &FakeTelegram) -> TelegramId {
 
 /// Sends the person's `/start` link; the poll that follows admits them.
 fn invite(t: &FakeTelegram, s: &Store, who: &Person) {
-    let code = s.create_invite(t.now(), t.now() + 3600).expect("invite");
+    let (code, _) = s.create_invite(t.now(), t.now() + 3600).expect("invite");
     t.message(who, &format!("/start {}", code.expose()));
 }
 
@@ -617,7 +617,7 @@ async fn strangers_groups_and_channels_leave_nothing_and_hear_nothing() {
 async fn an_invitation_works_once_and_start_is_no_request() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let (s, a, b) = (p.create(), aurelia(), Person::new(8, "Bertram"));
-    let code = s.create_invite(t.now(), t.now() + 3600).expect("invite");
+    let (code, _) = s.create_invite(t.now(), t.now() + 3600).expect("invite");
     let link = format!("/start {}", code.expose());
     t.message(&a, &link);
     t.message(&b, &link);
@@ -637,7 +637,7 @@ async fn an_invitation_works_once_and_start_is_no_request() {
 async fn an_expired_invitation_admits_nobody() {
     let (t, p) = (FakeTelegram::start().await, Place::new());
     let s = p.create();
-    let code = s.create_invite(t.now(), t.now() + 60).expect("invite");
+    let (code, _) = s.create_invite(t.now(), t.now() + 60).expect("invite");
     t.advance(Duration::from_secs(60));
     t.message(&aurelia(), &format!("/start {}", code.expose()));
     step(&t, &s).await;

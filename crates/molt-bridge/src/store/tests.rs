@@ -773,12 +773,118 @@ fn renewals_keep_the_secret_of_an_unconfirmed_body() {
 }
 
 #[test]
+fn invitation_admits_only_one_of_two_concurrent_customers() {
+    let s = Store::in_memory().expect("store");
+    let (code, _) = s.create_invite(100, 200).expect("invite");
+    let start = std::sync::Barrier::new(2);
+    let redeem = |id| {
+        start.wait();
+        s.redeem_invite(code.expose(), 150, TelegramId(id), &profile("New")).expect("redeem")
+    };
+    let pair = std::thread::scope(|scope| {
+        let other = scope.spawn(|| redeem(5));
+        (redeem(6), other.join().expect("second customer"))
+    });
+    use Redeemed::{Admitted, Invalid};
+    assert!(matches!(pair, (Admitted, Invalid) | (Invalid, Admitted)));
+    assert_eq!(s.customers().expect("customers").len(), 1);
+}
+
+#[test]
+fn invitation_revoke_races_redemption() {
+    let s = Store::in_memory().expect("store");
+    for n in 1..=64 {
+        let (code, id) = s.create_invite(100, 200).expect("invite");
+        let start = std::sync::Barrier::new(2);
+        let pair = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                s.revoke_invite(&id)
+            });
+            start.wait();
+            let result = s.redeem_invite(code.expose(), 150, TelegramId(n), &profile("New")).expect("redeem");
+            (other.join().expect("revoke"), result)
+        });
+        match pair {
+            (Ok(()), Redeemed::Invalid) => assert_eq!(state(&s, n), None),
+            (Err(Error::Unknown("invitation")), Redeemed::Admitted) => {
+                assert_eq!(state(&s, n), Some(CustomerState::Active));
+            }
+            _ => panic!("inconsistent revocation and redemption"),
+        }
+        assert!(s.invites(150).expect("list").is_empty());
+    }
+}
+
+#[test]
+fn invitation_revoked_after_expiry_stays_revoked_on_reopen() {
+    let p = Place::new();
+    let s = p.create();
+    let (code, id) = s.create_invite(100, 200).expect("invite");
+    assert!(s.invites(200).expect("list").is_empty());
+    let commits = s.commits();
+    let before = *commits.borrow();
+    s.revoke_invite(&id).expect("revoke");
+    assert_eq!(*commits.borrow(), before + 1);
+    drop(s);
+    let s = p.open();
+    let result = s.redeem_invite(code.expose(), 199, TelegramId(5), &profile("New")).expect("late start");
+    assert_eq!(result, Redeemed::Invalid);
+    assert_eq!(state(&s, 5), None);
+}
+
+#[test]
+fn invitation_already_used_cannot_be_revoked() {
+    let s = Store::in_memory().expect("store");
+    let (code, id) = s.create_invite(100, 200).expect("invite");
+    let result = s.redeem_invite(code.expose(), 150, TelegramId(5), &profile("New")).expect("redeem");
+    assert_eq!(result, Redeemed::Admitted);
+    let commits = s.commits();
+    assert!(matches!(s.revoke_invite(&id), Err(Error::Unknown("invitation"))));
+    assert!(!commits.has_changed().expect("commit count"));
+    assert_eq!(state(&s, 5), Some(CustomerState::Active));
+}
+
+#[test]
+fn invitation_from_an_old_store_has_a_public_id() {
+    let s = Store::in_memory().expect("store");
+    let code = b"0123456789abcdef0123456789abcdef";
+    s.write(|tx| tx.put(Table::Invites, code, &serde_json::json!({"expires_at": 200}))).expect("old invite");
+    let key = s.sealer.record_key(Table::Invites, code);
+    let id: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(s.invites(150).expect("list"), [(id.clone(), 200)]);
+    s.revoke_invite(&id).expect("revoke");
+    assert!(raw_get(&s, Table::Invites).is_empty());
+}
+
+#[test]
+fn invitation_list_is_ordered_and_keeps_codes_private() {
+    let s = Store::in_memory().expect("store");
+    let made = s.create_invite(100, 300).expect("invite");
+    assert!(!format!("{made:?}").contains(made.0.expose()));
+    let (code, a) = made;
+    let (_, b) = s.create_invite(100, 200).expect("earlier");
+    let (_, c) = s.create_invite(100, 300).expect("same expiry");
+    let commits = s.commits();
+    for bad in ["", "invalid", &a[..15], code.expose()] {
+        assert!(matches!(s.revoke_invite(bad), Err(Error::Unknown("invitation"))));
+    }
+    let list = s.invites(150).expect("list");
+    assert!(!format!("{list:?}").contains(code.expose()));
+    let mut same = [a, c];
+    same.sort();
+    let [first, last] = same;
+    assert_eq!(list, [(b, 200), (first, 300), (last, 300)]);
+    assert!(!commits.has_changed().expect("commit count"));
+}
+
+#[test]
 fn an_invitation_admits_once() {
     let p = Place::new();
     let s = p.create();
     let (id, who) = (TelegramId(5), profile("Berta"));
-    let code = s.create_invite(100, 200).expect("invite");
-    assert!(code.expose().len() == 32 && code != s.create_invite(100, 200).expect("invite"));
+    let (code, _) = s.create_invite(100, 200).expect("invite");
+    assert!(code.expose().len() == 32 && code != s.create_invite(100, 200).expect("invite").0);
     let rows = raw_get(&s, Table::Invites);
     assert_eq!(rows.len(), 2);
     drop(s);
@@ -802,7 +908,7 @@ fn an_invitation_is_kept_for_known_customers_and_brings_back_who_left() {
     let p = Place::new();
     let s = p.create();
     let id = TelegramId(CHAT);
-    let code = s.create_invite(100, 200).expect("invite");
+    let (code, _) = s.create_invite(100, 200).expect("invite");
     let redeem = || s.redeem_invite(code.expose(), 150, id, &profile("New")).expect("redeem");
     let state = || s.customer(id).expect("read").expect("customer");
     assert_eq!(redeem(), Redeemed::AlreadyActive);
@@ -818,7 +924,7 @@ fn an_invitation_is_kept_for_known_customers_and_brings_back_who_left() {
 fn expired_invitations_are_dropped() {
     let p = Place::new();
     let s = p.create();
-    let invite = |now, end| s.create_invite(now, end).expect("invite");
+    let invite = |now, end| s.create_invite(now, end).expect("invite").0;
     let (short, long, last) = (invite(100, 200), invite(100, 300), invite(200, 300));
     assert_eq!(raw_get(&s, Table::Invites).len(), 2);
     let redeem = |code: &Private, id| {
@@ -1374,7 +1480,7 @@ fn state(s: &Store, id: i64) -> Option<CustomerState> {
 fn intake_admits_and_takes_messages_in_one_commit() {
     let p = Place::new();
     let s = p.create();
-    let code = s.create_invite(100, 200).expect("invite");
+    let (code, _) = s.create_invite(100, 200).expect("invite");
     let redeem = |id, code: &Private| IntakeOp::Redeem {
         user_id: TelegramId(id),
         code: code.clone(),
@@ -1534,7 +1640,7 @@ fn the_cap_counts_bytes_and_goes_with_the_customer() {
     assert_eq!((r.added, r.dropped.len()), (2, 1));
     // someone who left and came back by invitation still has the same waiting
     s.set_customer_state(TelegramId(CHAT), CustomerState::Left).expect("left");
-    let code = s.create_invite(1, 100).expect("invite");
+    let (code, _) = s.create_invite(1, 100).expect("invite");
     s.redeem_invite(code.expose(), 5, TelegramId(CHAT), &profile("Back")).expect("redeem");
     assert_eq!(intake_from(&s, 20, &[from(CHAT, 7, "z")]).dropped.len(), 1);
     for m in s.inbox().expect("inbox").iter().filter(|m| m.state != InboxState::Closed) {

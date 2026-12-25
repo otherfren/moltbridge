@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use super::commands::Request;
 use super::config::Config;
 use super::{log, run, secret, setup, show, socket, Done, Fail, FAILED, OPERATOR};
-use crate::store::Keys;
+use crate::store::{Keys, Private};
 
 /// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
 #[derive(Parser)]
@@ -48,6 +48,10 @@ enum Command {
         #[arg(long, value_name = "TIME", default_value = "7d", value_parser = valid)]
         valid: u32,
     },
+    /// List open invitations and time left
+    Invites,
+    /// Disable an invitation link
+    RevokeInvite { id: String },
     /// List the customers with names and ids
     Customers,
     /// Hold a customer's messages and answers, but for a message already on its way to the DAO
@@ -156,6 +160,8 @@ fn act(cli: Cli) -> Done<String> {
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},
         Command::Invite { valid } => Request::Invite { seconds: valid },
+        Command::Invites => Request::Invites {},
+        Command::RevokeInvite { id } => Request::RevokeInvite { id: Private::new(id) },
         Command::Customers => Request::Customers {},
         Command::Block { customer } => Request::Block { customer },
         Command::Unblock { customer } => Request::Unblock { customer },

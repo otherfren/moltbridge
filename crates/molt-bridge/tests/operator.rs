@@ -1300,3 +1300,32 @@ mod prompt {
         assert!(!b.path("data").exists());
     }
 }
+
+#[tokio::test]
+async fn revoke_invitation_before_start() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("run.log").await;
+    let made: Value = serde_json::from_str(&b.good(&["invite", "--json"]).await).expect("invitation");
+    let id = made["id"].as_str().expect("public id");
+    let code = made["link"].as_str().expect("link").split_once("?start=").expect("start").1;
+    let text = b.good(&["invites"]).await;
+    assert!(!text.contains(code));
+    assert!(text.starts_with(id) && text.contains("left") && text.lines().count() == 1);
+    let list = b.good(&["invites", "--json"]).await;
+    assert!(!list.contains(code));
+    let list: Value = serde_json::from_str(&list).expect("list");
+    let now = list["now"].as_i64().expect("now");
+    assert_eq!(list, json!({"ok": true, "now": now, "invites": [{"id": id, "expires_at": made["expires_at"]}]}));
+    assert_eq!(b.good(&["revoke-invite", id]).await.trim(), "Revoked. The link admits nobody any more.");
+    assert_eq!(b.good(&["invites"]).await.trim(), "No open invitations.");
+    b.bad(&["revoke-invite", id], 1, "used, revoked or has expired").await;
+    b.telegram.message(&b.anna(), &format!("/start {code}"));
+    until("start processed", || b.telegram.pending().is_empty()).await;
+    assert_eq!(b.ask(json!({"command": "customers"})).await["customers"], json!([]));
+    b.admit().await;
+    let log = run.log();
+    assert!(!log.contains(code));
+    assert!(log.lines().any(|l| l.contains("event=invite_revoked") && l.contains(&format!("id={id}"))));
+    run.stop().await;
+}

@@ -43,6 +43,7 @@ pub(super) fn text(request: &Request, reply: &Value) -> String {
     match request {
         Request::Status {} => status(reply),
         Request::Customers {} => customers(reply),
+        Request::Invites {} => invites(reply),
         Request::Invite { .. } => plain(&reply["link"]),
         _ => plain(&reply["done"]),
     }
@@ -91,6 +92,16 @@ fn status(s: &Value) -> String {
     rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
 }
 
+fn invites(reply: &Value) -> String {
+    let now = reply["now"].as_i64().unwrap_or_default();
+    let mut lines = Vec::new();
+    for i in list(&reply["invites"]) {
+        let left = i["expires_at"].as_i64().unwrap_or_default() - now;
+        lines.push(format!("{}  {} left", plain(&i["id"]), age(left)));
+    }
+    if lines.is_empty() { "No open invitations.".into() } else { lines.join("\n") }
+}
+
 fn customers(reply: &Value) -> String {
     let mut lines = Vec::new();
     for c in list(&reply["customers"]) {
@@ -115,6 +126,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn invitation_code_in_place_of_an_id_is_hidden_in_debug() {
+        let code = "0123456789abcdef0123456789abcdef";
+        let request: Request = serde_json::from_value(json!({"command": "revoke_invite", "id": code})).expect("request");
+        assert!(!format!("{request:?}").contains(code));
+    }
 
     #[test]
     fn a_full_shelf_is_said() {

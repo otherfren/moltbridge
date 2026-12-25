@@ -27,6 +27,8 @@ const RENEWING: &str = "another renewal is running";
 pub(super) enum Request {
     Status {},
     Invite { seconds: u32 },
+    Invites {},
+    RevokeInvite { id: Private },
     Customers {},
     Block { customer: i64 },
     Unblock { customer: i64 },
@@ -59,6 +61,7 @@ type Reply = Result<Value, String>;
 
 fn told(e: store::Error) -> String {
     match e {
+        store::Error::Unknown("invitation") => "Unknown invitation. It was used, revoked or has expired.".into(),
         store::Error::Illegal(why) => format!("not possible: {why}"),
         e => e.to_string(),
     }
@@ -74,6 +77,8 @@ impl Bridge {
         let done = match request {
             Request::Status {} => self.status().map_err(told),
             Request::Invite { seconds } => self.invite(seconds),
+            Request::Invites {} => self.invites().map_err(told),
+            Request::RevokeInvite { id } => self.revoke_invite(id.expose()).map_err(told),
             Request::Customers {} => self.customers().map_err(told),
             Request::Block { customer } => self.block(TelegramId(customer)),
             Request::Unblock { customer } => self.unblock(TelegramId(customer)),
@@ -194,9 +199,22 @@ impl Bridge {
     fn invite(&self, seconds: u32) -> Reply {
         let name = self.store.bot_name().map_err(told)?.ok_or("the bot's name is not known yet")?;
         let (now, expires) = (unix_now(), unix_now() + i64::from(seconds));
-        let code = self.store.create_invite(now, expires).map_err(told)?;
+        let (code, id) = self.store.create_invite(now, expires).map_err(told)?;
         log::info("invited").with("valid_s", seconds).write();
-        Ok(json!({"link": format!("https://t.me/{name}?start={}", code.expose()), "expires_at": expires}))
+        Ok(json!({"link": format!("https://t.me/{name}?start={}", code.expose()), "expires_at": expires, "id": id}))
+    }
+
+    fn invites(&self) -> Result<Value, store::Error> {
+        let now = unix_now();
+        let invites: Vec<_> = self.store.invites(now)?.into_iter()
+            .map(|(id, expires_at)| json!({"id": id, "expires_at": expires_at})).collect();
+        Ok(json!({"invites": invites, "now": now}))
+    }
+
+    fn revoke_invite(&self, id: &str) -> Result<Value, store::Error> {
+        self.store.revoke_invite(id)?;
+        log::info("invite_revoked").with("id", id).write();
+        Ok(json!({"done": "Revoked. The link admits nobody any more."}))
     }
 
     fn customers(&self) -> Result<Value, store::Error> {

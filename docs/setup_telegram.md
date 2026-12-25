@@ -129,6 +129,7 @@ sudo -u molt-bridge molt-bridge invite --valid 7d
 It prints a link. Send it to one customer: it admits the first person who opens it and
 presses **Start**, and works once. The bot does not greet them, so tell them that they can
 write now. Messages of anybody else are ignored and not stored.
+Use `invites` to find an open invitation and `revoke-invite ID` to disable its link.
 
 Try it with your own account: write to the bot, look for the request in the Consulate,
 propose an answer, vote. The answer arrives within about a minute after the vote.

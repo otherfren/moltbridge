@@ -13,7 +13,9 @@ than `/etc/molt-bridge/config.toml`.
 | Command, while it runs | |
 |---|---|
 | `status` | counts, waits and why, what needs a decision |
-| `invite --valid 7d` | prints a link that admits one customer |
+| `invite --valid 7d` | prints a link that admits one customer. `--json` also gives its id |
+| `invites` | lists open invitation ids and time left, earliest expiry first |
+| `revoke-invite ID` | disables the link. A customer already admitted stays active |
 | `customers` | names, ids and what waits; the only command that names anyone |
 | `block ID`, `unblock ID` | holds a customer's messages and answers |
 | `remove ID` | deletes a customer; refused, and nothing changed, while something is unfinished, so `block` them first |
