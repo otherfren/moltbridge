@@ -1,6 +1,6 @@
 //! What only the operator's commands need.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -98,7 +98,24 @@ impl Store {
         let customers: Vec<CustomerRecord> =
             read_all(&self.sealer, Table::Customers, &tx.open_table(definition(Table::Customers))?)?;
         let customers = customers.into_iter().map(|r| (r.customer, r.dropped)).collect();
-        Ok(Overview { inbox, outbox, customers, totals })
+        let mut waiting = HashMap::new();
+        let mut oldest = None;
+        let active = inbox.iter().filter_map(|m| m.report.as_ref());
+        let mut reports = active.clone().count();
+        let mut on_their_way: HashSet<_> = active.filter_map(|r| r.answer_id.clone()).collect();
+        index::each_waiting(&tx, &self.sealer, |row| {
+            for m in row.into_values() {
+                if let Some(report) = m.report {
+                    reports += 1;
+                    on_their_way.extend(report.answer_id);
+                } else {
+                    *waiting.entry(m.chat_id).or_default() += 1;
+                    let at = m.edit_date.unwrap_or(m.date);
+                    oldest = Some(oldest.map_or(at, |t: i64| t.min(at)));
+                }
+            }
+        })?;
+        Ok(Overview { inbox, outbox, customers, totals, waiting, oldest, reports, on_their_way })
     }
 
     /// Removes everything about a customer. Refused, and nothing changed, while anything
@@ -217,9 +234,13 @@ impl Store {
 
 /// What the operator's lists are made of.
 pub struct Overview {
-    /// In the order of arrival.
+    /// Messages in progress, in the order of arrival.
     pub inbox: Vec<Unfinished>,
     pub(crate) totals: index::Totals,
+    pub(crate) waiting: HashMap<TelegramId, usize>,
+    pub(crate) oldest: Option<i64>,
+    pub(crate) reports: usize,
+    on_their_way: HashSet<String>,
     pub outbox: Vec<OutboxRecord>,
     /// With the number of messages dropped over the cap.
     pub customers: Vec<(Customer, u64)>,
@@ -229,9 +250,7 @@ impl Overview {
     /// Failed answers the DAO will not be told of, because their report ended as well. The
     /// door lists them until an operator settles them.
     pub(crate) fn untold(&self) -> impl Iterator<Item = &index::Failure> {
-        let reports = self.inbox.iter().filter(|m| m.state != InboxState::Closed).filter_map(|m| m.report.as_ref());
-        let on_their_way: HashSet<&str> = reports.filter_map(|r| r.answer_id.as_deref()).collect();
-        self.totals.failed.values().filter(move |o| o.untold && !on_their_way.contains(o.id.as_str()))
+        self.totals.failed.values().filter(|o| o.untold && !self.on_their_way.contains(&o.id))
     }
 }
 

@@ -69,6 +69,7 @@ fn index_mismatch_does_not_stop_backup() {
     s.set_bot_name("bridge_bot").expect("bot name");
     s.start_lineage(&Lineage::new().expect("random")).expect("finish");
     open_request(&s);
+    s.commit_batch(12, &[msg(11, TEXT)]).expect("waiting");
     s.assert_index();
     for (table, field, value) in [
         (Table::Unfinished, "date", 1),
@@ -151,7 +152,7 @@ fn older_build_changes_the_stamp() {
     p.open().assert_index();
 }
 
-fn index_rows(s: &Store) -> [Vec<(Vec<u8>, Vec<u8>)>; 3] {
+fn index_rows(s: &Store) -> [Vec<(Vec<u8>, Vec<u8>)>; Table::INDEX.len()] {
     Table::INDEX.map(|t| raw_get(s, t))
 }
 
@@ -199,7 +200,7 @@ fn reports_do_not_share_a_reference_row() {
     open_request(&s);
     s.store_answer(&answer("a", &["part"])).expect("answer");
     s.fail_answer("a").expect("failed");
-    let report = s.unfinished().expect("reports").pop().expect("report");
+    let report = s.submissions().expect("reports").0.pop().expect("report");
     s.store_body(&report.key, &Private::new("{}"), 1).expect("body");
     s.store_request_id(&report.key, "delivery", 7).expect("taken");
     assert_eq!(raw_get(&s, Table::Refs).len(), 1);
@@ -255,11 +256,123 @@ fn deleting_text_does_not_change_tracking() {
 
 impl Store {
     pub(crate) fn change_index_date(&self) {
-        let (k, v) = raw_get(self, Table::Unfinished).pop().expect("unfinished");
-        let plain = self.sealer.open(Table::Unfinished, &k, &v).expect("open");
-        let mut row: Unfinished = serde_json::from_slice(&plain).expect("row");
-        row.date += 1;
-        let blob = self.sealer.seal(Table::Unfinished, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
-        raw_put(self, Table::Unfinished, &k, &blob);
+        let (k, v) = raw_get(self, Table::Waiting).pop().expect("waiting");
+        let plain = self.sealer.open(Table::Waiting, &k, &v).expect("open");
+        let mut row: db::index::Waiting = serde_json::from_slice(&plain).expect("row");
+        row.values_mut().next().expect("first").date += 1;
+        let blob = self.sealer.seal(Table::Waiting, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
+        raw_put(self, Table::Waiting, &k, &blob);
     }
+}
+
+#[test]
+fn waiting_transitions() {
+    let p = Place::new();
+    let s = p.create();
+    let batch: Vec<_> = (1..=5).map(|i| msg(i, TEXT)).collect();
+    s.commit_batch(6, &batch).expect("batch");
+    let rows = s.inbox().expect("messages");
+    let check = |head: Option<i64>| {
+        s.assert_index();
+        crate::flow::submit::check_decisions(&s);
+        let (items, _) = s.submissions().expect("submissions");
+        assert!(items.iter().filter(|m| m.state == InboxState::New).map(|m| m.message_id).eq(head));
+        assert!(s.unfinished().expect("answers").iter().all(|m| m.state != InboxState::New));
+    };
+    check(Some(1));
+    s.close_request(&rows[2].key, Ended::Withdrawn).expect("withdraw");
+    check(Some(1));
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Blocked).expect("block");
+    assert!(!s.store_body(&rows[0].key, &Private::new("{}"), 1).expect("blocked"));
+    check(Some(1));
+    s.set_customer_state(TelegramId(CHAT), CustomerState::Active).expect("active");
+    let seen = s.submissions().expect("before").0.remove(0);
+    assert!(s.store_body(&rows[0].key, &Private::new("{}"), 1).expect("send"));
+    assert!(s.for_submit(&seen).expect("stale").is_none());
+    check(Some(2));
+    s.store_request_id(&rows[0].key, "r1", 7).expect("taken");
+    check(Some(2));
+    s.close_request(&rows[0].key, Ended::Discarded).expect("close");
+    check(Some(2));
+    s.close_request(&rows[4].key, Ended::Withdrawn).expect("tail");
+    check(Some(2));
+    s.close_request(&rows[1].key, Ended::Withdrawn).expect("head");
+    check(Some(4));
+    assert!(s.remove(TelegramId(CHAT), true).expect("remove").removed);
+    check(None);
+}
+
+#[tokio::test]
+async fn mixed_waiting_views() {
+    use serde_json::json;
+    use InboxState::*;
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a", &["part"])).expect("answer");
+    s.fail_answer("a").expect("failed");
+    s.write(|tx| tx.report_expired("another")).expect("expiry");
+    for id in [2, 3] {
+        s.add_customer(&customer(id)).expect("customer");
+    }
+    let batch: Vec<_> = [CHAT, CHAT, CHAT, CHAT, 2, 2, 3].into_iter().zip(11..).map(|(id, i)| NewMessage {
+        chat_id: TelegramId(id), edit_date: (i == 14).then_some(42), ..msg(i, TEXT)
+    }).collect();
+    assert_eq!(s.commit_batch(18, &batch).expect("batch"), added(7));
+    s.set_customer_state(TelegramId(2), CustomerState::Blocked).expect("block");
+    s.set_customer_state(TelegramId(3), CustomerState::Left).expect("leave");
+    for m in &batch[..2] {
+        let key = s.sealer.idempotency_key(42, m);
+        assert!(s.store_body(&key, &Private::new("{}"), 1).expect("body"));
+        if m.message_id == 11 {
+            s.leave_undecided(&key).expect("undecided");
+        }
+    }
+    s.assert_index();
+    crate::flow::submit::check_decisions(&s);
+    let full = s.inbox().expect("full");
+    let heads = s.submissions().expect("submissions").0;
+    let (status, customers) = crate::control::views(s, &p.data).await;
+    let count = |state| full.iter().filter(|m| m.report.is_none() && m.state == state).count();
+    let oldest = full.iter().filter(|m| m.report.is_none() && matches!(m.state, New | Undecided | Submitting))
+        .map(|m| m.edit_date.unwrap_or(m.date)).min().expect("oldest");
+    assert_eq!(status["messages"], json!({
+        "new": count(New), "submitting": count(Submitting), "undecided": count(Undecided),
+        "open": count(Open), "closed": count(Closed), "oldest_waiting_s": status["now"].as_i64().expect("now") - oldest
+    }));
+    let new = |id| full.iter().filter(|m| m.chat_id.0 == id && m.state == New).count();
+    assert_eq!(status["held"], json!({"customer_blocked": new(2), "customer_left": new(3),
+        "earlier_message_undecided": new(CHAT)}));
+    assert_eq!(status["requests"]["reports_unfinished"], new(0));
+    assert_eq!(status["untold"], json!([]));
+    let list = customers["customers"].as_array().expect("customers");
+    assert_eq!(list.len(), 3);
+    for (row, id) in list.iter().zip([2, 3, CHAT]) {
+        let theirs = || full.iter().filter(|m| m.chat_id.0 == id);
+        assert_eq!(row["id"], id);
+        assert_eq!(row["waiting"], theirs().filter(|m| matches!(m.state, New | Undecided | Submitting)).count());
+        assert_eq!(row["open"], theirs().filter(|m| m.state == Open).count());
+        let keys: Vec<_> = theirs().filter(|m| m.state == Undecided).map(|m| m.key.as_str()).collect();
+        assert_eq!(row["undecided"], json!(keys));
+    }
+    let mut chats = std::collections::HashSet::new();
+    let expected = full.iter().filter(|m| m.state != Closed && (m.state != New || chats.insert(m.chat_id)));
+    assert!(heads.into_iter().eq(expected.map(Unfinished::from)));
+}
+
+#[test]
+fn waiting_comparison_and_rebuild() {
+    let p = Place::new();
+    let s = p.create();
+    s.commit_batch(3, &[msg(1, TEXT), msg(2, TEXT)]).expect("batch");
+    s.change_index_date();
+    assert_eq!(s.compare_index().expect("compare"), IndexCheck::Mismatch(vec!["waiting"]));
+    let tx = begin_write(&s.db).expect("write");
+    tx.delete_table(definition(Table::Waiting)).expect("drop");
+    tx.commit().expect("commit");
+    assert_eq!(s.compare_index().expect("compare"), IndexCheck::Rebuild);
+    drop(s);
+    let s = p.open();
+    s.assert_index();
+    assert_eq!(s.submissions().expect("rebuilt").0.len(), 1);
 }

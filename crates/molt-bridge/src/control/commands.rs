@@ -195,7 +195,6 @@ impl Bridge {
         let key = self.store.current_door_key()?.map_or(0, |k| k.generation);
         let count = |state| all.totals.count(state);
         let open = inbox.iter().filter(|m| m.state == InboxState::Open).count();
-        let reports = inbox.iter().filter(|m| m.report.is_some() && m.state != InboxState::Closed).count();
         let parts = |mark: fn(PartMark) -> bool| outbox.iter().filter(move |o| o.parts.iter().any(|p| mark(p.mark)));
         let failed = &all.totals.failed;
         let undecided: HashSet<TelegramId> =
@@ -208,9 +207,9 @@ impl Bridge {
             Some(CustomerState::Left) => Some("customer_left"),
             _ => None,
         };
-        for m in inbox.iter().filter(|m| m.report.is_none() && m.state == InboxState::New) {
-            let why = customer(m.chat_id).or(undecided.contains(&m.chat_id).then_some("earlier_message_undecided"));
-            why.into_iter().for_each(|why| *held.entry(why).or_default() += 1);
+        for (&chat, &n) in &all.waiting {
+            let why = customer(chat).or(undecided.contains(&chat).then_some("earlier_message_undecided"));
+            why.into_iter().for_each(|why| *held.entry(why).or_default() += n);
         }
         for o in outbox.iter().filter(|o| o.has_pending()) {
             let why = customer(o.chat_id).or(doubtful.contains(&o.chat_id).then_some("earlier_part_uncertain"));
@@ -237,8 +236,8 @@ impl Bridge {
         let time = unix_now();
         let last_hour = time - 3600;
         let oldest = inbox.iter()
-            .filter(|m| m.report.is_none() && matches!(m.state, InboxState::New | InboxState::Submitting | InboxState::Undecided))
-            .map(|m| m.edit_date.unwrap_or(m.date)).min();
+            .filter(|m| m.report.is_none() && matches!(m.state, InboxState::Submitting | InboxState::Undecided))
+            .map(|m| m.edit_date.unwrap_or(m.date)).chain(all.oldest).min();
         let mut report = node.json();
         report["asked_at"] = json!(asked);
         let warn = !states.is_empty() && !matches!(node, Protection::On { .. });
@@ -264,7 +263,7 @@ impl Bridge {
                 "last_hour": inbox.iter().filter_map(|m| m.received_at)
                     .chain(all.totals.received.values().map(|&(_, at)| at)).filter(|&at| at > last_hour).count(),
                 "hour_limit": self.config.limits.per_hour,
-                "reports_unfinished": reports,
+                "reports_unfinished": all.reports,
             },
             "answers": {
                 "waiting": parts(|m| m == PartMark::Pending).count(),
@@ -338,7 +337,7 @@ impl Bridge {
         let mut all = self.store.overview()?;
         all.customers.sort_by_key(|(c, _)| c.user_id.0);
         let mut theirs: HashMap<TelegramId, Theirs> = HashMap::new();
-        for m in all.inbox.iter().filter(|m| m.state != InboxState::Closed) {
+        for m in &all.inbox {
             let t = theirs.entry(m.chat_id).or_default();
             *(if m.state == InboxState::Open { &mut t.open } else { &mut t.waiting }) += 1;
             if m.state == InboxState::Undecided {
@@ -356,7 +355,7 @@ impl Bridge {
                 "first_name": c.profile.first_name,
                 "last_name": c.profile.last_name,
                 "username": c.profile.username,
-                "waiting": t.waiting,
+                "waiting": t.waiting + all.waiting.get(&c.user_id).copied().unwrap_or_default(),
                 "open": t.open,
                 "dropped": dropped,
                 "uncertain": t.uncertain,

@@ -90,7 +90,9 @@ async fn storage_load() {
 
     let count = |s: &Store| {
         let tx = s.db.begin_read().expect("read");
-        tx.open_table(definition(Table::Unfinished)).expect("unfinished").len().expect("count")
+        let mut n = tx.open_table(definition(Table::Unfinished)).expect("unfinished").len().expect("count");
+        db::index::each_waiting(&tx, &s.sealer, |row| n += row.len() as u64).expect("waiting");
+        n
     };
     let s = p.open();
     let unfinished = count(&s);
@@ -118,30 +120,57 @@ async fn closed_history_does_not_add_reads() {
     async fn reads(n: i64) -> [usize; 3] {
         let p = Place::new();
         let s = p.create();
-        let batch: Vec<_> = (1..=n+5).map(|id| msg(id, TEXT)).collect();
+        let history: Vec<_> = (1..=n).map(|id| msg(id, TEXT)).collect();
+        for batch in history.chunks(20) {
+            s.commit_batch(batch.last().expect("batch").update_id + 1, batch).expect("batch");
+            s.write(|tx| {
+                for new in batch {
+                    let key = s.sealer.idempotency_key(42, new);
+                    let mut m = tx.message(&key)?.expect("message");
+                    tx.close(&mut m, Ended::Withdrawn)?;
+                    tx.put_message(&m)?;
+                }
+                Ok(())
+            }).expect("close");
+        }
+        let batch: Vec<_> = (n+1..=n+5).map(|id| msg(id, TEXT)).collect();
         s.commit_batch(n + 6, &batch).expect("batch");
-        s.write(|tx| {
-            let mut rows: Vec<InboxRecord> = tx.all(Table::Inbox)?;
-            assert_eq!(rows.len(), n as usize + 5);
-            for m in rows.iter_mut().take(n as usize) {
-                tx.close(m, Ended::Withdrawn)?;
-                tx.put_message(m)?;
-            }
-            Ok(())
-        }).expect("close");
-        let s = std::sync::Arc::new(s);
-        let count = || seal::READS.with(|n| n.replace(0));
-        count();
-        crate::flow::submit::round(s.clone());
-        let submit = count();
-        crate::flow::answers::round(s.clone());
-        let answers = count();
-        crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
-        let status = count();
-        println!("closed={n} submit={submit} answers={answers} status={status}");
-        [submit, answers, status]
+        round_reads(s, &p).await
     }
     let small = reads(500).await;
-    assert!(small.iter().all(|&n| (5..20).contains(&n)));
+    assert!(small[0] > 0 && small[1] == 0 && small[2] > 0);
+    assert!(small.iter().all(|&n| n < 20));
     assert_eq!(small, reads(5000).await);
+}
+
+async fn round_reads(s: Store, p: &Place) -> [usize; 3] {
+    let s = std::sync::Arc::new(s);
+    let count = || seal::READS.with(|n| n.replace(0));
+    count();
+    crate::flow::submit::round(s.clone());
+    let submit = count();
+    crate::flow::answers::round(s.clone());
+    let answers = count();
+    crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
+    let status = count();
+    println!("submit={submit} answers={answers} status={status}");
+    [submit, answers, status]
+}
+
+#[tokio::test]
+async fn backlog_does_not_add_reads() {
+    async fn reads(n: i64) -> [usize; 3] {
+        let p = Place::new();
+        let s = p.create();
+        open_request(&s);
+        for id in 1..=20 {
+            s.add_customer(&customer(id)).expect("customer");
+        }
+        let batch: Vec<_> = (0..20*n).map(|i| NewMessage {
+            chat_id: TelegramId(1 + i % 20), ..msg(i + 11, TEXT)
+        }).collect();
+        assert_eq!(s.commit_batch(20*n + 11, &batch).expect("batch"), added(batch.len()));
+        round_reads(s, &p).await
+    }
+    assert_eq!(reads(5).await, reads(100).await);
 }

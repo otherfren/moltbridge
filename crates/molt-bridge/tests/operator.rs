@@ -1346,7 +1346,7 @@ async fn backup_verification_is_isolated() {
     let before = snapshot();
     let mut live = sealed_rows(&paths[0]);
     assert!(live.keys().any(|(t, _)| t == "totals"));
-    live.retain(|(t, _), _| !matches!(t.as_str(), "totals" | "unfinished" | "refs"));
+    live.retain(|(t, _), _| !matches!(t.as_str(), "totals" | "unfinished" | "refs" | "waiting"));
     let report: Value = serde_json::from_str(&b.good(&verify).await).expect("report");
     assert_eq!(report["state"], "current");
     assert!(report["made_at"].as_i64().expect("time") > 0);

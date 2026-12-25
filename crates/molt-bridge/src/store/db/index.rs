@@ -44,6 +44,8 @@ impl From<&InboxRecord> for Unfinished {
     }
 }
 
+pub(in crate::store) type Waiting = BTreeMap<u64, Unfinished>;
+
 fn unfinished_id(key: &IdempotencyKey) -> String {
     format!("message:{}", key.as_str())
 }
@@ -167,10 +169,15 @@ impl Tx<'_> {
         if m.report.is_none() && old.as_ref().and_then(|b| b.request_id.as_ref()) != m.request_id.as_ref() {
             self.reference(version_id(m.chat_id, m.message_id), false, m.seq, m.request_id.as_ref())?;
         }
-        if m.state != InboxState::Closed {
-            self.put(Table::Unfinished, unfinished_id(&m.key).as_bytes(), &Unfinished::from(m))?;
-        } else if old.is_some_and(|b| b.state != InboxState::Closed) {
-            self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes())?;
+        if let Some(before) = old.filter(|b| b.state != m.state) {
+            if before.state == InboxState::New || matches!(m.state, InboxState::New | InboxState::Closed) {
+                self.unlist(&before)?;
+            }
+        }
+        match m.state {
+            InboxState::New => self.waiting(m, true)?,
+            InboxState::Closed => {}
+            _ => self.put(Table::Unfinished, unfinished_id(&m.key).as_bytes(), &Unfinished::from(m))?,
         }
         self.insert(Table::Inbox, m.key.as_str().as_bytes(), m)
     }
@@ -180,8 +187,27 @@ impl Tx<'_> {
         if m.report.is_none() && m.request_id.is_some() {
             self.reference(version_id(m.chat_id, m.message_id), false, m.seq, None)?;
         }
-        self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes())?;
+        self.unlist(m)?;
         self.delete(Table::Inbox, m.key.as_str().as_bytes())
+    }
+
+    fn unlist(&self, m: &InboxRecord) -> Result<()> {
+        match m.state {
+            InboxState::New => self.waiting(m, false),
+            InboxState::Closed => Ok(()),
+            _ => self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes()),
+        }
+    }
+
+    fn waiting(&self, m: &InboxRecord, add: bool) -> Result<()> {
+        let id = m.chat_id.0.to_le_bytes();
+        let mut row: Waiting = self.get(Table::Waiting, &id)?.unwrap_or_default();
+        if add {
+            row.insert(m.seq, Unfinished::from(m));
+        } else {
+            row.remove(&m.seq);
+        }
+        if row.is_empty() { self.remove(Table::Waiting, &id) } else { self.put(Table::Waiting, &id, &row) }
     }
 
     pub(in crate::store) fn write_answer(&self, o: &OutboxRecord) -> Result<()> {
@@ -270,6 +296,13 @@ pub(in crate::store) fn unfinished(tx: &ReadTransaction, s: &Sealer) -> Result<V
     Ok(rows)
 }
 
+pub(in crate::store) fn each_waiting(tx: &ReadTransaction, s: &Sealer, mut visit: impl FnMut(Waiting)) -> Result<()> {
+    backup::each(tx, s, Table::Waiting, |row, _| {
+        visit(row);
+        Ok(())
+    })
+}
+
 pub(in crate::store) fn totals(tx: &ReadTransaction, s: &Sealer) -> Result<Totals> {
     get(tx, s, Table::Totals, b"totals")?.ok_or(Error::Inconsistent)
 }
@@ -286,7 +319,20 @@ impl Store {
     pub(crate) fn for_submit(&self, seen: &Unfinished) -> Result<Option<InboxRecord>> {
         let tx = self.db.begin_read()?;
         let full: Option<InboxRecord> = get(&tx, &self.sealer, Table::Inbox, seen.key.as_str().as_bytes())?;
-        let row: Option<Unfinished> = get(&tx, &self.sealer, Table::Unfinished, unfinished_id(&seen.key).as_bytes())?;
+        let id = unfinished_id(&seen.key);
+        let mut row: Option<Unfinished> = get(&tx, &self.sealer, Table::Unfinished, id.as_bytes())?;
+        if row.as_ref().is_some_and(|m| m.state == InboxState::New) {
+            return Err(Error::Inconsistent);
+        }
+        if seen.state == InboxState::New || full.as_ref().is_some_and(|m| m.state == InboxState::New) {
+            let waiting: Option<Waiting> = get(&tx, &self.sealer, Table::Waiting, &seen.chat_id.0.to_le_bytes())?;
+            if let Some(m) = waiting.and_then(|mut w| w.remove(&seen.seq)) {
+                if row.is_some() || m.state != InboxState::New {
+                    return Err(Error::Inconsistent);
+                }
+                row = Some(m);
+            }
+        }
         let pending = full.as_ref().filter(|m| m.state != InboxState::Closed);
         if pending.map(Unfinished::from) != row {
             return Err(Error::Inconsistent);
@@ -305,7 +351,14 @@ impl Store {
     pub(crate) fn submissions(&self) -> Result<(Vec<Unfinished>, Vec<Received>)> {
         let tx = self.db.begin_read()?;
         let recent = totals(&tx, &self.sealer)?.received.into_values().collect();
-        Ok((unfinished(&tx, &self.sealer)?, recent))
+        let mut rows = unfinished(&tx, &self.sealer)?;
+        each_waiting(&tx, &self.sealer, |mut row| {
+            if let Some((_, m)) = row.pop_first() {
+                rows.push(m);
+            }
+        })?;
+        rows.sort_by_key(|m| m.seq);
+        Ok((rows, recent))
     }
 
     pub(crate) fn request_of(&self, m: &InboxRecord, id: i64) -> Result<Option<String>> {
@@ -331,6 +384,7 @@ impl Store {
         let read = self.db.begin_read()?;
         let mut totals = build(&read, &self.sealer, Self::bytes(&read)?,
             |id, m| tx.put(Table::Unfinished, id, m),
+            |id, row| tx.put(Table::Waiting, id, row),
             |id, refs| tx.put(Table::Refs, id, refs))?;
         totals.prune(unix_now());
         tx.put(Table::Totals, b"totals", &totals)?;
@@ -349,16 +403,20 @@ impl Store {
 fn build(
     tx: &ReadTransaction, s: &Sealer, payload: u64,
     mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
+    mut waiting: impl FnMut(&[u8], &Waiting) -> Result<()>,
     mut references: impl FnMut(&[u8], &Refs) -> Result<()>,
 ) -> Result<Totals> {
     let mut totals = Totals { payload, ..Totals::default() };
     totals.stamp.version = INDEX_VERSION;
     totals.stamp.lineage = get(tx, s, Table::Meta, LINEAGE)?;
     totals.stamp.seq = get(tx, s, Table::Meta, SEQ)?.unwrap_or_default();
+    let mut queues: HashMap<TelegramId, Waiting> = HashMap::new();
     let mut refs: HashMap<[u8; 16], Refs> = HashMap::new();
     backup::each(tx, s, Table::Inbox, |m: InboxRecord, _| {
         totals.message(&m, true);
-        if m.state != InboxState::Closed {
+        if m.state == InboxState::New {
+            queues.entry(m.chat_id).or_default().insert(m.seq, Unfinished::from(&m));
+        } else if m.state != InboxState::Closed {
             message(unfinished_id(&m.key).as_bytes(), &Unfinished::from(&m))?;
         }
         if let (None, Some(r)) = (m.report, m.request_id) {
@@ -366,6 +424,9 @@ fn build(
         }
         Ok(())
     })?;
+    for (chat, row) in queues {
+        waiting(&chat.0.to_le_bytes(), &row)?;
+    }
     backup::each(tx, s, Table::Outbox, |o: OutboxRecord, _| {
         totals.answer(&o, true);
         for id in sent(&o) {
@@ -384,21 +445,26 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<
     let mut diff = Vec::new();
     let len = |t| tx.open_table(definition(t)).ok()?.len().ok();
     let mut messages = len(Table::Unfinished);
+    let mut waiting = len(Table::Waiting);
     let mut refs = len(Table::Refs);
-    let mut want = build(tx, s, payload, |id, m| {
-        let row: Option<Unfinished> = get(tx, s, Table::Unfinished, id).ok().flatten();
-        messages = messages.filter(|_| row.as_ref() == Some(m)).and_then(|n| n.checked_sub(1));
-        Ok(())
-    }, |id, r| {
-        let row: Option<Refs> = get(tx, s, Table::Refs, id).ok().flatten();
-        refs = refs.filter(|_| row.as_ref() == Some(r)).and_then(|n| n.checked_sub(1));
-        Ok(())
-    })?;
+    let mut want = build(tx, s, payload,
+        |id, m| check_row(tx, s, Table::Unfinished, id, m, &mut messages),
+        |id, w| check_row(tx, s, Table::Waiting, id, w, &mut waiting),
+        |id, r| check_row(tx, s, Table::Refs, id, r, &mut refs))?;
     if messages != Some(0) { diff.push("unfinished"); }
+    if waiting != Some(0) { diff.push("waiting"); }
     if refs != Some(0) { diff.push("refs"); }
     let now = unix_now();
     want.prune(now);
     got.prune(now);
     if len(Table::Totals) != Some(1) || got != want { diff.push("totals"); }
     Ok(if diff.is_empty() { IndexCheck::Ok } else { IndexCheck::Mismatch(diff) })
+}
+
+fn check_row<T: DeserializeOwned + PartialEq>(
+    tx: &ReadTransaction, s: &Sealer, t: Table, id: &[u8], want: &T, left: &mut Option<u64>,
+) -> Result<()> {
+    let row: Option<T> = get(tx, s, t, id).ok().flatten();
+    *left = left.filter(|_| row.as_ref() == Some(want)).and_then(|n| n.checked_sub(1));
+    Ok(())
 }

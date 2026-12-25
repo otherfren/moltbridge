@@ -63,14 +63,25 @@ impl From<store::Error> for Fail {
 type Done<T> = Result<T, Fail>;
 
 #[cfg(test)]
-pub(crate) async fn time_status(store: store::Store, dir: &std::path::Path) -> std::time::Duration {
+fn test_bridge(store: store::Store, dir: &std::path::Path) -> std::sync::Arc<commands::Bridge> {
     let path = dir.join("config.toml");
     let text = format!("door = 'http://127.0.0.1:4050'\ntor = 'off'\ndata_dir = '{}'\nkey_file = '{}'",
         dir.display(), dir.with_extension("key").display());
     std::fs::write(&path, text).expect("config");
     let config = config::Config::load(&path).expect("load");
     let bot = store.bot().expect("read").expect("bot");
-    let bridge = std::sync::Arc::new(run::bridge(config, store, bot).expect("bridge"));
+    std::sync::Arc::new(run::bridge(config, store, bot).expect("bridge"))
+}
+
+#[cfg(test)]
+pub(crate) async fn views(store: store::Store, dir: &std::path::Path) -> (serde_json::Value, serde_json::Value) {
+    let bridge = test_bridge(store, dir);
+    (bridge.clone().answer(commands::Request::Status {}).await, bridge.answer(commands::Request::Customers {}).await)
+}
+
+#[cfg(test)]
+pub(crate) async fn time_status(store: store::Store, dir: &std::path::Path) -> std::time::Duration {
+    let bridge = test_bridge(store, dir);
     let start = std::time::Instant::now();
     let reply = bridge.answer(commands::Request::Status {}).await;
     assert_eq!(reply["ok"], true);

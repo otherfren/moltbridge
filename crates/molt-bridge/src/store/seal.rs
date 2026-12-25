@@ -77,10 +77,11 @@ pub(super) enum Table {
     Unfinished,
     Refs,
     Totals,
+    Waiting,
 }
 
 impl Table {
-    pub(super) const INDEX: [Table; 3] = [Table::Unfinished, Table::Refs, Table::Totals];
+    pub(super) const INDEX: [Table; 4] = [Table::Unfinished, Table::Refs, Table::Totals, Table::Waiting];
     pub(super) const ALL: [Table; 8] = [
         Table::Meta,
         Table::Customers,
@@ -105,6 +106,7 @@ impl Table {
             Table::Unfinished => "unfinished",
             Table::Refs => "refs",
             Table::Totals => "totals",
+            Table::Waiting => "waiting",
         }
     }
 }
@@ -117,7 +119,7 @@ struct TableKeys {
 }
 
 pub(super) struct Sealer {
-    tables: [TableKeys; 11],
+    tables: [TableKeys; Table::ALL.len() + Table::INDEX.len()],
     idempotency: Key,
     fingerprint: Key,
 }
