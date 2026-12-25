@@ -3,6 +3,16 @@
 All commands run as `sudo -u molt-bridge molt-bridge ...`; `--config FILE` names another config
 than `/etc/molt-bridge/config.toml`.
 
+## Upgrading
+
+Beside MoltRepublic up to v0.2.1, the bridge refuses `invite` after the upgrade because
+the node cannot report protection. Existing customers, messages, answers and open links
+continue to work. Use `invite --unproven` for one invitation if you accept the risk.
+
+Restart the service after installing the binary. An older running bridge rejects the new
+client's `invite` with `malformed request`, even without the option. The upgraded service
+checks requests from older clients as usual, with no override.
+
 ## Commands
 
 | Command | |
@@ -14,6 +24,7 @@ than `/etc/molt-bridge/config.toml`.
 |---|---|
 | `status` | counts, waits and why, what needs a decision, and how this node treats customers' text |
 | `invite --valid 7d` | prints a link that admits one customer. `--json` also gives its id |
+| `invite --unproven` | allows this invitation even when protection is off or unknown |
 | `invites` | lists open invitation ids and time left, earliest expiry first |
 | `revoke-invite ID` | disables the link. A customer already admitted stays active |
 | `customers` | names, ids and what waits; the only command that names anyone |
@@ -33,7 +44,15 @@ until the door says so, and may reach the DAO only after the block. `status` cou
 `--json` prints one line for machines. In `setup` and `status` it holds `node`: `protection`
 is `on`, `off` or `unknown`; beside `on` stands `checker` (`working`, `unavailable`,
 `no_run_yet`, `not_set_up`), beside `unknown` stands `why`. It is about this node only.
-`status` asks the node at most once a minute; `asked_at` says when.
+`status` and `invite` share the answer for a minute, or ten seconds for `unknown`.
+If delivery needs the poll budget, they keep the last answer and its `asked_at` for up to
+ten minutes. A failed call replaces the answer.
+
+`invite` requires `on` even if there are already customers. A checker outage leaves text
+withheld and invitations open. With `off` or `unknown`, `status` warns when there are
+customers (`warnings` includes `unproven`). An override then prints the reason on stderr
+and only the link on stdout. With `--json`, the reply includes `unproven` with `off` or
+the `why` word. The `invited` log entry records the same word.
 
 Token and key come from a prompt, from stdin (one line each, the token first) or from
 `--token-file` and `--api-key-file`, never from arguments.

@@ -21,17 +21,22 @@ use crate::{consulate, telegram};
 
 /// Ids a reply lists at most of one kind.
 const LISTED: usize = 100;
-/// `status` asks the node again after this.
+/// `status` and `invite` ask the node again after this.
 const NODE_ASKED: Duration = Duration::from_secs(60);
 /// The same if it did not say.
 const NODE_SILENT: Duration = Duration::from_secs(10);
+const NODE_WITHOUT_SPARE: Duration = Duration::from_secs(600);
 const RENEWING: &str = "another renewal is running";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Status {},
-    Invite { seconds: u32 },
+    Invite {
+        seconds: u32,
+        #[serde(default)]
+        unproven: bool,
+    },
     Invites {},
     RevokeInvite { id: Private },
     Customers {},
@@ -84,13 +89,19 @@ impl Bridge {
         let done = match request {
             Request::Status {} => {
                 let (asked, node) = self.node().await;
-                self.status().map_err(told).map(|mut s| {
-                    s["node"] = node.json();
-                    s["node"]["asked_at"] = json!(asked);
-                    s
-                })
+                self.status(asked, node).map_err(told)
             }
-            Request::Invite { seconds } => self.invite(seconds),
+            Request::Invite { seconds, unproven } => {
+                let (_, node) = self.node().await;
+                if !matches!(node, Protection::On { .. }) && !unproven {
+                    let temporary = matches!(node, Protection::Unknown(
+                        Why::Unreachable | Why::Busy | Why::NotSynced | Why::RateLimited | Why::SwitchedOff
+                    ));
+                    let error = format!("This node: {}. Use --unproven for one invitation.", node.text());
+                    return json!({"ok": false, "error": error, "operator": !temporary});
+                }
+                self.invite(seconds, node)
+            }
             Request::Invites {} => self.invites().map_err(told),
             Request::RevokeInvite { id } => self.revoke_invite(id.expose()).map_err(told),
             Request::Customers {} => self.customers().map_err(told),
@@ -125,27 +136,36 @@ impl Bridge {
         if let Some((_, asked, p)) = last.as_ref().filter(|(at, _, p)| at.elapsed() < keep(p)) {
             return (*asked, *p);
         }
-        let said = self.ask_node().await;
-        *last = Some((Instant::now(), unix_now(), said));
-        (unix_now(), said)
+        let Some(said) = self.ask_node().await else {
+            if let Some((at, asked, p)) = *last {
+                if at.elapsed() < NODE_WITHOUT_SPARE {
+                    return (asked, p);
+                }
+            }
+            return (unix_now(), Protection::Unknown(Why::RateLimited));
+        };
+        let asked = unix_now();
+        *last = Some((Instant::now(), asked, said));
+        (asked, said)
     }
 
-    async fn ask_node(&self) -> Protection {
-        let Ok(Some(key)) = self.store.current_door_key() else { return Protection::Unknown(Why::InvalidKey) };
+    /// None only when the poll would take a place needed for delivery.
+    async fn ask_node(&self) -> Option<Protection> {
+        let Ok(Some(key)) = self.store.current_door_key() else { return Some(Protection::Unknown(Why::InvalidKey)) };
         if self.gate.access(key.generation, Instant::now()) != Access::Free {
-            return Protection::Unknown(Why::InvalidKey);
+            return Some(Protection::Unknown(Why::InvalidKey));
         }
         if !self.gate.spare(Instant::now()) {
-            return Protection::Unknown(Why::RateLimited);
+            return None;
         }
         // its own client: a reply to this ends no wait of the others
-        match self.config.door_client() {
+        Some(match self.config.door_client() {
             Ok(http) => consulate::Api::new(http).protection(&key.secret).await,
             Err(_) => Protection::Unknown(Why::Unreachable),
-        }
+        })
     }
 
-    fn status(&self) -> Result<Value, store::Error> {
+    fn status(&self, asked: i64, node: Protection) -> Result<Value, store::Error> {
         let all = self.store.overview()?;
         let (inbox, outbox) = (&all.inbox, &all.outbox);
         let states: HashMap<TelegramId, CustomerState> = all.customers.iter().map(|(c, _)| (c.user_id, c.state)).collect();
@@ -192,7 +212,12 @@ impl Bridge {
         };
         let shelf = self.store.shelf()?;
         let last_hour = unix_now() - 3600;
+        let mut report = node.json();
+        report["asked_at"] = json!(asked);
+        let warn = !states.is_empty() && !matches!(node, Protection::On { .. });
         Ok(json!({
+            "node": report,
+            "warnings": if warn { json!(["unproven"]) } else { json!([]) },
             "version": env!("CARGO_PKG_VERSION"),
             "up": self.started.elapsed().as_secs(),
             "now": unix_now(),
@@ -237,12 +262,25 @@ impl Bridge {
         }))
     }
 
-    fn invite(&self, seconds: u32) -> Reply {
+    fn invite(&self, seconds: u32, node: Protection) -> Reply {
         let name = self.store.bot_name().map_err(told)?.ok_or("the bot's name is not known yet")?;
         let (now, expires) = (unix_now(), unix_now() + i64::from(seconds));
         let (code, id) = self.store.create_invite(now, expires).map_err(told)?;
-        log::info("invited").with("valid_s", seconds).write();
-        Ok(json!({"link": format!("https://t.me/{name}?start={}", code.expose()), "expires_at": expires, "id": id}))
+        let mut line = log::info("invited").with("valid_s", seconds);
+        let link = format!("https://t.me/{name}?start={}", code.expose());
+        let mut reply = json!({"link": link, "expires_at": expires, "id": id});
+        let unproven = match node {
+            Protection::On { .. } => None,
+            Protection::Off { .. } => Some("off"),
+            Protection::Unknown(why) => Some(why.word()),
+        };
+        if let Some(why) = unproven {
+            line = line.with("unproven", why);
+            reply["unproven"] = json!(why);
+            reply["warning"] = json!(format!("This node: {}.", node.text()));
+        }
+        line.write();
+        Ok(reply)
     }
 
     fn invites(&self) -> Result<Value, store::Error> {

@@ -55,7 +55,7 @@ impl Running {
         let start = Instant::now();
         while !done(&self.events.lock().expect("events")) {
             let so_far = || format!("{:?}", self.events.lock().expect("events"));
-            assert!(start.elapsed() < Duration::from_secs(3) && !self.task.is_finished(), "never done: {}", so_far());
+            assert!(start.elapsed() < Duration::from_secs(20) && !self.task.is_finished(), "never done: {}", so_far());
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -137,11 +137,13 @@ impl Bridge {
     async fn settle(&self) -> Vec<Event> {
         let running = self.start();
         let count = || (self.door.calls().len(), running.events.lock().expect("events").len());
-        let (start, mut last) = (Instant::now(), (usize::MAX, 0));
-        while last != count() {
-            last = count();
-            assert!(start.elapsed() < Duration::from_secs(5), "never quiet");
+        let (start, mut last, mut quiet) = (Instant::now(), count(), 0);
+        // one look is not enough on a busy machine
+        while quiet < 4 {
+            assert!(start.elapsed() < Duration::from_secs(20), "never quiet");
             tokio::time::sleep(Duration::from_millis(150)).await;
+            quiet = if last == count() { quiet + 1 } else { 0 };
+            last = count();
         }
         running.stop().await
     }

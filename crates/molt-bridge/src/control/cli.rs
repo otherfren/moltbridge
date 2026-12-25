@@ -60,6 +60,9 @@ enum Command {
         /// Hours or days, such as 12h or 7d
         #[arg(long, value_name = "TIME", default_value = "7d", value_parser = valid)]
         valid: u32,
+        /// Make this invitation even if the node cannot prove it withholds unchecked text
+        #[arg(long)]
+        unproven: bool,
     },
     /// List open invitations and time left
     Invites,
@@ -202,7 +205,7 @@ fn act(cli: Cli) -> Done<String> {
         }
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},
-        Command::Invite { valid } => Request::Invite { seconds: valid },
+        Command::Invite { valid, unproven } => Request::Invite { seconds: valid, unproven },
         Command::Invites => Request::Invites {},
         Command::RevokeInvite { id } => Request::RevokeInvite { id: Private::new(id) },
         Command::Customers => Request::Customers {},
@@ -220,6 +223,9 @@ fn act(cli: Cli) -> Done<String> {
         }
     };
     let reply = run::unless_ended(socket::call(&config, &request))??;
+    if let Some(warning) = reply["warning"].as_str() {
+        let _ = writeln!(std::io::stderr(), "{warning}");
+    }
     Ok(if cli.json { show::json(&reply) } else { show::text(&request, &reply) })
 }
 
