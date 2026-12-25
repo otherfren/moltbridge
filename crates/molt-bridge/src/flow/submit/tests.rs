@@ -184,7 +184,7 @@ pub(crate) fn check_decisions(s: &crate::store::Store) {
     let full: Vec<_> = inbox.iter().map(Unfinished::from).collect();
     assert_eq!(decide(&rows, &recent), decide(&full, &[]));
     let outbox = s.outbox().expect("outbox");
-    for m in &inbox {
+    for m in inbox.iter().filter(|m| m.report.is_none()) {
         for id in [Some(m.message_id), m.reply_to].into_iter().flatten() {
             assert_eq!(s.request_of(m, id).expect("refs").as_deref(), request_of(m, id, &inbox, &outbox));
         }
@@ -621,7 +621,9 @@ mod in_between {
     const WHO: TelegramId = TelegramId(1);
 
     /// Submits the only message as it was before `change`. Returns the calls and the state.
-    async fn submit(before: impl Fn(&Store, &IdempotencyKey), change: impl Fn(&Store, &IdempotencyKey)) -> (usize, InboxState) {
+    async fn submit(
+        before: impl Fn(&Store, &IdempotencyKey), change: impl Fn(&Store, &IdempotencyKey),
+    ) -> crate::store::Result<(usize, InboxState)> {
         let tmp = tempfile::tempdir().expect("tempdir");
         let key_file = tmp.path().join("bridge.key");
         create_key_file(&key_file).expect("key file");
@@ -650,8 +652,8 @@ mod in_between {
         change(&store, &id);
         let mut submits = Submits::new(Limits::default(), Pace::default());
         let pass = gate.enter(seen.key.as_ref().expect("key").generation, Instant::now()).expect("free");
-        submitter.submit(&seen, &seen.inbox[0], &pass, &mut submits, &mut |_| {}).await.expect("store");
-        (door.calls().len(), store.inbox().expect("inbox")[0].state)
+        submitter.submit(&seen, &seen.inbox[0], &pass, &mut submits, &mut |_| {}).await?;
+        Ok((door.calls().len(), store.inbox().expect("inbox")[0].state))
     }
 
     fn refused(s: &Store, id: &IdempotencyKey) {
@@ -668,15 +670,22 @@ mod in_between {
     }
 
     #[tokio::test]
+    async fn a_wrong_index_stops_the_submitter() {
+        let change = |s: &Store, _: &IdempotencyKey| s.change_index_date();
+        let err = submit(change, |_, _| {}).await.expect_err("wrong index");
+        assert!(matches!(err, crate::store::Error::Inconsistent));
+    }
+
+    #[tokio::test]
     async fn a_blocked_customer_is_not_sent() {
-        assert_eq!(submit(|_, _| {}, block).await, (0, New));
-        assert_eq!(submit(refused, block).await, (0, Submitting));
+        assert_eq!(submit(|_, _| {}, block).await.expect("blocked"), (0, New));
+        assert_eq!(submit(refused, block).await.expect("blocked"), (0, Submitting));
     }
 
     #[tokio::test]
     async fn a_closed_message_is_not_sent() {
-        assert_eq!(submit(|_, _| {}, close).await, (0, InboxState::Closed));
-        assert_eq!(submit(refused, close).await, (0, InboxState::Closed));
+        assert_eq!(submit(|_, _| {}, close).await.expect("closed"), (0, InboxState::Closed));
+        assert_eq!(submit(refused, close).await.expect("closed"), (0, InboxState::Closed));
     }
 }
 

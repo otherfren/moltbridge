@@ -48,8 +48,18 @@ fn unfinished_id(key: &IdempotencyKey) -> String {
     format!("message:{}", key.as_str())
 }
 
+const INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IndexCheck {
+    Ok,
+    Rebuild,
+    Mismatch(Vec<&'static str>),
+}
+
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
+    version: u32,
     lineage: Option<Lineage>,
     seq: u64,
     sending: usize,
@@ -79,7 +89,7 @@ pub(crate) struct Failure {
 pub(crate) struct Totals {
     stamp: Stamp,
     payload: u64,
-    pub states: [usize; 5],
+    states: [usize; 5],
     pub failed: BTreeMap<u64, Failure>,
     // Unfinished requests carry their own time, including those being resubmitted.
     pub received: BTreeMap<u64, Received>,
@@ -87,10 +97,24 @@ pub(crate) struct Totals {
 
 pub(crate) type Received = (TelegramId, i64);
 
+fn slot(state: InboxState) -> usize {
+    match state {
+        InboxState::New => 0,
+        InboxState::Submitting => 1,
+        InboxState::Undecided => 2,
+        InboxState::Open => 3,
+        InboxState::Closed => 4,
+    }
+}
+
 impl Totals {
+    pub(crate) fn count(&self, state: InboxState) -> usize {
+        self.states[slot(state)]
+    }
+
     fn message(&mut self, m: &InboxRecord, add: bool) {
         if m.report.is_none() {
-            let count = &mut self.states[m.state as usize];
+            let count = &mut self.states[slot(m.state)];
             if add { *count += 1 } else { *count -= 1 }
         }
         if m.state == InboxState::Closed {
@@ -140,7 +164,7 @@ impl Tx<'_> {
             self.totals.borrow_mut().message(before, false);
         }
         self.totals.borrow_mut().message(m, true);
-        if old.as_ref().and_then(|b| b.request_id.as_ref()) != m.request_id.as_ref() {
+        if m.report.is_none() && old.as_ref().and_then(|b| b.request_id.as_ref()) != m.request_id.as_ref() {
             self.reference(version_id(m.chat_id, m.message_id), false, m.seq, m.request_id.as_ref())?;
         }
         if m.state != InboxState::Closed {
@@ -153,7 +177,7 @@ impl Tx<'_> {
 
     pub(in crate::store) fn remove_message(&self, m: &InboxRecord) -> Result<()> {
         self.totals.borrow_mut().message(m, false);
-        if m.request_id.is_some() {
+        if m.report.is_none() && m.request_id.is_some() {
             self.reference(version_id(m.chat_id, m.message_id), false, m.seq, None)?;
         }
         self.remove(Table::Unfinished, unfinished_id(&m.key).as_bytes())?;
@@ -218,6 +242,7 @@ fn get<T: DeserializeOwned>(tx: &ReadTransaction, s: &Sealer, t: Table, id: &[u8
 
 fn stamp(tx: &ReadTransaction, s: &Sealer) -> Result<Stamp> {
     let mut stamp = Stamp {
+        version: INDEX_VERSION,
         lineage: get(tx, s, Table::Meta, LINEAGE)?,
         seq: get(tx, s, Table::Meta, SEQ)?.unwrap_or_default(),
         ..Stamp::default()
@@ -249,7 +274,26 @@ pub(in crate::store) fn totals(tx: &ReadTransaction, s: &Sealer) -> Result<Total
     get(tx, s, Table::Totals, b"totals")?.ok_or(Error::Inconsistent)
 }
 
+fn current(tx: &ReadTransaction, s: &Sealer) -> Result<Option<Totals>> {
+    if !Table::INDEX.iter().all(|&t| tx.open_table(definition(t)).is_ok()) {
+        return Ok(None);
+    }
+    let Ok(t) = totals(tx, s) else { return Ok(None) };
+    Ok((t.stamp == stamp(tx, s)?).then_some(t))
+}
+
 impl Store {
+    pub(crate) fn for_submit(&self, seen: &Unfinished) -> Result<Option<InboxRecord>> {
+        let tx = self.db.begin_read()?;
+        let full: Option<InboxRecord> = get(&tx, &self.sealer, Table::Inbox, seen.key.as_str().as_bytes())?;
+        let row: Option<Unfinished> = get(&tx, &self.sealer, Table::Unfinished, unfinished_id(&seen.key).as_bytes())?;
+        let pending = full.as_ref().filter(|m| m.state != InboxState::Closed);
+        if pending.map(Unfinished::from) != row {
+            return Err(Error::Inconsistent);
+        }
+        Ok(full.filter(|_| row.as_ref() == Some(seen)))
+    }
+
     pub(crate) fn unfinished(&self) -> Result<Vec<Unfinished>> {
         unfinished(&self.db.begin_read()?, &self.sealer)
     }
@@ -271,14 +315,9 @@ impl Store {
     }
 
     pub(super) fn open_index(&self) -> Result<bool> {
-        let tx = self.db.begin_read()?;
-        if Table::INDEX.iter().all(|&t| tx.open_table(definition(t)).is_ok()) {
-            if let Ok(t) = totals(&tx, &self.sealer) {
-                if t.stamp == stamp(&tx, &self.sealer)? {
-                    self.payload.store(t.payload, Ordering::Relaxed);
-                    return Ok(t.stamp.sending > 0);
-                }
-            }
+        if let Some(t) = current(&self.db.begin_read()?, &self.sealer)? {
+            self.payload.store(t.payload, Ordering::Relaxed);
+            return Ok(t.stamp.sending > 0);
         }
         self.rebuild()
     }
@@ -290,7 +329,8 @@ impl Store {
             tx.tx.open_table(definition(t))?;
         }
         let read = self.db.begin_read()?;
-        let mut totals = build(&read, &self.sealer, |id, m| tx.put(Table::Unfinished, id, m),
+        let mut totals = build(&read, &self.sealer, Self::bytes(&read)?,
+            |id, m| tx.put(Table::Unfinished, id, m),
             |id, refs| tx.put(Table::Refs, id, refs))?;
         totals.prune(unix_now());
         tx.put(Table::Totals, b"totals", &totals)?;
@@ -299,18 +339,20 @@ impl Store {
         Ok(totals.stamp.sending > 0)
     }
 
-    /// Names the index tables that differ from a fresh build.
-    pub fn compare_index(&self) -> Result<Vec<&'static str>> {
-        compare(&self.db.begin_read()?, &self.sealer)
+    /// Checks the stamp and compares a current index with a fresh build.
+    pub fn compare_index(&self) -> Result<IndexCheck> {
+        let tx = self.db.begin_read()?;
+        compare(&tx, &self.sealer, Self::bytes(&tx)?)
     }
 }
 
 fn build(
-    tx: &ReadTransaction, s: &Sealer,
+    tx: &ReadTransaction, s: &Sealer, payload: u64,
     mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
     mut references: impl FnMut(&[u8], &Refs) -> Result<()>,
 ) -> Result<Totals> {
-    let mut totals = Totals { payload: Store::bytes(tx)?, ..Totals::default() };
+    let mut totals = Totals { payload, ..Totals::default() };
+    totals.stamp.version = INDEX_VERSION;
     totals.stamp.lineage = get(tx, s, Table::Meta, LINEAGE)?;
     totals.stamp.seq = get(tx, s, Table::Meta, SEQ)?.unwrap_or_default();
     let mut refs: HashMap<[u8; 16], Refs> = HashMap::new();
@@ -319,7 +361,7 @@ fn build(
         if m.state != InboxState::Closed {
             message(unfinished_id(&m.key).as_bytes(), &Unfinished::from(&m))?;
         }
-        if let Some(r) = m.request_id {
+        if let (None, Some(r)) = (m.report, m.request_id) {
             refs.entry(version_id(m.chat_id, m.message_id)).or_default().messages.insert(m.seq, r);
         }
         Ok(())
@@ -337,12 +379,13 @@ fn build(
     Ok(totals)
 }
 
-pub(super) fn compare(tx: &ReadTransaction, s: &Sealer) -> Result<Vec<&'static str>> {
+pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<IndexCheck> {
+    let Some(mut got) = current(tx, s)? else { return Ok(IndexCheck::Rebuild) };
     let mut diff = Vec::new();
     let len = |t| tx.open_table(definition(t)).ok()?.len().ok();
     let mut messages = len(Table::Unfinished);
     let mut refs = len(Table::Refs);
-    let mut want = build(tx, s, |id, m| {
+    let mut want = build(tx, s, payload, |id, m| {
         let row: Option<Unfinished> = get(tx, s, Table::Unfinished, id).ok().flatten();
         messages = messages.filter(|_| row.as_ref() == Some(m)).and_then(|n| n.checked_sub(1));
         Ok(())
@@ -355,11 +398,7 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer) -> Result<Vec<&'static s
     if refs != Some(0) { diff.push("refs"); }
     let now = unix_now();
     want.prune(now);
-    if len(Table::Totals) != Some(1) || !totals(tx, s).is_ok_and(|mut got| {
-        got.prune(now);
-        got == want
-    }) {
-        diff.push("totals");
-    }
-    Ok(diff)
+    got.prune(now);
+    if len(Table::Totals) != Some(1) || got != want { diff.push("totals"); }
+    Ok(if diff.is_empty() { IndexCheck::Ok } else { IndexCheck::Mismatch(diff) })
 }

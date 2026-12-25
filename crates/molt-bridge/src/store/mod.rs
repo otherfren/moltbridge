@@ -13,7 +13,7 @@ mod tests;
 pub(crate) use answers::Killed;
 pub use answers::{is_full, Sweep, MAP_KEPT, SHELF_BYTES, SHELF_KEPT, SHELF_MAX};
 pub use db::Store;
-pub use db::index::Unfinished;
+pub use db::index::{IndexCheck, Unfinished};
 pub(crate) use db::{backup, unix_now, Snapshot, Tx};
 pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{

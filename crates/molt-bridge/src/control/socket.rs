@@ -28,6 +28,8 @@ const READ: Duration = Duration::from_secs(5);
 const WRITE: Duration = Duration::from_secs(5);
 /// Above the longest check at Telegram over Tor.
 const REPLY: Duration = Duration::from_secs(90);
+/// It reads the whole store twice first.
+const REPLY_DOCTOR: Duration = Duration::from_secs(600);
 const CONNECTIONS: usize = 8;
 
 /// Gone from the file system with it.
@@ -174,7 +176,8 @@ pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
         stream.take(REPLY_MAX).read_until(b'\n', &mut reply).await?;
         Ok::<Value, io::Error>(serde_json::from_slice(&reply)?)
     };
-    let reply = tokio::time::timeout(REPLY, talk).await.map_err(|_| io::ErrorKind::TimedOut.into()).and_then(|r| r);
+    let limit = if matches!(request, Request::Doctor { .. }) { REPLY_DOCTOR } else { REPLY };
+    let reply = tokio::time::timeout(limit, talk).await.map_err(|_| io::ErrorKind::TimedOut.into()).and_then(|r| r);
     let reply = reply.map_err(lost)?;
     if reply["ok"] == true || matches!(request, Request::Doctor { .. }) && reply["checks"].is_array() {
         return Ok(reply);

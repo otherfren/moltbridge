@@ -193,7 +193,7 @@ impl Bridge {
         let (inbox, outbox) = (&all.inbox, &all.outbox);
         let states: HashMap<TelegramId, CustomerState> = all.customers.iter().map(|(c, _)| (c.user_id, c.state)).collect();
         let key = self.store.current_door_key()?.map_or(0, |k| k.generation);
-        let count = |state: InboxState| all.totals.states[state as usize];
+        let count = |state| all.totals.count(state);
         let open = inbox.iter().filter(|m| m.state == InboxState::Open).count();
         let reports = inbox.iter().filter(|m| m.report.is_some() && m.state != InboxState::Closed).count();
         let parts = |mark: fn(PartMark) -> bool| outbox.iter().filter(move |o| o.parts.iter().any(|p| mark(p.mark)));

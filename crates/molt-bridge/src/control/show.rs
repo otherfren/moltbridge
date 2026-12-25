@@ -106,6 +106,9 @@ pub(super) fn backup(
         counts(&s["answers"], &["waiting", "uncertain", "failed", "unconfirmed"]),
         counts(&s["may_repeat"], &["messages", "answers"]),
     );
+    if s["index"] == "mismatch" {
+        text.push_str("\nThe index does not match the messages. Restoring this backup repairs it.");
+    }
     if let Some(next) = s["next"].as_str() {
         let _ = write!(text, "\nNext: {next}");
     }
@@ -205,6 +208,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn backup_only_warns_on_an_index_mismatch() {
+        let show = |index| {
+            let report = (Lineage::new().expect("lineage"), json!({"made_at": unix_now(), "index": index}));
+            backup(report, None, false, false)
+        };
+        assert!(!show("ok").contains("index"));
+        assert!(!show("rebuild").contains("index"));
+        assert!(show("mismatch").ends_with("The index does not match the messages. Restoring this backup repairs it."));
+    }
 
     #[test]
     fn backup_shows_the_age() {

@@ -1863,7 +1863,8 @@ impl Bench {
             assert!(!row["detail"].as_str().expect("detail").is_empty());
             checks[row["check"].as_str().expect("name")] = row.clone();
         }
-        assert_eq!(checks.as_object().expect("checks").len(), 8);
+        assert_eq!(checks.as_object().expect("checks").len(), 9);
+        assert_eq!(report["checks"][5]["check"], "index");
         checks
     }
 }
@@ -1876,11 +1877,12 @@ async fn doctor_stopped() {
     let read = || files.each_ref().map(|p| fs::read(p).expect("state"));
     let before = read();
     let report = b.good(&["doctor"]).await;
-    assert_eq!(report.lines().count(), 8);
+    assert_eq!(report.lines().count(), 9);
     assert!(report.lines().all(|l| l.starts_with("ok ")), "{report}");
     assert!(report.contains("@bridge_bot") && report.contains("this node only"));
     let counts = (b.telegram.connections(), b.door.connections());
     let checks = b.doctor(true, 0).await;
+    assert_eq!(checks["index"]["result"], "ok");
     for name in ["telegram", "door", "protection"] {
         assert_eq!(checks[name]["result"], "skipped");
     }
@@ -1898,7 +1900,7 @@ async fn doctor_running() {
     until("first poll", || !b.telegram.polls().is_empty() && b.door.calls().len() > 2).await;
     let polls = b.telegram.polls().len();
     let checks = b.doctor(false, 0).await;
-    for name in ["store", "storage", "telegram", "door", "protection"] {
+    for name in ["store", "storage", "index", "telegram", "door", "protection"] {
         assert_eq!(checks[name]["result"], "ok", "{checks}");
     }
     let counts = (b.telegram.connections(), b.door.connections());
@@ -1911,6 +1913,45 @@ async fn doctor_running() {
     assert_eq!(calls, b.door.calls().len());
     assert_eq!(polls, b.telegram.polls().len());
     assert_eq!(b.telegram.send_calls(), 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn doctor_index_rebuild_is_harmless() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let path = b.path("data/bridge.redb");
+    let db = redb::Database::open(&path).expect("open");
+    let tx = db.begin_write().expect("write");
+    let table: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("refs");
+    tx.delete_table(table).expect("drop");
+    tx.commit().expect("commit");
+    db.close().expect("close");
+    let before = fs::read(&path).expect("before");
+    let checks = b.doctor(true, 0).await;
+    assert_eq!(checks["index"]["result"], "ok");
+    assert_eq!(checks["index"]["detail"], "made anew at the next start");
+    assert!(fs::read(path).expect("after") == before);
+}
+
+#[tokio::test]
+async fn doctor_index_mismatch_stopped_and_running() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let db = redb::Database::open(b.path("data/bridge.redb")).expect("open");
+    let tx = db.begin_write().expect("write");
+    let table: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("refs");
+    tx.open_table(table).expect("refs").insert(b"extra".as_slice(), b"broken".as_slice()).expect("extra row");
+    tx.commit().expect("commit");
+    db.close().expect("close");
+    let check = |checks: Value| {
+        assert_eq!(checks["index"]["result"], "failed");
+        let detail = checks["index"]["detail"].as_str().expect("reason");
+        assert!(detail.contains("refs") && detail.contains("make a backup and restore it"));
+    };
+    check(b.doctor(true, 2).await);
+    let run = b.start("doctor.log").await;
+    check(b.doctor(true, 2).await);
     run.stop().await;
 }
 

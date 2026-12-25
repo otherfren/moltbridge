@@ -53,6 +53,7 @@ pub(crate) struct Snapshot {
     pub key: Option<DoorKey>,
     pub lineage: Option<super::Lineage>,
     pub payload: u64,
+    pub index: Result<index::IndexCheck>,
 }
 
 /// Every method that writes is one durable commit.
@@ -204,14 +205,13 @@ impl Store {
         let meta = tx.open_table(definition(Table::Meta))?;
         let key = |id| sealer.record_key(Table::Meta, id);
         let keys: Option<Vec<DoorKey>> = read_one(&sealer, Table::Meta, &meta, &key(DOOR_KEYS))?;
+        let payload = Self::bytes(&tx)?;
         Ok(Snapshot {
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),
             lineage: read_one(&sealer, Table::Meta, &meta, &key(super::operator::LINEAGE))?,
-            payload: match live {
-                Some(store) => store.payload(),
-                None => Self::bytes(&tx)?,
-            },
+            payload,
+            index: index::compare(&tx, &sealer, payload),
         })
     }
 
@@ -650,7 +650,7 @@ impl Store {
                         return Err(Error::Illegal("text of an unsettled answer"));
                     }
                     o.parts.iter_mut().for_each(|p| p.text = None);
-                    tx.put_answer(o)?;
+                    tx.write_answer(&o)?;
                 }
             }
             m.text = None;

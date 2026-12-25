@@ -70,9 +70,17 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
     let db = builder().open(source)?;
     let tx = db.begin_read()?;
     check_schema(&tx, &sealer)?;
-    let ok = index::compare(&tx, &sealer).is_ok_and(|diff| diff.is_empty());
+    let index = index::compare(&tx, &sealer, Store::bytes(&tx)?);
     let (lineage, mut report) = fresh(path, &tx, &sealer, None)?;
-    report["index"] = json!(if ok { "ok" } else { "mismatch" });
+    report["index"] = match index {
+        Ok(index::IndexCheck::Ok) => json!("ok"),
+        Ok(index::IndexCheck::Rebuild) => json!("rebuild"),
+        Ok(index::IndexCheck::Mismatch(tables)) => {
+            report["index_tables"] = json!(tables);
+            json!("mismatch")
+        }
+        Err(_) => json!("mismatch"),
+    };
     Ok((lineage, report))
 }
 

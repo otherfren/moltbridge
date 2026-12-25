@@ -1,11 +1,14 @@
 use std::time::Instant;
 
+use redb::{ReadableDatabase, ReadableTableMetadata};
+
 use super::*;
 
 #[tokio::test]
 #[ignore = "fills a disk store to MOLT_LOAD_MB (default 1024)"]
 async fn storage_load() {
     let mb = std::env::var("MOLT_LOAD_MB").unwrap_or_else(|_| "1024".into()).parse::<u64>().expect("MB");
+    let close_all = std::env::var("MOLT_LOAD_CLOSED").as_deref() == Ok("1");
     let target = mb.checked_mul(1 << 20).expect("size");
     assert!(target > 0);
     let p = Place::new();
@@ -22,6 +25,7 @@ async fn storage_load() {
     };
     let mut n = 0;
     let mut closed = 0;
+    let mut pending = Vec::new();
     for phase in ["fill", "refill"] {
         let start = n;
         while n == start || s.payload() < target {
@@ -38,7 +42,9 @@ async fn storage_load() {
             }
             s.commit_batch(n + 1, &batch).expect("intake");
             sample("");
-            for m in batch.iter().filter(|m| m.message_id % 5 == 0) {
+            // The timed commit adds the fiftieth unfinished message.
+            let later = if close_all { batch.split_off(51) } else { Vec::new() };
+            for m in pending.iter().chain(&batch).filter(|m| close_all || m.message_id % 5 == 0) {
                 let key = s.sealer.idempotency_key(42, m);
                 let body = serde_json::json!({
                     "idempotency_key": key.as_str(), "text": m.text.as_ref().expect("text").expose(),
@@ -46,11 +52,12 @@ async fn storage_load() {
                 });
                 s.store_body(&key, &Private::new(body.to_string()), 1).expect("body");
                 s.store_request_id(&key, &format!("r{}", m.message_id), m.date).expect("taken");
-                if m.message_id % 50 != 0 {
+                if close_all || m.message_id % 50 != 0 {
                     assert!(s.close_request(&key, Ended::Discarded).expect("close"));
                     closed += 1;
                 }
             }
+            pending = later;
             sample("");
         }
         sample(phase);
@@ -80,7 +87,30 @@ async fn storage_load() {
     crate::flow::answers::round(s.clone());
     let answers = start.elapsed();
     let status = crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
-    println!("open={open:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?}");
+
+    let count = |s: &Store| {
+        let tx = s.db.begin_read().expect("read");
+        tx.open_table(definition(Table::Unfinished)).expect("unfinished").len().expect("count")
+    };
+    let s = p.open();
+    let unfinished = count(&s);
+    if close_all {
+        assert_eq!(unfinished, 50);
+    }
+    let bytes = s.payload();
+    let tx = begin_write(&s.db).expect("write");
+    for t in Table::INDEX {
+        tx.delete_table(definition(t)).expect("drop");
+    }
+    tx.commit().expect("drop index");
+    drop(s);
+    let start = Instant::now();
+    let s = p.open();
+    let rebuild = start.elapsed();
+    assert_eq!(s.payload(), bytes);
+    assert_eq!(count(&s), unfinished);
+    println!("open={open:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?} \
+        unfinished={unfinished} rebuild={rebuild:?}");
 }
 
 #[tokio::test]

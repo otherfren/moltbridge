@@ -62,7 +62,7 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
 ## Checking the installation
 
-Run `molt-bridge doctor` to check the config, paths, permissions, store and storage limits.
+Run `molt-bridge doctor` to check the config, paths, permissions, store, storage limits and index.
 It asks Telegram which bot the token belongs to, checks the API key at the door and reports
 text protection on this node only. It sends no message and reads no updates.
 Use `--offline` to skip network checks. A running bridge answers over its local socket.
@@ -151,7 +151,11 @@ sudo -u molt-bridge molt-bridge backup FILE
 sudo systemctl start molt-bridge
 ```
 
-If `backup --json` reports `"index": "mismatch"`, restore the backup to rebuild the index on first open.
+Only a mismatch adds this warning to the text report.
+
+> The index does not match the messages. Restoring this backup repairs it.
+
+With `--json`, `index` is `ok`, `rebuild` (made anew at the next start) or `mismatch` with the tables in `index_tables`.
 
 Keep a copy of `key_file` in a separate safe place. If you lose the key, you lose the entire backup
 and must set up a new bridge and invite every customer again. Leave the marker out of backups.

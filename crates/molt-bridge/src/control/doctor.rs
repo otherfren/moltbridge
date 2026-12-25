@@ -5,10 +5,10 @@ use super::config::Config;
 use super::marker::{Marker, Standing};
 use super::{check, run, show, socket, storage, Done, Fail, FAILED, OPERATOR};
 use crate::consulate::{self, Protection};
-use crate::store::{Bot, Error, Store};
+use crate::store::{Bot, Error, IndexCheck, Store};
 use crate::telegram;
 
-const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "telegram", "door", "protection"];
+const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "index", "telegram", "door", "protection"];
 
 struct Report {
     names: &'static [&'static str],
@@ -102,6 +102,15 @@ impl Report {
                 self.failed("storage", Fail::operator(format!("paused - {}", super::log::word(reason))));
             }
         }
+        match state.index {
+            Ok(IndexCheck::Ok) => self.add("index", "ok", "matches the messages"),
+            Ok(IndexCheck::Rebuild) => self.add("index", "ok", "made anew at the next start"),
+            Ok(IndexCheck::Mismatch(tables)) => {
+                let detail = format!("{} - make a backup and restore it", tables.join(", "));
+                self.failed("index", Fail::operator(detail));
+            }
+            Err(e) => self.failed("index", e.into()),
+        }
         if offline {
             self.skip("offline");
             return Ok(());
@@ -153,7 +162,9 @@ pub(super) async fn running(b: &Bridge, offline: bool) -> Value {
     let config = &b.config;
     let result = async {
         let marker = Marker::new(&config.marker_file)?;
-        let state = Store::inspect(&config.data_dir, &config.key_file, Some(&b.store))?;
+        let (dir, key, store) = (config.data_dir.clone(), config.key_file.clone(), b.store.clone());
+        let state = tokio::task::spawn_blocking(move || Store::inspect(&dir, &key, Some(&store)))
+            .await.map_err(|_| Fail::new("store check interrupted"))??;
         report.inspect(config, Some(b), marker, state, offline).await
     }.await;
     if let Err(e) = result {

@@ -62,7 +62,10 @@ used by the regular suite.
 ## Load runs
 
 `cargo test --locked --release -p molt-bridge --lib -- --ignored --nocapture storage_load` fills a
-store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Shared machine:
+store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
+to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
+
+Shared machine:
 
 | Stored | File / payload, largest | Open | `status` | Peak memory |
 |---|---|---|---|---|

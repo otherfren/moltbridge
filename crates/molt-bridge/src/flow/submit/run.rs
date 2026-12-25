@@ -130,10 +130,7 @@ impl Submitter {
         submits: &mut Submits,
         report: &mut impl FnMut(Event),
     ) -> Result<(), store::Error> {
-        let Some(full) = self.store.message(&m.key)? else { return Ok(()) };
-        if Unfinished::from(&full) != *m {
-            return Ok(());
-        }
+        let Some(full) = self.store.for_submit(m)? else { return Ok(()) };
         let stored;
         let body = match &full.body {
             Some(body) if body.maybe_taken => body,

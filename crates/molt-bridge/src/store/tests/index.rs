@@ -6,7 +6,7 @@ use super::*;
 
 impl Store {
     pub(crate) fn assert_index(&self) {
-        assert_eq!(self.compare_index().expect("compare"), Vec::<&str>::new());
+        assert_eq!(self.compare_index().expect("compare"), IndexCheck::Ok);
         assert_eq!(self.payload(), self.sum_rows().expect("bytes"));
     }
 }
@@ -80,18 +80,19 @@ fn index_mismatch_does_not_stop_backup() {
         row[field] = value.into();
         let blob = s.sealer.seal(table, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
         raw_put(&s, table, &k, &blob);
-        assert_eq!(s.compare_index().expect("compare"), [table.name()]);
+        assert_eq!(s.compare_index().expect("compare"), IndexCheck::Mismatch(vec![table.name()]));
         raw_put(&s, table, &k, &v);
     }
     let tx = begin_write(&s.db).expect("write");
     tx.delete_table(definition(Table::Refs)).expect("drop");
     tx.open_table(definition(Table::Refs)).expect("empty");
     tx.commit().expect("commit");
-    assert_eq!(s.compare_index().expect("compare"), ["refs"]);
+    assert_eq!(s.compare_index().expect("compare"), IndexCheck::Mismatch(vec!["refs"]));
     drop(s);
     let file = p.data.with_extension("backup");
     let (_, report) = backup::make(&p.data, &p.key, &file).expect("backup");
     assert_eq!(report["index"], "mismatch");
+    assert_eq!(report["index_tables"], serde_json::json!(["refs"]));
     let restored = p.data.with_extension("restored");
     backup::restore(&restored, &p.key, &file, false).expect("restore");
     let db = redb::Database::open(restored.join(DB_FILE)).expect("db");
@@ -145,6 +146,7 @@ fn older_build_changes_the_stamp() {
     let k = s.sealer.record_key(Table::Meta, b"lineage");
     let v = s.sealer.seal(Table::Meta, &k, &serde_json::to_vec(&next).expect("lineage")).expect("seal");
     raw_put(&s, Table::Meta, &k, &v);
+    assert_eq!(s.compare_index().expect("compare"), IndexCheck::Rebuild);
     drop(s);
     p.open().assert_index();
 }
@@ -189,4 +191,75 @@ fn closed_versions_and_sent_parts_leave_with_their_request() {
     assert!(s.submissions().expect("recent").1.is_empty());
     assert_eq!(s.request_of(&edit, 900).expect("reply"), None);
     assert_eq!(s.request_of(&edit, 1).expect("edit"), None);
+}
+
+#[test]
+fn reports_do_not_share_a_reference_row() {
+    let s = Place::new().create();
+    open_request(&s);
+    s.store_answer(&answer("a", &["part"])).expect("answer");
+    s.fail_answer("a").expect("failed");
+    let report = s.unfinished().expect("reports").pop().expect("report");
+    s.store_body(&report.key, &Private::new("{}"), 1).expect("body");
+    s.store_request_id(&report.key, "delivery", 7).expect("taken");
+    assert_eq!(raw_get(&s, Table::Refs).len(), 1);
+    s.rebuild().expect("rebuild");
+    assert_eq!(raw_get(&s, Table::Refs).len(), 1);
+    s.assert_index();
+}
+
+#[test]
+fn higher_index_version_is_rebuilt() {
+    let p = Place::new();
+    let s = p.create();
+    let (k, v) = raw_get(&s, Table::Totals).pop().expect("totals");
+    let plain = s.sealer.open(Table::Totals, &k, &v).expect("open");
+    let mut row: serde_json::Value = serde_json::from_slice(&plain).expect("row");
+    row["stamp"]["version"] = u32::MAX.into();
+    let blob = s.sealer.seal(Table::Totals, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
+    raw_put(&s, Table::Totals, &k, &blob);
+    assert_eq!(s.compare_index().expect("compare"), IndexCheck::Rebuild);
+    drop(s);
+    let s = p.open();
+    assert!(raw_get(&s, Table::Totals)[0].1 != blob, "higher version reused");
+    s.assert_index();
+}
+
+#[test]
+fn backup_recognizes_an_absent_index() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("bridge_bot").expect("name");
+    s.start_lineage(&Lineage::new().expect("random")).expect("finish");
+    let tx = begin_write(&s.db).expect("write");
+    for t in Table::INDEX {
+        tx.delete_table(definition(t)).expect("drop");
+    }
+    tx.commit().expect("drop index");
+    drop(s);
+    let (_, report) = backup::make(&p.data, &p.key, &p.data.with_extension("archive")).expect("backup");
+    assert_eq!(report["index"], "rebuild");
+}
+
+#[test]
+fn deleting_text_does_not_change_tracking() {
+    let s = Place::new().create();
+    let key = open_request(&s);
+    s.store_answer(&answer("a", &["part"])).expect("answer");
+    s.mark_part("a", 0, PartMark::Sending).expect("sending");
+    s.mark_part("a", 0, SENT).expect("sent");
+    s.write(|tx| tx.track("a", false)).expect("untrack");
+    s.delete_text(&key).expect("delete text");
+    assert!(s.outgoing().expect("outgoing").is_empty());
+}
+
+impl Store {
+    pub(crate) fn change_index_date(&self) {
+        let (k, v) = raw_get(self, Table::Unfinished).pop().expect("unfinished");
+        let plain = self.sealer.open(Table::Unfinished, &k, &v).expect("open");
+        let mut row: Unfinished = serde_json::from_slice(&plain).expect("row");
+        row.date += 1;
+        let blob = self.sealer.seal(Table::Unfinished, &k, &serde_json::to_vec(&row).expect("json")).expect("seal");
+        raw_put(self, Table::Unfinished, &k, &blob);
+    }
 }
