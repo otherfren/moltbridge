@@ -10,7 +10,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 |---|---|---|
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
-| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `8771c34d` |
+| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `63a43cf6` |
 | M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
 | M5 | `switch --check` | built; with `--api-key-file` it asks the DAO |
 | M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |

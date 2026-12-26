@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn export_vector() {
-        let doc = include_str!("../../../../docs/05_customer_export.md");
+        let doc = include_str!("../../../../docs/archive/05_customer_export.md");
         let block = |tag| doc.split_once(tag).expect("block").1.split_once("```").expect("end").0;
         let expected: Value = serde_json::from_str(block("```json")).expect("vector");
         let salt = std::array::from_fn(|i| i as u8);
