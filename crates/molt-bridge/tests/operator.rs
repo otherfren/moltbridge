@@ -1867,7 +1867,7 @@ async fn storage_warning_allows_intake() {
     assert!(s["storage"]["reason"].is_null());
     let file = s["storage"]["file"].as_u64().expect("blocks");
     let payload = s["storage"]["payload"].as_u64().expect("payload");
-    assert_eq!(s["storage"]["used"], file.min(2 * payload));
+    assert_eq!(s["storage"]["used"], file.min(3 * payload));
     assert_eq!(s["storage"]["disk_min_free"], 1000000000u64 << 20);
     assert!(s["storage"]["disk_free"].is_u64());
     assert_eq!(s["dropped_since_start"], 0);

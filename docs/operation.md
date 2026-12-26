@@ -134,7 +134,7 @@ The default budget is 10240 MB, minimum 100 MB. The optional `min_free_mb` sets 
 level only. It defaults to 10% of the filesystem, capped at 1024 MB. One MB is 1048576 bytes.
 
 In `status --json`, `storage.payload` counts stored keys and sealed values. `file` counts
-allocated bytes. `used` is the smaller of `file` and twice `payload`. `remaining` estimates
+allocated bytes. `used` is the smaller of `file` and three times `payload`, an estimate. `remaining` estimates
 bytes until the nearer pause limit. If `disk_free` is null, only the budget applies.
 `messages.oldest_waiting_s` includes new, submitting and undecided messages, or is null
 when none wait. `dropped` counts messages over the individual caps of current customers.

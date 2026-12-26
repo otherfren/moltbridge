@@ -33,8 +33,10 @@ Three numbers, none of which can stand for another:
 | `file` | what the database file takes on the disk. It does not shrink reliably, but reuses what is free inside |
 | `disk_free` | what the filesystem still gives this user |
 
-`used` = the smaller of `file` and twice `payload`: a record takes at most about twice its size,
-and what the file holds beyond that is free inside. The load test checks the factor.
+`used` = the smaller of `file` and three times `payload`. The three is an estimate, the most the load runs settled at:
+1.7 with long waiting messages, 2.8 to 3.0 with closed ones, which are short and fill their pages badly. What the
+file holds beyond that is mostly free inside. redb can count its pages only by reading them all. The pause below 64 MB of
+free disk does not depend on it.
 
 ```toml
 [storage]            # may be left out
