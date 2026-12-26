@@ -99,7 +99,7 @@ and an unchanged toolchain and `~/.cargo/registry/src`. Another version of tar o
 
 | | Tried | Not tried |
 |---|---|---|
-| x86_64, musl | the whole suite: `cargo test --locked --target x86_64-unknown-linux-musl`. The packed program: all 75 tests of `operator`, `an_older_program` and the service file among them | a long run |
+| x86_64, musl | the whole suite: `cargo test --locked --target x86_64-unknown-linux-musl`. The packed program: the tests of `operator`, the service file among them; `an_older_program` last at `4cc1cf9` | a long run |
 | ARM64, musl | it builds; `file` says static, `readelf` 64 KB alignment, so 16 KB pages fit | never started: no ARM64 machine and no emulator here |
 | [Container](archive/setup_container.md) | its places with `bwrap`: read-only root, two volumes, uid 65532, the bridge as first process. Setup, a message, stop, kill, backup, restore, lost key, lost marker | image, engine, network, the unit for Podman, the Compose file: no engine here |
 | Two instances on one host | `two_instances_in_the_same_directories_stay_apart` | |
