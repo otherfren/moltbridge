@@ -93,6 +93,9 @@ struct Reply {
     until: Option<u64>,
     out: u64,
     began: Option<String>,
+    interrupted: Option<u32>,
+    conflict: bool,
+    expired: bool,
     reports: Vec<Receipt>,
 }
 
@@ -121,6 +124,15 @@ impl FakeDao {
 
     pub fn machine(&self, bot: &str, key: &str, pk: &str) {
         let mut s = self.state();
+        if s.bots[bot].pk != pk {
+            for i in 0..s.replies.len() {
+                let r = &s.replies[i];
+                if r.began.is_some() && s.customers[&r.customer].bot == bot {
+                    let v = s.delivery(r);
+                    if v.state == D::Begun { s.replies[i].interrupted = v.next; }
+                }
+            }
+        }
         let b = s.bots.get_mut(bot).expect("known bot");
         b.key = key.into();
         b.pk = pk.into();
@@ -173,6 +185,7 @@ impl FakeDao {
             assert_eq!(c.state, C::Ended);
             c.gen + 1
         });
+        assert_eq!(gen, r.gen);
         let invite = r.invite.clone();
         let out = s.gate + 600;
         s.invites.get_mut(&invite).expect("open invitation").closed = Some((out, A::Used));
@@ -215,6 +228,7 @@ impl FakeDao {
             event.open = false;
         }
         c.state = state;
+        if state == C::Ended { c.contact = None; }
         c.hold = None;
     }
 
@@ -236,7 +250,8 @@ impl FakeDao {
         assert_eq!(c.state, C::Active);
         let id = format!("{:064x}", u64::MAX - s.replies.len() as u64);
         let r = Reply { id: id.clone(), customer: customer.into(), gen: c.gen, text: Private::new(text),
-            until: Some(until), out: s.gate + 600, began: None, reports: Vec::new() };
+            until: Some(until), out: s.gate + 600, began: None, interrupted: None,
+            conflict: false, expired: false, reports: Vec::new() };
         s.replies.push(r);
         id
     }
@@ -345,7 +360,7 @@ impl Dao for FakeDao {
             let rows = s.customers.iter().filter(|(id, c)| c.bot == bot && id.as_str() > after && c.out <= s.gate);
             Ok(rows.take(PAGE_MAX).map(|(id, c)| CustomerRow {
                 customer: id.clone(), context_id: Some(c.context.clone()),
-                context: c.contact.as_ref().map(|c| c.context.clone()), gen: c.gen, state: c.state,
+                context: c.contact.as_ref().map(|c| c.context.clone()), generation: c.gen, state: c.state,
                 held_until: c.hold.filter(|t| *t > s.now),
             }).collect())
         })
@@ -360,6 +375,13 @@ impl Dao for FakeDao {
             if held.is_some_and(|(old, _)| old.signed_bytes(&s.rid) != r.signed_bytes(&s.rid)) {
                 return Err(No::Conflict);
             }
+            let id = customer_id(&r.bot, &s.bots[&r.bot].context(&r.context));
+            let gen = match s.customers.get(&id) {
+                None => 1,
+                Some(c) if c.state == C::Ended => c.gen.checked_add(1).ok_or(No::Conflict)?,
+                Some(c) => c.gen,
+            };
+            if r.gen != gen { return Err(No::WrongGen { gen }); }
             let state = s.admission(&r, held.is_some_and(|(_, declined)| *declined));
             if state == A::Pending && held.is_none() {
                 s.requests.insert(key, (r, false));
@@ -455,6 +477,7 @@ impl Dao for FakeDao {
             }
             let i = r.ok_or(No::NotFound)?;
             let r = &s.replies[i];
+            if r.conflict && matches!(m.said.step, Step::Begun { .. }) { return Err(No::Conflict); }
             let digest = m.said.content();
             if r.reports.iter().any(|x| x.digest == digest) {
                 return Ok(ReportResult::Duplicate);
@@ -462,9 +485,13 @@ impl Dao for FakeDao {
             let v = s.delivery(r);
             let step = m.said.step;
             match &step {
-                Step::Begun { .. } if r.began.is_some() => return Err(No::Conflict),
+                Step::Begun { .. } if r.began.is_some() => {
+                    s.replies[i].conflict = true;
+                    return Err(No::Conflict);
+                }
                 Step::Begun { .. } => {
                     if let Some(stop) = s.stop(r, &v) {
+                        s.broken |= stop == Stop::Earlier;
                         return Err(No::Stopped { stop });
                     }
                 }
@@ -497,10 +524,14 @@ impl Dao for FakeDao {
             if r.reports.iter().filter(|x| position(&x.step) == (rank, part)).count() >= 4 {
                 return Err(No::Conflict);
             }
-            let r = &mut s.replies[i];
             if rank == 1 {
-                r.began = Some(m.pk);
+                let (earlier, rest) = s.replies.split_at_mut(i);
+                rest[0].began = Some(m.pk);
+                for old in earlier {
+                    if old.customer == rest[0].customer && old.began.is_none() { old.expired = true; }
+                }
             }
+            let r = &mut s.replies[i];
             let at = m.said.at;
             let index = r.reports.partition_point(|x| (position(&x.step), x.at, &x.digest) < ((rank, part), at, &digest));
             r.reports.insert(index, Receipt { step, at, digest });
@@ -592,7 +623,7 @@ impl State {
     fn delivery(&self, r: &Reply) -> ActionView {
         let mut parts = None;
         let mut results = BTreeMap::new();
-        let mut contradicted = false;
+        let mut contradicted = r.conflict;
         let mut end = None;
         // Reports are in DAO order, firm results first and accepted before refused.
         for x in &r.reports {
@@ -619,8 +650,11 @@ impl State {
             }
         }
         let next = parts.as_ref().and_then(|p| (0..p.len() as u32).find(|i| !results.contains_key(i)));
-        let doubt = results.values().any(|v| matches!(v, PartResult::Uncertain { .. }));
-        let state = if parts.is_some() && next.is_none() && !doubt {
+        let doubt = (next.is_some() && next == r.interrupted)
+            || results.values().any(|v| matches!(v, PartResult::Uncertain { .. }));
+        let state = if r.conflict {
+            D::Cancelled
+        } else if parts.is_some() && next.is_none() && !doubt {
             D::Done
         } else if let Some(end) = end {
             end
@@ -628,7 +662,7 @@ impl State {
             D::Uncertain
         } else if parts.is_some() {
             D::Begun
-        } else if r.until.is_some_and(|t| self.now >= t) {
+        } else if r.expired || r.until.is_some_and(|t| self.now >= t) {
             D::Expired
         } else {
             D::Waiting

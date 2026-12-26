@@ -23,12 +23,19 @@ pub fn split(text: &str) -> Vec<&str> {
     parts
 }
 
+#[cfg(test)]
+thread_local!(pub(crate) static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(PART_MAX) });
+
 /// Bytes of the longest prefix of whole characters that is no longer than a part.
 fn prefix(text: &str) -> usize {
+    #[cfg(test)]
+    let limit = LIMIT.get();
+    #[cfg(not(test))]
+    let limit = PART_MAX;
     let mut units = 0;
     let over = text.char_indices().find(|(_, c)| {
         units += c.len_utf16();
-        units > PART_MAX
+        units > limit
     });
     over.map_or(text.len(), |(at, _)| at)
 }

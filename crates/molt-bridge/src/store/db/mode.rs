@@ -17,6 +17,7 @@ const ORDER: Error = Error::Illegal("unexpected bridge step");
 pub struct Bridge {
     pub rid: String,
     pub row: BotRow,
+    conflicts: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +32,7 @@ struct Person {
 #[derive(Serialize, Deserialize)]
 struct Pending {
     redemption: Redemption,
+    update_id: i64,
     submitted: bool,
     contact: Contact,
     messages: Vec<(NewMessage, bool)>,
@@ -42,6 +44,8 @@ pub struct Due {
     pub contacts: Vec<Contact>,
     pub events: Vec<Event>,
     pub reports: Vec<Report>,
+    pub uncertain: Vec<(String, u32)>,
+    pub conflicts: u64,
     pub dropped: u64,
 }
 
@@ -77,7 +81,7 @@ impl Person {
 impl Store {
     pub fn begin_bridge(&mut self, rid: &str, row: BotRow) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0 };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             if !b.valid(&bot) || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
@@ -111,14 +115,14 @@ impl Store {
         get(&self.db.begin_read()?, &self.sealer, Table::Bridge, ID)?.ok_or(Error::Inconsistent)
     }
 
-    fn change_bridge<T>(&self, f: impl FnOnce(&Tx, &Bridge) -> Result<T>) -> Result<T> {
+    fn change_bridge<T>(&self, f: impl FnOnce(&Tx, &mut Bridge) -> Result<T>) -> Result<T> {
         self.bridge_mode()?;
-        self.transaction(false, |tx| f(tx, &tx.get(Table::Bridge, ID)?.ok_or(Error::Inconsistent)?))
+        self.transaction(false, |tx| f(tx, &mut tx.get(Table::Bridge, ID)?.ok_or(Error::Inconsistent)?))
     }
 
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
-            let b = Bridge { rid: rid.into(), row };
+            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || !b.valid(&tx.need(Table::Meta, BOT, "bot")?)
                 || (old.row.state == BotState::Ended && b.row.state != BotState::Ended)
@@ -135,8 +139,9 @@ impl Store {
         let tx = self.db.begin_read()?;
         let s = &self.sealer;
         let b: Bridge = get(&tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
-        let mut due = Due::default();
+        let mut due = Due { conflicts: b.conflicts, ..Due::default() };
         each(&tx, s, Table::Deliveries, |mut d: Delivery, _| {
+            if let Some(part) = d.uncertain() { due.uncertain.push((d.action, part)); }
             due.reports.extend(d.reports.pop_front());
             Ok(())
         })?;
@@ -199,7 +204,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     each(tx, s, Table::People, |p: Person, key| {
         let r = p.row;
         let cid = r.context_id.ok_or(Error::Inconsistent)?;
-        if key != s.record_key(Table::People, r.customer.as_bytes()) || r.gen == 0
+        if key != s.record_key(Table::People, r.customer.as_bytes()) || r.generation == 0
             || decode::<32>(&cid).is_none() || b::customer_id(&b.row.bot, &cid) != r.customer
             || p.waiting.len() > WAITING_CAP.messages || (p.told && p.contact.is_none())
             || (!p.waiting.is_empty() && matches!(r.state, CustomerState::Blocked | CustomerState::Ended))
@@ -216,7 +221,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let mut room = WAITING_CAP.bytes;
         for (id, bytes) in p.waiting {
             room = room.checked_sub(bytes).ok_or(Error::Inconsistent)?;
-            if waiting.insert(id, (r.customer.clone(), r.gen, bytes)).is_some() { return Err(Error::Inconsistent); }
+            if waiting.insert(id, (r.customer.clone(), r.generation, bytes)).is_some() { return Err(Error::Inconsistent); }
         }
         Ok(())
     })?;
@@ -233,6 +238,9 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     each(tx, s, Table::Pending, |p: Pending, key| {
         let r = p.redemption;
         contact(&p.contact)?;
+        let cid = b.context(r.context.expose())?;
+        let hash = b::code_hash(&decode(r.code.expose()).ok_or(Error::Inconsistent)?);
+        if r.op != intake::operation(&r, &cid, &hash, p.update_id) { return Err(Error::Inconsistent); }
         if key != s.record_key(Table::Pending, p.contact.customer.as_bytes()) || r.bot != b.row.bot
             || r.context != p.contact.context || r.signed_bytes(&b.rid).is_err() || p.messages.len() > 10
             || p.messages.iter().map(|(m, _)| text_len(&m.text)).sum::<usize>() > 65536

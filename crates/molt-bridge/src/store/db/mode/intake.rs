@@ -37,6 +37,7 @@ impl Store {
                 }
                 return tx.put(Table::Pending, id.as_bytes(), &pending);
             }
+            let mut last = 0;
             if let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? {
                 if p.row.state == CustomerState::Active {
                     p.row.context = Some(Private::new(&context));
@@ -55,6 +56,7 @@ impl Store {
                     return p.save(tx);
                 }
                 if p.row.state != CustomerState::Ended { return Ok(()); }
+                last = p.row.generation;
             }
             let Some(IntakeOp::Redeem { code, profile, .. }) = step.ops.last() else { return Ok(()) };
             let Some(raw) = decode::<32>(code.expose()) else { return Ok(()) };
@@ -62,16 +64,16 @@ impl Store {
             let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
                 return Ok(());
             };
-            let mut bytes = b::fields(&[&b.row.bot, &cid]);
-            b::put(&mut bytes, step.update_id.to_le_bytes());
-            let redemption = Redemption {
-                bot: b.row.bot.clone(), op: hex(&Sha256::digest(&bytes)), invite: i.invite.clone(),
-                context: Private::new(&context), code: code.clone(),
+            let Some(gen) = last.checked_add(1) else { return Ok(()) };
+            let mut redemption = Redemption {
+                bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
+                context: Private::new(&context), code: code.clone(), gen,
             };
+            redemption.op = operation(&redemption, &cid, &hash, step.update_id);
             let mut c = contact(b, &id, &context, ms);
             set_profile(&mut c, profile);
             tx.put(Table::Pending, id.as_bytes(), &Pending {
-                redemption, submitted: false, contact: c, messages: Vec::new(),
+                redemption, update_id: step.update_id, submitted: false, contact: c, messages: Vec::new(),
             })
         }))
     }
@@ -86,28 +88,52 @@ impl Store {
         })
     }
 
-    pub fn redemption_answer(&self, chat: TelegramId, op: &str, state: A, row: Option<CustomerRow>) -> Result<()> {
+    pub fn wrong_gen(&self, chat: TelegramId, op: &str, gen: u32) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let cid = b.context(&chat.0.to_string())?;
+            let id = b::customer_id(&b.row.bot, &cid);
+            let Some(mut p) = tx.get::<Pending>(Table::Pending, id.as_bytes())? else { return Ok(()) };
+            if p.redemption.op != op { return Ok(()); }
+            if gen == 0 || p.redemption.gen == gen { return Err(ORDER); }
+            p.redemption.gen = gen;
+            let hash = b::code_hash(&decode(p.redemption.code.expose()).ok_or(Error::Inconsistent)?);
+            p.redemption.op = operation(&p.redemption, &cid, &hash, p.update_id);
+            p.submitted = false;
+            tx.put(Table::Pending, id.as_bytes(), &p)
+        })
+    }
+
+    pub fn redemption_answer(&self, chat: TelegramId, op: &str, state: A) -> Result<()> {
         self.change_bridge(|tx, b| {
             let context = chat.0.to_string();
-            let id = b::customer_id(&b.row.bot, &b.context(&context)?);
-            let mut pending: Pending = tx.get(Table::Pending, id.as_bytes())?.ok_or(ORDER)?;
-            if pending.redemption.op != op || row.is_some() != (state == A::Admitted) { return Err(ORDER); }
+            let cid = b.context(&context)?;
+            let id = b::customer_id(&b.row.bot, &cid);
+            let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? else { return Ok(()) };
+            if pending.redemption.op != op { return Ok(()); }
             if state == A::Pending {
                 pending.submitted = true;
                 return tx.put(Table::Pending, id.as_bytes(), &pending);
             }
-            if let Some(row) = row {
-                if row.customer != id || row.state != CustomerState::Active { return Err(ORDER); }
-                let mut p = person(tx, b, &row)?;
-                p.row.context = Some(Private::new(context));
-                p.contact = Some(pending.contact);
-                p.told = false;
-                for (m, reply) in pending.messages {
-                    p.enqueue(tx, b, &m, reply)?;
+            tx.remove(Table::Pending, id.as_bytes())?;
+            if state != A::Admitted { return Ok(()); }
+            let generation = pending.redemption.gen;
+            let mut p = match tx.get::<Person>(Table::People, id.as_bytes())? {
+                Some(p) if p.row.generation >= generation => {
+                    if p.row.generation != generation || p.row.state != CustomerState::Active { return Ok(()); }
+                    p
                 }
-                p.save(tx)?;
+                _ => person(tx, b, &CustomerRow {
+                    customer: id, context_id: Some(cid), context: None, generation,
+                    state: CustomerState::Active, held_until: None,
+                })?,
+            };
+            p.row.context = Some(Private::new(context));
+            p.contact = Some(pending.contact);
+            p.told = false;
+            for (m, reply) in pending.messages {
+                p.enqueue(tx, b, &m, reply)?;
             }
-            tx.remove(Table::Pending, id.as_bytes())
+            p.save(tx)
         })
     }
 
@@ -128,8 +154,12 @@ impl Store {
         self.change_bridge(|tx, _| {
             if !(1..=b::EVENTS_MAX).contains(&answers.len()) { return Err(ORDER); }
             for (customer, id, result) in answers {
-                let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
-                if p.waiting.first().is_none_or(|(head, _)| head != id) { return Err(ORDER); }
+                let Some(mut p) = tx.get::<Person>(Table::People, customer.as_bytes())? else { continue };
+                match p.waiting.iter().position(|(event, _)| event == id) {
+                    None => continue,
+                    Some(0) => {}
+                    Some(_) => return Err(ORDER),
+                }
                 match result {
                     E::Stored | E::Duplicate | E::Conflict => {}
                     E::StaleGeneration | E::TooLarge => p.dropped += 1,
@@ -144,6 +174,13 @@ impl Store {
     }
 }
 
+pub(super) fn operation(r: &Redemption, cid: &str, hash: &str, update: i64) -> String {
+    let mut bytes = b::fields(&[&r.bot, cid, &r.invite, hash]);
+    b::put(&mut bytes, r.gen.to_le_bytes());
+    b::put(&mut bytes, update.to_le_bytes());
+    hex(&Sha256::digest(&bytes))
+}
+
 fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = row.clone();
@@ -156,7 +193,7 @@ fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
         if next.context_id.as_ref().is_some_and(|id| *id != cid) { return Err(ORDER); }
         next.context_id = Some(cid);
     }
-    if next.gen == 0 || next.context_id.as_ref().is_none_or(|cid| {
+    if next.generation == 0 || next.context_id.as_ref().is_none_or(|cid| {
         decode::<32>(cid).is_none() || b::customer_id(&b.row.bot, cid) != row.customer
     }) {
         return Err(ORDER);
@@ -164,12 +201,12 @@ fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let Some(mut p) = old else {
         return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0 });
     };
-    if row.gen < p.row.gen || (row.gen == p.row.gen && row.state == CustomerState::Active
+    if row.generation < p.row.generation || (row.generation == p.row.generation && row.state == CustomerState::Active
         && matches!(p.row.state, CustomerState::Blocked | CustomerState::Ended))
     {
         return Err(ORDER);
     }
-    if row.gen != p.row.gen || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
+    if row.generation != p.row.generation || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
         p.dropped += p.waiting.len() as u64;
         for (id, _) in p.waiting.drain(..) {
             tx.remove(Table::Events, id.as_bytes())?;
@@ -222,13 +259,13 @@ fn update(c: &mut Contact, step: &IntakeStep, ms: u64) -> Result<bool> {
 impl Person {
     fn enqueue(&mut self, tx: &Tx, b: &Bridge, m: &NewMessage, bot_reply: bool) -> Result<()> {
         let cid = self.row.context_id.as_ref().ok_or(Error::Inconsistent)?;
-        let target = |n| b::event_id(&b.row.bot, cid, self.row.gen, &format!("m:{n}"));
+        let target = |n| b::event_id(&b.row.bot, cid, self.row.generation, &format!("m:{n}"));
         let provider_event = match m.edit_date {
             Some(at) => format!("e:{}:{at}:{}", m.message_id, m.update_id),
             None => format!("m:{}", m.message_id),
         };
         let e = Event {
-            bot: b.row.bot.clone(), customer: self.row.customer.clone(), context_id: cid.clone(), gen: self.row.gen,
+            bot: b.row.bot.clone(), customer: self.row.customer.clone(), context_id: cid.clone(), gen: self.row.generation,
             provider_event, at: m.edit_date.unwrap_or(m.date).max(0) as u64,
             edits: m.edit_date.map(|_| target(m.message_id)),
             reply_to: m.reply_to.map(|n| if bot_reply { Target::Message { reference: n.to_string() } }

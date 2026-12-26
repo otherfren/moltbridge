@@ -14,6 +14,7 @@ pub struct Redemption {
     pub invite: String,
     pub code: Private,
     pub context: Private,
+    pub gen: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -105,11 +106,13 @@ impl Signed for Redemption {
         let code = self.code.expose();
         let chat = self.context.expose();
         if !header(rid, &self.bot) || !valid_hex(&self.op, 64) || !valid_hex(&self.invite, 16)
-            || !valid_hex(code, 64) || !context(chat)
+            || !valid_hex(code, 64) || !context(chat) || self.gen == 0
         {
             return Err("invalid redemption");
         }
-        Ok(fields(&["molt-bridge-redemption-v1", rid, &self.bot, &self.op, &self.invite, code, chat]))
+        let mut out = fields(&["molt-bridge-redemption-v1", rid, &self.bot, &self.op, &self.invite, code, chat]);
+        put(&mut out, self.gen.to_le_bytes());
+        Ok(out)
     }
 }
 

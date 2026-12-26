@@ -71,7 +71,7 @@ async fn setup(p: &Place) -> (Store, FakeDao) {
 fn row(chat: i64) -> b::CustomerRow {
     let context = b::context_id(&[3; 32], "telegram", "42", &chat.to_string());
     b::CustomerRow {
-        customer: b::customer_id(BOT, &context), context_id: Some(context), context: None, gen: 1,
+        customer: b::customer_id(BOT, &context), context_id: Some(context), context: None, generation: 1,
         state: C::Active, held_until: None,
     }
 }
@@ -128,11 +128,11 @@ async fn admitted_keeps_ten_or_64_kib_other_ends_delete() {
         let (s, _) = setup(&p).await;
         intake(&s, &[start(CODE)]);
         let op = due(&s).redemptions.remove(0).op;
-        s.redemption_answer(TelegramId(CHAT), &op, A::Pending, None).expect("pending");
+        s.redemption_answer(TelegramId(CHAT), &op, A::Pending).expect("pending");
         intake(&s, &(2..14).map(|id| message(CHAT, id, TEXT)).collect::<Vec<_>>());
         assert!(due(&s).events.is_empty());
         let admitted = state == A::Admitted;
-        s.redemption_answer(TelegramId(CHAT), &op, state, admitted.then(|| row(CHAT))).expect("answer");
+        s.redemption_answer(TelegramId(CHAT), &op, state).expect("answer");
         assert!(due(&s).redemptions.is_empty());
         assert_eq!(raw_get(&s, Table::Events).len(), if admitted { 10 } else { 0 });
         assert_eq!(due(&s).contacts.len(), usize::from(admitted));
@@ -142,7 +142,7 @@ async fn admitted_keeps_ten_or_64_kib_other_ends_delete() {
     let (s, _) = setup(&p).await;
     intake(&s, &[start(CODE), message(CHAT, 2, &"x".repeat(65536)), message(CHAT, 3, TEXT)]);
     let op = due(&s).redemptions.remove(0).op;
-    s.redemption_answer(TelegramId(CHAT), &op, A::Admitted, Some(row(CHAT))).expect("answer");
+    s.redemption_answer(TelegramId(CHAT), &op, A::Admitted).expect("answer");
     assert_eq!(raw_get(&s, Table::Events).len(), 1);
     counted(&s);
 }
@@ -202,14 +202,14 @@ async fn generation_block_and_end_discard_but_hold_keeps() {
     let p = Place::new();
     let (s, _) = setup(&p).await;
     for gen in 1..=3 {
-        s.take_customers(&[b::CustomerRow { gen, ..row(CHAT) }]).expect("active");
+        s.take_customers(&[b::CustomerRow { generation: gen, ..row(CHAT) }]).expect("active");
         intake(&s, &[message(CHAT, gen.into(), TEXT)]);
-        s.take_customers(&[b::CustomerRow { gen, held_until: Some(22), ..row(CHAT) }]).expect("hold");
+        s.take_customers(&[b::CustomerRow { generation: gen, held_until: Some(22), ..row(CHAT) }]).expect("hold");
         assert!(due(&s).events.is_empty());
         assert_eq!(s.due(22, "").expect("released").events.len(), 1);
         if gen > 1 {
             let state = if gen == 2 { C::Blocked } else { C::Ended };
-            s.take_customers(&[b::CustomerRow { gen, state, ..row(CHAT) }]).expect("close");
+            s.take_customers(&[b::CustomerRow { generation: gen, state, ..row(CHAT) }]).expect("close");
             assert!(raw_get(&s, Table::Events).is_empty());
         }
         counted(&s);
@@ -386,6 +386,7 @@ async fn random_orders_match_a_queue_model() {
         let p = Place::new();
         let (mut s, _) = setup(&p).await;
         let (mut gen, mut active, mut held, mut dropped) = (1, true, false, 0);
+        let mut ended = false;
         let mut model = std::collections::VecDeque::new();
         s.take_customers(&[row(CHAT)]).expect("page");
         for id in 1..=80 {
@@ -406,7 +407,15 @@ async fn random_orders_match_a_queue_model() {
                         dropped += model.len() as u64;
                         model.clear();
                         active = false;
+                        ended |= seed & 1 == 0;
                     } else if op == 6 {
+                        if ended {
+                            intake(&s, &[IntakeStep { update_id: id, ..start(CODE) }]);
+                            let r = due(&s).redemptions.remove(0);
+                            assert_eq!(r.gen, gen+1);
+                            s.redemption_answer(TelegramId(CHAT), &r.op, A::Admitted).expect("return");
+                            ended = false;
+                        }
                         gen += u32::from(!active);
                         active = true;
                         held = false;
@@ -414,13 +423,15 @@ async fn random_orders_match_a_queue_model() {
                         held = !held;
                     }
                     s.take_customers(&[b::CustomerRow {
-                        gen, held_until: held.then_some(30), state: if active { C::Active } else { C::Blocked },
+                        generation: gen, held_until: held.then_some(30),
+                        state: if active { C::Active } else if ended { C::Ended } else { C::Blocked },
                         ..row(CHAT)
                     }]).expect("page");
                 }
             }
             if id % 23 == 0 { drop(s); s = p.open(); }
             let batch = due(&s);
+            if ended { assert!(batch.contacts.is_empty()); }
             assert_eq!(batch.dropped, dropped);
             assert_eq!(batch.events.first().map(|e| &e.provider_event), model.front().filter(|_| !held));
             assert_eq!(raw_get(&s, Table::Events).len(), model.len());
@@ -458,7 +469,7 @@ async fn a_crash_at_every_commit_of_a_life() {
         let op = r.op.clone();
         let pending = d.redeem(signed(&s, r)).await.expect("redeem");
         assert_eq!(pending, A::Pending);
-        cut!(s.redemption_answer(TelegramId(CHAT), &op, pending, None));
+        cut!(s.redemption_answer(TelegramId(CHAT), &op, pending));
         d.admit(BOT, &op);
         d.advance(600);
         let r = due(&s).redemptions.remove(0);
@@ -466,7 +477,7 @@ async fn a_crash_at_every_commit_of_a_life() {
         assert_eq!(admitted, A::Admitted);
         let page = d.customers(BOT, "").await.expect("page");
         assert!(page[0].customer == row(CHAT).customer);
-        cut!(s.redemption_answer(TelegramId(CHAT), &op, admitted, Some(row(CHAT))));
+        cut!(s.redemption_answer(TelegramId(CHAT), &op, admitted));
         let c = due(&s).contacts.remove(0);
         let at = c.at_ms;
         let stored = d.contact(signed(&s, c)).await.expect("contact");
@@ -486,6 +497,11 @@ async fn a_crash_at_every_commit_of_a_life() {
         d.advance(600);
         let v = d.action(&id).await.expect("action");
         cut!(s.begin_delivery(&v, 1200));
+        crate::telegram::split::LIMIT.set(2048);
+        drop(s);
+        s = p.open();
+        let Step::Begun { parts } = due(&s).reports.remove(0).step else { panic!("begun") };
+        assert_eq!(parts.len(), 3);
         macro_rules! report {
             () => {{
                 let r = due(&s).reports.remove(0);
@@ -528,6 +544,7 @@ async fn a_crash_at_every_commit_of_a_life() {
             }
             report!();
         }
+        crate::telegram::split::LIMIT.set(4096);
         cut!(s.end_delivery(&id, Step::Done, 1204));
         report!();
         let v = d.action(&id).await.expect("end");
@@ -535,6 +552,23 @@ async fn a_crash_at_every_commit_of_a_life() {
         assert!(matches!(v.results[&1], b::PartResult::Refused { .. }));
         assert!(!d.broken() && !v.contradicted);
         assert!(raw_get(&s, Table::Deliveries).is_empty());
+        d.end(&page[0].customer);
+        let ended = d.customers(BOT, "").await.expect("ended");
+        cut!(s.take_customers(&ended));
+        d.invite(BOT, "2222222222222222", &Private::new(RID), 9000);
+        let row = bot(&d).await;
+        s.set_bridge(RID, row).expect("refresh");
+        let steps = [IntakeStep { update_id: 4, ..start(RID) }, message(CHAT, 5, TEXT)];
+        cut!(s.bridge_intake(Cursor { offset: 6, received_at: 6 }, &steps, &[]));
+        let r = due(&s).redemptions.remove(0);
+        assert_eq!(r.gen, 2);
+        let op = r.op.clone();
+        d.redeem(signed(&s, r)).await.expect("return");
+        d.admit(BOT, &op);
+        d.advance(600);
+        let admitted = d.redeem(signed(&s, due(&s).redemptions.remove(0))).await.expect("answer");
+        cut!(s.redemption_answer(TelegramId(CHAT), &op, admitted));
+        assert_eq!(due(&s).events[0].gen, 2);
     }
 }
 
@@ -547,10 +581,11 @@ async fn stale_answers_and_a_bad_batch_change_nothing() {
     let first = due(&s).events.remove(0);
     let id = first.id();
     let answer = (first.customer, id.clone(), E::Stored);
-    assert!(matches!(s.event_answers(&[answer.clone(), answer.clone()]), Err(Error::Illegal(_))));
+    let later = (answer.0.clone(), b::event_id(BOT, &row(CHAT).context_id.expect("context"), 1, "m:2"), E::Stored);
+    assert!(matches!(s.event_answers(&[later]), Err(Error::Illegal(_))));
     assert!(due(&s).events[0].id() == id);
     s.event_answers(std::slice::from_ref(&answer)).expect("head");
-    assert!(matches!(s.event_answers(&[answer]), Err(Error::Illegal(_))));
+    s.event_answers(&[answer]).expect("already gone");
     counted(&s);
 }
 
@@ -611,7 +646,7 @@ async fn ending_a_told_contact_leaves_a_verifiable_store() {
     let (s, _) = setup(&p).await;
     intake(&s, &[start(CODE)]);
     let op = due(&s).redemptions.remove(0).op;
-    s.redemption_answer(TelegramId(CHAT), &op, A::Admitted, Some(row(CHAT))).expect("admit");
+    s.redemption_answer(TelegramId(CHAT), &op, A::Admitted).expect("admit");
     let c = due(&s).contacts.remove(0);
     s.contact_answer(&c.customer, c.at_ms, b::ContactResult::Stored).expect("stored");
     s.take_customers(&[b::CustomerRow { state: C::Ended, ..row(CHAT) }]).expect("end");
@@ -696,4 +731,227 @@ async fn leaving_without_a_known_name_tells_the_dao_nothing() {
     s.take_customers(&[row(CHAT)]).expect("page");
     intake(&s, &[IntakeStep { update_id: 1, at: 5, ops: vec![IntakeOp::Left(TelegramId(CHAT))] }]);
     assert!(due(&s).contacts.is_empty());
+}
+
+#[tokio::test]
+async fn gone_event_does_not_undo_the_batch() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[row(CHAT), row(CHAT+1)]).expect("page");
+    intake(&s, &[message(CHAT, 1, TEXT), message(CHAT+1, 2, TEXT)]);
+    let batch = due(&s).events.into_iter().map(|e| (e.customer.clone(), e.id(), E::Stored)).collect::<Vec<_>>();
+    s.take_customers(&[b::CustomerRow { state: C::Blocked, ..row(CHAT) }]).expect("block");
+    s.event_answers(&batch).expect("other answer counts");
+    assert!(due(&s).events.is_empty());
+    assert_eq!(due(&s).dropped, 1);
+}
+
+#[tokio::test]
+async fn stale_redemption_answers_do_nothing() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let op = due(&s).redemptions.remove(0).op;
+    s.redemption_answer(TelegramId(CHAT), RID, A::Ended).expect("old operation");
+    assert!(due(&s).redemptions[0].op == op);
+    for _ in 0..2 {
+        s.redemption_answer(TelegramId(CHAT), &op, A::Ended).expect("repeat");
+    }
+}
+
+#[tokio::test]
+async fn admission_preserves_the_page_that_arrived_first() {
+    for (gen, state) in [(1, C::Blocked), (1, C::Ended), (2, C::Active), (1, C::Active)] {
+        let p = Place::new();
+        let (s, _) = setup(&p).await;
+        intake(&s, &[start(CODE), message(CHAT, 2, TEXT)]);
+        let op = due(&s).redemptions.remove(0).op;
+        s.take_customers(&[b::CustomerRow { generation: gen, state, held_until: Some(30), ..row(CHAT) }]).expect("page");
+        s.redemption_answer(TelegramId(CHAT), &op, A::Admitted).expect("admitted");
+        assert!(due(&s).events.is_empty() && due(&s).redemptions.is_empty());
+        let kept = usize::from(gen == 1 && state == C::Active);
+        assert_eq!(s.due(31, "").expect("after hold").events.len(), kept);
+        assert_eq!(due(&s).contacts.len(), kept);
+    }
+}
+
+#[tokio::test]
+async fn operation_covers_invite_code_and_generation() {
+    let mut ids = std::collections::BTreeSet::new();
+    for (invite, code, gen) in [(BOT, CODE, 0), (BOT, CODE, 1), ("1111111111111111", CODE, 0), (BOT, RID, 0)] {
+        let p = Place::new();
+        let (s, d) = setup(&p).await;
+        let mut bot = bot(&d).await;
+        bot.invites[0].invite = invite.into();
+        bot.invites[0].code = Private::new(b::code_hash(&b::decode(code).expect("code")));
+        s.set_bridge(RID, bot).expect("invite");
+        if gen > 0 {
+            s.take_customers(&[b::CustomerRow { generation: gen, state: C::Ended, ..row(CHAT) }]).expect("ended");
+        }
+        intake(&s, &[start(code)]);
+        assert!(ids.insert(due(&s).redemptions.remove(0).op));
+    }
+}
+
+#[tokio::test]
+async fn only_one_begun_can_wait_per_customer() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[row(CHAT), row(CHAT+1)]).expect("page");
+    intake(&s, &[message(CHAT, 1, TEXT), message(CHAT+1, 2, TEXT)]);
+    s.begin_delivery(&view(), 2).expect("first");
+    let later = ActionView { action: CODE.into(), ..view() };
+    assert!(s.begin_delivery(&later, 3).is_err());
+    let other = ActionView { customer: row(CHAT+1).customer, ..later };
+    s.begin_delivery(&other, 3).expect("other");
+}
+
+#[tokio::test]
+async fn stored_parts_survive_a_changed_cut() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[row(CHAT)]).expect("page");
+    intake(&s, &[message(CHAT, 1, TEXT)]);
+    let mut v = view();
+    s.begin_delivery(&v, 2).expect("begin");
+    let Step::Begun { parts } = due(&s).reports.remove(0).step else { panic!("begun") };
+    drop(s);
+    crate::telegram::split::LIMIT.set(2048);
+    let s = p.open();
+    ack(&s);
+    (v.parts, v.next, v.state) = (Some(parts), Some(0), D::Begun);
+    assert_eq!(s.send_part(&v, 0, 3).expect("stored").1.expose().len(), 4096);
+}
+
+#[tokio::test]
+async fn wrong_gen_replaces_the_operation_and_keeps_messages_in_one_commit() {
+    for after in [true, false] {
+        let p = Place::new();
+        let (s, _) = setup(&p).await;
+        let chat = TelegramId(CHAT);
+        intake(&s, &[start(CODE), message(CHAT, 2, TEXT)]);
+        let r = due(&s).redemptions.remove(0);
+        assert_eq!(r.gen, 1);
+        for gen in [0, 1] { assert!(s.wrong_gen(chat, &r.op, gen).is_err()); }
+        s.kill_at(1, after);
+        let crash = catch_unwind(AssertUnwindSafe(|| s.wrong_gen(chat, &r.op, 7)));
+        assert!(crash.is_err_and(|e| e.is::<Killed>()));
+        drop(s);
+        let s = p.open();
+        assert_eq!(due(&s).redemptions[0].gen, if after { 7 } else { 1 });
+        s.wrong_gen(chat, &r.op, 7).expect("retry");
+        let next = due(&s).redemptions.remove(0);
+        assert!(next.gen == 7 && r.op != next.op);
+        s.redemption_answer(chat, &r.op, A::Ended).expect("old");
+        s.redemption_answer(chat, &next.op, A::Admitted).expect("admit");
+        s.wrong_gen(chat, &next.op, 7).expect("gone");
+        assert_eq!(due(&s).events[0].gen, 7);
+        s.check_records().expect("consistent");
+    }
+}
+
+#[tokio::test]
+async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() {
+    use b::{BridgeRefusal as No, Stop::*};
+    for permanent in [No::Conflict, No::Stopped { stop: Ended }, No::Stopped { stop: Displaced },
+        No::Stopped { stop: GenerationOver }, No::Stopped { stop: Earlier }, No::NotFound]
+    {
+        let p = Place::new();
+        let (s, _) = setup(&p).await;
+        s.take_customers(&[row(CHAT)]).expect("page");
+        intake(&s, &[message(CHAT, 1, TEXT)]);
+        s.begin_delivery(&view(), 2).expect("begin");
+        let r = due(&s).reports.remove(0);
+        for stop in [Held { until: 30 }, Paused, Waits, Unknown, Uncertain] {
+            s.begun_refused(&r, &No::Stopped { stop }).expect("wait");
+            assert!(due(&s).reports[0].signed_bytes(RID) == r.signed_bytes(RID));
+        }
+        s.begun_refused(&r, &permanent).expect("end");
+        drop(s);
+        let s = p.open();
+        assert!(raw_get(&s, Table::Deliveries).is_empty() && due(&s).reports.is_empty());
+        assert_eq!(due(&s).conflicts, u64::from(permanent == No::Conflict));
+    }
+}
+
+#[tokio::test]
+async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result() {
+    let mut seed = 7u64;
+    for _ in 0..12 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let operator = seed & 1 == 0;
+        let after = seed & 2 == 0;
+        let late = seed >> 63 == 0;
+        let p = Place::new();
+        let (old, d) = setup(&p).await;
+        intake(&old, &[start(CODE)]);
+        let r = due(&old).redemptions.remove(0);
+        let op = r.op.clone();
+        d.redeem(signed(&old, r)).await.expect("redeem");
+        d.admit(BOT, &op);
+        d.advance(600);
+        old.redemption_answer(TelegramId(CHAT), &op, A::Admitted).expect("customer");
+        d.contact(signed(&old, due(&old).contacts.remove(0))).await.expect("contact");
+        let id = d.reply(&row(CHAT).customer, &"x".repeat(8193), 9000);
+        d.advance(600);
+        old.begin_delivery(&d.action(&id).await.expect("action"), 1200).expect("begin");
+        d.report(signed(&old, due(&old).reports.remove(0))).await.expect("begun");
+        ack(&old);
+        old.send_part(&d.action(&id).await.expect("action"), 0, 1201).expect("sending");
+        let place = Place::new();
+        let mut s = place.create();
+        s.set_bot_name("fiction_bot").expect("name");
+        s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+        d.machine(BOT, KEY, &s.ensure_machine_key().expect("key").public());
+        s.begin_bridge(RID, bot(&d).await).expect("new machine");
+        s.take_customers(&d.customers(BOT, "").await.expect("page")).expect("customers");
+        let v = d.action(&id).await.expect("interrupted");
+        s.kill_at(1, after);
+        let crash = catch_unwind(AssertUnwindSafe(|| s.begin_delivery(&v, 1202)));
+        assert!(crash.is_err_and(|e| e.is::<Killed>()));
+        drop(s);
+        let s = place.open();
+        if !after { s.begin_delivery(&v, 1202).expect("take over"); }
+        assert!(s.send_part(&v, 0, 1203).is_err());
+        assert!(s.part_not_sent(&id, 0).is_err());
+        assert!(due(&s).reports.is_empty() && due(&s).uncertain == [(id.clone(), 0)]);
+        old.part_result(&id, accepted(0), 1202).expect("late result");
+        let acceptance = || d.report(signed(&old, due(&old).reports.remove(0)));
+        if !late { acceptance().await.expect("first"); }
+        if operator {
+            let step = Step::Refused { part: 0, reason: Private::new("not sent") };
+            s.resolve_delivery(&id, step, 1204).expect("operator");
+            let r = due(&s).reports.remove(0);
+            let result = d.report(signed(&s, r)).await.expect("resolution");
+            s.report_answer(&due(&s).reports[0], result).expect("stored");
+        }
+        if late { acceptance().await.expect("late"); }
+        let v = d.action(&id).await.expect("settled");
+        assert!(matches!(v.results[&0], b::PartResult::Accepted { .. }));
+        s.send_part(&v, 1, 1205).expect("next");
+        assert!(due(&s).uncertain.is_empty());
+        s.part_not_sent(&id, 1).expect("retry");
+        drop(s);
+        let s = place.open();
+        let v = ActionView { text: None, ..v };
+        s.send_part(&v, 1, 1206).expect("keep cut");
+        s.check_records().expect("consistent");
+        assert!(!d.broken());
+    }
+}
+
+#[tokio::test]
+async fn late_result_settles_the_last_part_without_another_send() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let mut v = ActionView {
+        state: D::Uncertain, stop: Some(b::Stop::Uncertain), text: None,
+        parts: Some(vec![RID.into()]), next: Some(0), ..view()
+    };
+    s.begin_delivery(&v, 1).expect("take over");
+    v.results.insert(0, b::PartResult::Accepted { reference: "10".into() });
+    (v.next, v.state, v.stop) = (None, D::Done, Some(b::Stop::Ended));
+    s.delivery_results(&v).expect("late result");
+    assert!(due(&s).uncertain.is_empty() && due(&s).reports.is_empty());
+    assert!(raw_get(&s, Table::Deliveries).is_empty());
 }

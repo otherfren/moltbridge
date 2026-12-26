@@ -11,7 +11,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
-| M4 | Store for the bridge mode | built; four changes of the contract follow as M4b |
+| M4 | Store for the bridge mode | built, but for reports the DAO refuses for good and a node that is behind |
 | M5 | `switch --check` | |
 
 Later, with the real calls: `switch`, intake, delivery, admission.
@@ -53,7 +53,7 @@ the DAO has stored is deleted here in the commit that notes its answer.
 
 - **Intake** is one commit with the Telegram offset, as today. A message of a customer becomes an event of the generation
   known then. A `/start` whose code's hash is known becomes a pending redemption; its operation id is the SHA-256 over bot,
-  context id and update id, so a repeated update gives the same. A code that fits nothing leaves nothing.
+  context id, invitation, code hash, `gen` and update id, so a repeated update gives the same. A code that fits nothing leaves nothing.
 - **Caps** are today's: 100 waiting messages or 1 MiB per customer; what is over is counted, not stored.
 - **Answers to events:** `stored`, `duplicate` and `conflict` end an event here. `limit`, `held`, `paused`, `after_earlier`,
   `unknown_customer` and an unknown word leave it. `too_large` and `stale_generation` end it and are counted, as they never pass.
@@ -68,6 +68,22 @@ the DAO has stored is deleted here in the commit that notes its answer.
   are one commit. Opening the store turns `sending` into `uncertain` with its report. A row goes once its end and all its
   reports are stored at the DAO.
 - **A refusal that is only temporary** puts the part back from `sending` to waiting, without a report.
+- **`gen` of a redemption** is 1 for a chat not known, else the last generation plus 1. `wrong_gen` names the one to use next;
+  the row then gets it with a new operation id, in one commit.
+- **After a change of machine** the first part without a result, of a delivery another machine began, comes as `uncertain` and
+  without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
+- **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
+- **`begun` refused:** `conflict`, an end, a displacement, an old generation, and `earlier` delete the row, as nothing
+  was sent; any other refusal leaves it. A conflict is counted for the operator. While a `begun` waits, no other of that customer
+  begins, as a later one ends an earlier one for good.
+- **A later report the DAO refuses for good** is neither dropped silently nor sent for ever. The delivery keeps it with the DAO's
+  word and stops: nothing more of it is sent or reported. `status` names the reply and the word, and an operator command ends it here.
+  Other customers go on; later replies to this one wait until then, or until the DAO itself says the action has ended. An action
+  the DAO calls ended is done with: the row goes at once, with a log line.
+- **A node that is behind.** The operator may point the bridge at another member's node, which can miss the last minutes. So a
+  delivery keeps all its reports until its end is stored. `not_begun` sends them again from `begun` on, `part_before` from that part on,
+  byte for byte. `not_found`, to `begun` too, is asked again. Only when a node that otherwise answers has said such a word for
+  an hour, counted anew after a start, does `not_found` delete the row and do the other two stop the delivery.
 - **An end:** `cancelled` and `customer_left` also over an uncertain part, `done` only with a result for every part.
 - **Beginning the bridge mode** needs an API key mode without unfinished work. What that mode leaves in its tables stays for
   now; `switch` has to delete it.

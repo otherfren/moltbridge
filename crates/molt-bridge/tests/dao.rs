@@ -35,7 +35,7 @@ fn person(n: u32) -> String {
 }
 
 fn redemption(n: u32, i: u32) -> Redemption {
-    Redemption { bot: BOT.into(), op: format!("{n:032x}{i:032x}"), invite: format!("{i:016x}"),
+    Redemption { gen: 1, bot: BOT.into(), op: format!("{n:032x}{i:032x}"), invite: format!("{i:016x}"),
         code: Private::new(format!("{i:064x}")), context: Private::new(n.to_string()) }
 }
 
@@ -108,9 +108,9 @@ fn answer_words_match_the_door() {
     use Stop as S;
     let refusals = [No::NoBridge, No::NotSynced, No::Busy, No::NotYourBot, No::Machine, No::Malformed { why: Private::new("") },
         No::NotFound, No::Conflict, No::Ahead, No::UnknownCustomer, No::NotBegun, No::PartBefore { part: 0 },
-        No::Stopped { stop: S::Ended }];
+        No::Stopped { stop: S::Ended }, No::WrongGen { gen: 1 }];
     assert_eq!(refusals.map(|r| r.to_string()), ["no_bridge", "not_synced", "busy", "not_your_bot", "machine",
-        "malformed", "not_found", "conflict", "ahead", "unknown_customer", "not_begun", "part_before", "stopped"]);
+        "malformed", "not_found", "conflict", "ahead", "unknown_customer", "not_begun", "part_before", "stopped", "wrong_gen"]);
     words(&[A::Pending, A::Admitted, A::Used, A::Ended, A::Expired, A::WrongCode, A::Blocked, A::Declined],
         "pending admitted used ended expired wrong_code blocked declined");
     words(&[E::Stored, E::Duplicate, E::Conflict, E::Limit { retry_after: 1 }, E::TooLarge, E::Held { until: 1 },
@@ -304,13 +304,13 @@ async fn block_and_return_change_generation_and_end_allows_a_new_invitation() {
     assert_eq!(send(&d, vec![event(1, 1), Event { gen: 2, ..event(1, 1) }]).await, [E::StaleGeneration, E::Stored]);
     d.end(&person(1));
     assert_eq!(send(&d, vec![event(1, 2)]).await, [E::UnknownCustomer]);
-    let r = redemption(1, 2);
+    let r = Redemption { gen: 3, ..redemption(1, 2) };
     d.invite(BOT, &r.invite, &r.code, 2000);
     let op = r.op.clone();
     assert_eq!(d.redeem(signed(r, 1)).await, Ok(A::Pending));
     d.admit(BOT, &op);
     d.advance(600);
-    assert_eq!(d.customers(BOT, "").await.expect("customers")[0].gen, 3);
+    assert_eq!(d.customers(BOT, "").await.expect("customers")[0].generation, 3);
 }
 
 #[tokio::test]
@@ -413,7 +413,6 @@ async fn begun_is_fixed_parts_follow_in_order_and_done_needs_firm_results() {
     assert!(d.broken());
     assert_eq!(put(begun(3)).await, Ok(R::Stored));
     assert_eq!(d.report(signed(report(&id, begun(3), 9), 1)).await, Ok(R::Duplicate));
-    assert_eq!(put(begun(2)).await, Err(Refused(No::Conflict)));
     assert_eq!(put(accepted(1)).await, Err(Refused(No::PartBefore { part: 0 })));
     assert!(matches!(put(accepted(3)).await, Err(Refused(No::Malformed { .. }))));
     assert_eq!(put(accepted(0)).await, Ok(R::Stored));
@@ -515,4 +514,100 @@ fn refusal_messages_use_only_the_contract_word() {
     assert_eq!(bad.to_string(), "DAO refused the call - malformed");
     assert_eq!(Refused(No::NoBridge).to_string(), "DAO refused the call - no_bridge");
     assert!(!format!("{bad:?}").contains("test detail"));
+}
+
+#[tokio::test]
+async fn machine_change_hides_text_until_the_first_missing_result() {
+    let d = admitted(1).await;
+    let id = d.reply(&person(1), "reply", 3000);
+    d.advance(600);
+    tell(&d, &id, begun(3)).await.expect("begin");
+    tell(&d, &id, accepted(0)).await.expect("first");
+    d.machine(BOT, "mine", &key(2).public());
+    let v = view(&d, &id).await;
+    assert_eq!((v.state, v.stop, v.next), (DeliveryState::Uncertain, Some(Stop::Uncertain), Some(1)));
+    assert!(v.text.is_none() && v.results.len() == 1);
+    tell(&d, &id, accepted(1)).await.expect("late");
+    let v = view(&d, &id).await;
+    assert_eq!((v.stop, v.next), (None, Some(2)));
+    assert!(!d.broken());
+}
+
+#[tokio::test]
+async fn accepted_beats_the_operators_refusal_in_either_order() {
+    for late in [true, false] {
+        let d = admitted(1).await;
+        let id = d.reply(&person(1), "reply", 3000);
+        d.advance(600);
+        tell(&d, &id, begun(1)).await.expect("begin");
+        d.machine(BOT, "mine", &key(2).public());
+        assert_eq!(view(&d, &id).await.stop, Some(Stop::Uncertain));
+        let mut reports = [signed(report(&id, accepted(0), 2), 1),
+            signed(report(&id, Step::Refused { part: 0, reason: Private::new("not sent") }, 3), 2)];
+        if late { reports.reverse(); }
+        for r in reports { d.report(r).await.expect("result"); }
+        let v = view(&d, &id).await;
+        assert_eq!(v.state, DeliveryState::Done);
+        assert!(v.contradicted && matches!(v.results[&0], PartResult::Accepted { .. }));
+        assert!(!d.broken());
+    }
+}
+
+#[tokio::test]
+async fn different_begun_stops_the_action_for_good() {
+    let d = admitted(1).await;
+    let id = d.reply(&person(1), "reply", 3000);
+    d.advance(600);
+    tell(&d, &id, begun(1)).await.expect("begin");
+    assert_eq!(tell(&d, &id, begun(2)).await, Err(Refused(No::Conflict)));
+    assert!(d.broken());
+    let v = view(&d, &id).await;
+    assert!(v.contradicted && v.stop == Some(Stop::Ended));
+    assert!(d.actions(BOT, None).await.expect("actions").is_empty());
+    assert_eq!(tell(&d, &id, begun(1)).await, Err(Refused(No::Conflict)));
+}
+
+#[tokio::test]
+async fn out_of_order_begun_breaks_the_rules() {
+    let d = admitted(1).await;
+    d.reply(&person(1), "first", 3000);
+    let id = d.reply(&person(1), "second", 3000);
+    d.advance(600);
+    assert_eq!(tell(&d, &id, begun(1)).await, Err(Refused(No::Stopped { stop: Stop::Earlier })));
+    assert!(d.broken());
+}
+
+#[tokio::test]
+async fn later_begun_expires_an_unbegun_reply_of_the_same_customer() {
+    let d = admitted(2).await;
+    let old = d.reply(&person(1), "first", 4000);
+    let other = d.reply(&person(2), "other", 4000);
+    d.block(&person(1));
+    d.bring_back(&person(1));
+    d.advance(600);
+    let id = d.reply(&person(1), "second", 4000);
+    d.advance(600);
+    tell(&d, &id, begun(1)).await.expect("begin");
+    assert_eq!(view(&d, &old).await.state, DeliveryState::Expired);
+    assert_eq!(view(&d, &other).await.state, DeliveryState::Waiting);
+    assert_eq!(tell(&d, &old, begun(1)).await, Err(Refused(No::Stopped { stop: Stop::Ended })));
+}
+
+#[tokio::test]
+async fn wrong_gen_keeps_the_invite_and_stores_nothing() {
+    let d = admitted(1).await;
+    d.end(&person(1));
+    let row = &d.customers(BOT, "").await.expect("ended")[0];
+    assert_eq!((row.state, row.generation), (CustomerState::Ended, 1));
+    let r = redemption(1, 2);
+    d.invite(BOT, &r.invite, &r.code, 3000);
+    let op = r.op.clone();
+    assert_eq!(d.redeem(signed(r, 1)).await, Err(Refused(No::WrongGen { gen: 2 })));
+    assert_eq!(d.bots().await.expect("bots").bots[0].invites.len(), 1);
+    let corrected = Redemption { gen: 2, ..redemption(1, 2) };
+    assert_eq!(d.redeem(signed(corrected, 1)).await, Ok(A::Pending));
+    assert_eq!(d.redeem(signed(redemption(1, 2), 1)).await, Err(Refused(No::Conflict)));
+    d.admit(BOT, &op);
+    d.advance(600);
+    assert_eq!(d.customers(BOT, "").await.expect("returned")[0].generation, 2);
 }

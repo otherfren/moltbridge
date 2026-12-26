@@ -78,51 +78,52 @@ fn invalid_records_are_never_signed() {
     };
     for context in ["0", "+1", "-0", "01", " 7", "9223372036854775808"] {
         bad(0, "context", json!(context));
-        bad(1, "context", json!(context));
+        bad(2, "context", json!(context));
     }
+    bad(0, "gen", json!(0));
     bad(0, "code", json!("A".repeat(64)));
     bad(0, "op", json!("a".repeat(63)));
     bad(0, "invite", json!(""));
-    bad(1, "name", json!("é".repeat(513)));
-    bad(1, "username", json!(""));
-    bad(1, "username", json!("a".repeat(65)));
-    bad(3, "customer", json!("0".repeat(16)));
-    bad(3, "gen", json!(0));
-    bad(5, "gen", json!(1));
-    bad(5, "edits", Value::Null);
-    bad(3, "edits", rows[3]["event_id"].clone());
+    bad(2, "name", json!("é".repeat(513)));
+    bad(2, "username", json!(""));
+    bad(2, "username", json!("a".repeat(65)));
+    bad(4, "customer", json!("0".repeat(16)));
+    bad(4, "gen", json!(0));
+    bad(6, "gen", json!(1));
+    bad(6, "edits", Value::Null);
+    bad(4, "edits", rows[4]["event_id"].clone());
     for id in ["m:0", "m:01", "m:4294967296", "m:1:", "other"] {
-        bad(3, "provider_event", json!(id));
+        bad(4, "provider_event", json!(id));
     }
     for id in ["e:17:0:1", "e:17:1:01", "e:17:1", "e:17:1:2:3"] {
-        bad(5, "provider_event", json!(id));
+        bad(6, "provider_event", json!(id));
     }
-    bad(3, "omitted", json!("unknown"));
-    bad(3, "text", Value::Null);
-    bad(3, "text", json!(""));
-    bad(3, "text", json!("x".repeat(65537)));
-    bad(3, "reply_to", json!({"to":"message", "reference":"a b"}));
-    bad(3, "reply_to", json!({"to":"event", "event":"x"}));
-    let file = &rows[5]["record"]["files"][0];
-    bad(5, "files", json!(vec![file; 9]));
+    bad(4, "omitted", json!("unknown"));
+    bad(4, "text", Value::Null);
+    bad(4, "text", json!(""));
+    bad(4, "text", json!("x".repeat(65537)));
+    bad(4, "reply_to", json!({"to":"message", "reference":"a b"}));
+    bad(4, "reply_to", json!({"to":"event", "event":"x"}));
+    let file = &rows[6]["record"]["files"][0];
+    bad(6, "files", json!(vec![file; 9]));
     for field in ["mime", "name", "sha256"] {
         let mut changed = file.clone();
         changed[field] = json!("");
-        bad(5, "files", json!([changed]));
+        bad(6, "files", json!([changed]));
     }
-    bad(6, "step", json!({"step":"begun", "parts":[]}));
-    bad(6, "step", json!({"step":"begun", "parts":vec![rid; 1025]}));
-    bad(6, "step", json!({"step":"begun", "parts":["bad"]}));
-    bad(7, "step", json!({"step":"accepted", "part":1024, "reference":"1"}));
-    bad(7, "step", json!({"step":"accepted", "part":1, "reference":"x".repeat(129)}));
-    bad(8, "step", json!({"step":"refused", "part":0, "reason":"x".repeat(257)}));
-    bad(9, "step", json!({"step":"uncertain", "part":1024, "reason":""}));
+    bad(7, "step", json!({"step":"begun", "parts":[]}));
+    bad(7, "step", json!({"step":"begun", "parts":vec![rid; 1025]}));
+    bad(7, "step", json!({"step":"begun", "parts":["bad"]}));
+    bad(8, "step", json!({"step":"accepted", "part":1024, "reference":"1"}));
+    bad(8, "step", json!({"step":"accepted", "part":1, "reference":"x".repeat(129)}));
+    bad(9, "step", json!({"step":"refused", "part":0, "reason":"x".repeat(257)}));
+    bad(10, "step", json!({"step":"uncertain", "part":1024, "reason":""}));
 }
 
 #[test]
 fn every_omitted_word_can_stand_alone() {
     let v = vectors();
-    let mut r = v["signed"][3]["record"].clone();
+    let mut r = v["signed"][4]["record"].clone();
     r["text"] = Value::Null;
     for word in v["omitted_words"].as_array().expect("omitted words") {
         r["omitted"] = word.clone();

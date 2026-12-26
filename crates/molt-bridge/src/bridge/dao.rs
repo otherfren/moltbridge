@@ -42,6 +42,8 @@ pub enum BridgeRefusal {
     NotFound,
     #[error("conflict")]
     Conflict,
+    #[error("wrong_gen")]
+    WrongGen { gen: u32 },
     #[error("ahead")]
     Ahead,
     #[error("unknown_customer")]
@@ -143,7 +145,8 @@ pub struct CustomerRow {
     pub context_id: Option<String>,
     /// The chat id, once a contact told it.
     pub context: Option<Private>,
-    pub gen: u32,
+    #[serde(alias = "gen")]
+    pub generation: u32,
     pub state: CustomerState,
     pub held_until: Option<u64>,
 }
