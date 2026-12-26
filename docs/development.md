@@ -95,4 +95,6 @@ Runs of `bbf582f` on a shared machine, load 16 to 20. File / payload is after th
 | 100 MB | 23,945 | 1.75, 2.29 | 0.5 ms | 7 ms | 0.6 s | 30 ms | 41 MB |
 | 1024 MB | 252,233 | 1.72, 2.33 | 4 ms | 6 ms | 10 s | 1.2 s | 167 MB |
 
-`status` reads an entry for each unfinished message, so it grows with them. Neither 1 GB of closed messages nor 10 GB has been measured.
+The 167 MB come from making the index anew: a second run, with a load up to 35, peaked at 25 MB filling, 32 MB running and
+166 MB making the index, which took 26 s. `status` reads an entry for each unfinished message, so it grows with them: 0.7 to 1.2 s
+in three runs at 1 GB. Neither 1 GB of closed messages nor 10 GB has been measured.
