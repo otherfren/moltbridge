@@ -26,6 +26,9 @@ pub(super) struct Delivery {
     /// Seats that hold what comes before the next part, of how many it takes.
     #[serde(default)]
     seats: Option<(u32, u32)>,
+    /// The end is of this bridge's own making, not the operator's.
+    #[serde(default)]
+    settled: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,6 +185,7 @@ impl Delivery {
         let p: Option<Person> = tx.get(Table::People, self.customer.as_bytes())?;
         let left = p.and_then(|p| p.contact).is_some_and(|c| !c.reachable);
         self.ended = true;
+        self.settled = true;
         self.report(b, if left { Step::CustomerLeft } else { Step::Cancelled }, at)
     }
 
@@ -254,7 +258,7 @@ impl Store {
             let mut d = Delivery {
                 action: v.action.clone(), customer: v.customer.clone(), gen: v.gen, ended: false,
                 parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None,
-                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None,
+                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false,
             };
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
@@ -293,13 +297,19 @@ impl Store {
             d.known |= v.parts.is_some();
             d.heard(v.stop);
             // neither sent nor ended by this copy
-            if d.foreign(b, v) && d.stopped.is_none() && !d.ended {
+            let foreign = d.foreign(b, v);
+            if foreign && d.ended && d.settled && d.stopped.is_none() && d.stored < d.reports.len() {
+                // its own end, not told yet, would end what the other copy delivers
+                d.reports.pop();
+                (d.ended, d.settled) = (false, false);
+            }
+            if foreign && d.stopped.is_none() && !d.ended {
                 d.stopped = Some("contradicts".into());
                 d.since = None;
                 return d.save(tx);
             }
             // no leave for the first part in time: it never leaves
-            let late = d.unsent() && v.parts.is_some() && v.until.is_some_and(|t| t <= at);
+            let late = d.unsent() && v.state == D::Begun && v.results.is_empty() && v.until.is_some_and(|t| t <= at);
             if lasting(v.stop) || (late && d.stopped.is_none()) {
                 d.give_up(tx, b, at)?;
                 return d.save(tx);

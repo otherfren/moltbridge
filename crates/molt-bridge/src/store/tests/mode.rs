@@ -1945,3 +1945,55 @@ async fn a_first_part_that_surely_did_not_leave_is_still_bound_by_the_time() {
         assert!(matches!(head(&s).step, Step::Cancelled));
     }
 }
+
+#[tokio::test]
+async fn the_time_ends_nothing_the_dao_knows_more_of() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    drop(s);
+    let path = p.data.with_extension("archive");
+    backup::make(&p.data, &p.key, &path).expect("backup");
+    let s = p.open();
+    s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    drop(s);
+    // the store of before the first part comes back
+    let dest = p.data.with_extension("restore");
+    backup::restore(&dest, &p.key, &path, false).expect("restore");
+    let s = Store::open(&dest, &p.key).expect("open");
+    let v = a.action(&id).await.expect("one part told");
+    s.delivery_results(&v, 9001).expect("view");
+    assert!(due(&s).reports.is_empty());
+    s.send_part(&v, 1, 9001).expect("goes on");
+
+    // two different begun wait for the operator, whatever the time
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let v = ActionView { state: D::Uncertain, stop: Some(Stop::Contradicts), ..a.action(&id).await.expect("begun") };
+    s.delivery_results(&v, 9001).expect("view");
+    assert_eq!(due(&s).stopped, [(id.clone(), "contradicts".to_owned())]);
+    assert!(due(&s).reports.is_empty());
+}
+
+#[tokio::test]
+async fn an_end_of_its_own_making_is_taken_back_when_another_begun_counts() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let own = a.action(&id).await.expect("begun");
+    s.delivery_results(&own, 9001).expect("late");
+    assert!(matches!(head(&s).step, Step::Cancelled));
+    let by = own.begun.clone().expect("named");
+    let copy = ActionView { begun: Some(b::BegunBy { at: by.at + 1, ..by }), stop: Some(Stop::GenerationOver), ..own };
+    s.delivery_results(&copy, 9002).expect("view");
+    assert_eq!(due(&s).stopped, [(id.clone(), "contradicts".to_owned())]);
+    assert!(due(&s).reports.is_empty());
+    s.check_records().expect("valid");
+    // the operator's own end stays
+    s.drop_delivery(&id).expect("by hand");
+    s.delivery_results(&copy, 9003).expect("view");
+    assert!(matches!(head(&s).step, Step::Cancelled));
+}
