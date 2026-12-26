@@ -340,6 +340,10 @@ impl FakeDao {
         self.state().faults.push_back(error);
     }
 
+    pub(super) fn takes(&self, key: &str) -> bool {
+        self.state().key == key
+    }
+
     pub fn calls(&self) -> Vec<Call> {
         self.state().calls.clone()
     }
