@@ -269,6 +269,31 @@ async fn a_round_opens_only_heads_in_turn() {
     assert_eq!(small, reads(100).await);
 }
 
+#[tokio::test]
+async fn making_the_index_anew_counts_the_bridges_rows_and_leaves_them_as_they_are() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&(1..=3).map(row).collect::<Vec<_>>()).expect("page");
+    intake(&s, &(1..=6).map(|i| message(1 + i % 3, i, TEXT)).collect::<Vec<_>>());
+    let before = Table::BRIDGE.map(|t| raw_get(&s, t));
+    assert!(before[..3].iter().all(|rows| !rows.is_empty()));
+    let rows = |t| raw_get(&s, t).len() as u64;
+    // every row for its size, and messages and answers once more for what they say
+    let all = Table::records(true).map(rows).sum::<u64>() + rows(Table::Inbox) + rows(Table::Outbox);
+    let tx = begin_write(&s.db).expect("write");
+    tx.delete_table(definition(Table::Totals)).expect("drop");
+    tx.commit().expect("commit");
+    drop(s);
+    let mut last = (0, 0);
+    let s = Store::open_with(&p.data, &p.key, &mut |done, total| {
+        last = (done, total);
+        true
+    }).expect("open");
+    assert_eq!(last, (all, all));
+    assert!(before == Table::BRIDGE.map(|t| raw_get(&s, t)));
+    counted(&s);
+}
+
 use b::{ActionView, DeliveryState as D, ReportResult as R, ReportTold, Step};
 
 fn told(result: R) -> ReportTold {
