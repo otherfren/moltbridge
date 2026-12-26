@@ -127,6 +127,34 @@ fn a_reference_too_many_or_changed_is_a_mismatch() {
 }
 
 #[test]
+fn a_stopped_rebuild_leaves_no_index() {
+    let p = Place::new();
+    let s = p.create();
+    open_request(&s);
+    s.store_answer(&answer("a", &["part"])).expect("answer");
+    s.commit_batch(40, &(12..40).map(|i| msg(i, TEXT)).collect::<Vec<_>>()).expect("batch");
+    let tx = begin_write(&s.db).expect("write");
+    tx.delete_table(definition(Table::Totals)).expect("drop");
+    tx.commit().expect("commit");
+    drop(s);
+    // in the second pass, in the one over the sizes, and at once
+    let mut all = u64::MAX;
+    for share in [10, 2, 1] {
+        let mut asked = Vec::new();
+        let stopped = Store::open_with(&p.data, &p.key, &mut |done, total| {
+            all = total;
+            asked.push(done);
+            done <= total - total / share
+        });
+        assert!(matches!(stopped, Err(Error::Stopped)));
+        assert_eq!(asked.last(), Some(&(all - all / share + 1)), "went on");
+        let db = redb::Database::open(p.data.join(DB_FILE)).expect("database");
+        assert!(db.begin_read().expect("read").open_table(definition(Table::Totals)).is_err(), "half an index");
+    }
+    p.open().assert_index();
+}
+
+#[test]
 fn index_mismatch_does_not_stop_backup() {
     let p = Place::new();
     let s = p.create();

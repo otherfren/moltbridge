@@ -197,6 +197,7 @@ fn rebuild_child() {
         if stop && done * 10 > total * 9 {
             std::process::abort();
         }
+        true
     }).expect("open");
     assert!(last.0 == last.1 && last.0 > 0, "{last:?}");
     println!("peak={}", peak());

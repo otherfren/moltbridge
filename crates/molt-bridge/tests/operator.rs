@@ -665,49 +665,13 @@ async fn a_second_instance_is_refused_and_a_stale_socket_replaced() {
     assert_eq!(fs::read(b.socket()).expect("kept"), b"a file");
 }
 
-/// As the first process of a container a signal without a handler would be ignored.
-#[tokio::test]
-async fn a_stop_during_the_opening_of_the_store_ends_with_0() {
-    use molt_bridge::store::{Customer, CustomerState, NewMessage, Private, Profile, Store, TelegramId};
-    let mut b = Bench::new().await;
-    b.setup().await;
-    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
-    let text = "x".repeat(4000);
-    for chat in 1..=60 {
-        let profile = Profile { first_name: Private::new("Test"), last_name: None, username: None };
-        store.add_customer(&Customer { user_id: TelegramId(chat), state: CustomerState::Active, profile }).expect("add");
-        let batch: Vec<_> = (1..=80).map(|n| NewMessage {
-            update_id: 100 * chat + n, chat_id: TelegramId(chat), message_id: n, date: 1_800_000_000, edit_date: None,
-            reply_to: None, text: Some(Private::new(text.clone())), omitted: None,
-        }).collect();
-        store.commit_batch(100 * chat + 81, &batch).expect("batch");
-    }
-    drop(store);
-    let db = redb::Database::open(b.path("data/bridge.redb")).expect("open");
-    let tx = db.begin_write().expect("write");
-    tx.delete_table(redb::TableDefinition::<&[u8], &[u8]>::new("refs")).expect("drop");
-    tx.commit().expect("commit");
-    db.close().expect("close");
-
-    let mut run = b.spawn("run.log", &["run"]);
-    // it locks the store first, then makes the index
-    let pid = format!(" {} ", run.child.id());
-    until("locked", || fs::read_to_string("/proc/locks").expect("locks").contains(&pid)).await;
-    run.signal(Signal::TERM);
-    assert_eq!(run.code(Duration::from_secs(20)).await, 0, "{}", run.log());
-    assert!(!run.log().contains("event=ready"), "too late:\n{}", run.log());
-    assert!(b.telegram.polls().is_empty() && b.door.submits().is_empty());
-    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
-}
-
-#[tokio::test]
-async fn a_stop_before_the_config_is_read_ends_with_0() {
-    let mut b = Bench::new().await;
-    b.setup().await;
-    let config = fs::read(b.path("config.toml")).expect("config");
-    fs::remove_file(b.path("config.toml")).expect("remove");
+/// `run`, asked to end before it could read its config, and then given it.
+async fn stopped_before_its_config(b: &Bench) -> String {
+    let path = b.path("config.toml");
+    let config = fs::read(&path).expect("config");
+    fs::remove_file(&path).expect("remove");
     // a read of it waits for the writer
-    assert!(Command::new("mkfifo").arg(b.path("config.toml")).status().expect("mkfifo").success());
+    assert!(Command::new("mkfifo").arg(&path).status().expect("mkfifo").success());
     let mut run = b.spawn("run.log", &["run"]);
     let status = format!("/proc/{}/status", run.child.id());
     until("a handler for SIGTERM", || {
@@ -716,9 +680,38 @@ async fn a_stop_before_the_config_is_read_ends_with_0() {
         u64::from_str_radix(caught.trim(), 16).expect("mask") & (1 << 14) != 0
     }).await;
     run.signal(Signal::TERM);
-    fs::write(b.path("config.toml"), config).expect("write");
+    fs::write(&path, &config).expect("write");
     assert_eq!(run.code(Duration::from_secs(20)).await, 0, "{}", run.log());
+    fs::remove_file(&path).expect("remove");
+    fs::write(&path, config).expect("write");
     assert!(!run.log().contains("event=ready"), "too late:\n{}", run.log());
+    assert!(b.telegram.polls().is_empty() && b.door.submits().is_empty());
+    run.log()
+}
+
+/// As the first process of a container a signal without a handler would be ignored.
+#[tokio::test]
+async fn a_stop_before_the_config_is_read_ends_with_0() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    assert_eq!(stopped_before_its_config(&b).await, "level=info event=stopped\n");
+}
+
+#[tokio::test]
+async fn a_stop_cuts_the_making_of_the_index_short() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let db = redb::Database::open(b.path("data/bridge.redb")).expect("open");
+    let tx = db.begin_write().expect("write");
+    tx.delete_table(redb::TableDefinition::<&[u8], &[u8]>::new("totals")).expect("drop");
+    tx.commit().expect("commit");
+    db.close().expect("close");
+
+    let log = stopped_before_its_config(&b).await;
+    assert!(log.starts_with("level=info event=making_index_stopped done=") && log.lines().count() == 1, "{log}");
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "made anew at the next start");
+    b.start("again.log").await.stop().await;
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
 }
 
 #[tokio::test]

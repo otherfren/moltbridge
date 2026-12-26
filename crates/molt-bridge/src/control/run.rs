@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,15 +44,27 @@ fn indexing(now: Instant, next: &mut Instant, done: u64, total: u64) -> Option<l
 
 /// `None` before the setup.
 pub(super) fn open(config: &Config) -> Done<Option<Store>> {
+    open_unless(config, &AtomicBool::new(false))
+}
+
+/// Also `None` if `stop` cut the making of the index short.
+fn open_unless(config: &Config, stop: &AtomicBool) -> Done<Option<Store>> {
     let mut next = Instant::now() + PROGRESS;
+    let mut reached = (0, 0);
     let mut progress = |done, total| {
         if let Some(line) = indexing(Instant::now(), &mut next, done, total) {
             line.write();
         }
+        reached = (done, total);
+        !stop.load(Ordering::Relaxed)
     };
     match Store::open_with(&config.data_dir, &config.key_file, &mut progress) {
         Ok(store) => Ok(Some(store)),
         Err(store::Error::Missing) => Ok(None),
+        Err(store::Error::Stopped) => {
+            log::info("making_index_stopped").with("done", reached.0).with("total", reached.1).write();
+            Ok(None)
+        }
         Err(store::Error::Io(_)) if !config.key_file.exists() => {
             Err(missing_key())
         }
@@ -139,8 +152,28 @@ impl Signals {
     }
 }
 
+/// On another thread, as the runtime hears no signal while this one works.
+async fn open_heard(config: &Config, signals: &mut Signals) -> Done<Option<Store>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (config, asked) = (config.clone(), stop.clone());
+    let mut opening = tokio::task::spawn_blocking(move || open_unless(&config, &asked));
+    let opened = tokio::select! {
+        biased;
+        () = signals.ended() => {
+            stop.store(true, Ordering::Relaxed);
+            opening.await
+        }
+        opened = &mut opening => opened,
+    };
+    opened.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
 async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Signals) -> Done<()> {
-    let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
+    let store = match open_heard(&config, signals).await? {
+        Some(store) => store,
+        None if signals.asked => return Ok(()),
+        None => return Err(Fail::operator("No bridge here yet: run setup first.")),
+    };
     let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
         return Err(unfinished());
@@ -157,7 +190,7 @@ async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Sig
 
     let bridge = Arc::new(bridge(config, store, bot)?);
     // the runtime sees a signal only once it waits
-    if tokio::time::timeout(Duration::from_millis(1), signals.ended()).await.is_ok() {
+    if signals.asked || tokio::time::timeout(Duration::from_millis(1), signals.ended()).await.is_ok() {
         log::info("stopped").write();
         return Ok(());
     }

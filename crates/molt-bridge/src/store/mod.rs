@@ -45,6 +45,8 @@ pub enum Error {
     Locked,
     #[error("store already exists")]
     Exists,
+    #[error("stopped while making the index")]
+    Stopped,
     #[error("no store in the data directory")]
     Missing,
     #[error("store schema {found}, this build knows {known}")]
@@ -82,7 +84,7 @@ impl Error {
             Error::Inconsistent | Error::Backup(_) | Error::KeyFile(_) | Error::DataDir(_) => true,
             Error::Exists | Error::Missing | Error::Schema { .. } => true,
             Error::Unseal(_) | Error::Malformed(_) | Error::OtherBot | Error::OtherDoorKey => true,
-            Error::Random | Error::Locked | Error::Unknown(_) | Error::Illegal(_) | Error::Stale(_) => false,
+            Error::Random | Error::Locked | Error::Stopped | Error::Unknown(_) | Error::Illegal(_) | Error::Stale(_) => false,
         }
     }
 }

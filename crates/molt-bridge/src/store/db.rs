@@ -133,11 +133,12 @@ impl Store {
 
     /// Opens an existing store. Parts left in `sending` become uncertain.
     pub fn open(data_dir: &Path, key_file: &Path) -> Result<Self> {
-        Self::open_with(data_dir, key_file, &mut |_, _| {})
+        Self::open_with(data_dir, key_file, &mut |_, _| true)
     }
 
-    /// The same. `progress` hears of the rows done and of all, while it makes the index anew.
-    pub fn open_with(data_dir: &Path, key_file: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<Self> {
+    /// The same. `progress` hears of the rows done and of all, while it makes the index anew. False ends that
+    /// with [`Error::Stopped`], and the store stays as it was.
+    pub fn open_with(data_dir: &Path, key_file: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Self> {
         let path = data_dir.join(DB_FILE);
         if !path.try_exists()? {
             return Err(Error::Missing);
@@ -157,7 +158,7 @@ impl Store {
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
-        Self::start_with(sealer, db, lock, &mut |_, _| {})
+        Self::start_with(sealer, db, lock, &mut |_, _| true)
     }
 
     fn start_with(sealer: Sealer, db: Database, lock: Lock, progress: index::Progress) -> Result<Self> {
@@ -185,16 +186,16 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn sum_rows(&self) -> Result<u64> {
-        Self::bytes(&self.db.begin_read()?, &mut || {})
+        Self::bytes(&self.db.begin_read()?, &mut || Ok(()))
     }
 
-    fn bytes(tx: &redb::ReadTransaction, step: &mut dyn FnMut()) -> Result<u64> {
+    fn bytes(tx: &redb::ReadTransaction, step: &mut dyn FnMut() -> Result<()>) -> Result<u64> {
         let mut bytes = 0;
         for t in Table::ALL {
             for row in tx.open_table(definition(t))?.iter()? {
                 let (k, v) = row?;
                 bytes += (k.value().len() + v.value().len()) as u64;
-                step();
+                step()?;
             }
         }
         Ok(bytes)
@@ -227,7 +228,7 @@ impl Store {
         let meta = tx.open_table(definition(Table::Meta))?;
         let key = |id| sealer.record_key(Table::Meta, id);
         let keys: Option<Vec<DoorKey>> = read_one(&sealer, Table::Meta, &meta, &key(DOOR_KEYS))?;
-        let payload = Self::bytes(&tx, &mut || {})?;
+        let payload = Self::bytes(&tx, &mut || Ok(()))?;
         Ok(Snapshot {
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),
