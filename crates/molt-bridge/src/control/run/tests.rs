@@ -174,4 +174,15 @@ async fn switch_check_observes_disk_pause_without_changing_it() {
     let report = b.clone().answer(Request::SwitchCheck { key: None }).await;
     assert_eq!(report["checks"][0]["detail"], "paused - disk");
     assert_eq!(*b.storage_state.lock().expect("storage"), crate::control::storage::State::Ok);
+
+    // a running bridge resumes later than a stopped one starts: `switch` runs stopped
+    use crate::control::storage::{Reason, State};
+    let mut b = Arc::into_inner(b).expect("alone");
+    b.disk = |_| Some((72 * MB, 1000 * MB));
+    *b.storage_state.lock().expect("storage") = State::Paused(Reason::Disk);
+    let b = Arc::new(b);
+    assert_eq!(b.storage().state, State::Paused(Reason::Disk));
+    let report = b.clone().answer(Request::SwitchCheck { key: None }).await;
+    assert_ne!(report["checks"][0]["detail"], "paused - disk", "{report}");
+    assert_eq!(*b.storage_state.lock().expect("storage"), State::Paused(Reason::Disk));
 }

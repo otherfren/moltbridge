@@ -348,6 +348,10 @@ pub(super) fn same_customers(
         parts.push(format!("{missing} of this store missing or blocked otherwise at the DAO"));
     }
     match (strangers.is_empty(), missing) {
+        // each customer once: a second row of one would be judged differently by the commit
+        (true, 0) if !there.windows(2).all(|pair| pair[0].customer < pair[1].customer) => {
+            Err("the DAO's list names a customer twice or out of order".into())
+        }
         (true, 0) => Ok(()),
         (false, 0) => Err(format!("{} - the DAO ends them, or export again", parts[0])),
         _ => Err(format!("{} - export again", parts.join(", "))),
@@ -534,6 +538,12 @@ mod tests {
         let row = |customer: &str| CustomerRow {
             customer: customer.into(), context_id: None, context: None, generation: 1, held_until: None, state: C::Active,
         };
+        // a customer the DAO names twice: the later row would undo the earlier in the commit
+        let ended = |customer: &str| CustomerRow { state: C::Ended, ..row(customer) };
+        same_customers(&bot, "42", &[], &[ended("00112233445566aa"), ended("00112233445566ff")]).expect("in order");
+        for rows in [[ended("00112233445566aa"), ended("00112233445566aa")], [ended("00112233445566ff"), ended("00112233445566aa")]] {
+            assert_eq!(same_customers(&bot, "42", &[], &rows).expect_err("twice"), "the DAO's list names a customer twice or out of order");
+        }
         let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("7314159265")]).expect_err("strangers");
         assert_eq!(said, "2 at the DAO not in this store - the DAO ends them, or export again");
         let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("00112233445566ff")]).expect_err("strangers");

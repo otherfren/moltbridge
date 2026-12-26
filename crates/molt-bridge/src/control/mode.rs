@@ -273,13 +273,7 @@ pub(super) async fn asked(
             None => break,
         }
     }
-    if !in_order(&rows) { return Err(Fail::new("customer list not in order")); }
     Ok((bots.rid, row, rows))
-}
-
-/// Each customer once: a second row of one would be judged differently by the comparison and the commit.
-fn in_order(rows: &[bridge::CustomerRow]) -> bool {
-    rows.windows(2).all(|pair| pair[0].customer < pair[1].customer)
 }
 
 pub(super) fn refused(e: bridge::Error) -> Fail {
@@ -372,17 +366,6 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_customer_named_twice_is_no_list_to_switch_on() {
-        let row = |customer: &str, state| bridge::CustomerRow {
-            customer: customer.into(), context_id: None, context: None, generation: 1, held_until: None, state,
-        };
-        use bridge::CustomerState::{Active, Ended};
-        assert!(in_order(&[]) && in_order(&[row("0a", Active), row("0b", Ended)]));
-        assert!(!in_order(&[row("0a", Ended), row("0a", Active)]));
-        assert!(!in_order(&[row("0b", Active), row("0a", Active)]));
-    }
 
     #[test]
     fn the_old_key_is_refused_by_name() {

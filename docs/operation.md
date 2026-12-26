@@ -86,7 +86,8 @@ carries messages. The move goes one way. The steps:
    API key mode stored, with its API key. With a very large store this can take some minutes.
 6. `status` shows `old key`: have the members revoke that key in the DAO. If it also shows
    `api mode  tables kept`, the bridge found unfinished work in the old data and left it; it runs on
-   and tries again at each start.
+   and tries again at each start. If the start ends with `Another DAO answers at the door`, correct
+   `door` in the config and start again.
 
 To go back before step 5: empty the data directory, `restore` the backup, start once with
 `run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from

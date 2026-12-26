@@ -60,7 +60,8 @@ impl Saved {
                 (*have, *part) = (most, 0.0);
             }
         };
-        add(&mut calls.polls, &mut self.parts.0, b.polls_per_min);
+        // with no poll at all a new budget would never be heard
+        add(&mut calls.polls, &mut self.parts.0, b.polls_per_min.max(1));
         add(&mut calls.checks, &mut self.parts.1, b.checks_per_min);
     }
 }
@@ -104,6 +105,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             let budgets = self.told.unwrap_or(UNTOLD);
             // one poll every round: at most half of what comes in goes to rounds that find nothing
             let least = pace.minute.mul_f64(8.0 / 3.0 / f64::from(budgets.polls_per_min.max(1)));
+            // a key the DAO takes no more: the messenger is not this machine's to read, whichever call said so
+            if matches!(ended, Err(Halt::Dao(b::Error::Refused(No::InvalidKey)))) {
+                self.store.unlisted();
+                if self.former { return Err(Halt::Former); }
+            }
             let pause = match ended {
                 Err(halt @ (Halt::Store(_) | Halt::OtherDao | Halt::NoKey | Halt::Former)) => return Err(halt),
                 _ if stopping.get() => return Ok(()),

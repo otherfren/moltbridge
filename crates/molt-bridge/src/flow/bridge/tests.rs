@@ -490,12 +490,15 @@ async fn an_imported_customer_is_known_once_it_writes_and_the_list_is_read_on() 
     w.pass(600);
     let mut none = |_| {};
     let mut calls = Calls { polls: 2, checks: 0 };
+    // as after a start: the messenger waits for the list's end
+    w.store.unlisted();
     assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_none());
-    assert!(!w.store.bridge().expect("bridge").synced);
+    assert!(!w.store.bridge().expect("bridge").synced && !w.store.listed());
     for whole in [false, true] {
         calls.polls = 1;
         assert_eq!(r.sync(&mut calls, &mut none).await.expect("sync").is_some(), whole);
         assert_eq!(w.store.bridge().expect("bridge").synced, whole);
+        assert_eq!(w.store.listed(), whole);
     }
     // one look at the bot's row beside the one that made this world
     assert_eq!((w.calls(Call::Bots), w.calls(Call::Customers)), (2, 3));
@@ -675,6 +678,7 @@ async fn a_machine_the_dao_no_longer_names_sends_no_part_and_still_reports() {
     w.says(0, "Thanks.");
     let events = w.turn(&mut r).await;
     assert!(events.contains(&Event::Odd { what: "bot", why: "another machine is named" }));
+    assert!(!w.store.listed());
     for _ in 0..3 {
         w.pass(60);
         w.turn(&mut r).await;
@@ -702,6 +706,7 @@ async fn a_machine_that_changes_between_two_parts_stops_the_old_one_at_the_look(
         r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round");
     }
     assert!(events.contains(&Event::Odd { what: "bot", why: "another machine is named" }));
+    assert!(!w.store.listed());
     assert_eq!(w.out.count(), 1);
     let row = w.store.deliveries().expect("rows").into_iter().find(|d| d.action == id).expect("row");
     assert_eq!(row.next, Some(1));
@@ -759,6 +764,35 @@ async fn a_former_machine_stops_what_the_dao_hears_no_more() {
         w.store.drop_delivery(&due.stopped[0].0).expect("settled");
         assert!(w.store.deliveries().expect("rows").is_empty() && w.store.due(w.now.get(), "").expect("due").reports.is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_key_refused_at_any_call_ends_the_reading_and_a_budget_of_none_still_asks() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.reply(&mut r, 0, "On its way.").await;
+    assert!(w.store.listed());
+    // the look at the bot's row still goes through, the look at the reply does not
+    w.dao.fault_at(Call::Action, b::Error::Refused(No::InvalidKey));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = r.run(stopped, quick(), || w.now.get(), |_| {});
+    let watch = async {
+        for _ in 0..500 {
+            if !w.store.listed() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stop.send_replace(true);
+    };
+    let (ended, ()) = tokio::join!(run, watch);
+    ended.expect("the bot's own machine waits");
+    assert!(!w.store.listed());
+
+    let mut saved = run::Saved::new(std::time::Instant::now(), std::time::Duration::from_secs(60));
+    let mut calls = Calls { polls: 0, checks: 0 };
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    saved.fill(&mut calls, Some(Budgets { polls_per_min: 0, checks_per_min: 0 }), later);
+    assert!(calls.polls == 1 && calls.checks == 0);
 }
 
 #[tokio::test]

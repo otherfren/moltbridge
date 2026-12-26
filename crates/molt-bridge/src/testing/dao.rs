@@ -46,6 +46,7 @@ struct State {
     customers: BTreeMap<String, Customer>,
     replies: Vec<Reply>,
     faults: VecDeque<Error>,
+    fault_at: Option<(Call, Error)>,
     budgets: Option<(u32, u32)>,
     looked: Vec<String>,
     calls: Vec<Call>,
@@ -374,6 +375,11 @@ impl FakeDao {
         self.state().faults.push_back(error);
     }
 
+    /// Every call of this kind fails so from now on.
+    pub fn fault_at(&self, call: Call, error: Error) {
+        self.state().fault_at = Some((call, error));
+    }
+
     pub(super) fn takes(&self, key: &str) -> bool {
         self.state().key == key
     }
@@ -389,6 +395,7 @@ impl FakeDao {
     fn call<T>(&self, call: Call, run: impl FnOnce(&mut State) -> Result<T, No>) -> Result<T, Error> {
         let mut s = self.state();
         s.calls.push(call);
+        if let Some((_, e)) = s.fault_at.clone().filter(|(at, _)| *at == call) { return Err(e); }
         let lost = match s.faults.pop_front() {
             Some(Error::MaybeSent) => true,
             Some(e) => return Err(e),
