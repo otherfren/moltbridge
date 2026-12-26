@@ -134,7 +134,9 @@ impl Delivery {
             _ => return Err(ORDER),
         };
         let p = self.parts.get_mut(part as usize).ok_or(ORDER)?;
-        if p.mark != from || self.ended || (self.stopped.is_some() && from != Mark::Sending) { return Err(ORDER); }
+        if p.mark != from || self.ended || ((self.stopped.is_some() || self.closing) && from != Mark::Sending) {
+            return Err(ORDER);
+        }
         p.mark = mark;
         self.report(b, step, at)
     }
@@ -291,7 +293,8 @@ impl Store {
             if d.closing { return Ok(()); }
             let cancelling = d.head().is_some_and(|r| matches!(r.step, Step::Cancelled));
             let ended = matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
-            if (d.stopped.is_some() || cancelling) && (ended || v.stop == Some(Stop::Ended)) {
+            // with nothing of its own to tell, an end made elsewhere is taken as well
+            if (d.stopped.is_some() || cancelling || d.head().is_none()) && (ended || v.stop == Some(Stop::Ended)) {
                 // a part under way gets its result first; a node that has not heard of `begun` cannot call it ended
                 if d.sending() || (v.parts.is_none() && d.known()) { return Ok(()); }
                 // what a part came to is still told; the report the DAO refused is not
@@ -328,8 +331,11 @@ impl Store {
                 return d.save(tx);
             }
             if v.state == D::Uncertain && v.stop == Some(Stop::Contradicts) && !cancelling {
-                d.stopped = Some("contradicts".into());
-                d.since = None;
+                // a refusal keeps its word: it says which report goes
+                if d.stopped.is_none() {
+                    d.stopped = Some("contradicts".into());
+                    d.since = None;
+                }
                 return d.save(tx);
             }
             if v.state == D::Uncertain && v.stop == Some(Stop::Uncertain) && v.next.is_none() {
@@ -443,7 +449,7 @@ impl Store {
             if d.stopped.take().is_none() || d.parts.iter().any(|p| p.mark == Mark::Sending) { return Err(ORDER); }
             d.reports.truncate(d.next);
             d.stored = d.next;
-            d.ended = true;
+            (d.ended, d.settled) = (true, false);
             d.report(b, Step::Cancelled, crate::store::unix_now().max(0) as u64)?;
             d.save(tx)
         })
@@ -534,6 +540,7 @@ impl Store {
             d.check_head(b, report)?;
             // a word of tomorrow: not stored yet, asked again
             if told.result == ReportResult::Unknown {
+                if d.closing { return Ok(false); }
                 d.heard(told.stop);
                 if lasting(told.stop) { d.give_up(tx, b, at)?; }
                 d.save(tx)?;
@@ -593,6 +600,8 @@ impl Delivery {
                 && p.text.as_ref().is_none_or(|t| digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
             && self.next <= self.stored && self.stored <= self.reports.len()
+            && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()
+                && self.head().is_some() && self.reports[self.next..].iter().all(|r| part_of(r).is_some())))
             && (!self.ended || self.stored < self.reports.len())
             && self.stopped.as_deref().is_none_or(|word| self.since.is_none() && (word == "contradicts"
                 || (self.head().is_some() && matches!(word, "conflict" | "malformed" | "displaced" | "generation_over"

@@ -2107,3 +2107,73 @@ async fn a_new_store_begins_in_the_bridge_mode() {
     s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)).expect("switch");
     assert!(s.bridge_access().expect("access").credential.expose() == TOKEN);
 }
+
+#[tokio::test]
+async fn the_operators_end_stays_after_an_end_of_the_bridges_own() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let own = a.action(&id).await.expect("begun");
+    s.delivery_results(&own, 9001).expect("late");
+    s.report_refused(&head(&s), &No::Conflict, 9002).expect("stop");
+    s.drop_delivery(&id).expect("by hand");
+    let by = own.begun.clone().expect("named");
+    s.delivery_results(&ActionView { begun: Some(b::BegunBy { at: by.at + 1, ..by }), ..own }, 9003).expect("view");
+    assert!(due(&s).stopped.is_empty());
+    assert!(matches!(head(&s).step, Step::Cancelled));
+}
+
+fn ended(v: ActionView) -> ActionView {
+    ActionView { state: D::Cancelled, stop: Some(Stop::Ended), ..v }
+}
+
+#[tokio::test]
+async fn a_reply_ended_elsewhere_goes() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.delivery_results(&ended(a.action(&id).await.expect("begun")), 1201).expect("ended by another");
+    assert!(raw_get(&s, Table::Deliveries).is_empty());
+}
+
+#[tokio::test]
+async fn another_word_of_the_dao_does_not_replace_a_refusal() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let own = a.action(&id).await.expect("begun");
+    s.send_part(&own, 0, 1201).expect("send");
+    drop(s);
+    let s = p.open();
+    assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }));
+    s.resolve_delivery(&id, accepted(0), 1202).expect("operator");
+    s.report_refused(&head(&s), &No::Malformed { why: Private::new("") }, 1203).expect("stop");
+    let two = ActionView { state: D::Uncertain, stop: Some(Stop::Contradicts), ..a.action(&id).await.expect("begun") };
+    s.delivery_results(&two, 1204).expect("view");
+    assert_eq!(due(&s).stopped, [(id.clone(), "malformed".to_owned())]);
+    s.delivery_results(&ended(own), 1205).expect("ended");
+    // the refused report is gone, what the operator settled is told
+    assert!(matches!(head(&s).step, Step::Accepted { part: 0, .. }));
+    let word = ReportTold { result: R::Unknown, stop: Some(Stop::Seats { have: 1, need: 2 }) };
+    assert!(!s.report_answer(&head(&s), word, 1207).expect("asked again"));
+    assert!(due(&s).seats.is_empty());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_closing_row_takes_nothing_new() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let own = a.action(&id).await.expect("begun");
+    s.send_part(&own, 0, 1201).expect("send");
+    let by = own.begun.clone().expect("named");
+    let other = ActionView { begun: Some(b::BegunBy { at: by.at + 1, ..by }), ..a.action(&id).await.expect("begun") };
+    s.delivery_results(&other, 1202).expect("another begun");
+    drop(s);
+    let s = p.open();
+    s.delivery_results(&ended(other), 1203).expect("ended");
+    assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }));
+    assert!(s.resolve_delivery(&id, accepted(0), 1204).is_err());
+    s.check_records().expect("valid");
+}
