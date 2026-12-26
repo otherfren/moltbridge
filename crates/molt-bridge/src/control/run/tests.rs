@@ -54,7 +54,7 @@ async fn budget_pause_allows_answers_and_resumes_at_the_same_offset() {
     let dir = tempfile::tempdir().expect("directory");
     let (t, d) = (FakeTelegram::start().await, FakeDoor::start().await);
     let mut b = setup(dir.path(), &t, &d);
-    b.config.budget = 500_000;
+    b.config.budget = 750_000;
     b.disk = |_| None;
     let b = Arc::new(b);
     let (a, other) = (Person::new(7, "Mira"), Person::new(8, "Kai"));

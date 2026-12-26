@@ -67,6 +67,7 @@ used by the regular suite.
 | `f776f3c` | v0.2.1 release build | `a_model_that_is_down_lets_nothing_through` | 79 min 18 s | passed |
 | `f776f3c` | v0.2.1 release build | `a_verdict_outlives_a_killed_node` | 29 min 18 s | passed |
 | `f776f3c` | v0.2.1 release build | `many_texts_of_another_client_do_not_crowd_out_customers` | 10 min 11 s | passed |
+| `bbf582f` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 44 min 3 s | passed |
 
 ## An older program
 
