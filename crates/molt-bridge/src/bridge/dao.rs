@@ -44,6 +44,8 @@ pub enum BridgeRefusal {
     Conflict,
     #[error("wrong_gen")]
     WrongGen { gen: u32 },
+    #[error("op_reused")]
+    OpReused,
     #[error("ahead")]
     Ahead,
     #[error("unknown_customer")]
@@ -58,7 +60,7 @@ pub enum BridgeRefusal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionState {
-    Pending, Admitted, Used, Ended, Expired, WrongCode, Blocked, Declined,
+    Pending, Admitted { generation: u32 }, Used, Ended, Expired, WrongCode, Blocked, Declined,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +114,7 @@ pub enum PartResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    Waits, Displaced, Held { until: u64 }, Paused, GenerationOver, Earlier, Uncertain, Ended, Unknown,
+    Waits, Displaced, Held { until: u64 }, Paused, GenerationOver, Earlier, Uncertain, Contradicts, Ended, Unknown,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

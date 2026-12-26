@@ -11,7 +11,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
-| M4 | Store for the bridge mode | built; to be fitted to the DAO's code of 2026-12-26 |
+| M4 | Store for the bridge mode | built, compared with MoltRepublic `a9281de8` |
 | M5 | `switch --check` | built; asks the DAO once the real calls are here |
 
 Later, with the real calls: `switch`, intake, delivery, admission.
@@ -69,17 +69,21 @@ the DAO has stored is deleted here in the commit that notes its answer.
   reports are stored at the DAO.
 - **A refusal that is only temporary** puts the part back from `sending` to waiting, without a report.
 - **`gen` of a redemption** is 1 for a chat not known, else the last generation plus 1. `wrong_gen` names the one to use next;
-  the row then gets it with a new operation id, in one commit.
-- **After a change of machine** the first part without a result, of a delivery another machine began, comes as `uncertain` and
-  without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
+  the row then gets it with a new operation id, in one commit. `admitted` names the `generation` that holds. `op_reused` ends the
+  row, counted: the next `/start` has another id.
+- **After a change of machine** the first part without a result, of a delivery another machine began, stands among the results as
+  `uncertain`, without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
 - **`begun` refused:** `conflict`, an end, a displacement, an old generation, and `earlier` delete the row, as nothing
   was sent; any other refusal leaves it. A conflict is counted for the operator. While a `begun` waits, no other of that customer
   begins, as a later one ends an earlier one for good.
 - **A later report the DAO refuses for good** is neither dropped silently nor sent for ever. The delivery keeps it with the DAO's
-  word and stops: nothing more of it is sent or reported. `status` names the reply and the word, and an operator command ends it here.
+  word and stops: nothing more of it is sent or reported. `status` names the reply and the word, and an operator command ends it by
+  reporting `cancelled`: else the DAO would hold every later reply. `contradicts`, two different `begun`, stops it as well.
   Other customers go on; later replies to this one wait until then, or until the DAO itself says the action has ended. An action
   the DAO calls ended is done with: the row goes at once, with a log line.
+- **A `begun` that was stored once** and now meets `stopped` never deletes the row, as something may have been sent; it follows the
+  hour below.
 - **A node that is behind.** The operator may point the bridge at another member's node, which can miss the last minutes. So a
   delivery keeps all its reports until its end is stored. `not_begun` sends them again from `begun` on, `part_before` from that part on,
   byte for byte. `not_found`, to `begun` too, is asked again. Only when a node that otherwise answers has said such a word for

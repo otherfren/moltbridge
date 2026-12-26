@@ -6,7 +6,7 @@ use super::{customer_id, event_id, fields, hex, put, Signed};
 use crate::store::Private;
 use crate::telegram::KINDS;
 
-#[cfg_attr(feature = "testing", derive(Clone))]
+#[cfg_attr(feature = "testing", derive(Clone, PartialEq, Eq))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Redemption {

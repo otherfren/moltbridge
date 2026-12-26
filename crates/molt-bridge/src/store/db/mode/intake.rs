@@ -103,6 +103,19 @@ impl Store {
         })
     }
 
+    pub fn op_reused(&self, chat: TelegramId, op: &str) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let cid = b.context(&chat.0.to_string())?;
+            let id = b::customer_id(&b.row.bot, &cid);
+            if tx.get::<Pending>(Table::Pending, id.as_bytes())?.is_some_and(|p| p.redemption.op == op) {
+                tx.remove(Table::Pending, id.as_bytes())?;
+                b.conflicts += 1;
+                tx.put(Table::Bridge, ID, b)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn redemption_answer(&self, chat: TelegramId, op: &str, state: A) -> Result<()> {
         self.change_bridge(|tx, b| {
             let context = chat.0.to_string();
@@ -115,8 +128,7 @@ impl Store {
                 return tx.put(Table::Pending, id.as_bytes(), &pending);
             }
             tx.remove(Table::Pending, id.as_bytes())?;
-            if state != A::Admitted { return Ok(()); }
-            let generation = pending.redemption.gen;
+            let A::Admitted { generation } = state else { return Ok(()) };
             let mut p = match tx.get::<Person>(Table::People, id.as_bytes())? {
                 Some(p) if p.row.generation >= generation => {
                     if p.row.generation != generation || p.row.state != CustomerState::Active { return Ok(()); }

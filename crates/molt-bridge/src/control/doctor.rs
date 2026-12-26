@@ -67,8 +67,10 @@ impl Report {
                 if switch { return Err(Fail::operator("run setup first")); }
                 self.skip("not set up yet");
             }
-            Err(Error::Db(e)) if !switch && matches!(*e, redb::Error::RepairAborted) => {
-                self.skip("store not closed cleanly - start the bridge once, or make a backup, which checks it");
+            Err(Error::Db(e)) if matches!(*e, redb::Error::RepairAborted) => {
+                let why = "store not closed cleanly - start the bridge once, or make a backup, which checks it";
+                if switch { return Err(Fail::operator(why)); }
+                self.skip(why);
             }
             Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
             other => self.inspect(&config, None, marker, other?, request).await?,
@@ -141,7 +143,9 @@ impl Report {
             } else {
                 self.failed("answers", Fail::operator(problems.join(", ")));
             }
-            self.add("requests", "ok", &format!("{} unfinished", data.unfinished));
+            let messages = if data.unfinished == 1 { "message" } else { "messages" };
+            let answers = if data.answers == 1 { "answer" } else { "answers" };
+            self.add("requests", "ok", &format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers));
             self.stop(Fail::operator("this version cannot ask the DAO"));
             return Ok(());
         }

@@ -60,6 +60,7 @@ pub(crate) struct Switch {
     pub uncertain: usize,
     pub undecided: usize,
     pub unfinished: usize,
+    pub answers: usize,
 }
 
 pub(crate) struct Snapshot {
@@ -244,7 +245,9 @@ impl Store {
             let note: Option<ExportNote> = index::get(&tx, &sealer, Table::Meta, EXPORTED)?;
             let rows: Vec<CustomerRecord> = read_all(&sealer, Table::Customers, &tx.open_table(definition(Table::Customers))?)?;
             let (uncertain, undecided, unfinished) = index::switch_counts(&tx, &sealer)?;
+            let outgoing: Option<Vec<String>> = index::get(&tx, &sealer, Table::Meta, super::answers::OUTGOING)?;
             Some(Switch {
+                answers: outgoing.map_or(0, |ids| ids.len()),
                 machine: seed.map(|s| crate::bridge::MachineKey::from_seed(&s).public()),
                 customers: rows.into_iter().map(|r| r.customer).collect(),
                 exported: note.map(|n| n.made_at), uncertain, undecided, unfinished,

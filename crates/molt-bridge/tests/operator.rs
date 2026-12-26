@@ -2503,7 +2503,7 @@ async fn switch_check_running() {
     b.until_status("open", |s| s["messages"]["open"] == 1).await;
     let checks = b.switch_check().await;
     assert_eq!(checks[2]["detail"], "1 customer");
-    assert_eq!(checks[4]["detail"], "1 unfinished");
+    assert_eq!(checks[4]["detail"], "1 message, 0 answers unfinished");
     assert!(!checks.to_string().contains(pk.trim()));
     let file = b.path("list");
     b.good(&["export", file.to_str().expect("path")]).await;
@@ -2553,4 +2553,32 @@ async fn switch_check_export_limits_and_already_switched() {
     }).expect("switch");
     drop(store);
     assert_eq!(b.switch_check().await[0]["detail"], "already switched");
+}
+
+#[tokio::test]
+async fn switch_check_counts_unfinished_answers() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("check.log").await;
+    b.admit().await;
+    b.telegram.fault("sendMessage", Fault::After(Break::Cut));
+    let id = b.question().await;
+    b.door.answer_with(&id, Some(ANSWER), None);
+    b.until_status("uncertain", |s| s["answers"]["uncertain"] == 1).await;
+    let checks = b.switch_check().await;
+    assert!(checks[4]["detail"].as_str().expect("counts").ends_with(", 1 answer unfinished"));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn switch_check_after_crash() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let mut run = b.start("crash.log").await;
+    b.good(&["invite"]).await;
+    run.child.kill().expect("kill");
+    run.child.wait().expect("wait");
+    let checks = b.switch_check().await;
+    assert_eq!(checks[0]["result"], "failed");
+    assert_eq!(checks[0]["detail"], b.doctor(true, 0).await["store"]["detail"]);
 }
