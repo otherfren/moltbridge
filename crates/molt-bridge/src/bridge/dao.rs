@@ -137,6 +137,15 @@ pub enum PartResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Waits, Displaced, Held { until: u64 }, Paused, GenerationOver, Earlier, Uncertain, Contradicts, Ended, Unknown,
+    /// Fewer than `need` seats hold what comes before the next part.
+    Seats { have: u32, need: u32 },
+}
+
+/// The `begun` that counts for a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BegunBy {
+    pub machine: String,
+    pub at: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -216,6 +225,7 @@ pub struct ActionView {
     pub text: Option<Private>,
     pub files: Vec<File>,
     pub answers: Vec<String>,
+    pub begun: Option<BegunBy>,
 }
 
 /// One bridge's authenticated connection to the DAO.

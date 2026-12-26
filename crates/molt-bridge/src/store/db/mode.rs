@@ -46,6 +46,8 @@ pub struct Due {
     pub reports: Vec<Report>,
     pub stopped: Vec<(String, String)>,
     pub uncertain: Vec<(String, u32)>,
+    /// Begun replies that wait for seats: action, have, need.
+    pub seats: Vec<(String, u32, u32)>,
     pub conflicts: u64,
     pub dropped: u64,
 }

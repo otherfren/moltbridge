@@ -38,6 +38,7 @@ struct State {
     now: u64,
     gate: u64,
     resting: bool,
+    seats: Option<(u32, u32)>,
     bots: BTreeMap<String, Bot>,
     invites: BTreeMap<String, Invite>,
     requests: BTreeMap<(String, String), Operation>,
@@ -197,6 +198,11 @@ impl FakeDao {
         if !s.resting {
             s.gate += secs;
         }
+    }
+
+    /// How many seats hold the latest report of a begun reply, of how many it takes.
+    pub fn seats(&self, have: u32, need: u32) {
+        self.state().seats = Some((have, need));
     }
 
     pub fn rest(&self, on: bool) {
@@ -803,6 +809,8 @@ impl State {
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
             gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![], answers: vec![],
+            begun: r.reports.iter().find(|x| matches!(x.step, Step::Begun { .. }))
+                .map(|x| BegunBy { machine: x.pk.clone(), at: x.at }),
         }
     }
 
@@ -842,6 +850,9 @@ impl State {
         if r.begun_twice() { return Some(Stop::Contradicts); }
         if v.state == D::Uncertain {
             return Some(Stop::Uncertain);
+        }
+        if let Some((have, need)) = self.seats.filter(|(have, need)| have < need && v.parts.is_some()) {
+            return Some(Stop::Seats { have, need });
         }
         if self.resting || self.bots[&c.bot].paused {
             return Some(Stop::Paused);

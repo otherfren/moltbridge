@@ -86,6 +86,12 @@ the DAO has stored is deleted here in the commit that notes its answer.
   to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;
   an uncertain part stays uncertain at the DAO. Once heard, such a stop is kept: no part leaves after it, whatever a node that
   is behind says later. It ends a reply taken over from another machine too. A node that does not hold the `begun` yet ends nothing.
+- **A part leaves only what enough seats hold** (MoltRepublic docs/17; the names follow its examples file once they are there).
+  Under the stop `seats` nothing is sent and the bridge asks for the action again; `status` shows the reply as waiting for
+  seats. Without leave for the first part by `until` the reply never leaves: the bridge reports `cancelled`. Results count
+  whenever they come. If the `begun` that counts at the DAO is not the one on this disk, the bridge neither sends nor ends:
+  the reply stops as `contradicts` for the operator. The named machine goes on from another machine's `begun` once no part
+  is in doubt.
 - **A word the bridge does not know** (state, stop, result) is never leave to send and never "stored": it asks again. An answer
   it cannot read may have counted.
 - **A later report the DAO refuses for good** is neither dropped silently nor sent for ever. The delivery keeps it with the DAO's

@@ -46,6 +46,8 @@ struct Refusal {
 struct StopTold {
     why: String,
     until: Option<u64>,
+    have: Option<u32>,
+    need: Option<u32>,
 }
 
 /// `null` is no stop; a missing field is no answer.
@@ -158,6 +160,14 @@ struct ViewTold {
     text: Option<Private>,
     files: Vec<File>,
     answers: Vec<String>,
+    #[serde(default)]
+    begun: Option<BegunTold>,
+}
+
+#[derive(Deserialize)]
+struct BegunTold {
+    machine: String,
+    at: u64,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +191,9 @@ struct Capabilities {
 
 fn stop(told: MaybeStop) -> Option<Stop> {
     let MaybeStop::Some(s) = told else { return None };
+    if let ("seats", Some(have), Some(need)) = (s.why.as_str(), s.have, s.need) {
+        return Some(Stop::Seats { have, need });
+    }
     Some(match (s.why.as_str(), s.until) {
         ("waits", _) => Stop::Waits,
         ("displaced", _) => Stop::Displaced,
@@ -252,10 +265,12 @@ impl Api {
     }
 
     fn refused(&self, reply: &Reply) -> Error {
-        let Some(r) = object_bytes::<Refusal>(&reply.body) else { return Error::MaybeSent };
-        if let Some(wait) = r.retry_after_seconds.map(Duration::from_secs).or(reply.retry_after) {
+        let r = object_bytes::<Refusal>(&reply.body);
+        let told = r.as_ref().and_then(|r| r.retry_after_seconds).map(Duration::from_secs);
+        if let Some(wait) = told.or(reply.retry_after) {
             *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now().checked_add(wait);
         }
+        let Some(r) = r else { return Error::MaybeSent };
         Error::Refused(match (reply.status, r.error.as_str()) {
             (401, "invalid_key") => No::InvalidKey,
             (403, "forbidden") => No::Forbidden,
@@ -405,6 +420,7 @@ impl Dao for Api {
             stop: if unknown { Some(Stop::Unknown) } else { stop(v.stop) },
             next: v.next, parts: v.parts, results, contradicted: v.contradicted,
             text: v.text.filter(|_| !unknown), files: v.files, answers: v.answers,
+            begun: v.begun.map(|b| BegunBy { machine: b.machine, at: b.at }),
         })
     }
 

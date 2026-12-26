@@ -94,6 +94,7 @@ fn stop(s: Option<Stop>) -> Value {
     match s {
         None => Value::Null,
         Some(Stop::Held { until }) => json!({"why": "held", "until": until}),
+        Some(Stop::Seats { have, need }) => json!({"why": "seats", "have": have, "need": need}),
         Some(s) => json!({"why": word(&s)}),
     }
 }
@@ -394,4 +395,13 @@ async fn the_door_names_the_protocol_or_the_bridge_stops() {
     let (api, _) = door(401, None, json!({"error": "invalid_key", "message": "x"}).to_string()).await;
     assert_eq!(api.speaks().await, Err(Error::Refused(No::InvalidKey)));
     let _ = Duration::ZERO;
+}
+
+#[tokio::test]
+async fn a_wait_is_kept_though_the_refusal_does_not_read() {
+    for (status, body) in [(503, "<html>"), (429, "")] {
+        let (api, _) = door(status, Some(120), body.into()).await;
+        assert_eq!(api.bots().await.err(), Some(Error::MaybeSent));
+        assert!(api.rest().is_some_and(|d| d.as_secs() > 100));
+    }
 }
