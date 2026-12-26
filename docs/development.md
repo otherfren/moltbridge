@@ -59,6 +59,14 @@ used by the regular suite.
 | Bridge revision | MoltRepublic revision | Tests | Duration | Result |
 |---|---|---|---|---|
 | `ff176a7` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 4 min 33 s | passed |
+| `f776f3c` | `90555961`, debug build | `the_bridge_says_how_a_real_node_checks` | 9 min 23 s | passed |
+| `f776f3c` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 5 min 20 s | passed |
+| `f776f3c` | v0.2.1 release build | `the_real_door_alone_and_after_the_retention` | 74 min 38 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 45 min 5 s | passed |
+| `f776f3c` | v0.2.1 release build | `no_agent_reads_a_customer_before_the_check` | 12 min 16 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_model_that_is_down_lets_nothing_through` | 79 min 18 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_verdict_outlives_a_killed_node` | 29 min 18 s | passed |
+| `f776f3c` | v0.2.1 release build | `many_texts_of_another_client_do_not_crowd_out_customers` | 10 min 11 s | passed |
 
 ## An older program
 

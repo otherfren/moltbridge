@@ -1,0 +1,55 @@
+# Release of stage 1.1
+
+Status: PREPARED, not published. The version number, the build and the publication are the owner's.
+
+## Release notes
+
+| New | |
+|---|---|
+| `doctor` | checks config, paths, permissions, store, limits, bot and DAO, without sending a message |
+| `backup`, `restore`, `restore --verify` | one file, checked before it counts as complete |
+| `invites`, `revoke-invite` | lists open invitations by a public id and ends one |
+| Protection of customers' text | `setup`, `status` and `invite` say whether this node withholds unchecked text |
+| Storage limits | a warning first, then a pause of intake; all else goes on and nothing accepted is lost |
+| Opening and `status` | no longer read every message |
+| Service file | stays down as `failed` after 5 starts in 10 minutes, instead of restarting for ever |
+
+**Before you upgrade**
+
+- Beside MoltRepublic up to v0.2.1 `invite` is refused, as that node cannot say whether it withholds unchecked text, and
+  `doctor` ends with 2. Customers already in go on. `invite --unproven` makes one invitation all the same.
+- The first start reads the whole store once. That took 24 seconds at 1 GB on a busy machine.
+- A normal start no longer checks every page for damage. `backup` does.
+- Install the new service file too.
+
+Steps: [Upgrading](operation.md#upgrading). To go back, install the older program: it opens the same store.
+
+## Rehearsed on one machine, without root and without Telegram
+
+| | How | Result |
+|---|---|---|
+| Service file | `the_service_outlasts_an_outage_and_stays_down_on_damage`, under `systemctl --user` | passed; the parts only root can do are not covered |
+| Upgrade, going back, upgrade again, with a kill | `an_older_program_and_back`, program of `f603ff0` | passed |
+| Real nodes | all eight tests of [Real nodes](development.md#real-nodes) | passed, see [Recorded runs](development.md#recorded-runs) |
+
+| Away | Shown | Backlog and recovery |
+|---|---|---|
+| Tor | `wait bot_check: telegram: ... Tor proxy unreachable, next try in ...`, log `bot_not_checked` | tried again by itself; Telegram keeps updates for 24 hours. `tor_away_is_named_and_tried_again` |
+| Telegram and DAO | one `wait` line each | nothing ends, nothing is restarted; goes on by itself. `it_starts_without_telegram_and_door_and_goes_on_once_they_are_there` |
+| DAO paused, a member away | `wait submit` | messages wait here and are submitted after the pause. `a_bridge_lives_with_a_real_dao` |
+| Model of the check | `protection on, but the checker gave no answer the last time: texts wait` | the text stays withheld at the DAO and passes once the model is back. `a_model_that_is_down_lets_nothing_through` |
+| Disk full | log `disk_full` | waits for room, then starts again by itself; tried by hand on a 200 MB filesystem |
+
+## Left for the owner
+
+1. A test bot of its own at @BotFather and a test DAO: invitation, message, vote, answer, edit, block, key renewal over
+   the real Telegram. Nothing here has spoken to Telegram.
+2. An installation as root on a fresh Linux by [the setup guide](setup_telegram.md), with the service file as it is.
+3. `scripts/check-advisories.sh` with a fresh database on the day of the release.
+4. Version number, build, checksums, signature and publication.
+
+```sh
+cargo build --release --locked -p molt-bridge
+(cd target/release && sha256sum molt-bridge > molt-bridge.sha256)
+sha256sum -c molt-bridge.sha256   # where it is installed
+```

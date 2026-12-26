@@ -835,8 +835,8 @@ async fn a_restored_or_copied_state_starts_only_when_told() {
 }
 
 /// Speaks SOCKS5 far enough to see the target, then refuses it.
-fn proxy() -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+fn proxy(at: &str) -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind(at).expect("bind");
     let (seen, targets) = std::sync::mpsc::channel();
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
@@ -864,7 +864,7 @@ fn proxy() -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
 async fn with_tor_every_call_to_telegram_goes_over_it() {
     let mut b = Bench::new().await;
     b.setup().await;
-    let (addr, targets) = proxy();
+    let (addr, targets) = proxy("127.0.0.1:0");
     b.configure(&b.door.origin(), "https://api.telegram.org", &addr.to_string());
     let run = b.start("run.log").await;
     let next = || targets.try_iter().next();
@@ -874,6 +874,21 @@ async fn with_tor_every_call_to_telegram_goes_over_it() {
     b.bad(&["new-token", "--token-file", &b.path("token").to_string_lossy()], 1, "Tor proxy refused").await;
     assert!(next().is_some_and(|t| t == "api.telegram.org:443"));
     assert!(b.status().await["telegram"]["last_contact"].is_null());
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn tor_away_is_named_and_tried_again() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let at = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string();
+    b.configure(&b.door.origin(), "https://api.telegram.org", &at);
+    let run = b.start("run.log").await;
+    let s = b.until_status("waits", |s| s["waits"].as_array().is_some_and(|w| !w.is_empty())).await;
+    let shown = b.good(&["status"]).await;
+    assert!(shown.contains("Tor") && s["door"]["last_contact"].is_i64(), "{shown}");
+    let (_, targets) = proxy(&at);
+    until("over Tor", || targets.try_iter().next().is_some()).await;
     run.stop().await;
 }
 
@@ -2078,7 +2093,7 @@ async fn doctor_proxy_down() {
     let mut b = Bench::new().await;
     b.setup().await;
     let before = b.telegram.connections();
-    let (addr, targets) = proxy();
+    let (addr, targets) = proxy("127.0.0.1:0");
     b.configure(&b.door.origin(), "https://api.telegram.org", &addr.to_string());
     assert_eq!(b.doctor(false, 1).await["telegram"]["result"], "failed");
     assert_eq!(targets.try_recv().expect("proxy"), "api.telegram.org:443");
