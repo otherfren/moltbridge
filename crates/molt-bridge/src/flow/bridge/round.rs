@@ -248,10 +248,12 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         };
         let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).collect();
         for r in page.rows {
-            if !matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _)) { continue; }
-            if !known.contains(&r.action) && !self.fresh.contains(&r.action) {
+            if matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))
+                && !known.contains(&r.action) && !self.fresh.contains(&r.action)
+            {
                 self.fresh.push_back(r.action.clone());
             }
+            // whatever its state: what the list names keeps its place
             self.listed.insert(r.action);
         }
         let whole = page.next.is_none();

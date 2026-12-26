@@ -729,8 +729,8 @@ async fn a_reply_waiting_for_its_first_look_outlasts_a_look_that_fails() {
 
 #[tokio::test]
 async fn a_single_look_goes_to_each_side_in_turn_however_rarely_it_comes() {
-    // a look every second round, on the even ones and on the odd ones
-    for phase in 0..2 {
+    // wherever the turn stands, and with a look every second round only
+    for first in 0..3 {
         let w = World::new().await;
         let mut r = w.rounds();
         w.admitted(&mut r, 0).await;
@@ -741,16 +741,18 @@ async fn a_single_look_goes_to_each_side_in_turn_however_rarely_it_comes() {
         assert_eq!(w.state(&doubt).await, D::Uncertain);
         let new = w.reply(&mut r, 1, "Yours too.").await;
         let mut none = |_| {};
+        // the list names the new one: from here on both wait for a look
+        r.round(w.now.get(), &mut Calls { polls: 1, checks: 0 }, &mut none).await.expect("round");
+        assert_eq!(r.fresh, std::slice::from_ref(&new));
+        r.turns.0 = first;
         let before = w.dao.looks(&doubt);
-        // four looks go to the new reply and its reports, the ones behind them to both
-        for round in 0..12 {
+        // five looks at most: the new one's first, its report, its part, that report, and the one in doubt
+        for round in 0..10 {
             w.pass(40);
-            let mut calls = Calls { polls: 1, checks: u32::from(round % 2 == phase) };
+            let mut calls = Calls { polls: 1, checks: u32::from(round % 2 == 1) };
             r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
         }
-        assert!(w.dao.looks(&new) > 0, "phase {phase}");
-        // the one in doubt was looked at again too
-        assert!(w.dao.looks(&doubt) > before, "phase {phase}");
+        assert!(w.dao.looks(&new) > 0 && w.dao.looks(&doubt) > before, "turn {first}");
     }
 }
 
@@ -967,6 +969,21 @@ async fn a_hold_lifted_early_lets_the_messages_through() {
     w.pass(1);
     w.turn(&mut r).await;
     assert_eq!(w.dao.heard(&customer(0)), before + 1);
+}
+
+#[tokio::test]
+async fn a_reply_the_list_still_names_keeps_its_place_while_its_customer_is_held() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    let mut none = |_| {};
+    let mut calls = Calls { polls: 1, checks: 0 };
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    w.dao.hold(&customer(0), 600);
+    calls.polls = 1;
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert_eq!(r.fresh, [id]);
 }
 
 #[tokio::test]

@@ -63,7 +63,7 @@ tables, a second bot, the test with real nodes.
 - **Lists** (customers, replies) are read on in the next round when the calls run out; the order of their pages is the
   DAO's. A customer row the store does not take leaves the others of its page untouched. A reply the list named
   waits until its look comes, and leaves that queue only when the DAO answered the look, or when the list was read to
-  its end without naming it again. A customer row whose id is not an id makes the whole page count as not answered.
+  its end without naming it again, in whatever state.
 - **The look at bot and customers** comes every 30 seconds, and more rarely where it would take more than a quarter
   of the calls that come in.
 - **An imported customer** comes without a chat. The store keeps the row and knows the chat with the first message

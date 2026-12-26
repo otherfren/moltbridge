@@ -326,8 +326,12 @@ pub(super) fn same_customers(
     let mut parts = Vec::new();
     if !strangers.is_empty() {
         let n = strangers.len();
-        let more = if n > 20 { format!(" and {} more", n - 20) } else { String::new() };
-        parts.push(format!("{n} at the DAO not in this store: {}{more}", strangers[..n.min(20)].join(" ")));
+        // an id is all that is ever shown of a customer
+        let id = |s: &&str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        let ids: Vec<_> = strangers.iter().copied().filter(id).take(20).collect();
+        let more = if n > ids.len() { format!(" and {} more", n - ids.len()) } else { String::new() };
+        let ids = if ids.is_empty() { String::new() } else { format!(": {}{more}", ids.join(" ")) };
+        parts.push(format!("{n} at the DAO not in this store{ids}"));
     }
     let missing = local.len() + differ;
     if missing > 0 {
@@ -483,5 +487,19 @@ mod tests {
         d.repeat_page();
         let r = check(&d, "machine", &rows).await;
         assert_eq!(r.checks[1]["result"], "failed");
+    }
+
+    #[tokio::test]
+    async fn the_comparison_shows_nothing_of_a_row_that_is_no_customer_id() {
+        use crate::bridge::{CustomerRow, Dao};
+        let d = node();
+        let bot = d.bots().await.expect("bots").bots.pop().expect("bot");
+        let row = |customer: &str| CustomerRow {
+            customer: customer.into(), context_id: None, context: None, generation: 1, held_until: None, state: C::Active,
+        };
+        let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("7314159265")]).expect_err("strangers");
+        assert_eq!(said, "2 at the DAO not in this store - the DAO ends them, or export again");
+        let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("00112233445566ff")]).expect_err("strangers");
+        assert_eq!(said, "2 at the DAO not in this store: 00112233445566ff and 1 more - the DAO ends them, or export again");
     }
 }
