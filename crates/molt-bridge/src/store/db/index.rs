@@ -55,8 +55,8 @@ const INDEX_VERSION: u32 = 1;
 /// Messages and answers whose references are held at once. A message edited often costs one write per portion.
 const PORTION: usize = 10_000;
 
-/// Rows done, rows in all.
-pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64);
+/// Rows done, rows in all; false to stop.
+pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64) -> bool;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexCheck {
@@ -338,7 +338,7 @@ pub(in crate::store) fn totals(tx: &ReadTransaction, s: &Sealer) -> Result<Total
 pub(super) fn switch_counts(tx: &ReadTransaction, s: &Sealer) -> Result<(usize, usize, usize)> {
     let t = match current(tx, s)? {
         Some(t) => t,
-        None => build(tx, s, unix_now(), &mut || {}, |_, _| Ok(()), |_, _| Ok(()), |_, _| Ok(()))?,
+        None => build(tx, s, unix_now(), &mut || Ok(()), |_, _| Ok(()), |_, _| Ok(()), |_, _| Ok(()))?,
     };
     let undecided = t.count(InboxState::Undecided);
     let unfinished = t.count(InboxState::New) + t.count(InboxState::Submitting) + undecided + t.count(InboxState::Open);
@@ -418,7 +418,7 @@ impl Store {
 
     #[cfg(test)]
     pub(in crate::store) fn rebuild(&self) -> Result<bool> {
-        self.make_index(&mut |_, _| {})
+        self.make_index(&mut |_, _| true)
     }
 
     /// One commit: a stop on the way leaves the store as it was, and the next start begins anew.
@@ -438,7 +438,7 @@ impl Store {
         let mut done = 0;
         let mut step = || {
             done += 1;
-            progress(done, total);
+            if progress(done, total) { Ok(()) } else { Err(Error::Stopped) }
         };
         let payload = Self::bytes(&read, self.bridge, &mut step)?;
         let now = unix_now();
@@ -448,6 +448,9 @@ impl Store {
             |id, refs| tx.add_references(id, refs))?;
         totals.payload = payload;
         tx.put(Table::Totals, b"totals", &totals)?;
+        if !progress(total, total) {
+            return Err(Error::Stopped);
+        }
         self.persist(tx)?;
         self.payload.store(totals.payload, Ordering::Relaxed);
         Ok(totals.stamp.sending > 0)
@@ -456,13 +459,13 @@ impl Store {
     /// Checks the stamp and compares a current index with a fresh build.
     pub fn compare_index(&self) -> Result<IndexCheck> {
         let tx = self.db.begin_read()?;
-        compare(&tx, &self.sealer, Self::bytes(&tx, self.bridge, &mut || {})?)
+        compare(&tx, &self.sealer, Self::bytes(&tx, self.bridge, &mut || Ok(()))?)
     }
 }
 
 /// Reads every message and answer, and holds only what is still open. Hands on the references in portions.
 fn build(
-    tx: &ReadTransaction, s: &Sealer, now: i64, step: &mut dyn FnMut(),
+    tx: &ReadTransaction, s: &Sealer, now: i64, step: &mut dyn FnMut() -> Result<()>,
     mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
     mut waiting: impl FnMut(&[u8], &Waiting) -> Result<()>,
     mut references: impl FnMut(&[u8], Refs) -> Result<()>,
@@ -485,7 +488,7 @@ fn build(
         Ok::<_, Error>(())
     };
     backup::each(tx, s, Table::Inbox, |m: InboxRecord, _| {
-        step();
+        step()?;
         totals.message(&m, true);
         if m.received_at.is_some_and(|at| !recent(at, now)) {
             totals.received.remove(&m.seq);
@@ -504,7 +507,7 @@ fn build(
         waiting(&chat.0.to_le_bytes(), &row)?;
     }
     backup::each(tx, s, Table::Outbox, |o: OutboxRecord, _| {
-        step();
+        step()?;
         totals.answer(&o, true);
         for id in sent(&o) {
             refs.entry(id).or_default().answers.insert(o.seq, o.request_id.clone());
@@ -523,7 +526,7 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<
     let mut waiting = len(Table::Waiting);
     let mut refs = Some(0);
     let now = unix_now();
-    let mut want = build(tx, s, now, &mut || {},
+    let mut want = build(tx, s, now, &mut || Ok(()),
         |id, m| check_row(tx, s, Table::Unfinished, id, m, &mut messages),
         |id, w| check_row(tx, s, Table::Waiting, id, w, &mut waiting),
         |id, part| {

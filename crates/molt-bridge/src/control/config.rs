@@ -13,7 +13,7 @@ use crate::net::{Client, Dialer};
 
 const TELEGRAM: &str = "https://api.telegram.org";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Config {
     /// Where it was read.
     file: PathBuf,

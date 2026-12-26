@@ -1,0 +1,26 @@
+# MoltBridge under Docker. Run setup first: docs/archive/setup_container.md
+services:
+  molt-bridge:
+    image: molt-bridge
+    container_name: molt-bridge
+    # door and Tor listen on this machine's loopback only
+    network_mode: host
+    volumes:
+      - ./config.toml:/etc/molt-bridge/config.toml:ro
+      # Only the first belongs in a backup: the second holds the key and notices an old state.
+      - molt-bridge:/var/lib/molt-bridge
+      - molt-bridge-key:/var/lib/molt-bridge-key
+    read_only: true
+    cap_drop: [all]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      core: 0
+    # above the 25 s a stop may take
+    stop_grace_period: 40s
+    # also after exit code 2, where the operator has to act: hence the 5
+    restart: on-failure:5
+volumes:
+  molt-bridge:
+    name: molt-bridge
+  molt-bridge-key:
+    name: molt-bridge-key

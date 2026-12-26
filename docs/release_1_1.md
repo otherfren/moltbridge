@@ -18,8 +18,7 @@ Status: PREPARED, not published. The version number, the build and the publicati
 
 - Beside MoltRepublic up to v0.2.1 `invite` is refused, as that node cannot say whether it withholds unchecked text, and
   `doctor` ends with 2. Customers already in go on. `invite --unproven` makes one invitation all the same.
-- The first start reads the whole store once. At 1 GB on a busy machine that took 10 to 26 seconds with open
-  messages, and 2 to 6 minutes with closed ones. The log says every 5 seconds how far it is.
+- The first start after the update can take some minutes with a very large store.
 - A normal start no longer checks every page for damage. `backup` does.
 - Install the new service file too.
 
@@ -53,10 +52,10 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 4. Version number, build, checksums, signature and publication.
 
 ```sh
-scripts/build-release.sh          # writes target/release/molt-bridge and molt-bridge.sha256
-sha256sum -c molt-bridge.sha256   # beside a copy of the program
+scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed, and SHA256SUMS
+(cd dist && sha256sum -c SHA256SUMS)
 ```
 
-The same commit gives the same bytes wherever the checkout and cargo's home lie, on one Linux with one version of
-`cc` and libc. Another distribution may link other start files and get another checksum. A plain `cargo build`
-writes the path of cargo's home into the program.
+The same commit gives the same bytes wherever the checkout and cargo's home lie. The programs are static and linked by the
+toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc; more in [Platforms](development.md#platforms). A plain `cargo build` writes the path of
+cargo's home into the program. Tried on one machine only.

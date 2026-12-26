@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
 use super::commands::Request;
@@ -48,9 +47,7 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
     })
 }
 
-pub(super) async fn serve(m: Arc<Machine>, marker: Marker) -> Done<()> {
-    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
-    let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Signals) -> Done<()> {
     let socket = socket::Socket::bind(&m.config.socket).await?;
     log::info("ready").with("version", env!("CARGO_PKG_VERSION")).with("mode", "bridge").write();
 
@@ -68,7 +65,7 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker) -> Done<()> {
     });
     let ended = tokio::select! {
         ended = &mut all => ended,
-        _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+        () = signals.ended() => {
             log::info("stopping").write();
             stop.send_replace(true);
             match tokio::time::timeout(Duration::from_secs(40), &mut all).await {

@@ -1,4 +1,4 @@
-//! Two views: Cargo.lock covers every target, `cargo tree` the enabled features of this host.
+//! Two views: Cargo.lock covers every target, `cargo tree` the enabled features of this host and of each release.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,11 +46,44 @@ fn no_c_crypto_and_no_c_compiler_in_the_lock_file() {
     assert_eq!(offenders(&lock, "molt-bridge"), Vec::<String>::new());
 }
 
-/// Normal, build and dev dependencies.
+/// The targets a release is built for.
+fn released() -> Vec<String> {
+    let file = include_str!("../../../rust-toolchain.toml");
+    let file: toml::Table = file.parse().expect("toml");
+    let targets = file["toolchain"]["targets"].as_array().expect("targets");
+    targets.iter().map(|t| t.as_str().expect("a name").to_owned()).collect()
+}
+
+#[test]
+fn every_release_target_is_static_named_for_rust_lld_built_and_packed() {
+    let config = include_str!("../../../.cargo/config.toml").parse::<toml::Table>().expect("toml");
+    let targets = released();
+    assert!(targets.iter().any(|t| t.starts_with("x86_64")) && targets.iter().any(|t| t.starts_with("aarch64")));
+    for t in &targets {
+        assert!(t.ends_with("-linux-musl"), "{t} is not static");
+        assert_eq!(config["target"][t]["linker"].as_str(), Some("rust-lld"), "{t}");
+    }
+    let script = include_str!("../../../scripts/build-release.sh");
+    let after = |mark: &str| script.split(mark).skip(1).filter_map(|s| s.split_whitespace().next()).map(str::to_owned).collect();
+    let built: BTreeSet<String> = after("--target ");
+    assert_eq!(built, targets.iter().cloned().collect());
+    let packed = script.lines().find_map(|l| l.strip_prefix("for arch in ")).expect("the loop that packs");
+    assert_eq!(packed, "x86_64:amd64 aarch64:arm64; do");
+}
+
 #[test]
 fn no_c_crypto_and_no_c_compiler_in_the_built_graph() {
+    check_graph(None);
+    for target in released() {
+        check_graph(Some(&target));
+    }
+}
+
+/// Normal, build and dev dependencies.
+fn check_graph(target: Option<&str>) {
     let out = std::process::Command::new(env!("CARGO"))
         .args(["tree", "--workspace", "--locked", "--offline", "-e", "normal,build,dev", "--prefix", "none", "-f", "{p}"])
+        .args(target.iter().flat_map(|t| ["--target", t]))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("cargo tree");
@@ -60,7 +93,7 @@ fn no_c_crypto_and_no_c_compiler_in_the_built_graph() {
     for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen"] {
         assert!(names.contains(expected), "cargo tree does not show {expected}");
     }
-    assert_eq!(names.into_iter().filter(|n| banned(n)).collect::<Vec<_>>(), Vec::<&str>::new());
+    assert_eq!(names.into_iter().filter(|n| banned(n)).collect::<Vec<_>>(), Vec::<&str>::new(), "{target:?}");
 }
 
 #[test]

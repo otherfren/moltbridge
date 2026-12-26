@@ -71,7 +71,7 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
     let db = checked_builder().open(source)?;
     let tx = db.begin_read()?;
     let bridge = check_schema(&tx, &sealer, SCHEMA)?;
-    let index = index::compare(&tx, &sealer, Store::bytes(&tx, bridge, &mut || {})?);
+    let index = index::compare(&tx, &sealer, Store::bytes(&tx, bridge, &mut || Ok(()))?);
     let (lineage, mut report) = fresh(path, &tx, &sealer, None)?;
     report["index"] = match index {
         Ok(index::IndexCheck::Ok) => json!("ok"),

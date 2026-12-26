@@ -33,6 +33,49 @@ fn progress_of_the_index_is_a_line_every_few_seconds() {
 
 const SHORT: Duration = Duration::from_millis(10);
 
+#[test]
+#[ignore = "child process of the test below"]
+fn stopped_child() {
+    let ended = Err(Fail::new("no space left"));
+    let term = || rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM).expect("signal");
+    let waited = block_on(async {
+        for taken in [true, false] {
+            let mut signals = Signals::new().unwrap_or_else(|e| panic!("{}", e.text));
+            term();
+            if taken {
+                signals.ended().await;
+            }
+            let wait = await_room(&ended, &mut signals, || Some(0), SHORT);
+            tokio::time::timeout(Duration::from_secs(5), wait).await.expect("still waiting for room");
+        }
+    });
+    assert!(waited.is_ok());
+
+    let told = block_on(async {
+        let mut signals = Signals::new().unwrap_or_else(|e| panic!("{}", e.text));
+        let told = heard(&mut signals, move |stop| {
+            assert!(!stop.load(Ordering::Relaxed));
+            term();
+            let start = Instant::now();
+            while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(SHORT);
+            }
+            stop.load(Ordering::Relaxed)
+        }).await;
+        told && signals.asked
+    });
+    assert!(told.is_ok_and(|told| told), "not told of a stop in the middle of the work");
+}
+
+/// In a process of its own: the signal reaches every test of one.
+#[test]
+fn a_stop_is_heard_during_blocking_work_and_ends_the_wait_for_room_also_if_it_came_first() {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("exe"));
+    let out = child.args(["--exact", "control::run::tests::stopped_child", "--ignored"]).output().expect("child");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
 #[tokio::test]
 async fn disk_pause_stops_intake_and_shows_in_status() {
     let dir = tempfile::tempdir().expect("directory");

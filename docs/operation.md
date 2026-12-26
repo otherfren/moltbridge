@@ -16,7 +16,7 @@ checks requests from older clients as usual, with no override.
 
 The first start after the upgrade reads the whole store once and makes an index; at 1 GB that took
 10 to 26 seconds with open messages, and 2 to 6 minutes with closed ones. The log line `making_index` says every
-5 seconds how far it is. Stopped on the way, it begins anew at the next start. To go back, stop the service, install the older binary and start it: it opens the same
+5 seconds how far it is. Stopped on the way, it ends at once with `making_index_stopped` and begins anew at the next start. To go back, stop the service, install the older binary and start it: it opens the same
 store. The next upgrade makes the index anew.
 
 ## Commands
@@ -246,6 +246,10 @@ the machine.
 The door proves nothing about itself: the API key and the customers'
 messages go to whatever listens on its port. While the DAO is not running, any account on the
 machine could listen there. So run the bridge only where you trust every account and process.
+
+## In a container
+
+[Setting up a container](archive/setup_container.md) with Podman or Docker. Not tried with an engine yet.
 
 ## Key file as a systemd credential
 
