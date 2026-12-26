@@ -893,11 +893,16 @@ impl Tx<'_> {
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Malformed(t.name()))?);
         let blob = self.sealer.seal(t, &k, &plain)?;
         let mut table = self.tx.open_table(definition(t))?;
-        let old = table.insert(k.as_slice(), blob.as_slice())?;
+        let old = table.insert(k.as_slice(), blob.as_slice())?.map(|v| v.value().len());
         let change = match old {
-            Some(v) => blob.len() as i64 - v.value().len() as i64,
+            Some(old) => blob.len() as i64 - old as i64,
             None => (k.len() + blob.len()) as i64,
         };
+        // redb joins pages only on a removal: a shrunk row would keep its own
+        if old.is_some_and(|old| old > 2 * blob.len()) {
+            table.remove(k.as_slice())?;
+            table.insert(k.as_slice(), blob.as_slice())?;
+        }
         if !Table::INDEX.contains(&t) {
             self.delta.set(self.delta.get() + change);
         }
