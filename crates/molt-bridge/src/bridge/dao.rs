@@ -90,6 +90,13 @@ pub enum ReportResult {
     Stored, Duplicate, Contradicts,
 }
 
+/// What became of a report, and why nothing more of its reply may be sent now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportTold {
+    pub result: ReportResult,
+    pub stop: Option<Stop>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BotState {
     On, Paused, Ended,
@@ -185,5 +192,5 @@ pub trait Dao {
     async fn events(&self, events: Vec<ByMachine<Event>>) -> Result<Vec<EventResult>, Error>;
     async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Vec<ActionRow>, Error>;
     async fn action(&self, id: &str) -> Result<ActionView, Error>;
-    async fn report(&self, report: ByMachine<Report>) -> Result<ReportResult, Error>;
+    async fn report(&self, report: ByMachine<Report>) -> Result<ReportTold, Error>;
 }

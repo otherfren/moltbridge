@@ -79,7 +79,11 @@ fn report(id: &str, step: Step, at: u64) -> Report {
 }
 
 async fn tell(d: &impl Dao, id: &str, step: Step) -> Result<R, Error> {
-    d.report(signed(report(id, step, 1), 1)).await
+    told(d, signed(report(id, step, 1), 1)).await
+}
+
+async fn told(d: &impl Dao, r: ByMachine<Report>) -> Result<R, Error> {
+    d.report(r).await.map(|t| t.result)
 }
 
 async fn view(d: &impl Dao, id: &str) -> ActionView {
@@ -164,7 +168,7 @@ async fn signatures_and_bounds_are_checked_before_writes() {
     assert_eq!(d.redeem(r).await, Err(Refused(No::Machine)));
     let mut p = signed(report(&"a".repeat(64), begun(1), 1), 1);
     p.said.at += 1;
-    assert_eq!(d.report(p).await, Err(Refused(No::Machine)));
+    assert_eq!(told(&d, p).await, Err(Refused(No::Machine)));
     macro_rules! malformed {
         ($call:expr) => { assert!(matches!($call.await, Err(Refused(No::Malformed { .. })))) };
     }
@@ -392,7 +396,7 @@ async fn expired_and_displaced_replies_cannot_begin() {
     let id = d.reply(&person(1), "answer", 1500);
     d.advance(600);
     assert_eq!(view(&d, &expired).await.state, DeliveryState::Expired);
-    assert_eq!(d.report(signed(report(&expired, begun(1), 1200), 1)).await, Err(Refused(No::Stopped { stop: Stop::Ended })));
+    assert_eq!(told(&d, signed(report(&expired, begun(1), 1200), 1)).await, Err(Refused(No::Stopped { stop: Stop::Ended })));
     d.displace(&gone);
     assert!(matches!(d.action(&gone).await, Err(Refused(No::NotFound))));
     assert_eq!(tell(&d, &id, begun(2)).await, Ok(R::Stored));
@@ -413,7 +417,7 @@ async fn begun_is_fixed_parts_follow_in_order_and_done_needs_firm_results() {
     assert_eq!(put(accepted(0)).await, Err(Refused(No::NotBegun)));
     assert!(d.broken());
     assert_eq!(put(begun(3)).await, Ok(R::Stored));
-    assert_eq!(d.report(signed(report(&id, begun(3), 9), 1)).await, Ok(R::Duplicate));
+    assert_eq!(told(&d, signed(report(&id, begun(3), 9), 1)).await, Ok(R::Duplicate));
     assert_eq!(put(accepted(1)).await, Err(Refused(No::PartBefore { part: 0 })));
     assert!(matches!(put(accepted(3)).await, Err(Refused(No::Malformed { .. }))));
     assert_eq!(put(accepted(0)).await, Ok(R::Stored));
@@ -445,12 +449,12 @@ async fn the_earlier_machine_can_only_report_what_it_began() {
     assert_eq!(tell(&d, &id, accepted(0)).await, Ok(R::Stored));
     assert_eq!(tell(&d, &next, begun(1)).await, Err(Refused(No::Machine)));
     assert_eq!(d.events(vec![signed(event(1, 1), 1)]).await, Err(Refused(No::Machine)));
-    assert_eq!(d.report(signed(report(&id, accepted(1), 2), 2)).await, Ok(R::Stored));
+    assert_eq!(told(&d, signed(report(&id, accepted(1), 2), 2)).await, Ok(R::Stored));
     assert_eq!(view(&d, &next).await.stop, None);
-    assert_eq!(d.report(signed(report(&next, begun(1), 3), 2)).await, Ok(R::Stored));
+    assert_eq!(told(&d, signed(report(&next, begun(1), 3), 2)).await, Ok(R::Stored));
     d.machine(BOT, "other", &key(3).public());
     assert!(matches!(d.bots().await, Err(Refused(No::NoBridge))));
-    assert_eq!(d.report(signed(report(&next, accepted(0), 4), 2)).await, Ok(R::Stored));
+    assert_eq!(told(&d, signed(report(&next, accepted(0), 4), 2)).await, Ok(R::Stored));
     assert_eq!(tell(&d, &next, accepted(0)).await, Err(Refused(No::NotYourBot)));
 }
 
@@ -577,13 +581,13 @@ async fn different_begun_waits_for_a_reported_end() {
 }
 
 #[tokio::test]
-async fn out_of_order_begun_breaks_the_rules() {
+async fn a_begun_waits_for_an_earlier_reply() {
     let d = admitted(1).await;
     d.reply(&person(1), "first", 3000);
     let id = d.reply(&person(1), "second", 3000);
     d.advance(600);
     assert_eq!(tell(&d, &id, begun(1)).await, Err(Refused(No::Stopped { stop: Stop::Earlier })));
-    assert!(d.broken());
+    assert!(!d.broken());
 }
 
 #[tokio::test]
@@ -658,10 +662,10 @@ async fn late_begun_uses_the_report_time() {
     let d = admitted(1).await;
     let id = d.reply(&person(1), "reply", 1300);
     d.advance(900);
-    let begin = |at| d.report(signed(report(&id, begun(1), at), 1));
+    let begin = |at| told(&d, signed(report(&id, begun(1), at), 1));
     assert_eq!(begin(1300).await, Err(Refused(No::Stopped { stop: Stop::Ended })));
     assert_eq!(begin(1299).await, Ok(R::Stored));
-    assert_eq!(d.report(signed(report(&id, accepted(0), 1500), 1)).await, Ok(R::Stored));
+    assert_eq!(told(&d, signed(report(&id, accepted(0), 1500), 1)).await, Ok(R::Stored));
 }
 
 #[tokio::test]
@@ -672,9 +676,25 @@ async fn a_begun_in_time_counts_after_a_hold_or_block_and_none_from_ahead() {
         d.advance(600);
         if block { d.block(&person(1)) } else { d.hold(&person(1), 86_400) }
         d.advance(300);
-        let begin = |at| d.report(signed(report(&id, begun(1), at), 1));
+        let begin = |at| told(&d, signed(report(&id, begun(1), at), 1));
         assert_eq!(begin(10_000).await, Err(Refused(No::Ahead)));
         assert_eq!(begin(1299).await, Ok(R::Stored));
+    }
+}
+
+#[tokio::test]
+async fn a_stop_of_now_never_refuses_a_begun_in_time() {
+    for stop in 0..3 {
+        let d = admitted(1).await;
+        let id = d.reply(&person(1), "reply", 1300);
+        d.advance(600);
+        match stop {
+            0 => d.block(&person(1)),
+            1 => d.hold(&person(1), 86_400),
+            _ => d.pause(BOT, true),
+        }
+        assert!(tell(&d, &id, begun(1)).await.is_ok(), "stop {stop}");
+        assert!(tell(&d, &id, accepted(0)).await.is_ok(), "stop {stop}");
     }
 }
 

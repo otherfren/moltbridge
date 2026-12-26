@@ -11,7 +11,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
-| M4 | Store for the bridge mode | built, compared with MoltRepublic `a9281de8` |
+| M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
 | M5 | `switch --check` | built; asks the DAO once the real calls are here |
 
 Later, with the real calls: `switch`, intake, delivery, admission.
@@ -76,9 +76,15 @@ the DAO has stored is deleted here in the commit that notes its answer.
 - **After the loss of the store** under the same machine key the DAO sees no change. So a delivery that has begun there and is not
   known here gets its first part without a result reported as `uncertain`, and is not sent.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
-- **`begun` refused:** `conflict`, an end, a displacement, an old generation, and `earlier` delete the row, as nothing
-  was sent; any other refusal leaves it. A conflict is counted for the operator. While a `begun` waits, no other of that customer
-  begins, as a later one ends an earlier one for good.
+- **A stop hinders sending, never the storing of what is told.** The DAO stores a `begun` that is in time by its own clock
+  under any stop, and every answer to a report names the stop of now.
+- **`begun` refused:** `conflict`, an end, and a lasting stop from a node that still refuses with it delete the row, as nothing
+  was sent; a conflict is counted for the operator.
+  `earlier` leaves it: an earlier reply is still open at that node, so the bridge asks again. Any other refusal leaves it too.
+  While a `begun` waits, no other of that customer begins, as a later one ends an earlier one for good.
+- **A stop that never goes away** (`generation_over`, `displaced`) ends a reply whose `begun` is stored: after the results still
+  to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;
+  an uncertain part stays uncertain at the DAO.
 - **A later report the DAO refuses for good** is neither dropped silently nor sent for ever. The delivery keeps it with the DAO's
   word and stops: nothing more of it is sent or reported. `status` names the reply and the word, and an operator command ends it by
   reporting `cancelled`: else the DAO would hold every later reply. `contradicts`, two different `begun`, stops it as well.

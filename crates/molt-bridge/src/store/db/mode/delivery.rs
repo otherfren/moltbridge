@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::bridge::{ActionView, BridgeRefusal as No, DeliveryState as D, PartResult, ReportResult, Signed, Step, Stop};
+use crate::bridge::{ActionView, BridgeRefusal as No, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
 use crate::store::hex;
 use crate::telegram::split::split;
 
@@ -62,6 +62,11 @@ fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<TelegramId> {
     Ok(TelegramId(chat))
 }
 
+/// A stop that never goes away.
+fn lasting(stop: Option<Stop>) -> bool {
+    matches!(stop, Some(Stop::Displaced | Stop::GenerationOver))
+}
+
 fn part_of(r: &Report) -> Option<u32> {
     match r.step {
         Step::Accepted { part, .. } | Step::Refused { part, .. } | Step::Uncertain { part, .. } => Some(part),
@@ -118,6 +123,19 @@ impl Delivery {
         if p.mark != from || self.ended || (self.stopped.is_some() && from != Mark::Sending) { return Err(ORDER); }
         p.mark = mark;
         self.report(b, step, at)
+    }
+
+    fn sending(&self) -> bool {
+        self.parts.iter().any(|p| p.mark == Mark::Sending)
+    }
+
+    /// Under a lasting stop a begun reply is ended, after what is still to be told of it.
+    fn give_up(&mut self, tx: &Tx, b: &Bridge, at: u64) -> Result<()> {
+        if self.ended || self.stopped.is_some() || self.stored == 0 || self.sending() { return Ok(()); }
+        let p: Option<Person> = tx.get(Table::People, self.customer.as_bytes())?;
+        let left = p.and_then(|p| p.contact).is_some_and(|c| !c.reachable);
+        self.ended = true;
+        self.report(b, if left { Step::CustomerLeft } else { Step::Cancelled }, at)
     }
 
     fn uncertain(&self) -> Option<u32> {
@@ -211,7 +229,7 @@ impl Store {
         })
     }
 
-    pub fn delivery_results(&self, v: &ActionView) -> Result<()> {
+    pub fn delivery_results(&self, v: &ActionView, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &v.action)?;
             if v.bot != b.row.bot || v.customer != d.customer || v.gen != d.gen { return Err(ORDER); }
@@ -219,6 +237,10 @@ impl Store {
             let ended = matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
             if (d.stopped.is_some() || cancelling) && (ended || v.stop == Some(Stop::Ended)) {
                 return tx.remove(Table::Deliveries, d.action.as_bytes());
+            }
+            if lasting(v.stop) {
+                d.give_up(tx, b, at)?;
+                return d.save(tx);
             }
             if v.state == D::Uncertain && v.stop == Some(Stop::Contradicts) && !cancelling {
                 d.stopped = Some("contradicts".into());
@@ -351,7 +373,7 @@ impl Store {
                     tx.put(Table::Bridge, ID, b)?;
                     None
                 }
-                No::Stopped { stop: Stop::Earlier | Stop::Displaced | Stop::GenerationOver } if initial => None,
+                No::Stopped { stop: Stop::Displaced | Stop::GenerationOver } if initial => None,
                 No::Conflict => Some("conflict"),
                 No::Malformed { .. } => Some("malformed"),
                 No::Stopped { stop: Stop::Displaced } => Some("displaced"),
@@ -395,7 +417,8 @@ impl Store {
         })
     }
 
-    pub fn report_answer(&self, report: &Report, result: ReportResult) -> Result<()> {
+    /// Whether the row went.
+    pub fn report_answer(&self, report: &Report, told: ReportTold, at: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
@@ -404,15 +427,18 @@ impl Store {
                 d.stored = d.next;
                 d.since = None;
             }
-            if result == ReportResult::Contradicts && matches!(report.step, Step::Begun { .. }) {
+            let idle = d.head().is_none() && !d.sending();
+            if told.result == ReportResult::Contradicts && matches!(report.step, Step::Begun { .. }) {
                 d.stopped = Some("contradicts".into());
                 d.since = None;
-                d.save(tx)
-            } else if d.ended && d.head().is_none() {
-                tx.remove(Table::Deliveries, d.action.as_bytes())
-            } else {
-                d.save(tx)
+            } else if idle && d.ended {
+                tx.remove(Table::Deliveries, d.action.as_bytes())?;
+                return Ok(true);
+            } else if idle && lasting(told.stop) {
+                d.give_up(tx, b, at)?;
             }
+            d.save(tx)?;
+            Ok(false)
         })
     }
 

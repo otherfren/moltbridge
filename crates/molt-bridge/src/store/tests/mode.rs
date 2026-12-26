@@ -258,7 +258,11 @@ async fn a_round_opens_only_heads_in_turn() {
     assert_eq!(small, reads(100).await);
 }
 
-use b::{ActionView, DeliveryState as D, ReportResult as R, Step};
+use b::{ActionView, DeliveryState as D, ReportResult as R, ReportTold, Step};
+
+fn told(result: R) -> ReportTold {
+    ReportTold { result, stop: None }
+}
 
 fn view() -> ActionView {
     ActionView {
@@ -270,7 +274,7 @@ fn view() -> ActionView {
 
 fn ack(s: &Store) {
     let report = due(s).reports.remove(0);
-    s.report_answer(&report, R::Stored).expect("ack");
+    s.report_answer(&report, told(R::Stored), 0).expect("ack");
     counted(s);
 }
 
@@ -505,12 +509,12 @@ async fn a_crash_at_every_commit_of_a_life() {
         macro_rules! report {
             () => {{
                 let r = due(&s).reports.remove(0);
-                assert_eq!(d.report(signed(&s, r)).await.expect("report"), R::Stored);
+                assert_eq!(d.report(signed(&s, r)).await.expect("report").result, R::Stored);
                 let r = due(&s).reports.remove(0);
                 let answer = d.report(signed(&s, r)).await.expect("repeat");
-                assert_eq!(answer, R::Duplicate);
+                assert_eq!(answer.result, R::Duplicate);
                 let r = due(&s).reports.remove(0);
-                cut!(s.report_answer(&r, answer));
+                cut!(s.report_answer(&r, answer, 0));
             }};
         }
         report!();
@@ -854,7 +858,7 @@ async fn wrong_gen_replaces_the_operation_and_keeps_messages_in_one_commit() {
 async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() {
     use b::{BridgeRefusal as No, Stop::*};
     for permanent in [No::Conflict, No::Stopped { stop: Ended }, No::Stopped { stop: Displaced },
-        No::Stopped { stop: GenerationOver }, No::Stopped { stop: Earlier }]
+        No::Stopped { stop: GenerationOver }]
     {
         let p = Place::new();
         let (s, _) = setup(&p).await;
@@ -862,7 +866,7 @@ async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() 
         intake(&s, &[message(CHAT, 1, TEXT)]);
         s.begin_delivery(&view(), 2).expect("begin");
         let r = due(&s).reports.remove(0);
-        for stop in [Held { until: 30 }, Paused, Waits, Unknown, Uncertain] {
+        for stop in [Held { until: 30 }, Paused, Waits, Unknown, Uncertain, Earlier] {
             s.report_refused(&r, &No::Stopped { stop }, 3).expect("wait");
             assert!(due(&s).reports[0].signed_bytes(RID) == r.signed_bytes(RID));
         }
@@ -923,13 +927,13 @@ async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result()
             s.resolve_delivery(&id, step, 1204).expect("operator");
             let r = due(&s).reports.remove(0);
             let result = d.report(signed(&s, r)).await.expect("resolution");
-            s.report_answer(&due(&s).reports[0], result).expect("stored");
+            s.report_answer(&due(&s).reports[0], result, 0).expect("stored");
         }
         if late { acceptance().await.expect("late"); }
         let v = d.action(&id).await.expect("settled");
         assert!(matches!(v.results[&0], b::PartResult::Accepted { .. }));
         assert_eq!((v.next, v.stop), (None, Some(Stop::Uncertain)));
-        s.delivery_results(&v).expect("next part in doubt");
+        s.delivery_results(&v, 0).expect("next part in doubt");
         assert_eq!(due(&s).uncertain, [(id.clone(), 1)]);
         s.resolve_delivery(&id, accepted(1), 1205).expect("operator");
         tell(&s, &d).await;
@@ -958,7 +962,7 @@ async fn late_result_settles_the_last_part_without_another_send() {
     s.begin_delivery(&v, 1).expect("take over");
     v.results.insert(0, b::PartResult::Accepted { reference: "10".into() });
     (v.next, v.state, v.stop) = (None, D::Done, Some(b::Stop::Ended));
-    s.delivery_results(&v).expect("late result");
+    s.delivery_results(&v, 0).expect("late result");
     assert!(due(&s).uncertain.is_empty() && due(&s).reports.is_empty());
     assert!(raw_get(&s, Table::Deliveries).is_empty());
 }
@@ -999,7 +1003,7 @@ fn head(s: &Store) -> b::Report {
 
 async fn tell(s: &Store, d: &FakeDao) {
     let result = d.report(signed(s, head(s))).await.expect("report");
-    s.report_answer(&head(s), result).expect("answer");
+    s.report_answer(&head(s), result, 1300).expect("answer");
 }
 
 #[tokio::test]
@@ -1042,7 +1046,7 @@ async fn behind_replays_only_reports() {
             assert!(head(&s).signed_bytes(RID).expect("repeat") == original);
             tell(&s, &other).await;
         }
-        assert!(s.delivery_results(&stale).is_err());
+        assert!(s.delivery_results(&stale, 0).is_err());
         assert!(s.send_part(&stale, 0, 1300).is_err());
         s.check_records().expect("history");
         a.catch_up(&other);
@@ -1112,7 +1116,7 @@ async fn only_new_progress_ends_the_hour() {
         ack(&s);
         if progress {
             ack(&s);
-            assert!(s.delivery_results(&v).is_err());
+            assert!(s.delivery_results(&v, 0).is_err());
             assert!(s.send_part(&v, 0, 300).is_err());
             s.end_delivery(&v.action, Step::Cancelled, 400).expect("end");
         }
@@ -1145,7 +1149,7 @@ async fn refusal_table() {
                     _ => no.to_string(),
                 };
                 assert_eq!(due(&s).stopped, [(v.action.clone(), word)]);
-                assert!(due(&s).reports.is_empty() && s.report_answer(&r, R::Stored).is_err());
+                assert!(due(&s).reports.is_empty() && s.report_answer(&r, told(R::Stored), 0).is_err());
                 assert!(s.end_delivery(&v.action, Step::Cancelled, 20).is_err());
                 assert!(s.part_result(&v.action, accepted(1), 20).is_err());
                 assert!(s.send_part(&v, 0, 20).is_err());
@@ -1179,7 +1183,7 @@ async fn stopped_until_drop_or_dao_end_even_across_crash() {
             }
             cut!(s.report_refused(&r, &No::NotBegun, 1));
             let begun = head(&s);
-            cut!(s.report_answer(&begun, R::Duplicate));
+            cut!(s.report_answer(&begun, told(R::Duplicate), 0));
             cut!(s.report_refused(&r, &No::Conflict, 2));
             assert!(s.begin_delivery(&view(), 3).is_err());
             s.take_customers(&[b::CustomerRow { context: Some(Private::new("71")), ..row(71) }]).expect("page");
@@ -1187,12 +1191,12 @@ async fn stopped_until_drop_or_dao_end_even_across_crash() {
             ack(&s);
             if let Some(end) = end {
                 v.state = end;
-                cut!(s.delivery_results(&v));
+                cut!(s.delivery_results(&v, 0));
             } else {
                 cut!(s.drop_delivery(&v.action));
                 let cancel = head(&s);
                 assert!(matches!(cancel.step, Step::Cancelled));
-                cut!(s.report_answer(&cancel, R::Stored));
+                cut!(s.report_answer(&cancel, told(R::Stored), 0));
             }
             s.begin_delivery(&view(), 4).expect("next");
         }
@@ -1290,7 +1294,7 @@ async fn stale_view_cannot_change_results_before_a_reported_doubt() {
     tell(&s, &a).await;
     stale.results.insert(0, b::PartResult::Accepted { reference: "77".into() });
     let before = raw_get(&s, Table::Deliveries);
-    assert!(s.delivery_results(&stale).is_err());
+    assert!(s.delivery_results(&stale, 0).is_err());
     assert!(before == raw_get(&s, Table::Deliveries));
 }
 
@@ -1317,7 +1321,7 @@ async fn stopped_customer_cannot_send_another_begun_delivery() {
     };
     s.begin_delivery(&next, 1299).expect("begin");
     let begun = due(&s).reports.into_iter().find(|r| r.action == CODE).expect("begun");
-    s.report_answer(&begun, R::Stored).expect("stored");
+    s.report_answer(&begun, told(R::Stored), 0).expect("stored");
     let Step::Begun { parts } = begun.step else { panic!("begun") };
     (next.state, next.parts, next.next) = (D::Begun, Some(parts), Some(0));
     s.report_refused(&r, &No::Conflict, 1301).expect("stop");
@@ -1352,7 +1356,7 @@ async fn admission_uses_the_active_generation() {
 async fn contradictory_begun_stops_immediately() {
     let p = Place::new();
     let (s, _, _, id) = reply(&p, 1).await;
-    s.report_answer(&head(&s), R::Contradicts).expect("stored");
+    s.report_answer(&head(&s), told(R::Contradicts), 0).expect("stored");
     assert_eq!(due(&s).stopped, [(id, "contradicts".into())]);
     s.check_records().expect("valid");
 }
@@ -1368,7 +1372,7 @@ async fn doubtful_view_preserves_local_sends_and_results() {
         if sent == 2 { s.part_result(&id, accepted(0), 1202).expect("accepted"); }
         (v.next, v.stop, v.state, v.text) = (None, Some(Stop::Uncertain), D::Uncertain, None);
         v.results.insert(0, b::PartResult::Uncertain { reason: Private::new("") });
-        s.delivery_results(&v).expect("take doubt");
+        s.delivery_results(&v, 0).expect("take doubt");
         assert_eq!(due(&s).uncertain.len(), usize::from(sent == 0));
         assert_eq!(due(&s).reports.len(), usize::from(sent == 2));
         if sent == 1 { s.part_result(&id, accepted(0), 1203).expect("still sending"); }
@@ -1459,7 +1463,7 @@ async fn contradictory_view_stops_new_and_existing_deliveries() {
         v.contradicted = true;
         let fresh = Place::new();
         let s = if existing {
-            s.delivery_results(&v).expect("stop");
+            s.delivery_results(&v, 0).expect("stop");
             s
         } else {
             let (fresh, _) = setup(&fresh).await;
@@ -1482,7 +1486,7 @@ async fn refused_cancellation_stays_visible_until_an_end() {
     let s = p.open();
     assert_eq!(due(&s).stopped, [(v.action.clone(), "conflict".into())]);
     v.state = D::Cancelled;
-    s.delivery_results(&v).expect("ended");
+    s.delivery_results(&v, 0).expect("ended");
     assert!(raw_get(&s, Table::Deliveries).is_empty());
 }
 
@@ -1495,7 +1499,7 @@ async fn ended_stop_settles_a_pending_cancellation() {
     a.block(&row(CHAT).customer);
     let v = a.action(&id).await.expect("closed");
     assert_eq!((v.state, v.stop), (D::Waiting, Some(Stop::Ended)));
-    s.delivery_results(&v).expect("ended");
+    s.delivery_results(&v, 0).expect("ended");
     assert!(raw_get(&s, Table::Deliveries).is_empty());
 }
 
@@ -1536,4 +1540,81 @@ async fn a_stored_begun_sends_nothing_while_a_stop_is_named() {
     assert!(before == raw_get(&s, Table::Deliveries));
     v.stop = None;
     s.send_part(&v, 0, 2).expect("no stop");
+}
+
+fn left() -> IntakeStep {
+    IntakeStep { update_id: 9, at: 9, ops: vec![IntakeOp::Left(TelegramId(CHAT))] }
+}
+
+#[tokio::test]
+async fn a_lasting_stop_ends_a_begun_reply_after_its_results() {
+    for case in 0..8 {
+        let (sent, gone, by_view) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let p = Place::new();
+        let (s, a, _, id) = reply(&p, 8193).await;
+        // a displaced reply that never began is not found any more
+        let stop = || if case % 3 == 0 && (sent || by_view) { a.displace(&id) } else { a.block(&row(CHAT).customer) };
+        if gone && !sent { intake(&s, &[left()]); }
+        // else the stop comes with the answer to the last report
+        if !sent && !by_view { stop(); }
+        tell(&s, &a).await;
+        if sent {
+            s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+            s.part_result(&id, accepted(0), 1202).expect("sent");
+            if gone { intake(&s, &[left()]); }
+            if !by_view { stop(); }
+            tell(&s, &a).await;
+        }
+        if by_view {
+            stop();
+            s.delivery_results(&a.action(&id).await.expect("stopped"), 1300).expect("view");
+        }
+        drop(s);
+        let s = p.open();
+        let end = head(&s);
+        assert!(if gone { matches!(end.step, Step::CustomerLeft) } else { matches!(end.step, Step::Cancelled) }, "case {case}");
+        assert!(due(&s).stopped.is_empty() && due(&s).uncertain.is_empty());
+        tell(&s, &a).await;
+        assert!(raw_get(&s, Table::Deliveries).is_empty() && !a.broken(), "case {case}");
+        assert_eq!(a.action(&id).await.expect("ended").stop, Some(Stop::Ended));
+        s.check_records().expect("valid");
+    }
+}
+
+#[tokio::test]
+async fn a_lasting_stop_waits_for_a_part_under_way_and_keeps_a_doubt_reported() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+    a.block(&row(CHAT).customer);
+    let v = a.action(&id).await.expect("stopped");
+    s.delivery_results(&v, 1202).expect("view");
+    assert!(due(&s).reports.is_empty());
+    drop(s);
+    let s = p.open();
+    assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }));
+    tell(&s, &a).await;
+    assert!(matches!(head(&s).step, Step::Cancelled));
+    tell(&s, &a).await;
+    assert!(raw_get(&s, Table::Deliveries).is_empty() && !a.broken());
+    let v = a.action(&id).await.expect("ended");
+    assert!(matches!(v.results.get(&0), Some(b::PartResult::Uncertain { .. })));
+}
+
+#[tokio::test]
+async fn a_stop_that_passes_ends_nothing() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    a.hold(&row(CHAT).customer, 600);
+    let answer = a.report(signed(&s, head(&s))).await.expect("begun under a hold");
+    assert!(matches!(answer.stop, Some(Stop::Held { .. })));
+    s.report_answer(&head(&s), answer, 1201).expect("answer");
+    for stop in [Stop::Paused, Stop::Waits, Stop::Earlier, Stop::Uncertain, Stop::Unknown, Stop::Held { until: 9 }] {
+        let v = ActionView { stop: Some(stop), text: None, ..a.action(&id).await.expect("held") };
+        s.delivery_results(&v, 1202).expect("view");
+        assert!(due(&s).reports.is_empty() && raw_get(&s, Table::Deliveries).len() == 1);
+    }
+    a.advance(600);
+    s.send_part(&a.action(&id).await.expect("free"), 0, 1900).expect("send");
 }

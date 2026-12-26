@@ -536,8 +536,20 @@ impl Dao for FakeDao {
         })
     }
 
-    async fn report(&self, m: ByMachine<Report>) -> Result<ReportResult, Error> {
+    async fn report(&self, m: ByMachine<Report>) -> Result<ReportTold, Error> {
         self.call(Call::Report, |s| {
+            let id = m.said.action.clone();
+            let result = s.reported(m)?;
+            let r = s.replies.iter().find(|r| r.id == id).ok_or(No::NotFound)?;
+            Ok(ReportTold { result, stop: s.stop(r, &s.delivery(r, s.now)) })
+        })
+    }
+}
+
+impl State {
+    fn reported(&mut self, m: ByMachine<Report>) -> Result<ReportResult, No> {
+        let s = self;
+        {
             let b = s.bots.get(&m.said.bot).filter(|b| !b.ended).ok_or(No::NotYourBot)?;
             s.verify(&m)?;
             let r = s.replies.iter().position(|r| r.id == m.said.action && r.visible(s.gate)
@@ -560,14 +572,8 @@ impl Dao for FakeDao {
             match &step {
                 Step::Begun { .. } if r.begun() => {}
                 Step::Begun { .. } if m.said.at > s.now + AHEAD_MS / 1000 => return Err(No::Ahead),
-                Step::Begun { .. } if r.until.is_some_and(|t| m.said.at >= t) => {
-                    return Err(No::Stopped { stop: Stop::Ended });
-                }
-                Step::Begun { .. } if !s.clock_expiry && !r.expired && r.out <= s.gate
-                    && r.until.is_some_and(|t| s.now >= t) => {}
                 Step::Begun { .. } => {
-                    if let Some(stop) = s.stop(r, &v) {
-                        s.broken |= stop == Stop::Earlier;
+                    if let Some(stop) = s.begun_refused(r, at) {
                         return Err(No::Stopped { stop });
                     }
                 }
@@ -626,11 +632,9 @@ impl Dao for FakeDao {
             let at = m.said.at;
             r.insert(Receipt { step, at, digest, pk: m.pk });
             Ok(if contradicts { ReportResult::Contradicts } else { ReportResult::Stored })
-        })
+        }
     }
-}
 
-impl State {
     fn event(&mut self, e: &Event) -> E {
         let Some(c) = self.customers.get_mut(&e.customer) else { return E::UnknownCustomer };
         let id = e.id();
@@ -795,6 +799,22 @@ impl State {
         }
     }
 
+    /// Why a `begun` from `at` never was one; a stop of now is none.
+    fn begun_refused(&self, r: &Reply, at: u64) -> Option<Stop> {
+        let ended = matches!(self.delivery(r, 0).state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
+        if ended || r.until.is_some_and(|t| at >= t) {
+            return Some(Stop::Ended);
+        }
+        self.earlier_open(r).then_some(Stop::Earlier)
+    }
+
+    fn earlier_open(&self, r: &Reply) -> bool {
+        let earlier = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_some())
+            .take_while(|x| x.id != r.id);
+        let displaced = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_none() && x.begun() && x.id != r.id);
+        earlier.chain(displaced).any(|x| !self.closed(&self.delivery(x, self.now)))
+    }
+
     fn closed(&self, v: &ActionView) -> bool {
         let c = &self.customers[&v.customer];
         matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft)
@@ -825,9 +845,6 @@ impl State {
         if r.out > self.gate {
             return Some(Stop::Waits);
         }
-        let earlier = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_some())
-            .take_while(|x| x.id != r.id);
-        let displaced = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_none() && x.begun());
-        earlier.chain(displaced).any(|x| !self.closed(&self.delivery(x, self.now))).then_some(Stop::Earlier)
+        self.earlier_open(r).then_some(Stop::Earlier)
     }
 }
