@@ -122,11 +122,12 @@ Open: a second bot, the second test with real nodes.
   heard only on a reply it began or went on with. A report the DAO refuses with `not_your_bot` or `machine` stops that
   reply as `not_heard` for the operator, whose `settle` deletes it; with `invalid_key` the bridge ends with one line, its key was revoked.
 - **A reply an earlier machine called ended** (`uncertain` with no part in doubt) is no leave to send, begin or end. It
-  stops as `said_ended`; one with no delivery here, begun or not, has a record of its own with the action and the
-  customer, no text, and so has one whose `begun` the DAO refused as `uncertain`. While it stands, no later reply of that
-  customer begins or goes on here, whatever the node asked knows. It is not looked at again: the list tells. The operator's
-  `settle` reports `cancelled`, kept until the DAO answered it, refused it for good, or a node knew nothing of it for an
-  hour. A record without that word goes when the DAO's whole list no longer names the reply.
+  stops as `said_ended`, also where its `begun` was refused as `uncertain`; one with no delivery here, begun or not, has
+  a record of its own with the action and the customer, no text, at most 4096 of them. While a record stands, no other
+  reply of that customer begins here, whatever the node asked knows; one under way goes on. A record is not looked at
+  again: the list tells. The operator's `settle` reports `cancelled`, kept until the DAO answered it, refused it for
+  good, or a node knew nothing of it for an hour of the bridge running. A former machine's `cancelled` the DAO does not
+  hear goes with its record. A record without that word goes when the DAO's whole list no longer names the reply.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not
@@ -187,7 +188,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
   under any stop, and every answer to a report names the stop of now.
 - **`begun` refused:** `conflict`, an end, and a lasting stop from a node that still refuses with it delete the row, as nothing
   was sent; a conflict is counted for the operator.
-  `earlier` leaves it: an earlier reply is still open at that node, so the bridge asks again. Any other refusal leaves it too.
+  `earlier` leaves it: an earlier reply is still open at that node, so the bridge asks again. `uncertain` stops it as `said_ended`.
+  Any other refusal leaves it too.
   While a `begun` waits, no other of that customer begins, as a later one ends an earlier one for good.
 - **A stop that never goes away** (`generation_over`, `displaced`) ends a reply whose `begun` is stored: after the results still
   to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;

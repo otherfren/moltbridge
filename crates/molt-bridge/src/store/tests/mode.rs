@@ -2199,6 +2199,17 @@ async fn a_doubt_and_the_operators_end_of_it_outlast_a_restart() {
     assert!(!s.report_refused(&d.reports[0], &No::NotFound, 3629).expect("behind"));
     assert_eq!(due(&s).owed, 1);
     s.check_records().expect("valid");
+    // the time the bridge stood still is not the node's
+    drop(s);
+    let s = p.open();
+    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 3630).expect("behind"));
+    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 7229).expect("behind"));
+    assert!(s.report_refused(&d.reports[0], &No::NotFound, 7230).expect("gone"));
+    assert!(s.doubts().expect("doubts").is_empty());
+    s.doubt(&doubt()).expect("again");
+    s.drop_delivery(RID).expect("ended");
+    let d = due(&s);
+    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 30).expect("behind"));
     // a node that never comes to know it ends the word after an hour, a refusal for good at once
     assert!(s.report_refused(&d.reports[0], &No::NotFound, 3630).expect("gone"));
     assert!(due(&s).owed == 0 && s.doubts().expect("doubts").is_empty());
@@ -2223,10 +2234,11 @@ async fn a_beginning_refused_as_uncertain_leaves_the_reply_to_the_operator() {
     assert!(s.report_refused(&head(&s), &No::Stopped { stop: Stop::Uncertain }, 1300).expect("refused"));
     let d = due(&s);
     assert!(d.reports.is_empty() && d.stopped == [(id.clone(), "said_ended".to_string())]);
-    assert!(s.deliveries().expect("rows").is_empty());
     s.check_records().expect("valid");
     s.drop_delivery(&id).expect("ended");
-    assert!(matches!(due(&s).reports[0].step, Step::Cancelled));
+    let d = due(&s);
+    assert!(d.owed == 1 && matches!(d.reports[0].step, Step::Cancelled));
+    s.check_records().expect("valid");
 }
 
 #[tokio::test]
@@ -2238,13 +2250,17 @@ async fn a_reply_that_waits_for_the_operator_holds_the_customers_later_ones() {
     let other = "e".repeat(64);
     let doubt = ActionView { action: other.clone(), state: D::Uncertain, stop: Some(Stop::Uncertain), text: None, ..view() };
     s.doubt(&doubt).expect("kept");
-    // whatever the node asked knows of the earlier one
-    assert!(s.send_part(&v, 0, 1301).is_err());
+    // no other begins, whatever the node asked knows; the one under way goes on
     assert!(s.begin_delivery(&ActionView { action: "f".repeat(64), ..view() }, 1301).is_err());
-    // a record and a delivery of one reply never stand together
-    assert!(s.begin_delivery(&ActionView { action: other, ..view() }, 1301).is_err());
-    s.doubts_listed(&Default::default()).expect("ended at the DAO");
     s.send_part(&v, 0, 1301).expect("goes on");
+    // a record and a delivery of one reply never stand together, also where the customer's others do not count
+    let over = || ActionView {
+        action: other.clone(), state: D::Begun, stop: Some(Stop::Displaced), text: None, parts: Some(vec!["7".repeat(64)]),
+        next: Some(0), until: None, ..view()
+    };
+    assert!(s.begin_delivery(&over(), 1301).is_err());
+    s.doubts_listed(&Default::default()).expect("ended at the DAO");
+    s.begin_delivery(&over(), 1301).expect("taken to be ended");
 }
 
 #[tokio::test]

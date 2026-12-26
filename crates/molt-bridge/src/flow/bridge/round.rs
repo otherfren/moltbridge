@@ -317,9 +317,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             return Ok(false);
         };
         if self.other_machine(&v, report) { return Ok(false); }
-        if v.state == b::DeliveryState::Uncertain && v.stop == Some(b::Stop::Uncertain) && v.next.is_none()
-            && !v.results.values().any(|r| matches!(r, b::PartResult::Uncertain { .. }))
-        {
+        if Store::said_ended(&v) {
             // an earlier machine called it ended: it waits for the operator's word
             if soft(self.store.doubt(&v), "action", report)?.is_some() {
                 report(Event::Odd { what: "action", why: "an earlier machine said it ended" });

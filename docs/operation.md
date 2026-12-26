@@ -98,8 +98,8 @@ the old one for it. A bridge restored from its own backup keeps its machine key 
 In `status`, `stopped REPLY not heard` on the old machine means the DAO takes that reply's
 reports from the new machine only: `settle REPLY`.
 `stopped REPLY said ended` means an earlier machine told the DAO the reply had ended. The bridge
-sends nothing of it and does not end it; while it stands, later replies to that customer wait.
-`settle REPLY` reports it as cancelled.
+sends nothing of it and does not end it; while it stands, no other reply to that customer begins.
+`settle REPLY` reports it as cancelled. On a former machine that word is dropped if the DAO does not hear it.
 
 For `export`, choose a new file outside the data directory. Keep it private (mode 0600). It contains
 customer ids, names, usernames, state and reachability. The command prints the count

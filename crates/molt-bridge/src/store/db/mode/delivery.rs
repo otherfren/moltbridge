@@ -97,7 +97,7 @@ fn lasting(stop: Option<Stop>) -> bool {
     matches!(stop, Some(Stop::Displaced | Stop::GenerationOver))
 }
 
-const DOUBTS_MAX: usize = 256;
+const DOUBTS_MAX: usize = 4096;
 
 /// An earlier machine said it ended, and the beginning that counts is not that machine's.
 fn said_ended(v: &ActionView) -> bool {
@@ -304,7 +304,7 @@ impl Store {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark });
             }
-            // a reply that waits for the operator holds the customer's later ones, whatever this node knows
+            // while a reply waits for the operator no other of the customer begins, whatever this node knows
             if !over && (b.doubts.iter().any(|other| other.customer == v.customer)
                 || tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                     && (other.stopped.is_some() || (v.parts.is_none()
@@ -425,7 +425,6 @@ impl Store {
     pub fn send_part(&self, v: &ActionView, part: u32, now: u64) -> Result<(Private, Private)> {
         self.change_bridge(|tx, b| {
             let chat = ready(tx, b, v, now)?;
-            if b.doubts.iter().any(|other| other.customer == v.customer) { return Err(ORDER); }
             let mut d = Delivery::load(tx, &v.action)?;
             if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
                 return Err(ORDER);
@@ -529,6 +528,11 @@ impl Store {
         })
     }
 
+    /// Whether `v` is such a view: `doubt` keeps it where no delivery is here.
+    pub fn said_ended(v: &ActionView) -> bool {
+        said_ended(v)
+    }
+
     pub fn doubts(&self) -> Result<Vec<String>> {
         Ok(self.bridge()?.doubts.into_iter().map(|d| d.action).collect())
     }
@@ -612,11 +616,10 @@ impl Store {
             }
             let initial = !d.known() && matches!(report.step, Step::Begun { .. });
             if initial && matches!(refusal, No::Stopped { stop: Stop::Uncertain }) {
-                // an earlier machine called it ended before this beginning came: nothing of it is told, the operator ends it
-                tx.remove(Table::Deliveries, d.action.as_bytes())?;
-                if b.doubts.len() >= DOUBTS_MAX { return Err(ORDER); }
-                b.doubts.push(Doubt { action: d.action, customer: d.customer, report: None, since: None });
-                tx.put(Table::Bridge, ID, b)?;
+                // an earlier machine called it ended before this beginning came: the operator ends it
+                d.stopped = Some("said_ended".into());
+                d.since = None;
+                d.save(tx)?;
                 return Ok(true);
             }
             if let (No::Stopped { stop }, false) = (refusal, initial) {
@@ -748,6 +751,10 @@ impl Store {
 
     pub(in crate::store::db) fn interrupted_deliveries(&self) -> Result<()> {
         self.change_bridge(|tx, b| {
+            // the hour of a node that is behind counts while the bridge runs
+            if b.doubts.iter_mut().filter_map(|d| d.since.take()).count() > 0 {
+                tx.put(Table::Bridge, ID, b)?;
+            }
             for mut d in tx.all::<Delivery>(Table::Deliveries)? {
                 let reset = d.since.take().is_some();
                 if let Some(i) = d.parts.iter().position(|p| p.mark == Mark::Sending) {
