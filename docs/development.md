@@ -83,6 +83,14 @@ This runs all 76, the three ignored ones included; they need `OLD_BRIDGE`, a sys
 BRIDGE=/path/to/copy OLD_BRIDGE=/path/to/older cargo test --locked -p molt-bridge --test operator -- --include-ignored
 ```
 
+## GnuPG
+
+What the bridge signs and the keys it makes, held against `gpg` in a folder of its own under `target/tmp`. Last run with GnuPG 2.4.7.
+
+```sh
+cargo test --locked -p molt-bridge --lib -- --ignored gnupg
+```
+
 ## The service file
 
 `cargo test --locked -p molt-bridge --test operator -- --ignored the_service_outlasts` runs it under
