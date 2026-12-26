@@ -16,29 +16,25 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |
 | M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; a first run against two real nodes, `switch` not among it |
 
-Open: the end of the API key mode (below), a second bot, the second test with real nodes.
+Open: a second bot, the second test with real nodes.
 
-## The end of the API key mode (plan)
+## The end of the API key mode
 
 `switch` leaves the tables and the key of the API key mode as they are. The first `run` in the bridge mode removes them.
 
-- **Record.** The bridge's row gets `leftovers`: `there` (after `switch`) or `removed`, and beside `there` whether a
-  run has begun. A store set up with `setup --bridge` has `removed` from the start.
-- **`switch`** prints one line more: the backup from before is the way back until the first `run`.
-- **The first `run`** asks `bots()` with the new key before it reads Telegram or tells a contact. Only an answer that
-  names this machine for this bot counts. Then one commit: it checks once more that no message waits, no reply is
-  uncertain and every customer of the old tables is a person of the bridge; it deletes the tables of the API key mode
-  and the old API key and writes `removed`. If the check fails the tables stay, `status` says so in one line, and the
-  bridge goes on.
-- **Telegram's mark and the steps seen** are the bridge's since `switch`; the removal does not touch them. No update
-  twice, none lost.
-- **`status`** names the id of the old key and that it should be revoked in the DAO. After the first run it says that
-  a backup from before the switch must not be started: it would read updates and send a second time.
-- **The way back.** A backup from before `switch` starts in the old mode as long as the bridge mode has not run. An
-  older version refuses a switched store as before.
-- **Tests.** A cut after each step; the backup from before the switch starts in the old mode after a `switch` without
-  a `run`; an update that came between `switch` and the first `run` is read once; a store with work left keeps its
-  tables.
+- **Record.** The bridge's row has `leftovers` after `switch`, with `kept` once a run found work in the old tables, and
+  `old_key`, the id of the API key of that mode. A store set up with `setup --bridge` has neither.
+- **`switch`** says in its last line that the backup from before is the way back until the first `run`.
+- **The first `run`** asks `bots()` with the new key before it reads Telegram or tells a contact. Only an answer of
+  the same DAO that names this machine for this bot counts; until then it waits and says so in the log. Then one
+  commit: it checks once more that no message waits, no answer is on its way or uncertain and every customer of the old
+  tables is a person of the bridge; it deletes the rows of the API key mode's tables, its rows in `Meta` (bot, bot name,
+  API keys, Telegram's cursor and steps seen, export note, notes) and writes the record. If the check fails the
+  tables stay, the record says `kept`, `status` shows it, the bridge goes on and tries again at each start.
+- **Telegram's mark and the steps seen** are the bridge's since `switch`; the removal does not touch them.
+- **`status`** shows `old key` with its id, to be revoked in the DAO, and once a run has begun that no backup from
+  before the switch may be started: it would read updates and send a second time.
+- **The way back.** A backup from before `switch` starts in the old mode as long as the bridge mode has not run.
 
 ## Rules
 
@@ -121,7 +117,7 @@ Open: the end of the API key mode (below), a second bot, the second test with re
 - **A new machine brings a new API key.** The DAO refuses a new machine key under the old API key, and the old key is
   to be revoked. A bridge moved with its own backup keeps its machine key and needs neither. A former machine is
   heard only on a reply it began or went on with. A report the DAO refuses with `not_your_bot` or `machine` stops that
-  reply as `not_heard` for the operator; with `invalid_key` the bridge ends with one line, its key was revoked.
+  reply as `not_heard` for the operator, whose `settle` deletes it; with `invalid_key` the bridge ends with one line, its key was revoked.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not
@@ -211,5 +207,5 @@ the DAO has stored is deleted here in the commit that notes its answer.
   an hour, counted anew after a start, does `not_found` delete the row and do the other two stop the delivery.
 - **An end:** `cancelled` and `customer_left` also over an uncertain part, `done` only with a result for every part.
 - **Beginning the bridge mode** needs an API key mode without unfinished work. What that mode leaves in its tables stays
-  until the first run removes it (plan above).
+  until the first run removes it.
 - **An action that exists at the DAO with other parts** than this store would cut is not sent: it needs the operator.

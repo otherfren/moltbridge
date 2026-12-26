@@ -751,6 +751,9 @@ async fn a_former_machine_stops_what_the_dao_hears_no_more() {
     let due = w.store.due(w.now.get(), "").expect("due");
     assert!(due.reports.is_empty() && due.stopped.len() == 1 && due.stopped[0].1 == "not_heard");
     w.store.check_records().expect("valid");
+    // the operator's end of it is told to nobody
+    w.store.drop_delivery(&due.stopped[0].0).expect("settled");
+    assert!(w.store.deliveries().expect("rows").is_empty() && w.store.due(w.now.get(), "").expect("due").reports.is_empty());
 }
 
 #[tokio::test]

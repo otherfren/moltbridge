@@ -38,7 +38,25 @@ pub struct Bridge {
     /// Polls and checks a minute, as the DAO last named them.
     #[serde(default)]
     pub budgets: Option<(u32, u32)>,
+    /// What the API key mode left is still in its tables.
+    #[serde(default)]
+    pub leftovers: Option<Leftovers>,
+    /// The id of the API key of that mode: the DAO's members revoke it.
+    #[serde(default)]
+    pub old_key: Option<String>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leftovers {
+    /// A run found work in them and left them.
+    pub kept: bool,
+}
+
+/// The API key mode's own tables and rows of `Meta`.
+const API_TABLES: [Table; 10] = [
+    Table::Customers, Table::Inbox, Table::Requests, Table::Outbox, Table::Versions, Table::Invites, Table::Shelf,
+    Table::Unfinished, Table::Refs, Table::Waiting,
+];
 
 /// What the bridge shows the DAO and the messenger.
 #[derive(Clone, Serialize, Deserialize)]
@@ -138,7 +156,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -171,7 +189,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -199,10 +217,12 @@ impl Store {
     ) -> Result<()> {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None };
+        let leftovers = Some(Leftovers { kept: false });
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
+            b.old_key = tx.door_keys()?.pop().and_then(|k| crate::store::door_key_id(k.secret.expose()).map(String::from));
             // read on from where the API key mode stopped
             let cursor: Option<Cursor> = tx.get(Table::Meta, CURSOR)?;
             b.mark = cursor.map(|c| Mark::Telegram { offset: c.offset, received_at: c.received_at });
@@ -286,6 +306,41 @@ impl Store {
         get(&self.db.begin_read()?, &self.sealer, Table::Bridge, ID)?.ok_or(Error::Inconsistent)
     }
 
+    /// The first run's commit: what the API key mode left goes, with its key. False: work was found there, and it stays.
+    pub fn end_api_mode(&self) -> Result<bool> {
+        use crate::store::answers::{NOTES, OUTGOING, PLACES};
+        use crate::store::operator::{BOT_NAME, EXPORTED};
+        self.change_bridge(|tx, b| {
+            if b.leftovers.is_none() { return Ok(true); }
+            let mut clean = tx.outgoing()?.is_empty() && tx.totals.borrow().idle();
+            for t in WORK {
+                clean &= tx.tx.open_table(definition(t))?.is_empty()?;
+            }
+            // nobody goes who is not a person of the bridge
+            for c in tx.all::<crate::store::records::CustomerRecord>(Table::Customers)? {
+                let id = b::customer_id(&b.row.bot, &b.context(&c.customer.user_id.0.to_string())?);
+                clean &= tx.get::<Person>(Table::People, id.as_bytes())?.is_some();
+            }
+            if !clean {
+                if b.leftovers != Some(Leftovers { kept: true }) {
+                    b.leftovers = Some(Leftovers { kept: true });
+                    tx.put(Table::Bridge, ID, b)?;
+                }
+                return Ok(false);
+            }
+            for t in API_TABLES {
+                tx.clear(t)?;
+            }
+            for id in [BOT, BOT_NAME, CURSOR, crate::store::db::DOOR_KEYS, SEEN, OUTGOING, NOTES, PLACES, EXPORTED] {
+                tx.remove(Table::Meta, id)?;
+            }
+            tx.totals.borrow_mut().emptied();
+            b.leftovers = None;
+            tx.put(Table::Bridge, ID, b)?;
+            Ok(true)
+        })
+    }
+
     fn change_bridge<T>(&self, f: impl FnOnce(&Tx, &mut Bridge) -> Result<T>) -> Result<T> {
         self.bridge_mode()?;
         self.transaction(false, |tx| f(tx, &mut tx.get(Table::Bridge, ID)?.ok_or(Error::Inconsistent)?))
@@ -294,7 +349,8 @@ impl Store {
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
             let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
-                access: old.access.clone(), synced: old.synced, budgets: old.budgets,
+                access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
+                old_key: old.old_key.clone(),
             };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()

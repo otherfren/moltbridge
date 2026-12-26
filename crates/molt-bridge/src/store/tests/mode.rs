@@ -62,6 +62,70 @@ async fn switch_is_one_commit_and_nine_stays_nine_until_then() {
     counted(&s);
 }
 
+/// A switched store that still has a customer, an invitation and the key of the API key mode.
+async fn switched(p: &Place) -> Store {
+    let s = p.create();
+    s.set_bot_name("fiction_bot").expect("name");
+    s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    let d = dao(&s);
+    s.commit_batch(12, &[]).expect("offset");
+    s.create_invite(1, 9000).expect("invitation");
+    drop(s);
+    let mut s = p.open();
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0).expect("switch");
+    s
+}
+
+const OLD: [Table; 7] = [Table::Customers, Table::Inbox, Table::Requests, Table::Outbox, Table::Versions, Table::Invites, Table::Shelf];
+
+#[tokio::test]
+async fn the_first_run_removes_what_the_api_key_mode_left_in_one_commit() {
+    use crate::store::mode::Leftovers;
+    let p = Place::new();
+    let s = switched(&p).await;
+    s.check_records().expect("valid");
+    let b = s.bridge().expect("bridge");
+    assert!(b.leftovers == Some(Leftovers { kept: false }) && b.old_key.as_deref() == db::door_key_id(KEY));
+    let old = |s: &Store| OLD.map(|t| raw_get(s, t).len()).iter().sum::<usize>();
+    let people = raw_get(&s, Table::People).len();
+    assert!(old(&s) >= 2 && people == 1);
+    let state = |s: &Store| Store::inspect(&p.data, &p.key, Some(s), false).expect("state");
+    assert!(state(&s).bot.is_some() && state(&s).key.is_some());
+    s.kill_at(1, false);
+    assert!(catch_unwind(AssertUnwindSafe(|| s.end_api_mode())).is_err_and(|e| e.is::<Killed>()));
+    drop(s);
+    let s = p.open();
+    assert!(old(&s) >= 2 && s.bridge().expect("bridge").leftovers == Some(Leftovers { kept: false }));
+    assert!(s.end_api_mode().expect("removed"));
+    counted(&s);
+    drop(s);
+    let s = p.open();
+    let b = s.bridge().expect("bridge");
+    assert!(b.leftovers.is_none() && b.old_key.as_deref() == db::door_key_id(KEY));
+    assert!(old(&s) == 0 && raw_get(&s, Table::People).len() == people);
+    assert!(state(&s).bot.is_none() && state(&s).key.is_none());
+    assert_eq!(s.mark().expect("mark").map(offset), Some(12));
+    assert!(matches!(s.compare_index().expect("index"), IndexCheck::Ok));
+    s.check_records().expect("valid");
+    counted(&s);
+    assert!(s.end_api_mode().expect("nothing left"));
+}
+
+#[tokio::test]
+async fn work_found_in_the_old_tables_keeps_them() {
+    use crate::store::mode::Leftovers;
+    let p = Place::new();
+    let s = switched(&p).await;
+    // somebody the bridge does not know as a person
+    s.transaction(true, |tx| tx.remove(Table::People, row(CHAT).customer.as_bytes())).expect("gone");
+    let before = OLD.map(|t| raw_get(&s, t));
+    assert!(!s.end_api_mode().expect("kept"));
+    assert!(s.bridge().expect("bridge").leftovers == Some(Leftovers { kept: true }));
+    assert!(!s.end_api_mode().expect("kept"));
+    assert!(before == OLD.map(|t| raw_get(&s, t)));
+    counted(&s);
+}
+
 use b::{AdmissionState as A, CustomerState as C, EventResult as E, Signed};
 
 async fn setup(p: &Place) -> (Store, FakeDao) {

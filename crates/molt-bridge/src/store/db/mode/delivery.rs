@@ -487,6 +487,8 @@ impl Store {
     pub fn drop_delivery(&self, action: &str) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
+            // nothing this machine says of it is heard
+            if d.stopped.as_deref() == Some("not_heard") { return tx.remove(Table::Deliveries, d.action.as_bytes()); }
             if d.stopped.take().is_none() || d.parts.iter().any(|p| p.mark == Mark::Sending) { return Err(ORDER); }
             d.reports.truncate(d.next);
             d.stored = d.next;

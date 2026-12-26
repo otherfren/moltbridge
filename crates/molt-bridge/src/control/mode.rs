@@ -27,6 +27,8 @@ pub(super) struct Machine {
     halted: std::sync::Mutex<Option<String>>,
     /// The messenger said that the credential is this bot's: nothing is read or sent before.
     checked: watch::Sender<bool>,
+    /// What the API key mode left is gone, or a run went on beside it before: nothing is read or told before.
+    cleared: watch::Sender<bool>,
 }
 
 fn now() -> u64 {
@@ -43,6 +45,7 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
         started: Instant::now(),
         halted: Default::default(),
         checked: watch::channel(false).0,
+        cleared: watch::channel(false).0,
         config,
     })
 }
@@ -58,6 +61,7 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Si
         tokio::try_join!(
             async { m.updates(stopped.clone()).await.map_err(Fail::from) },
             m.rounds(stopped.clone()),
+            m.leftovers(stopped.clone()),
             async { marker.follow(&m.store, stopped.clone()).await.map_err(Fail::from) },
             async { socket.serve(owner, stopped.clone(), move |r| handler.clone().answer(r)).await.map_err(Fail::from) },
         )
@@ -101,6 +105,8 @@ impl Machine {
             pause = (pause * 2).min(Duration::from_secs(60));
         }
         log::info("bot_checked").write();
+        let mut cleared = self.cleared.subscribe();
+        if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
         self.checked.send_replace(true);
         // an unknown chat may be a customer until the DAO's list was read once
         while !self.store.bridge()?.synced {
@@ -108,6 +114,37 @@ impl Machine {
         }
         let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
         poller.run(stop, || true, |e| log::updates(&e).write()).await
+    }
+
+    /// The first run after `switch`: once the DAO names this machine for the bot under the new key, what the
+    /// API key mode left goes in one commit. Until then no update is read and nothing is told.
+    async fn leftovers(&self, mut stop: watch::Receiver<bool>) -> Done<()> {
+        let b = self.store.bridge()?;
+        let Some(left) = b.leftovers else {
+            self.cleared.send_replace(true);
+            return Ok(());
+        };
+        if left.kept { self.cleared.send_replace(true); }
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let Some(bots) = unless(&mut stop, self.dao.bots()).await else { return Ok(()) };
+            match bots {
+                Ok(told) if told.rid == b.rid && told.bots.iter().any(|r| r.bot == b.row.bot && r.pk == b.row.pk) => break,
+                Ok(_) => log::warn("api_mode_waits").with("why", "the DAO does not name this machine").write(),
+                Err(error) => log::warn("api_mode_waits").with("error", &error).write(),
+            }
+            if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() { return Ok(()); }
+            pause = (pause * 2).min(Duration::from_secs(60));
+        }
+        let store = self.store.clone();
+        let removed = tokio::task::spawn_blocking(move || store.end_api_mode()).await.map_err(|e| Fail::new(e.to_string()))??;
+        if removed {
+            log::info("api_mode_ended").write();
+        } else if !left.kept {
+            log::warn("api_mode_kept").with("why", "work left in its tables").write();
+        }
+        self.cleared.send_replace(true);
+        Ok(())
     }
 
     async fn rounds(&self, mut stop: watch::Receiver<bool>) -> Done<()> {
@@ -196,6 +233,8 @@ impl Machine {
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
             "dropped": due.dropped,
+            "old_key": b.old_key,
+            "api_mode": b.leftovers.map(|l| if l.kept { "kept" } else { "there" }),
         }))
     }
 }
@@ -323,7 +362,7 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
     store.begin_bridge(&rid, row, &key, &rows, now().saturating_mul(1000))?;
     marker.update(&store)?;
     log::info("switched").write();
-    Ok(json!({"ok": true, "done": "Switched to the bridge mode."}))
+    Ok(json!({"ok": true, "done": "Switched to the bridge mode. Until the first run a backup from before is the way back."}))
 }
 
 #[cfg(test)]

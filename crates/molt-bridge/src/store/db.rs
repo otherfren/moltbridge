@@ -42,7 +42,7 @@ const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) const BOT: &[u8] = b"bot";
 pub(super) const CURSOR: &[u8] = b"cursor";
-const DOOR_KEYS: &[u8] = b"door_keys";
+pub(super) const DOOR_KEYS: &[u8] = b"door_keys";
 const SEQ: &[u8] = b"seq";
 pub(super) const SEEN: &[u8] = b"seen";
 /// Batch and offset commit together, so Telegram can repeat at most the last batch,
@@ -994,6 +994,22 @@ impl Tx<'_> {
         if let Some(v) = table.remove(k)? {
             self.delta.set(self.delta.get() - (k.len() + v.value().len()) as i64);
             self.has_news.set(true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear(&self, t: Table) -> Result<()> {
+        let mut table = self.tx.open_table(definition(t))?;
+        let mut keys = Vec::new();
+        for row in table.iter()? {
+            keys.push(row?.0.value().to_vec());
+        }
+        for k in keys {
+            if Table::INDEX.contains(&t) {
+                table.remove(k.as_slice())?;
+            } else {
+                self.remove_key(&mut table, &k)?;
+            }
         }
         Ok(())
     }

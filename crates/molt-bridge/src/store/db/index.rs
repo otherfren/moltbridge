@@ -103,6 +103,20 @@ pub(crate) struct Totals {
     pub received: BTreeMap<u64, Received>,
 }
 
+impl Totals {
+    /// Nothing is unfinished, on its way out or in doubt.
+    pub(in crate::store) fn idle(&self) -> bool {
+        self.stamp.sending == 0 && self.stamp.uncertain == 0 && self.states[..4] == [0; 4]
+    }
+
+    /// After every message and answer went.
+    pub(in crate::store) fn emptied(&mut self) {
+        self.states = [0; 5];
+        self.failed.clear();
+        self.received.clear();
+    }
+}
+
 pub(crate) type Received = (TelegramId, i64);
 
 fn slot(state: InboxState) -> usize {

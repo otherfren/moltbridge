@@ -135,6 +135,15 @@ fn bridge_status(s: &Value) -> String {
     for r in list(&s["stopped"]) {
         rows.push(("stopped", format!("{} {}", plain(&r["reply"]), plain(&r["why"]).replace('_', " "))));
     }
+    if let Some(id) = s["old_key"].as_str() {
+        rows.push(("old key", format!("{id} - have it revoked in the DAO")));
+        if s["api_mode"] == "kept" {
+            rows.push(("api mode", "tables kept - work left in them".into()));
+        }
+        if s["api_mode"] != "there" {
+            rows.push(("backups", "none from before the switch may be started".into()));
+        }
+    }
     rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
 }
 

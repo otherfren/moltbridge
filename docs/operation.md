@@ -26,6 +26,7 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
+| `switch` | moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
 | `switch --check` | checks migration readiness without changes, stopped or running. With `--api-key-file` it asks the DAO with the bot's new key and compares the customers as `switch` does |
 | `export FILE` | writes the customer list and stops admission, stopped or running |
 | `export --undo` | resumes admission, stopped or running |
@@ -72,8 +73,29 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 
 ## Moving the bot into the DAO's care
 
-Use `export FILE` only to prepare this move. This version cannot finish it yet.
-Choose a new file outside the data directory. Keep it private (mode 0600). It contains
+In the bridge mode the DAO's members admit, block and answer customers, and the bridge only
+carries messages. The move goes one way. The steps:
+
+1. `export FILE`. The members take the list into the DAO and create the bot there with the
+   machine key that `identity` prints and a new API key of its own.
+2. `switch --check --api-key-file KEYFILE` until it exits with 0. It works while the bridge runs.
+   It names what is left to do: messages and answers not finished, customers that differ.
+3. Stop the bridge and make a backup. Until the first start after the switch this backup is the way back.
+4. `switch --api-key-file KEYFILE`.
+5. Start the bridge. It waits until the DAO names this machine for the bot, then removes what the
+   API key mode stored, with its API key. With a very large store this can take some minutes.
+6. `status` shows `old key`: have the members revoke that key in the DAO.
+
+To go back before step 5: empty the data directory, `restore` the backup, start once with
+`run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from
+before the switch: it would read Telegram again and send a second time.
+
+A bot that moves to a new machine with a new machine key needs a new API key too; the DAO refuses
+the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
+In `status`, `stopped REPLY not heard` on the old machine means the DAO takes that reply's
+reports from the new machine only: `settle REPLY`.
+
+For `export`, choose a new file outside the data directory. Keep it private (mode 0600). It contains
 customer ids, names, usernames, state and reachability. The command prints the count
 and digest. Each export uses a fresh salt and gives a new digest.
 

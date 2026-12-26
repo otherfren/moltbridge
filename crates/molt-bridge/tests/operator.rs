@@ -2902,3 +2902,85 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     assert_eq!(dao.heard(&id(STRANGER)), 0);
     assert!(!dao.broken(), "{log}");
 }
+
+/// A stopped bridge of the API key mode with one customer, a backup of it, and a DAO that names it.
+async fn before_switch(b: &mut Bench, bot: &str, key: &str) -> (std::sync::Arc<molt_bridge::testing::dao::FakeDao>, String) {
+    b.setup().await;
+    let run = b.start("log").await;
+    b.admit().await;
+    run.stop().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.good(&["backup", b.path("before").to_str().expect("path")]).await;
+    let dao = std::sync::Arc::new(molt_bridge::testing::dao::FakeDao::new(&"a".repeat(64), key));
+    dao.advance(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_secs());
+    dao.bot(bot, &BOT_ID.to_string(), [3; 32], key, &pk);
+    dao.import(bot, ANNA, molt_bridge::bridge::CustomerState::Active);
+    b.write("bridge-key", key);
+    (dao, pk)
+}
+
+#[tokio::test]
+async fn the_first_run_ends_the_api_key_mode_once_the_dao_names_the_machine() {
+    use molt_bridge::bridge::{context_id, customer_id};
+    use molt_bridge::testing::dao::Call;
+    use molt_bridge::testing::dao_http::FakeDaoServer;
+
+    const NEW_KEY: &str = "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey";
+    const DAO_BOT: &str = "00000000000000aa";
+    let mut b = Bench::new().await;
+    let (dao, pk) = before_switch(&mut b, DAO_BOT, NEW_KEY).await;
+    let server = FakeDaoServer::start(dao.clone()).await;
+    b.configure(&server.origin(), &b.telegram.origin(), "off");
+    let new = b.path("bridge-key").to_string_lossy().into_owned();
+    let said = b.good(&["switch", "--api-key-file", &new]).await;
+    assert!(said.contains("Until the first run a backup from before is the way back."), "{said}");
+    // a message that comes before the first run
+    b.telegram.message(&b.anna(), QUESTION);
+    let anna = customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &ANNA.to_string()));
+    // while the DAO names another machine nothing is read and nothing told
+    dao.machine(DAO_BOT, NEW_KEY, &"c".repeat(64));
+    let polls = b.telegram.polls().len();
+    let run = b.start("log2").await;
+    until("waits", || run.log().contains("event=api_mode_waits")).await;
+    assert!(b.telegram.polls().len() == polls && !dao.calls().contains(&Call::Contact) && dao.heard(&anna) == 0);
+    dao.machine(DAO_BOT, NEW_KEY, &pk);
+    until("ended", || run.log().contains("event=api_mode_ended")).await;
+    until("event", || dao.heard(&anna) == 1).await;
+    let status = b.good(&["status"]).await;
+    assert!(status.contains("old key") && status.contains(" - have it revoked in the DAO"), "{status}");
+    assert!(status.contains("none from before the switch may be started"), "{status}");
+    run.stop().await;
+    let run = b.start("log3").await;
+    until("checked", || run.log().contains("event=bot_checked")).await;
+    b.telegram.message(&b.anna(), "Second");
+    until("event", || dao.heard(&anna) == 2).await;
+    let log = run.log();
+    run.stop().await;
+    assert!(!log.contains("api_mode") && !dao.broken(), "{log}");
+}
+
+#[tokio::test]
+async fn a_backup_from_before_the_switch_starts_in_the_old_mode_until_the_first_run() {
+    use molt_bridge::testing::dao_http::FakeDaoServer;
+
+    const NEW_KEY: &str = "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey";
+    let mut b = Bench::new().await;
+    let (dao, _) = before_switch(&mut b, "00000000000000aa", NEW_KEY).await;
+    let server = FakeDaoServer::start(dao.clone()).await;
+    let old = fs::read_to_string(b.path("config.toml")).expect("config");
+    b.configure(&server.origin(), &b.telegram.origin(), "off");
+    let new = b.path("bridge-key").to_string_lossy().into_owned();
+    b.good(&["switch", "--api-key-file", &new]).await;
+    b.write("config.toml", &old);
+    fs::remove_dir_all(b.path("data")).expect("remove");
+    b.good(&["restore", b.path("before").to_str().expect("path")]).await;
+    let run = b.spawn("back.log", &["run", "--accept-restored-state"]);
+    until("ready", || run.log().contains("event=ready")).await;
+    let status = b.status().await;
+    assert!(status["mode"] != "bridge", "{status}");
+    assert_eq!(b.ask(json!({"command": "customers"})).await["customers"].as_array().expect("list").len(), 1);
+    b.telegram.message(&b.anna(), QUESTION);
+    b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    run.stop().await;
+}
+
