@@ -94,7 +94,8 @@ then a damaged store until systemd gives up.
 store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
 to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
 
-Runs of `bbf582f` on a shared machine, load 16 to 20; 1 GB closed is of `5a341e7`, load 20 to 29, [in full](archive/load_1_1.md). File / payload is after the refill; the largest is of the first fill.
+Runs of `bbf582f` on a shared machine, load 16 to 20; 1 GB closed is of `5a341e7`, load 20 to 29, [in full](archive/load_1_1.md).
+Making the index has since become cheaper in memory: [before and after](archive/load_1_1.md#making-the-index-before-and-after). File / payload is after the refill; the largest is of the first fill.
 
 | Stored | Unfinished | File / payload, largest | Open | after a kill | with a new index | `status` | Peak memory |
 |---|---|---|---|---|---|---|---|

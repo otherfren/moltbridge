@@ -30,7 +30,7 @@ Today one instance connects one bot to a local Consulate door with one API key. 
 
 Built: [design](archive/04_stage_1_1.md), [work list](archive/03_roadmap_stage_1_1.md).
 
-- [ ] Load-test 10 GB per instance, above all the memory for making the index. Done so far: [Load](development.md#load-runs).
+- [ ] Load-test 10 GB per instance. Done so far: [Load](development.md#load-runs).
 - [ ] Before each release and after changes to the Consulate contract, run the [real-node tests](development.md#real-nodes) and record them.
 - [ ] Release it: [what is left for the owner](release_1_1.md#left-for-the-owner).
 

@@ -15,7 +15,8 @@ client's `invite` with `malformed request`, even without the option. The upgrade
 checks requests from older clients as usual, with no override.
 
 The first start after the upgrade reads the whole store once and makes an index; at 1 GB that took
-10 to 26 seconds with open messages, and 105 seconds and 446 MB of memory with closed ones. To go back, stop the service, install the older binary and start it: it opens the same
+10 to 26 seconds with open messages, and 2 to 6 minutes with closed ones. The log line `making_index` says every
+5 seconds how far it is. Stopped on the way, it begins anew at the next start. To go back, stop the service, install the older binary and start it: it opens the same
 store. The next upgrade makes the index anew.
 
 ## Commands
