@@ -62,5 +62,5 @@ fills the directory once and makes the index anew on every call.
 ## Open
 
 - 10 GB, with open or with closed messages.
-- Memory for making the index still grows with messages that wait, with failed answers, and with the edits of one single message.
+- Memory for making the index still grows with messages that wait, with those of the last hour, with failed answers, and with the edits of one single message.
 - 1 GB of closed messages with a real `fsync`.
