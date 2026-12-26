@@ -970,6 +970,28 @@ async fn a_hold_lifted_early_lets_the_messages_through() {
 }
 
 #[tokio::test]
+async fn a_hold_made_shorter_lets_the_messages_through_at_its_new_end() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let before = w.dao.heard(&customer(0));
+    w.dao.hold(&customer(0), 3600);
+    w.says(0, "Hello?");
+    r.round(w.now.get(), &mut Calls { polls: 100, checks: 100 }, &mut |_| {}).await.expect("round");
+    assert!(r.resting.contains_key(&customer(0)));
+    let end = w.now.get() + 60;
+    w.dao.hold(&customer(0), 60);
+    // the next look at the customers
+    w.pass(31);
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), before);
+    assert_eq!(r.resting.get(&customer(0)), Some(&(end, true)));
+    w.pass(29);
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), before + 1);
+}
+
+#[tokio::test]
 async fn a_part_in_doubt_with_parts_behind_it_is_nothing_odd() {
     let w = World::new().await;
     let mut r = w.rounds();
