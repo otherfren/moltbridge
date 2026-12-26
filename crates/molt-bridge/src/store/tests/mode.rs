@@ -1312,8 +1312,14 @@ async fn stopped_customer_cannot_send_another_begun_delivery() {
     let p = Place::new();
     let (s, v) = result(&p).await;
     let r = head(&s);
-    let next = ActionView { action: CODE.into(), ..v };
-    s.begin_delivery(&next, 1300).expect("already begun");
+    let mut next = ActionView {
+        action: CODE.into(), state: D::Waiting, parts: None, next: None, results: Default::default(), ..v
+    };
+    s.begin_delivery(&next, 1299).expect("begin");
+    let begun = due(&s).reports.into_iter().find(|r| r.action == CODE).expect("begun");
+    s.report_answer(&begun, R::Stored).expect("stored");
+    let Step::Begun { parts } = begun.step else { panic!("begun") };
+    (next.state, next.parts, next.next) = (D::Begun, Some(parts), Some(0));
     s.report_refused(&r, &No::Conflict, 1301).expect("stop");
     assert!(s.send_part(&next, 0, 1302).is_err());
     s.drop_delivery(&r.action).expect("cancel");
@@ -1491,4 +1497,43 @@ async fn ended_stop_settles_a_pending_cancellation() {
     assert_eq!((v.state, v.stop), (D::Waiting, Some(Stop::Ended)));
     s.delivery_results(&v).expect("ended");
     assert!(raw_get(&s, Table::Deliveries).is_empty());
+}
+
+#[tokio::test]
+async fn a_begun_delivery_this_store_does_not_know_has_its_next_part_in_doubt() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[b::CustomerRow { context: Some(Private::new(CHAT.to_string())), ..row(CHAT) }]).expect("page");
+    let parts = crate::telegram::split::split(view().text.as_ref().expect("text").expose()).iter()
+        .map(|t| hex(&<sha2::Sha256 as sha2::Digest>::digest(t.as_bytes()))).collect();
+    let v = ActionView {
+        state: D::Begun, parts: Some(parts), next: Some(1),
+        results: [(0, b::PartResult::Accepted { reference: "10".into() })].into(), ..view()
+    };
+    s.begin_delivery(&v, 2).expect("taken over");
+    assert!(matches!(s.send_part(&v, 1, 3), Err(Error::Illegal(_))));
+    assert!(matches!(due(&s).reports[0].step, Step::Uncertain { part: 1, .. }));
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_stored_begun_sends_nothing_while_a_stop_is_named() {
+    use b::Stop::*;
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[b::CustomerRow { context: Some(Private::new(CHAT.to_string())), ..row(CHAT) }]).expect("page");
+    let mut v = view();
+    s.begin_delivery(&v, 1).expect("begin");
+    let Step::Begun { parts } = due(&s).reports.remove(0).step else { panic!("begun") };
+    ack(&s);
+    (v.parts, v.next, v.state) = (Some(parts), Some(0), D::Begun);
+    let before = raw_get(&s, Table::Deliveries);
+    for stop in [Waits, Displaced, Held { until: 30 }, Paused, GenerationOver, Earlier, Uncertain, Contradicts, Ended, Unknown] {
+        v.stop = Some(stop);
+        assert!(matches!(s.send_part(&v, 0, 2), Err(Error::Illegal(_))), "{stop:?}");
+    }
+    assert!(before == raw_get(&s, Table::Deliveries));
+    v.stop = None;
+    s.send_part(&v, 0, 2).expect("no stop");
 }

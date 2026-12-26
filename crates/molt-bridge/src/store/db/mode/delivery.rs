@@ -201,6 +201,10 @@ impl Store {
             }
             if v.parts.is_none() {
                 d.report(b, Step::Begun { parts: digests }, at)?;
+            } else if v.state == D::Begun {
+                // begun under this key by a store that is lost: the next part may have been sent
+                d.parts.get_mut(n).ok_or(ORDER)?.mark = Mark::Uncertain;
+                d.report(b, Step::Uncertain { part: n as u32, reason: Private::new("store lost") }, at)?;
             }
             if !d.valid(b) { return Err(ORDER); }
             d.save(tx)

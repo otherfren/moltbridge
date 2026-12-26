@@ -73,6 +73,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
   row, counted: the next `/start` has another id.
 - **After a change of machine** the first part without a result, of a delivery another machine began, stands among the results as
   `uncertain`, without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
+- **After the loss of the store** under the same machine key the DAO sees no change. So a delivery that has begun there and is not
+  known here gets its first part without a result reported as `uncertain`, and is not sent.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
 - **`begun` refused:** `conflict`, an end, a displacement, an old generation, and `earlier` delete the row, as nothing
   was sent; any other refusal leaves it. A conflict is counted for the operator. While a `begun` waits, no other of that customer
