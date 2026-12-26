@@ -5,9 +5,14 @@ use redb::{ReadableDatabase, ReadableTableMetadata};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::bridge::{self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Redemption, Report};
-use crate::store::{Bot, NewMessage, Private, TelegramId};
-use super::{backup::each, definition, index::get, schema_value, Error, Result, Store, Table, Tx, BOT, SCHEMA, SCHEMA_KEY};
+use crate::bridge::{
+    self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Incoming, Mark, Redemption, Report,
+};
+use crate::store::{Bot, Cursor, Private};
+use super::{
+    backup::each, definition, index::get, schema_value, Error, Result, Store, Table, Tx, BOT, CURSOR, SCHEMA, SCHEMA_KEY,
+    SEEN, SEEN_MAX,
+};
 use delivery::Delivery;
 
 const ID: &[u8] = b"bridge";
@@ -18,6 +23,10 @@ pub struct Bridge {
     pub rid: String,
     pub row: BotRow,
     conflicts: u64,
+    /// How far the messenger was read.
+    mark: Option<Mark>,
+    /// Id and time of the last steps taken.
+    seen: Vec<(String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,10 +41,11 @@ struct Person {
 #[derive(Serialize, Deserialize)]
 struct Pending {
     redemption: Redemption,
-    update_id: i64,
+    /// The messenger's id of the step that redeemed.
+    step: String,
     submitted: bool,
     contact: Contact,
-    messages: Vec<(NewMessage, bool)>,
+    messages: Vec<Incoming>,
 }
 
 #[derive(Default)]
@@ -53,9 +63,12 @@ pub struct Due {
 }
 
 impl Bridge {
-    fn valid(&self, bot: &Bot) -> bool {
-        self.row.provider == "telegram" && self.row.account == bot.id.to_string()
-            && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
+    fn valid(&self) -> bool {
+        let account = match self.row.provider.as_str() {
+            "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
+            _ => false,
+        };
+        account && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
             })
@@ -67,7 +80,7 @@ impl Bridge {
 
     fn context(&self, chat: &str) -> Result<String> {
         let secret = self.secret()?;
-        Ok(b::context_id(&secret, "telegram", &self.row.account, chat))
+        Ok(b::context_id(&secret, &self.row.provider, &self.row.account, chat))
     }
 }
 
@@ -84,10 +97,16 @@ impl Person {
 impl Store {
     pub fn begin_bridge(&mut self, rid: &str, row: BotRow) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0 };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new() };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
-            if !b.valid(&bot) || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
+            // read on from where the API key mode stopped
+            let cursor: Option<Cursor> = tx.get(Table::Meta, CURSOR)?;
+            b.mark = cursor.map(|c| Mark::Telegram { offset: c.offset, received_at: c.received_at });
+            let seen: Vec<crate::store::records::Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
+            b.seen = seen.iter().map(|s| (s.update_id.to_string(), u64::try_from(s.at).unwrap_or_default())).collect();
+            if !b.valid() || b.row.provider != "telegram" || b.row.account != bot.id.to_string()
+                || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
                 return Err(Error::Illegal("invalid bridge"));
             }
             for t in [Table::Waiting, Table::Unfinished, Table::Shelf] {
@@ -125,15 +144,20 @@ impl Store {
 
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
-            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts };
+            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone() };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
-                || !b.valid(&tx.need(Table::Meta, BOT, "bot")?)
+                || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
                 || (old.row.state == BotState::Ended && b.row.state != BotState::Ended)
             {
                 return Err(ORDER);
             }
             tx.put(Table::Bridge, ID, &b)
         })
+    }
+
+    /// How far the messenger was read.
+    pub fn mark(&self) -> Result<Option<Mark>> {
+        Ok(self.bridge()?.mark)
     }
 
     /// Pass the last customer served to rotate the next batch.
@@ -185,11 +209,10 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     use super::text_len;
 
     let bad = Error::Inconsistent;
-    let bot: Bot = get(tx, s, Table::Meta, BOT)?.ok_or(Error::Inconsistent)?;
     let b: Bridge = get(tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
     let seed: Zeroizing<[u8; 32]> = get(tx, s, Table::Meta, crate::store::operator::MACHINE)?
         .ok_or(Error::Inconsistent)?;
-    if tx.open_table(definition(Table::Bridge))?.len()? != 1 || !b.valid(&bot)
+    if tx.open_table(definition(Table::Bridge))?.len()? != 1 || !b.valid()
         || b::MachineKey::from_seed(&seed).public() != b.row.pk
     {
         return Err(bad);
@@ -242,11 +265,10 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         contact(&p.contact)?;
         let cid = b.context(r.context.expose())?;
         let hash = b::code_hash(&decode(r.code.expose()).ok_or(Error::Inconsistent)?);
-        if r.op != intake::operation(&r, &cid, &hash, p.update_id) { return Err(Error::Inconsistent); }
+        if Some(&r.op) != intake::operation(&b, &r, &cid, &hash, &p.step).as_ref() { return Err(Error::Inconsistent); }
         if key != s.record_key(Table::Pending, p.contact.customer.as_bytes()) || r.bot != b.row.bot
             || r.context != p.contact.context || r.signed_bytes(&b.rid).is_err() || p.messages.len() > 10
-            || p.messages.iter().map(|(m, _)| text_len(&m.text)).sum::<usize>() > 65536
-            || p.messages.iter().any(|(m, _)| m.chat_id.0.to_string() != r.context.expose())
+            || p.messages.iter().map(|m| text_len(&m.text)).sum::<usize>() > 65536
         {
             return Err(Error::Inconsistent);
         }

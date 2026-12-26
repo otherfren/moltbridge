@@ -1,81 +1,25 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::bridge::{AdmissionState as A, ContactResult, EventResult as E, Signed, Target};
+use crate::bridge::{AdmissionState as A, ContactResult, EventResult as E, Inbound, InboundOp, ReplyTo, Signed, Target};
 use crate::flow::intake::WAITING_CAP;
-use crate::store::{hex, Cursor, IntakeOp, IntakeStep, Profile};
+use crate::store::hex;
 use super::super::text_len;
 
 impl Store {
-    /// `to_bot` contains the update ids of replies to the bot.
-    pub fn bridge_intake(&self, cursor: Cursor, steps: &[IntakeStep], to_bot: &[i64]) -> Result<()> {
-        self.change_bridge(|tx, b| tx.intake(cursor, steps, |step| {
-            let chat_of = |op: &IntakeOp| match op {
-                IntakeOp::Message(m) => m.chat_id,
-                IntakeOp::Left(id) | IntakeOp::Returned(id) => *id,
-                IntakeOp::Profile { user_id, .. } | IntakeOp::Redeem { user_id, .. } => *user_id,
-            };
-            let Some(chat) = step.ops.first().map(chat_of) else { return Ok(()) };
-            if chat.0 == 0 || step.ops.iter().any(|op| chat_of(op) != chat) { return Err(ORDER); }
-            let context = chat.0.to_string();
-            let cid = b.context(&context)?;
-            let id = b::customer_id(&b.row.bot, &cid);
-            let at = u64::try_from(step.at).unwrap_or_default();
-            let ms = if at == 0 { cursor.received_at.max(0) as u64 } else { at }.saturating_mul(1000);
-            let bot_reply = to_bot.contains(&step.update_id);
-            let messages = step.ops.iter().filter_map(|op| match op {
-                IntakeOp::Message(m) => Some(m),
-                _ => None,
-            });
-            if let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? {
-                update(&mut pending.contact, step, ms)?;
-                for m in messages {
-                    let bytes = pending.messages.iter().map(|(m, _)| text_len(&m.text)).sum::<usize>();
-                    if pending.messages.len() < 10 && bytes + text_len(&m.text) <= 65536 {
-                        pending.messages.push((m.clone(), bot_reply));
-                    }
-                }
-                return tx.put(Table::Pending, id.as_bytes(), &pending);
+    pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            for step in steps {
+                let this = (step.id.clone(), step.at);
+                if b.seen.contains(&this) { continue; }
+                b.seen.push(this);
+                take(tx, b, step)?;
             }
-            let mut last = 0;
-            if let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? {
-                if p.row.state == CustomerState::Active {
-                    p.row.context = Some(Private::new(&context));
-                    // without a name yet, only a profile makes a contact: an empty name would replace the DAO's
-                    if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, IntakeOp::Profile { .. })) {
-                        let new = p.contact.is_none();
-                        let c = p.contact.get_or_insert_with(|| contact(b, &id, &context, 0));
-                        if update(c, step, ms)? || new {
-                            if new { c.at_ms = ms; }
-                            p.told = false;
-                        }
-                    }
-                    for m in messages {
-                        p.enqueue(tx, b, m, bot_reply)?;
-                    }
-                    return p.save(tx);
-                }
-                if p.row.state != CustomerState::Ended { return Ok(()); }
-                last = p.row.generation;
-            }
-            let Some(IntakeOp::Redeem { code, profile, .. }) = step.ops.last() else { return Ok(()) };
-            let Some(raw) = decode::<32>(code.expose()) else { return Ok(()) };
-            let hash = b::code_hash(&raw);
-            let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
-                return Ok(());
-            };
-            let Some(gen) = last.checked_add(1) else { return Ok(()) };
-            let mut redemption = Redemption {
-                bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
-                context: Private::new(&context), code: code.clone(), gen,
-            };
-            redemption.op = operation(&redemption, &cid, &hash, step.update_id);
-            let mut c = contact(b, &id, &context, ms);
-            set_profile(&mut c, profile);
-            tx.put(Table::Pending, id.as_bytes(), &Pending {
-                redemption, update_id: step.update_id, submitted: false, contact: c, messages: Vec::new(),
-            })
-        }))
+            let extra = b.seen.len().saturating_sub(SEEN_MAX);
+            b.seen.drain(..extra);
+            b.mark = Some(mark);
+            tx.put(Table::Bridge, ID, b)
+        })
     }
 
     pub fn take_customers(&self, rows: &[CustomerRow]) -> Result<()> {
@@ -88,24 +32,24 @@ impl Store {
         })
     }
 
-    pub fn wrong_gen(&self, chat: TelegramId, op: &str, gen: u32) -> Result<()> {
+    pub fn wrong_gen(&self, context: &str, op: &str, gen: u32) -> Result<()> {
         self.change_bridge(|tx, b| {
-            let cid = b.context(&chat.0.to_string())?;
+            let cid = b.context(context)?;
             let id = b::customer_id(&b.row.bot, &cid);
             let Some(mut p) = tx.get::<Pending>(Table::Pending, id.as_bytes())? else { return Ok(()) };
             if p.redemption.op != op { return Ok(()); }
             if gen == 0 || p.redemption.gen == gen { return Err(ORDER); }
             p.redemption.gen = gen;
             let hash = b::code_hash(&decode(p.redemption.code.expose()).ok_or(Error::Inconsistent)?);
-            p.redemption.op = operation(&p.redemption, &cid, &hash, p.update_id);
+            p.redemption.op = operation(b, &p.redemption, &cid, &hash, &p.step).ok_or(Error::Inconsistent)?;
             p.submitted = false;
             tx.put(Table::Pending, id.as_bytes(), &p)
         })
     }
 
-    pub fn op_reused(&self, chat: TelegramId, op: &str) -> Result<()> {
+    pub fn op_reused(&self, context: &str, op: &str) -> Result<()> {
         self.change_bridge(|tx, b| {
-            let cid = b.context(&chat.0.to_string())?;
+            let cid = b.context(context)?;
             let id = b::customer_id(&b.row.bot, &cid);
             if tx.get::<Pending>(Table::Pending, id.as_bytes())?.is_some_and(|p| p.redemption.op == op) {
                 tx.remove(Table::Pending, id.as_bytes())?;
@@ -116,10 +60,9 @@ impl Store {
         })
     }
 
-    pub fn redemption_answer(&self, chat: TelegramId, op: &str, state: A) -> Result<()> {
+    pub fn redemption_answer(&self, context: &str, op: &str, state: A) -> Result<()> {
         self.change_bridge(|tx, b| {
-            let context = chat.0.to_string();
-            let cid = b.context(&context)?;
+            let cid = b.context(context)?;
             let id = b::customer_id(&b.row.bot, &cid);
             let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? else { return Ok(()) };
             if pending.redemption.op != op { return Ok(()); }
@@ -142,8 +85,8 @@ impl Store {
             p.row.context = Some(Private::new(context));
             p.contact = Some(pending.contact);
             p.told = false;
-            for (m, reply) in pending.messages {
-                p.enqueue(tx, b, &m, reply)?;
+            for m in pending.messages {
+                p.enqueue(tx, b, &m)?;
             }
             p.save(tx)
         })
@@ -186,11 +129,76 @@ impl Store {
     }
 }
 
-pub(super) fn operation(r: &Redemption, cid: &str, hash: &str, update: i64) -> String {
+/// `None`: the step id is not one of the bot's messenger.
+pub(super) fn operation(b: &Bridge, r: &Redemption, cid: &str, hash: &str, step: &str) -> Option<String> {
     let mut bytes = b::fields(&[&r.bot, cid, &r.invite, hash]);
     b::put(&mut bytes, r.gen.to_le_bytes());
-    b::put(&mut bytes, update.to_le_bytes());
-    hex(&Sha256::digest(&bytes))
+    match b.row.provider.as_str() {
+        // the update id as the number it is
+        "telegram" => b::put(&mut bytes, step.parse::<i64>().ok()?.to_le_bytes()),
+        _ => return None,
+    }
+    Some(hex(&Sha256::digest(&bytes)))
+}
+
+fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
+    let context = step.context.expose();
+    if step.ops.is_empty() { return Ok(()); }
+    let cid = b.context(context)?;
+    let id = b::customer_id(&b.row.bot, &cid);
+    let (at, ms) = (step.at, step.contact_ms);
+    let messages = step.ops.iter().filter_map(|op| match op {
+        InboundOp::Message(m) => Some(m),
+        _ => None,
+    });
+    if let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? {
+        update(&mut pending.contact, step, ms)?;
+        for m in messages {
+            let bytes = pending.messages.iter().map(|m| text_len(&m.text)).sum::<usize>();
+            if pending.messages.len() < 10 && bytes + text_len(&m.text) <= 65536 {
+                pending.messages.push(m.clone());
+            }
+        }
+        return tx.put(Table::Pending, id.as_bytes(), &pending);
+    }
+    let mut last = 0;
+    if let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? {
+        if p.row.state == CustomerState::Active {
+            p.row.context = Some(Private::new(context));
+            // without a name yet, only a profile makes a contact: an empty name would replace the DAO's
+            if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, InboundOp::Contact { .. })) {
+                let new = p.contact.is_none();
+                let c = p.contact.get_or_insert_with(|| contact(b, &id, context, 0));
+                if update(c, step, ms)? || new {
+                    if new { c.at_ms = ms; }
+                    p.told = false;
+                }
+            }
+            for m in messages {
+                p.enqueue(tx, b, m)?;
+            }
+            return p.save(tx);
+        }
+        if p.row.state != CustomerState::Ended { return Ok(()); }
+        last = p.row.generation;
+    }
+    let Some(InboundOp::Redeem { code, name, username }) = step.ops.last() else { return Ok(()) };
+    let Some(raw) = decode::<32>(code.expose()) else { return Ok(()) };
+    let hash = b::code_hash(&raw);
+    let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
+        return Ok(());
+    };
+    let Some(gen) = last.checked_add(1) else { return Ok(()) };
+    let mut redemption = Redemption {
+        bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
+        context: Private::new(context), code: code.clone(), gen,
+    };
+    redemption.op = operation(b, &redemption, &cid, &hash, &step.id).ok_or(ORDER)?;
+    let mut c = contact(b, &id, context, ms);
+    (c.name, c.username) = (name.clone(), username.clone());
+    tx.put(Table::Pending, id.as_bytes(), &Pending {
+        redemption, step: step.id.clone(), submitted: false, contact: c, messages: Vec::new(),
+    })
 }
 
 fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
@@ -240,26 +248,17 @@ fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     }
 }
 
-fn set_profile(c: &mut Contact, profile: &Profile) {
-    let first = profile.first_name.expose();
-    c.name = match profile.last_name.as_ref().map(Private::expose) {
-        Some(last) if !last.is_empty() => Private::new(format!("{first} {last}")),
-        _ => profile.first_name.clone(),
-    };
-    c.username = profile.username.clone().filter(|u| !u.expose().is_empty());
-}
-
 fn next(last: u64, at: u64) -> Result<u64> {
     Ok(at.max(last.checked_add(1).ok_or(ORDER)?))
 }
 
-fn update(c: &mut Contact, step: &IntakeStep, ms: u64) -> Result<bool> {
+fn update(c: &mut Contact, step: &Inbound, ms: u64) -> Result<bool> {
     let (reachable, name, username) = (c.reachable, c.name.clone(), c.username.clone());
     for op in &step.ops {
         match op {
-            IntakeOp::Left(_) => c.reachable = false,
-            IntakeOp::Returned(_) => c.reachable = true,
-            IntakeOp::Profile { profile, .. } => set_profile(c, profile),
+            InboundOp::Left => c.reachable = false,
+            InboundOp::Returned => c.reachable = true,
+            InboundOp::Contact { name, username } => (c.name, c.username) = (name.clone(), username.clone()),
             _ => {}
         }
     }
@@ -269,23 +268,18 @@ fn update(c: &mut Contact, step: &IntakeStep, ms: u64) -> Result<bool> {
 }
 
 impl Person {
-    fn enqueue(&mut self, tx: &Tx, b: &Bridge, m: &NewMessage, bot_reply: bool) -> Result<()> {
+    fn enqueue(&mut self, tx: &Tx, b: &Bridge, m: &Incoming) -> Result<()> {
         let cid = self.row.context_id.as_ref().ok_or(Error::Inconsistent)?;
-        let target = |n| b::event_id(&b.row.bot, cid, self.row.generation, &format!("m:{n}"));
-        let provider_event = match m.edit_date {
-            Some(at) => format!("e:{}:{at}:{}", m.message_id, m.update_id),
-            None => format!("m:{}", m.message_id),
-        };
+        let target = |event: &str| b::event_id(&b.row.bot, cid, self.row.generation, event);
         let e = Event {
             bot: b.row.bot.clone(), customer: self.row.customer.clone(), context_id: cid.clone(), gen: self.row.generation,
-            provider_event, at: m.edit_date.unwrap_or(m.date).max(0) as u64,
-            edits: m.edit_date.map(|_| target(m.message_id)),
-            reply_to: m.reply_to.map(|n| if bot_reply { Target::Message { reference: n.to_string() } }
-                else { Target::Event { event: target(n) } }),
-            text: m.text.clone(), files: Vec::new(),
-            omitted: m.omitted.as_deref().map(|kind| {
-                if crate::telegram::KINDS.contains(&kind) { kind.into() } else { "other".into() }
+            provider_event: m.event.clone(), at: m.at,
+            edits: m.edits.as_deref().map(target),
+            reply_to: m.reply_to.as_ref().map(|to| match to {
+                ReplyTo::Ours(reference) => Target::Message { reference: reference.clone() },
+                ReplyTo::Theirs(event) => Target::Event { event: target(event) },
             }),
+            text: m.text.clone(), files: Vec::new(), omitted: m.omitted.clone(),
         };
         let id = e.id();
         if self.waiting.iter().any(|(old, _)| old == &id) { return Ok(()); }

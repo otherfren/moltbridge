@@ -18,6 +18,11 @@ Later, with the real calls: `switch`, intake, delivery, admission.
 
 ## Rules
 
+- **The store does not read a messenger's ids.** A connector hands over steps with the context as text and the ids of events
+  already made; the store keeps the mark of how far the messenger was read, the steps seen and what waits for an admission
+  in the bridge's own records. The switch takes the mark and the steps seen over once. The records of the API key mode stay
+  as they are.
+
 - **Without a switch nothing changes.** The store keeps schema 9 and an older version still opens it. The switch raises the
   schema in one commit and adds the tables; an older version then refuses. The way back is the backup from before.
 - **Machine key.** Ed25519, 32 random bytes, sealed in the store, made once at the first `identity`, never printed or

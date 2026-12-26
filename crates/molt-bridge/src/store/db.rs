@@ -41,10 +41,10 @@ const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) const BOT: &[u8] = b"bot";
-const CURSOR: &[u8] = b"cursor";
+pub(super) const CURSOR: &[u8] = b"cursor";
 const DOOR_KEYS: &[u8] = b"door_keys";
 const SEQ: &[u8] = b"seq";
-const SEEN: &[u8] = b"seen";
+pub(super) const SEEN: &[u8] = b"seen";
 /// Batch and offset commit together, so Telegram can repeat at most the last batch,
 /// and `getUpdates` returns at most 100 updates. Twice that is kept.
 pub(super) const SEEN_MAX: usize = 200;

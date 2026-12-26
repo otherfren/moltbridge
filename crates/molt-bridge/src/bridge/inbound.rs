@@ -1,0 +1,54 @@
+//! What a messenger's connector hands to the store. The connector builds the ids; the store does not read them.
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::Private;
+
+/// One thing that happened, in order. Skipped when `id` and `at` were seen before.
+pub struct Inbound {
+    /// The messenger's id of it.
+    pub id: String,
+    /// The private chat it happened in, as the messenger names it.
+    pub context: Private,
+    /// The messenger's time, Unix seconds; 0 when it gave none.
+    pub at: u64,
+    /// The time a changed contact is told with.
+    pub contact_ms: u64,
+    pub ops: Vec<InboundOp>,
+}
+
+pub enum InboundOp {
+    Contact { name: Private, username: Option<Private> },
+    Left,
+    Returned,
+    /// The last of its step. The name is the redeemer's.
+    Redeem { code: Private, name: Private, username: Option<Private> },
+    Message(Incoming),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Incoming {
+    /// The messenger's id of the message or of this edit of it.
+    pub event: String,
+    /// The first version, for an edit.
+    pub edits: Option<String>,
+    pub reply_to: Option<ReplyTo>,
+    pub at: u64,
+    pub text: Option<Private>,
+    /// One of the DAO's words.
+    pub omitted: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum ReplyTo {
+    /// A message of the customer, by its `event`.
+    Theirs(String),
+    /// A message of the bot, by the messenger's reference.
+    Ours(String),
+}
+
+/// How far the messenger was read; one commit with the steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mark {
+    Telegram { offset: i64, received_at: i64 },
+}

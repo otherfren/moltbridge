@@ -4,6 +4,7 @@ mod dao;
 pub(crate) mod export;
 mod http;
 mod ids;
+mod inbound;
 mod records;
 
 use std::fmt;
@@ -15,7 +16,8 @@ use crate::store::hex;
 pub use dao::*;
 pub use http::{Api, PROTOCOL};
 pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id};
-pub use records::{Contact, Event, File, Redemption, Report, Step, Target};
+pub use inbound::{Inbound, InboundOp, Incoming, Mark, ReplyTo};
+pub use records::{Contact, Event, File, Redemption, Report, Step, Target, KINDS};
 
 pub struct MachineKey(SigningKey);
 

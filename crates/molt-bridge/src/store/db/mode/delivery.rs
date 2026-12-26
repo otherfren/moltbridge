@@ -64,7 +64,7 @@ fn digest(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<TelegramId> {
+fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<Private> {
     let p: Person = tx.get(Table::People, v.customer.as_bytes())?.ok_or(ORDER)?;
     if v.bot != b.row.bot || b.row.state != BotState::On || p.row.generation != v.gen || !p.active(now)
         || v.stop.is_some() || v.until.is_none_or(|t| v.parts.is_none() && t <= now) || !v.files.is_empty()
@@ -72,9 +72,7 @@ fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<TelegramId> {
     {
         return Err(ORDER);
     }
-    let chat = p.row.context.ok_or(ORDER)?.expose().parse::<i64>().map_err(|_| ORDER)?;
-    if chat == 0 { return Err(ORDER); }
-    Ok(TelegramId(chat))
+    p.row.context.ok_or(ORDER)
 }
 
 /// A stop that never goes away.
@@ -361,7 +359,8 @@ impl Store {
         })
     }
 
-    pub fn send_part(&self, v: &ActionView, part: u32, now: u64) -> Result<(TelegramId, Private)> {
+    /// The customer's context at the messenger, and the text.
+    pub fn send_part(&self, v: &ActionView, part: u32, now: u64) -> Result<(Private, Private)> {
         self.change_bridge(|tx, b| {
             let chat = ready(tx, b, v, now)?;
             let mut d = Delivery::load(tx, &v.action)?;

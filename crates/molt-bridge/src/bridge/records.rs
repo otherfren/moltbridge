@@ -4,7 +4,6 @@ use zeroize::Zeroizing;
 
 use super::{customer_id, event_id, fields, hex, put, Signed};
 use crate::store::Private;
-use crate::telegram::KINDS;
 
 #[cfg_attr(feature = "testing", derive(Clone, PartialEq, Eq))]
 #[derive(Deserialize, Serialize)]
@@ -266,3 +265,11 @@ impl Report {
         Ok(out)
     }
 }
+
+/// The DAO's words for content that is not passed on. Telegram's parser takes them in this order:
+/// an animation also sets `document`, a live photo `photo`, a venue `location`.
+pub const KINDS: &[&str] = &[
+    "animation", "live_photo", "venue", "audio", "document", "paid_media", "photo", "sticker", "story", "video",
+    "video_note", "voice", "widget", "checklist", "contact", "dice", "game", "poll", "location", "invoice", "giveaway",
+    "giveaway_winners", "rich_message",
+];
