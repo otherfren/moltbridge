@@ -288,6 +288,7 @@ async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
     let mut b = Bench::new().await;
     let done = b.setup().await;
     assert!(done.contains("@bridge_bot"), "{done}");
+    b.good(&["identity"]).await;
     let run = b.start("run.log").await;
     assert_eq!(fs::metadata(b.socket()).expect("socket").permissions().mode() & 0o777, 0o600);
     b.admit().await;
@@ -391,6 +392,7 @@ async fn a_message_in_doubt_is_the_operators_decision() {
     use door::{Point::{After, Before}, Route::Submit};
     let mut b = Bench::new().await;
     b.setup().await;
+    b.good(&["identity"]).await;
     let run = b.start("run.log").await;
     b.admit().await;
 
@@ -488,6 +490,7 @@ async fn renewals_do_not_overtake_each_other() {
 async fn a_failure_the_dao_cannot_be_told_of_is_settled_by_the_operator() {
     let mut b = Bench::new().await;
     b.setup().await;
+    b.good(&["identity"]).await;
     let run = b.start("run.log").await;
     b.admit().await;
     let request = b.question().await;
@@ -514,6 +517,7 @@ async fn a_failure_the_dao_cannot_be_told_of_is_settled_by_the_operator() {
 async fn customers_are_blocked_and_removed() {
     let mut b = Bench::new().await;
     b.setup().await;
+    b.good(&["identity"]).await;
     let run = b.start("run.log").await;
     b.admit().await;
     let anna = ANNA.to_string();
@@ -1630,6 +1634,7 @@ async fn backup_names_inconsistent_live_records() {
 async fn revoke_invitation_before_start() {
     let mut b = Bench::new().await;
     b.setup().await;
+    b.good(&["identity"]).await;
     let run = b.start("run.log").await;
     let made: Value = serde_json::from_str(&b.good(&["invite", "--json"]).await).expect("invitation");
     let id = made["id"].as_str().expect("public id");
@@ -2169,6 +2174,7 @@ async fn an_older_program_and_back() {
     b.until_status("second", |s| s["messages"]["open"] == 2).await;
     run.stop().await;
     assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
+    let machine = b.good(&["identity"]).await;
 
     b.program = old;
     let mut run = b.start("back.log").await;
@@ -2184,6 +2190,7 @@ async fn an_older_program_and_back() {
     assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
     run.stop().await;
     assert_eq!(b.door.requests().len(), 2);
+    assert_eq!(b.good(&["identity"]).await, machine);
 }
 
 struct Unit(&'static str, PathBuf);
@@ -2257,4 +2264,68 @@ async fn the_service_outlasts_an_outage_and_stays_down_on_damage() {
     assert!(s.systemctl(&["start", s.0]).status.success());
     until("socket", || UnixStream::connect(b.socket()).is_ok()).await;
     b.until_status("up again", |s| s["ok"] == true).await;
+}
+
+#[tokio::test]
+async fn identity_survives_restart_and_restore() {
+    let mut b = Bench::new().await;
+    b.bad(&["identity"], 2, "run setup first").await;
+    b.setup().await;
+    let key = b.good(&["identity"]).await;
+    b.setup().await;
+    assert_eq!(key.len(), 65);
+    let public = key.strip_suffix('\n').expect("one line");
+    assert!(public.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    for log in ["one.log", "two.log"] {
+        let run = b.start(log).await;
+        let reply: Value = serde_json::from_str(&b.good(&["identity", "--json"]).await).expect("identity");
+        assert_eq!(reply, json!({"ok": true, "machine_key": public}));
+        b.good(&["status"]).await;
+        b.good(&["doctor", "--offline"]).await;
+        run.stop().await;
+        assert!(!fs::read_to_string(b.path(log)).expect("log").contains(public));
+    }
+    b.good(&["doctor", "--offline"]).await;
+    let archive = b.path("archive");
+    let file = archive.to_str().expect("path");
+    b.good(&["backup", file]).await;
+    b.good(&["restore", file, "--verify"]).await;
+    fs::remove_dir_all(b.path("data")).expect("remove data");
+    fs::remove_file(b.path("keys/store.key.state")).expect("remove marker");
+    b.good(&["restore", file]).await;
+    assert_eq!(b.good(&["identity"]).await, key);
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+
+    let store = molt_bridge::store::Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
+    let machine = store.machine_key().expect("read").expect("machine");
+    assert_eq!(machine.public(), public);
+    drop(store);
+    let seed = machine.test_seed();
+    let hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    let json = serde_json::to_vec(seed).expect("seed bytes");
+    let mut seen = b.printed.clone();
+    for path in ["one.log", "two.log", "data/bridge.redb", "archive"] {
+        seen.extend(fs::read(b.path(path)).expect("read"));
+    }
+    for secret in [seed.as_slice(), hex.as_bytes(), &json] {
+        assert!(!seen.windows(secret.len()).any(|w| w == secret), "machine secret escaped");
+    }
+
+    let mut other = Bench::new().await;
+    other.setup().await;
+    let run = other.start("other.log").await;
+    let second = other.good(&["identity"]).await;
+    run.stop().await;
+    assert_ne!(second, key);
+    assert_eq!(other.good(&["identity"]).await, second);
+}
+
+#[tokio::test]
+async fn identity_never_creates_a_key_on_an_unaccepted_copy() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    fs::remove_file(b.path("keys/store.key.state")).expect("remove marker");
+    for _ in 0..2 {
+        b.bad(&["identity"], 2, "--accept-restored-state").await;
+    }
 }

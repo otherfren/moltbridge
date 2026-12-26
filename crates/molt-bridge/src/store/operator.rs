@@ -6,6 +6,9 @@ use std::str::FromStr;
 
 use redb::ReadableDatabase;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::bridge::MachineKey;
 
 use super::db::{index, definition, read_all, version_id, Store, Tx, BOT};
 use super::records::{
@@ -18,6 +21,7 @@ pub(super) const LINEAGE: &[u8] = b"lineage";
 /// Of a setup that has not got to its end.
 const FIRST_LINEAGE: &[u8] = b"first_lineage";
 pub(super) const BOT_NAME: &[u8] = b"bot_name";
+pub(super) const MACHINE: &[u8] = b"machine";
 
 /// Tells one state from an older copy of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +41,23 @@ impl Lineage {
 }
 
 impl Store {
+    pub fn machine_key(&self) -> Result<Option<MachineKey>> {
+        let seed: Option<Zeroizing<[u8; 32]>> = self.get(Table::Meta, MACHINE)?;
+        Ok(seed.map(|s| MachineKey::from_seed(&s)))
+    }
+
+    pub(crate) fn ensure_machine_key(&self) -> Result<MachineKey> {
+        self.reply(|tx| {
+            let mut seed = match tx.get::<Zeroizing<[u8; 32]>>(Table::Meta, MACHINE)? {
+                Some(seed) => return Ok(MachineKey::from_seed(&seed)),
+                None => Zeroizing::new([0u8; 32]),
+            };
+            getrandom::getrandom(&mut *seed).map_err(|_| Error::Random)?;
+            tx.put(Table::Meta, MACHINE, &seed)?;
+            Ok(MachineKey::from_seed(&seed))
+        })
+    }
+
     /// `None` until the setup is done.
     pub fn lineage(&self) -> Result<Option<Lineage>> {
         self.get(Table::Meta, LINEAGE)

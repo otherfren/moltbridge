@@ -24,6 +24,7 @@ store. The next upgrade makes the index anew.
 |---|---|
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
+| `identity` | prints the public machine key, stopped or running. Creates the key on first use |
 | `run` | until SIGTERM or Ctrl-C |
 
 | Command, while it runs | |

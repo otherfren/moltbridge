@@ -1,0 +1,60 @@
+//! Version 1 of the machine signatures and identifiers shared with the DAO.
+
+mod ids;
+mod records;
+
+use std::fmt;
+
+use ed25519_dalek::{Signer, SigningKey};
+use zeroize::Zeroizing;
+
+use crate::store::hex;
+pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id};
+pub use records::{Contact, Event, File, Redemption, Report, Step, Target};
+
+pub struct MachineKey(SigningKey);
+
+impl fmt::Debug for MachineKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MachineKey(..)")
+    }
+}
+
+impl MachineKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(SigningKey::from_bytes(seed))
+    }
+
+    pub fn public(&self) -> String {
+        hex(self.0.verifying_key().as_bytes())
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn test_seed(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+}
+
+pub trait Signed {
+    fn signed_bytes(&self, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str>;
+
+    fn sign(&self, rid: &str, key: &MachineKey) -> Result<String, &'static str> {
+        let bytes = self.signed_bytes(rid)?;
+        let signature = key.0.try_sign(&bytes).map_err(|_| "signing failed")?;
+        Ok(hex(&signature.to_bytes()))
+    }
+}
+
+fn put(out: &mut Vec<u8>, value: impl AsRef<[u8]>) {
+    let bytes = value.as_ref();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn fields(values: &[&str]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::new());
+    for value in values {
+        put(&mut out, value);
+    }
+    out
+}

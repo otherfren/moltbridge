@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use super::commands::Request;
 use super::config::{real, Config};
-use super::marker::Marker;
+use super::marker::{Marker, Standing};
 use super::{log, run, secret, setup, show, socket, Done, Fail, FAILED, OPERATOR};
-use crate::store::{backup, Error, Keys, Private};
+use crate::store::{backup, Error, Keys, Private, Store};
 
 /// Connects a Telegram bot to the Consulate of a MoltRepublic DAO.
 #[derive(Parser)]
@@ -35,6 +35,8 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
     },
+    /// Print the public machine key
+    Identity,
     /// Check this installation without sending messages or reading updates
     Doctor {
         /// Skip Telegram and the door
@@ -197,6 +199,31 @@ fn backup_failed(e: Error) -> Fail {
     }
 }
 
+fn identity(config: &Config) -> Done<serde_json::Value> {
+    let store = match Store::open(&config.data_dir, &config.key_file) {
+        Err(Error::Locked) => return run::unless_ended(socket::call(config, &Request::Identity {}))?,
+        Err(Error::Missing) => return Err(Fail::operator("No bridge here yet: run setup first.")),
+        Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
+        other => other?,
+    };
+    if store.bot()?.is_none() || store.current_door_key()?.is_none() || store.lineage()?.is_none() {
+        return Err(run::unfinished());
+    }
+    let key = match store.machine_key()? {
+        Some(key) => key,
+        None => {
+            let marker = Marker::new(&config.marker_file)?;
+            if marker.standing(&store)? != Standing::Current {
+                return Err(run::restored());
+            }
+            let key = store.ensure_machine_key()?;
+            marker.update(&store)?;
+            key
+        }
+    };
+    Ok(serde_json::json!({"ok": true, "machine_key": key.public()}))
+}
+
 fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
@@ -221,6 +248,7 @@ fn act(cli: Cli) -> Done<String> {
             return Ok(show::backup(report, marked, !verify, cli.json));
         }
         Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
+        Command::Identity => Request::Identity {},
         Command::Status => Request::Status {},
         Command::Invite { valid, unproven } => Request::Invite { seconds: valid, unproven },
         Command::Invites => Request::Invites {},
@@ -239,7 +267,10 @@ fn act(cli: Cli) -> Done<String> {
             Request::NewToken { token: secret::read("Bot token", token_file.as_deref())? }
         }
     };
-    let reply = run::unless_ended(socket::call(&config, &request))??;
+    let reply = match request {
+        Request::Identity {} => identity(&config)?,
+        _ => run::unless_ended(socket::call(&config, &request))??,
+    };
     if let Some(warning) = reply["warning"].as_str() {
         let _ = writeln!(std::io::stderr(), "{warning}");
     }

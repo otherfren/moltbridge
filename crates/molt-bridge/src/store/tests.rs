@@ -435,6 +435,11 @@ fn child() {
             setrlimit(Resource::Fsize, Rlimit { current: Some(16), maximum: Some(16) }).expect("limit");
             let _ = create_key_file(&key);
         }
+        "machine" => {
+            let s = Store::open(&data, &key).expect("open");
+            s.abort_at(1, false);
+            s.ensure_machine_key().expect("create");
+        }
         "sending" => {
             let s = Store::open(&data, &key).expect("open");
             s.mark_part("a1", 0, PartMark::Sending).expect("sending");

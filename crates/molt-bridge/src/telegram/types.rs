@@ -62,7 +62,7 @@ pub struct User {
 
 /// In the order they count: an animation also sets `document`, a live photo `photo`,
 /// a venue `location`.
-const KINDS: &[&str] = &[
+pub(crate) const KINDS: &[&str] = &[
     "animation", "live_photo", "venue", "audio", "document", "paid_media", "photo", "sticker", "story", "video",
     "video_note", "voice", "widget", "checklist", "contact", "dice", "game", "poll", "location", "invoice", "giveaway",
     "giveaway_winners", "rich_message",

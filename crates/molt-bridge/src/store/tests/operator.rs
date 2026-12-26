@@ -244,3 +244,26 @@ fn a_key_that_comes_back_is_the_same_secret_under_a_new_number() {
     assert!(record(&s, &keys[1]).body.expect("body").maybe_taken);
     assert_eq!(s.add_door_key(&door_key("k4")).expect("newer"), 4);
 }
+
+#[test]
+fn machine_key_is_one_atomic_commit() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let p = Place::new();
+    let s = p.create();
+    s.start_lineage(&Lineage::new().expect("random")).expect("start");
+    let before = s.lineage().expect("read").expect("lineage");
+    s.assert_index();
+    drop(s);
+    assert_eq!(run_child(&p, "machine").signal(), Some(6));
+    let s = p.open();
+    assert!(s.machine_key().expect("read").is_none());
+    assert_eq!(s.lineage().expect("read"), Some(before.clone()));
+    let key = s.ensure_machine_key().expect("create");
+    assert_eq!(format!("{key:?}"), "MachineKey(..)");
+    assert_eq!(s.ensure_machine_key().expect("again").public(), key.public());
+    assert_eq!(s.lineage().expect("read").expect("lineage").commits, before.commits + 1);
+    s.assert_index();
+    drop(s);
+    assert_eq!(p.open().machine_key().expect("read").expect("key").public(), key.public());
+}

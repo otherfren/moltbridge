@@ -43,6 +43,7 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> {
 
 pub(super) fn text(request: &Request, reply: &Value) -> String {
     match request {
+        Request::Identity {} => plain(&reply["machine_key"]),
         Request::Status {} => status(reply),
         Request::Customers {} => customers(reply),
         Request::Invites {} => invites(reply),

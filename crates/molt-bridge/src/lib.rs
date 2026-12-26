@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod consulate;
 pub mod control;
 mod file;

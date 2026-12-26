@@ -34,6 +34,7 @@ const RENEWING: &str = "another renewal is running";
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Status {},
+    Identity {},
     Doctor { offline: bool },
     Invite {
         seconds: u32,
@@ -93,6 +94,9 @@ impl Bridge {
 
     pub async fn answer(self: Arc<Self>, request: Request) -> Value {
         let done = match request {
+            Request::Identity {} => {
+                self.store.ensure_machine_key().map(|k| json!({"machine_key": k.public()})).map_err(told)
+            }
             Request::Doctor { offline } => return super::doctor::running(&self, offline).await,
             Request::Status {} => {
                 let (asked, node) = self.node().await;

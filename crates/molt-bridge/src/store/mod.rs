@@ -21,7 +21,7 @@ pub use records::{
     IntakeOp, IntakeResult, IntakeStep, NewAnswer, NewMessage, Note, Outcome, OutboxRecord, Part, PartMark, Profile,
     Redeemed, Report, RequestRecord, Shelved, StoredBody, Unclaimed, WaitingCap, NOBODY,
 };
-pub(crate) use seal::check_private;
+pub(crate) use seal::{check_private, hex};
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,6 +1,6 @@
 # Bridge mode
 
-Status: DESIGN, not built. The bridge as a machine the DAO names, beside the API key mode, which stays as it is.
+Status: PARTLY BUILT, see the table. The bridge as a machine the DAO names, beside the API key mode, which stays as it is.
 The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sides hash and sign are pinned in
 `crates/molt-bridge/tests/bridge_vectors_v1.json`, a copy of MoltRepublic's.
 
@@ -8,7 +8,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 
 | | | |
 |---|---|---|
-| M1 | Machine key, `identity`, ids and signed bytes | |
+| M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | the JSON of the calls comes with MoltRepublic B4 |
 | M4 | Store for the bridge mode | |

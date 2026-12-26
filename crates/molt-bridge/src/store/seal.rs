@@ -243,7 +243,7 @@ pub(super) fn invite_id(key: &[u8]) -> Result<String> {
     Ok(hex(key.get(..8).ok_or(Error::Malformed(Table::Invites.name()))?))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
