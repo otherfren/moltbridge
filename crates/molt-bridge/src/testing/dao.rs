@@ -386,6 +386,10 @@ impl FakeDao {
         self.state().fault_at = Some((call, error));
     }
 
+    pub fn no_fault(&self) {
+        self.state().fault_at = None;
+    }
+
     pub(super) fn takes(&self, key: &str) -> bool {
         self.state().key == key
     }

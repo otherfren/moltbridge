@@ -55,6 +55,9 @@ struct Doubt {
     customer: String,
     /// The operator's end of it, until the DAO has it.
     report: Option<Report>,
+    /// Since when a node has not known it.
+    #[serde(default)]
+    since: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +135,14 @@ impl Bridge {
             && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
+            })
+            && self.doubts.iter().enumerate().all(|(i, d)| {
+                decode::<32>(&d.action).is_some() && decode::<8>(&d.customer).is_some()
+                    && self.doubts[..i].iter().all(|other| other.action != d.action)
+                    && (d.report.is_some() || d.since.is_none())
+                    && d.report.as_ref().is_none_or(|r| {
+                        r.bot == self.row.bot && r.action == d.action && matches!(r.step, crate::bridge::Step::Cancelled)
+                    })
             })
     }
 
@@ -555,7 +566,9 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         Ok(())
     })?;
     each(tx, s, Table::Deliveries, |d: Delivery, key| {
-        if key != s.record_key(Table::Deliveries, d.action.as_bytes()) || !d.valid(&b) {
+        if key != s.record_key(Table::Deliveries, d.action.as_bytes()) || !d.valid(&b)
+            || b.doubts.iter().any(|doubt| doubt.action == d.action)
+        {
             return Err(Error::Inconsistent);
         }
         Ok(())

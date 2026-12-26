@@ -279,17 +279,67 @@ async fn a_reply_not_begun_that_an_earlier_machine_called_ended_ends_on_the_oper
     assert!(w.store.drop_delivery(&id).is_err());
     let due = w.store.due(w.now.get(), "").expect("due");
     assert!(due.stopped.is_empty() && due.owed == 1 && matches!(due.reports[0].step, b::Step::Cancelled));
-    // the DAO out of reach: the word stays
-    w.dao.fault(b::Error::MaybeSent);
+    // the DAO takes nothing for now: the word stays and is said again
+    w.dao.fault_at(Call::Report, b::Error::Refused(No::NotSynced));
     let mut calls = Calls { polls: 100, checks: 100 };
     let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
-    assert_eq!(w.store.due(w.now.get(), "").expect("due").owed, 1);
+    assert!(w.calls(Call::Report) == reports + 1 && w.store.due(w.now.get(), "").expect("due").owed == 1);
+    assert_eq!(w.state(&id).await, D::Uncertain);
+    w.dao.no_fault();
     w.pass(600);
     w.turn(&mut r).await;
+    assert_eq!(w.calls(Call::Report), reports + 2);
     assert_eq!(w.state(&id).await, D::Cancelled);
     let due = w.store.due(w.now.get(), "").expect("due");
     assert!(due.owed == 0 && due.stopped.is_empty() && w.out.count() == 0 && !w.dao.broken());
     w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_doubt_goes_only_with_a_whole_list_that_does_not_name_it() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    w.says(0, "Where is my parcel?");
+    w.says(1, "And mine?");
+    w.turn(&mut r).await;
+    // the list goes by customer: the doubt stands on its third page
+    let (many, one) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+    for _ in 0..2 * b::PAGE_MAX {
+        w.dao.reply(&customer(many), "On its way.", w.now.get() + 50_000);
+    }
+    let id = w.dao.reply(&customer(one), "Yours too.", w.now.get() + 50_000);
+    w.dao.said_ended(&id);
+    w.pass(600);
+    let kept = || w.store.doubts().expect("doubts").contains(&id);
+    for _ in 0..400 {
+        if kept() { break; }
+        let mut calls = Calls { polls: 100, checks: 1000 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert!(kept());
+    // the pages before it, and a list that breaks off, leave it
+    w.pass(600);
+    let pages = w.calls(Call::Actions);
+    for _ in 0..2 {
+        let mut calls = Calls { polls: 1, checks: 0 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+        assert!(kept());
+    }
+    assert_eq!(w.calls(Call::Actions) - pages, 2);
+    w.dao.fault_at(Call::Actions, b::Error::MaybeSent);
+    let mut calls = Calls { polls: 1, checks: 0 };
+    let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
+    w.dao.no_fault();
+    // and the whole list names it
+    w.pass(600);
+    let pages = w.calls(Call::Actions);
+    for _ in 0..3 {
+        let mut calls = Calls { polls: 1, checks: 0 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert!(w.calls(Call::Actions) - pages == 3 && kept());
 }
 
 #[tokio::test]

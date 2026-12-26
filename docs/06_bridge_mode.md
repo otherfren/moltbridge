@@ -94,7 +94,7 @@ Open: a second bot, the second test with real nodes.
   count may be saved up and three quarters come in over a minute, counted at each call, so no minute, wherever it
   begins, sees more than the count. A bridge that starts has nothing saved and counts by what the DAO named last,
   which the store keeps, so starting again and again brings no call more; before the DAO ever named its count, 30 a
-  minute are assumed.
+  minute are assumed. A count of none for lists is taken as one a minute: else a new count would never be heard.
 - **A reply that does not move** (held, waiting for seats, in doubt, stopped, unknown at this node) is looked at again
   after 2 seconds, then 4, up to every 30. Other customers go on meanwhile.
 - **A view without its beginning** (`begun` and `parts` null under the stop `seats`, with or without results) says the
@@ -122,8 +122,11 @@ Open: a second bot, the second test with real nodes.
   heard only on a reply it began or went on with. A report the DAO refuses with `not_your_bot` or `machine` stops that
   reply as `not_heard` for the operator, whose `settle` deletes it; with `invalid_key` the bridge ends with one line, its key was revoked.
 - **A reply an earlier machine called ended** (`uncertain` with no part in doubt) is no leave to send, begin or end. It
-  stops as `said_ended`; one not begun has a record of its own with the action and the customer, no text. The operator's
-  `settle` reports `cancelled`, kept until the DAO has it. A record the DAO's whole list no longer names goes.
+  stops as `said_ended`; one with no delivery here, begun or not, has a record of its own with the action and the
+  customer, no text, and so has one whose `begun` the DAO refused as `uncertain`. While it stands, no later reply of that
+  customer begins or goes on here, whatever the node asked knows. It is not looked at again: the list tells. The operator's
+  `settle` reports `cancelled`, kept until the DAO answered it, refused it for good, or a node knew nothing of it for an
+  hour. A record without that word goes when the DAO's whole list no longer names the reply.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not

@@ -325,6 +325,10 @@ pub(super) fn same_customers(
         let context = bridge::context_id(&secret, "telegram", account, &c.user_id.0.to_string());
         (bridge::customer_id(&row.bot, &context), c.state == crate::store::CustomerState::Blocked)
     }).collect();
+    // each customer once: a second row of one would be judged differently by the commit
+    if !there.windows(2).all(|pair| pair[0].customer < pair[1].customer) {
+        return Err("the DAO's list names a customer twice or out of order".into());
+    }
     let (mut strangers, mut differ) = (Vec::new(), 0);
     for r in there.iter().filter(|r| !matches!(r.state, C::Ended | C::Unknown)) {
         match local.remove(&r.customer) {
@@ -348,10 +352,6 @@ pub(super) fn same_customers(
         parts.push(format!("{missing} of this store missing or blocked otherwise at the DAO"));
     }
     match (strangers.is_empty(), missing) {
-        // each customer once: a second row of one would be judged differently by the commit
-        (true, 0) if !there.windows(2).all(|pair| pair[0].customer < pair[1].customer) => {
-            Err("the DAO's list names a customer twice or out of order".into())
-        }
         (true, 0) => Ok(()),
         (false, 0) => Err(format!("{} - the DAO ends them, or export again", parts[0])),
         _ => Err(format!("{} - export again", parts.join(", "))),
@@ -544,9 +544,11 @@ mod tests {
         for rows in [[ended("00112233445566aa"), ended("00112233445566aa")], [ended("00112233445566ff"), ended("00112233445566aa")]] {
             assert_eq!(same_customers(&bot, "42", &[], &rows).expect_err("twice"), "the DAO's list names a customer twice or out of order");
         }
-        let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("7314159265")]).expect_err("strangers");
+        let twice = same_customers(&bot, "42", &[], &[row("00112233445566aa"), row("00112233445566aa")]).expect_err("active");
+        assert_eq!(twice, "the DAO's list names a customer twice or out of order");
+        let said = same_customers(&bot, "42", &[], &[row("7314159265"), row("Aurelia Q")]).expect_err("strangers");
         assert_eq!(said, "2 at the DAO not in this store - the DAO ends them, or export again");
-        let said = same_customers(&bot, "42", &[], &[row("Aurelia Q"), row("00112233445566ff")]).expect_err("strangers");
+        let said = same_customers(&bot, "42", &[], &[row("00112233445566ff"), row("Aurelia Q")]).expect_err("strangers");
         assert_eq!(said, "2 at the DAO not in this store: 00112233445566ff and 1 more - the DAO ends them, or export again");
     }
 }
