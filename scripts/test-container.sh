@@ -26,15 +26,21 @@ case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) fail "no p
 "$engine" save "$name" -o "$work/image.tar"
 mkdir "$work/image" "$work/root"
 tar -xf "$work/image.tar" -C "$work/image"
-find "$work/image" -type f | while read -r f; do tar -tf "$f" 2>/dev/null || true; done \
-  | sed 's#^\./##; s#/$##' | grep -v '^$' | sort -u > "$work/files"
-for f in $(cat "$work/files"); do
-  case "$f" in
-    COPYING|usr|usr/local|usr/local/bin|usr/local/bin/molt-bridge|var|var/lib|var/lib/molt-bridge|var/lib/molt-bridge-key) ;;
-    *) fail "the image holds $f" ;;
-  esac
+layers="$(tr -d ' \n' < "$work/image/manifest.json" | grep -o '"Layers":\[[^]]*\]' | cut -d: -f2- | tr -d '[]"' | tr ',' '\n')"
+[ -n "$layers" ] || fail "no layers in the image's manifest"
+for layer in $layers; do
+  tar --numeric-owner -tvf "$work/image/$layer" >> "$work/entries" || fail "layer $layer cannot be read"
 done
-passed "the image holds the program, its licence and two directories"
+# mode, owner, name
+awk '{ sub(/^\.?\//, "", $6); sub(/\/$/, "", $6); if ($6 != "" && $6 != ".") print $1, $2, $6 }' "$work/entries" \
+  | grep -vE '^drwxr-xr-x (0/0|65532/65532) (usr|usr/local|usr/local/bin|var|var/lib)$' | sort -k3 -u > "$work/files"
+diff - "$work/files" <<'F' || fail "the image holds something else"
+-rw-r--r-- 0/0 COPYING
+-rwxr-xr-x 0/0 usr/local/bin/molt-bridge
+drwx------ 65532/65532 var/lib/molt-bridge
+drwx------ 65532/65532 var/lib/molt-bridge-key
+F
+passed "the image holds the program, its licence and the bridge's two directories"
 "$engine" inspect "$name" | grep -qiE 'token|mrk_|api.?key' && fail "a secret in the image's settings"
 passed "no secret in its settings"
 
@@ -50,6 +56,8 @@ C
 chmod 755 "$work"; chmod 644 "$work/config.toml"
 hard=(--read-only --cap-drop=all --security-opt=no-new-privileges --ulimit core=0 --stop-timeout 40
   -v "$work/config.toml:/etc/molt-bridge/config.toml:ro")
+# else Podman adds a writable /tmp, /run and /var/tmp
+[ "$(basename "$engine")" != podman ] || hard+=(--read-only-tmpfs=false)
 volumes=(-v "$name-data:/var/lib/molt-bridge" -v "$name-key:/var/lib/molt-bridge-key")
 
 "$engine" run --rm "${hard[@]}" "${volumes[@]}" "$name" doctor --offline > "$work/doctor" || fail "doctor: $(cat "$work/doctor")"
@@ -60,10 +68,17 @@ code=0
 printf '42:made-up\nmrk_0123456789abcdef_made-up\n' \
   | "$engine" run --rm -i "${hard[@]}" "${volumes[@]}" "$name" setup > "$work/setup" 2>&1 || code=$?
 [ "$code" = 1 ] || fail "setup without Telegram: $code: $(cat "$work/setup")"
-passed "setup reaches the network step and stores nothing"
+passed "setup reaches the network step"
 
 code=0
 "$engine" run --name "$name" "${hard[@]}" "${volumes[@]}" "$name" 2> "$work/run" || code=$?
 [ "$code" = 2 ] || [ "$code" = 1 ] || fail "run before setup: $code: $(cat "$work/run")"
 grep -q "run setup first" "$work/run" || fail "run before setup: $(cat "$work/run")"
 passed "run before setup says so"
+
+for v in molt-bridge molt-bridge-key; do
+  "$engine" cp "$name:/var/lib/$v" - | tar --numeric-owner -tvf - > "$work/volume" || fail "volume $v cannot be read"
+  grep -qE "^drwx------ 65532/65532 .* $v/?$" "$work/volume" || fail "volume $v is not the bridge's: $(cat "$work/volume")"
+  if grep -qE 'store\.key|marker$|bridge\.redb' "$work/volume"; then fail "setup left something: $(cat "$work/volume")"; fi
+done
+passed "a failed setup stored nothing, and both volumes are the bridge's alone"

@@ -15,6 +15,8 @@ Volume=%h/.config/molt-bridge/config.toml:/etc/molt-bridge/config.toml:ro
 Volume=molt-bridge:/var/lib/molt-bridge
 Volume=molt-bridge-key:/var/lib/molt-bridge-key
 ReadOnly=true
+# else Podman adds a writable /tmp, /run and /var/tmp
+ReadOnlyTmpfs=false
 DropCapability=all
 NoNewPrivileges=true
 Ulimit=core=0
