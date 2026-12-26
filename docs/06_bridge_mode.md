@@ -10,7 +10,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 |---|---|---|
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
-| M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
+| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `f4ca4c8b` |
 | M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
 | M5 | `switch --check` | built; asks the DAO once the real calls are here |
 
@@ -84,7 +84,10 @@ the DAO has stored is deleted here in the commit that notes its answer.
   While a `begun` waits, no other of that customer begins, as a later one ends an earlier one for good.
 - **A stop that never goes away** (`generation_over`, `displaced`) ends a reply whose `begun` is stored: after the results still
   to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;
-  an uncertain part stays uncertain at the DAO.
+  an uncertain part stays uncertain at the DAO. Once heard, such a stop is kept: no part leaves after it, whatever a node that
+  is behind says later. It ends a reply taken over from another machine too. A node that does not hold the `begun` yet ends nothing.
+- **A word the bridge does not know** (state, stop, result) is never leave to send and never "stored": it asks again. An answer
+  it cannot read may have counted.
 - **A later report the DAO refuses for good** is neither dropped silently nor sent for ever. The delivery keeps it with the DAO's
   word and stops: nothing more of it is sent or reported. `status` names the reply and the word, and an operator command ends it by
   reporting `cancelled`: else the DAO would hold every later reply. `contradicts`, two different `begun`, stops it as well.
