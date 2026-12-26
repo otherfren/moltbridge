@@ -3,7 +3,6 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::bridge::{ActionView, BridgeRefusal as No, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
 use crate::store::hex;
-use crate::telegram::split::split;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Delivery {
@@ -32,6 +31,21 @@ pub(super) struct Delivery {
     /// Ended at the DAO: only results still to be told are left, then the row goes.
     #[serde(default)]
     closing: bool,
+}
+
+/// How a reply under way stands.
+pub struct Standing {
+    pub action: String,
+    pub customer: String,
+    /// A report waits to be told.
+    pub owes: bool,
+    /// Stopped for the operator.
+    pub stopped: bool,
+    /// Nothing more of it is sent or ended from here.
+    pub idle: bool,
+    /// The part to send next, once every part before has a firm result.
+    pub next: Option<u32>,
+    pub complete: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -236,7 +250,7 @@ impl Store {
             let over = lasting(v.stop) && v.parts.is_some();
             if doubt && !conflict && !over && v.stop != Some(Stop::Uncertain) { return Err(ORDER); }
             if !doubt && !over { ready(tx, b, v, at)?; }
-            let texts = v.text.as_ref().map(|t| split(t.expose())).unwrap_or_default();
+            let texts = v.text.as_ref().map(|t| b.parts(t.expose())).transpose()?.unwrap_or_default();
             let mut digests: Vec<_> = texts.iter().map(|t| digest(t)).collect();
             if let Some(parts) = &v.parts {
                 if (doubt || over) && v.text.is_none() {
@@ -381,7 +395,7 @@ impl Store {
                 return Err(ORDER);
             }
             if d.parts.iter().any(|p| p.text.is_none()) {
-                let texts = split(v.text.as_ref().ok_or(ORDER)?.expose());
+                let texts = b.parts(v.text.as_ref().ok_or(ORDER)?.expose())?;
                 if texts.len() != d.parts.len() || texts.iter().zip(&d.parts).any(|(t, p)| digest(t) != p.digest) {
                     return Err(Error::Illegal("parts differ - check delivery"));
                 }
@@ -571,6 +585,26 @@ impl Store {
             d.save(tx)?;
             Ok(false)
         })
+    }
+
+    /// Every reply under way, for the round that carries them on.
+    pub fn deliveries(&self) -> Result<Vec<Standing>> {
+        self.bridge_mode()?;
+        let mut out = Vec::new();
+        each(&self.db.begin_read()?, &self.sealer, Table::Deliveries, |d: Delivery, _| {
+            let firm = d.parts.iter().take_while(|p| p.mark.firm()).count();
+            out.push(Standing {
+                owes: d.head().is_some(),
+                stopped: d.stopped.is_some(),
+                idle: d.closing || d.ended || d.over,
+                next: d.parts.get(firm).filter(|p| p.mark == Mark::Waiting).map(|_| firm as u32),
+                complete: firm == d.parts.len(),
+                action: d.action,
+                customer: d.customer,
+            });
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub(in crate::store::db) fn interrupted_deliveries(&self) -> Result<()> {

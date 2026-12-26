@@ -62,7 +62,7 @@ pub struct File {
     pub sha256: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
     pub bot: String,
@@ -71,8 +71,7 @@ pub struct Report {
     pub step: Step,
 }
 
-#[cfg_attr(feature = "testing", derive(Clone))]
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     Begun { parts: Vec<String> },

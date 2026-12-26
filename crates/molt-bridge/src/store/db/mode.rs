@@ -14,6 +14,7 @@ use super::{
     SEEN, SEEN_MAX,
 };
 use delivery::Delivery;
+pub use delivery::Standing;
 
 const ID: &[u8] = b"bridge";
 const ORDER: Error = Error::Illegal("unexpected bridge step");
@@ -87,6 +88,14 @@ impl Bridge {
 
     fn secret(&self) -> Result<Zeroizing<[u8; 32]>> {
         self.row.secret.as_ref().and_then(|s| decode(s.expose())).map(Zeroizing::new).ok_or(Error::Inconsistent)
+    }
+
+    /// A reply's text cut the way this bridge's messenger takes it.
+    fn parts<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+        match self.row.provider.as_str() {
+            "telegram" => Ok(crate::telegram::split::split(text)),
+            _ => Err(Error::Inconsistent),
+        }
     }
 
     fn context(&self, chat: &str) -> Result<String> {
