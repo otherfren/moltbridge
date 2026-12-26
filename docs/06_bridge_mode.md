@@ -10,14 +10,13 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 |---|---|---|
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
-| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `68f4eae7` |
+| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `8771c34d` |
 | M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
-| M5 | `switch --check` | built; does not ask the DAO yet |
+| M5 | `switch --check` | built; with `--api-key-file` it asks the DAO |
 | M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |
-| M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; not run against a real node yet |
+| M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; a first run against two real nodes, `switch` not among it |
 
-Open: setup straight into the bridge mode, `switch --check` with the new key, what the API key mode leaves in its
-tables, a second bot, the test with real nodes.
+Open: what the API key mode leaves in its tables, a second bot, the second test with real nodes.
 
 ## Rules
 
@@ -100,7 +99,7 @@ tables, a second bot, the test with real nodes.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not
-  know, nobody missing, nobody blocked on one side only. `switch` and `switch --check` ask that with one function;
+  know, nobody missing, nobody blocked on one side only. `switch` and `switch --check --api-key-file` ask that with one function, the check also while the bridge runs;
   the refusal names how many differ, and the ids of those only the DAO has. The list compared is the one taken over,
   and the commit compares it once more. The chats the store knows go to the customers the DAO names, in that commit,
   and each is told to the DAO as a contact.

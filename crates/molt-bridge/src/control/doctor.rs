@@ -22,7 +22,7 @@ struct Report {
 impl Report {
     fn new(request: &Request, live: bool) -> Self {
         let names = match request {
-            Request::SwitchCheck {} => SWITCH,
+            Request::SwitchCheck { .. } => SWITCH,
             _ if live => &CHECKS[3..],
             _ => CHECKS,
         };
@@ -52,7 +52,7 @@ impl Report {
     }
 
     async fn local(&mut self, config: Done<Config>, request: Request) -> Done<()> {
-        let switch = matches!(request, Request::SwitchCheck {});
+        let switch = matches!(request, Request::SwitchCheck { .. });
         let config = config?;
         if !switch { self.add("config", "ok", "valid"); }
         let marker = Marker::new(&config.marker_file)?;
@@ -83,7 +83,7 @@ impl Report {
     async fn socket(&mut self, config: &Config, request: &Request) -> Done<()> {
         let reply = match socket::call(config, request).await {
             Err(e) if e.text == socket::MALFORMED => {
-                if matches!(request, Request::SwitchCheck {}) { return Err(Fail::operator("restart after upgrade")); }
+                if matches!(request, Request::SwitchCheck { .. }) { return Err(Fail::operator("restart after upgrade")); }
                 self.skip("older bridge - restart after upgrade");
                 return Ok(());
             }
@@ -102,7 +102,7 @@ impl Report {
         &mut self, config: &Config, live: Option<&Bridge>, marker: Marker, state: crate::store::Snapshot, request: Request,
     ) -> Done<()> {
         if let Some(b) = state.bridge {
-            if matches!(request, Request::SwitchCheck {}) { return Err(Fail::operator("already switched")); }
+            if matches!(request, Request::SwitchCheck { .. }) { return Err(Fail::operator("already switched")); }
             self.names = BRIDGE;
             let standing = marker.compare(state.lineage)?;
             return self.bridge(config, b, standing, matches!(request, Request::Doctor { offline: true })).await;
@@ -113,7 +113,7 @@ impl Report {
             Standing::New => return Err(run::unfinished()),
             Standing::Old => return Err(run::restored()),
         }
-        let switch = matches!(request, Request::SwitchCheck {});
+        let switch = matches!(request, Request::SwitchCheck { .. });
         let space = match live {
             Some(b) if switch => storage::current(config, state.payload, (b.disk)(&config.data_dir),
                 *b.storage_state.lock().expect("storage state")),
@@ -139,6 +139,7 @@ impl Report {
             if let Some(at) = data.exported {
                 detail.push_str(&format!(" - admission stopped since {at}"));
             }
+            let customers: Vec<_> = data.customers.clone();
             match crate::bridge::export::Export::rows(data.customers) {
                 Ok(_) => self.add("customers", "ok", &detail),
                 Err(why) => self.failed("customers", Fail::operator(format!("{detail} - {why}"))),
@@ -154,7 +155,21 @@ impl Report {
             let messages = if data.unfinished == 1 { "message" } else { "messages" };
             let answers = if data.answers == 1 { "answer" } else { "answers" };
             self.add("requests", "ok", &format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers));
-            self.stop(Fail::operator("this version cannot ask the DAO"));
+            let Request::SwitchCheck { key: Some(new) } = request else {
+                self.stop(Fail::operator("--api-key-file not given"));
+                return Ok(());
+            };
+            let Some(machine) = data.machine else {
+                self.skip("check machine");
+                return Ok(());
+            };
+            super::mode::own_key(&key.secret, &new)?;
+            let dao = crate::bridge::Api::new(config.door_client().map_err(Fail::operator)?, new);
+            match dao.speaks().await {
+                Ok(true) => self.dao(&dao, &bot.id.to_string(), &machine, &customers).await,
+                Ok(false) => self.stop(Fail::operator("This node does not know the bridge mode.")),
+                Err(e) => self.stop(Fail::new(e.to_string())),
+            }
             return Ok(());
         }
         self.add("store", "ok", "setup complete, marker current");
@@ -257,8 +272,7 @@ impl Report {
         Ok(())
     }
 
-    // for `switch --check`, once it is given the bot's key
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What `switch` would be refused for at the DAO.
     async fn dao(&mut self, dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer]) {
         use crate::bridge::{BotState, BridgeRefusal as No, Error as CallError};
 
@@ -273,10 +287,8 @@ impl Report {
             Err(e) => return self.stop(failed(e)),
         };
         let mut named = bots.iter().filter(|b| b.provider == "telegram" && b.account == account);
-        let Some(bot) = named.clone().find(|b| b.pk == pk) else {
-            if named.next().is_some() { return self.stop(Fail::operator("another machine is named")); }
-            self.add("dao", "ok", "bot not named yet");
-            return self.skip("bot not named yet");
+        let Some(bot) = named.find(|b| b.pk == pk) else {
+            return self.stop(Fail::operator("The DAO does not name this machine for the bot."));
         };
         match bot.state {
             BotState::Paused => return self.stop(Fail::operator("bot paused")),
@@ -356,7 +368,7 @@ async fn telegram(config: &Config, bot: Bot) -> Done<String> {
 
 pub(super) async fn running(b: &Bridge, request: Request) -> Value {
     let mut report = Report::new(&request, true);
-    let switch = matches!(request, Request::SwitchCheck {});
+    let switch = matches!(request, Request::SwitchCheck { .. });
     let config = &b.config;
     let result = async {
         let marker = Marker::new(&config.marker_file)?;
@@ -442,15 +454,15 @@ mod tests {
         let d = node();
         let other = check(&d, "other", &[]).await;
         assert_eq!(other.code, OPERATOR);
-        assert_eq!(other.checks[0]["detail"], "another machine is named");
+        assert_eq!(other.checks[0]["detail"], "The DAO does not name this machine for the bot.");
         d.pause(BOT, true);
         assert_eq!(check(&d, "machine", &[]).await.code, OPERATOR);
         d.end_bot(BOT);
         assert_eq!(check(&d, "machine", &[]).await.code, OPERATOR);
         d.bot(BOT, "43", [3; 32], "seat", "machine");
         let r = check(&d, "machine", &[]).await;
-        assert_eq!(r.code, 0);
-        assert_eq!(r.checks[0]["detail"], "bot not named yet");
+        assert_eq!(r.code, OPERATOR);
+        assert_eq!(r.checks[0]["detail"], "The DAO does not name this machine for the bot.");
         assert_eq!(r.checks[1]["result"], "skipped");
         assert_eq!(d.calls(), [Call::Bots; 4]);
     }

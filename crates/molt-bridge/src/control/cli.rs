@@ -54,7 +54,7 @@ enum Command {
         #[arg(long)]
         check: bool,
         /// Read the bot's new API key from this file, not from a prompt or stdin
-        #[arg(long, value_name = "FILE", conflicts_with = "check")]
+        #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
     },
     /// Check this installation without sending messages or reading updates
@@ -172,9 +172,18 @@ pub fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => return usage(&e),
     };
-    let report = match cli.command {
-        Command::Doctor { offline } => Some(Request::Doctor { offline }),
-        Command::Switch { check: true, .. } => Some(Request::SwitchCheck {}),
+    let report = match &cli.command {
+        Command::Doctor { offline } => Some(Request::Doctor { offline: *offline }),
+        // the check asks the DAO only with the key it is given
+        Command::Switch { check: true, api_key_file } => {
+            match api_key_file.as_deref().map(|f| super::secret::read("New API key", Some(f))).transpose() {
+                Ok(key) => Some(Request::SwitchCheck { key }),
+                Err(Fail { code, text }) => {
+                    let _ = writeln!(std::io::stderr(), "{text}");
+                    return ExitCode::from(code);
+                }
+            }
+        }
         _ => None,
     };
     if let Some(request) = report {
@@ -294,7 +303,7 @@ fn act(cli: Cli) -> Done<String> {
         Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } => unreachable!(),
         Command::Switch { check: false, api_key_file } => {
             let done = super::mode::switch(&config, api_key_file.as_deref())?;
-            return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck {}, &done) });
+            return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck { key: None }, &done) });
         }
         Command::Setup { token_file, api_key_file, bridge } => {
             let done = if bridge {
@@ -304,7 +313,7 @@ fn act(cli: Cli) -> Done<String> {
             };
             return Ok(match (cli.json, bridge) {
                 (true, _) => show::json(&done),
-                (false, true) => show::text(&Request::SwitchCheck {}, &done),
+                (false, true) => show::text(&Request::SwitchCheck { key: None }, &done),
                 (false, false) => show::setup(&done),
             });
         }

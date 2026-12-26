@@ -2669,7 +2669,7 @@ async fn switch_check_stopped() {
     assert_eq!(checks[2]["detail"], "0 customers");
     assert_eq!(checks[3]["result"], "ok");
     assert_eq!(checks[4]["result"], "ok");
-    assert_eq!(checks[5]["detail"], "this version cannot ask the DAO");
+    assert_eq!(checks[5]["detail"], "--api-key-file not given");
     assert_eq!(checks[6]["result"], "skipped");
     assert!(read() == before);
     let pk = b.good(&["identity"]).await;
@@ -2706,6 +2706,13 @@ async fn switch_check_running() {
         assert!(!find(&out.stdout, private));
     }
     assert!(find(&out.stdout, &format!("admission stopped since {at}")));
+    // with a key the running bridge asks the DAO: this door knows no bridge mode
+    b.write("bridge-key", "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey");
+    let new = b.path("bridge-key").to_string_lossy().into_owned();
+    let out = b.run(&["switch", "--check", "--api-key-file", &new, "--json"]).await;
+    let report: Value = serde_json::from_slice(&out.stdout).expect("report");
+    assert_eq!((&report["checks"][5]["check"], &report["checks"][5]["result"]), (&json!("dao"), &json!("failed")));
+    assert!(report["checks"][5]["detail"] != "--api-key-file not given" && !find(&out.stdout, "InventedSecret"));
     run.stop().await;
 }
 
@@ -2814,6 +2821,9 @@ async fn the_switch_refuses_a_customer_blocked_here_and_active_at_the_dao() {
     let new = b.path("bridge-key").to_string_lossy().into_owned();
     // the words of the check: src/control/doctor.rs, `switch_compare_pages`
     b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store missing or blocked otherwise at the DAO - export again").await;
+    let out = b.run(&["switch", "--check", "--api-key-file", &new]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(find(&out.stdout, "failed compare 1 of this store missing or blocked otherwise at the DAO - export again"));
 }
 
 #[tokio::test]
@@ -2849,8 +2859,20 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     dao.import(DAO_BOT, STRANGER + 1, CustomerState::Active);
     let named = format!("1 at the DAO not in this store: {} - the DAO ends them, or export again", id(STRANGER + 1));
     b.bad(&["switch", "--api-key-file", &new], 2, &named).await;
+    // the check says the same, and a clean one means the switch goes through
+    let check = async |b: &mut Bench, key: &str| {
+        let out = b.run(&["switch", "--check", "--api-key-file", key]).await;
+        assert!(out.stderr.is_empty() && !find(&out.stdout, NEW_KEY) && !find(&out.stdout, &ANNA.to_string()));
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (code, said) = check(&mut b, &new).await;
+    assert!(code == Some(2) && said.contains(&format!("failed compare {named}")), "{said}");
     dao.end(&id(STRANGER + 1));
     b.bad(&["switch", "--api-key-file", &old], 2, "new key of its own").await;
+    let (code, said) = check(&mut b, &old).await;
+    assert!(code == Some(2) && said.contains("new key of its own"), "{said}");
+    let (code, said) = check(&mut b, &new).await;
+    assert!(code == Some(0) && said.contains("ok compare the same on both sides"), "{said}");
     assert!(b.good(&["switch", "--api-key-file", &new]).await.contains("Switched"));
     b.bad(&["switch", "--api-key-file", &new], 2, "already switched").await;
     // a customer the DAO takes in later, of a chat this store never saw

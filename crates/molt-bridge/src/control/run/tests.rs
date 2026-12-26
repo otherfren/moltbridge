@@ -171,7 +171,7 @@ async fn switch_check_observes_disk_pause_without_changing_it() {
     Marker::new(&b.config.marker_file).expect("marker").start(&b.store).expect("lineage");
     b.disk = |_| Some((63 * MB, 1000 * MB));
     let b = Arc::new(b);
-    let report = b.clone().answer(Request::SwitchCheck {}).await;
+    let report = b.clone().answer(Request::SwitchCheck { key: None }).await;
     assert_eq!(report["checks"][0]["detail"], "paused - disk");
     assert_eq!(*b.storage_state.lock().expect("storage"), crate::control::storage::State::Ok);
 }

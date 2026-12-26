@@ -158,7 +158,7 @@ impl Machine {
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
             Request::Settle { answer } => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
-            Request::SwitchCheck {} => {
+            Request::SwitchCheck { .. } => {
                 let checks = json!([{"check": "store", "result": "failed", "detail": "already switched"}]);
                 return json!({"ok": false, "operator": true, "checks": checks});
             }
@@ -268,7 +268,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
 }
 
 /// The bot's key at the DAO is a key of its own: the one of the API key mode cannot be it.
-fn own_key(old: &Private, new: &Private) -> Done<()> {
+pub(super) fn own_key(old: &Private, new: &Private) -> Done<()> {
     let Some(id) = crate::store::door_key_id(new.expose()) else {
         return Err(Fail::operator("This is not an API key."));
     };
