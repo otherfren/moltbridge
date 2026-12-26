@@ -76,7 +76,7 @@ Before a release, `OLD_BRIDGE=/path/to/molt-bridge cargo test --locked -p molt-b
 -- --ignored an_older_program` upgrades a store of the version before, goes back and upgrades again.
 
 With `BRIDGE` the tests of `operator` run a finished program. Name a copy outside `target`, as `cargo test` builds its own over the one there.
-This runs all 75, the three ignored ones included; they need `OLD_BRIDGE`, a systemd user session, `bwrap` and a static program.
+This runs all 76, the three ignored ones included; they need `OLD_BRIDGE`, a systemd user session, `bwrap` and a static program.
 
 ```sh
 BRIDGE=/path/to/copy OLD_BRIDGE=/path/to/older cargo test --locked -p molt-bridge --test operator -- --include-ignored
@@ -126,15 +126,17 @@ serves the service and the container.
 store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
 to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
 
-Runs of `bbf582f` on a shared machine, load 16 to 20. File / payload is after the refill; the largest is of the first fill.
+Runs of `bbf582f` on a shared machine, load 16 to 20; 1 GB closed is of `5a341e7`, load 20 to 29, [in full](archive/load_1_1.md).
+Making the index has since become cheaper in memory: [before and after](archive/load_1_1.md#making-the-index-before-and-after). File / payload is after the refill; the largest is of the first fill.
 
 | Stored | Unfinished | File / payload, largest | Open | after a kill | with a new index | `status` | Peak memory |
 |---|---|---|---|---|---|---|---|
 | 10 MB, closed | 50 | 3.01, 4.32 | 0.7 ms | 16 ms | 0.2 s | 3 ms | 29 MB |
 | 100 MB, closed | 50 | 2.76, 4.34 | 42 ms | 11 ms | 3.8 s | 90 ms | 67 MB |
 | 100 MB | 23,945 | 1.75, 2.29 | 0.5 ms | 7 ms | 0.6 s | 30 ms | 41 MB |
+| 1024 MB, closed, `fsync` off | 50 | 2.73, 4.40 | 0.4 ms | 170 ms | 105 s | 208 ms | 446 MB |
 | 1024 MB | 252,233 | 1.72, 2.33 | 4 ms | 6 ms | 10 s | 1.2 s | 167 MB |
 
-The 167 MB come from making the index anew: a second run, with a load up to 35, peaked at 25 MB filling, 32 MB running and
+The 167 MB of the last row come from making the index anew: a second run, with a load up to 35, peaked at 25 MB filling, 32 MB running and
 166 MB making the index, which took 26 s. `status` reads an entry for each unfinished message, so it grows with them: 0.7 to 1.2 s
-in three runs at 1 GB. Neither 1 GB of closed messages nor 10 GB has been measured.
+in three runs at 1 GB. 10 GB has not been measured.

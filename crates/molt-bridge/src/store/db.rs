@@ -133,13 +133,18 @@ impl Store {
 
     /// Opens an existing store. Parts left in `sending` become uncertain.
     pub fn open(data_dir: &Path, key_file: &Path) -> Result<Self> {
+        Self::open_with(data_dir, key_file, &mut |_, _| {})
+    }
+
+    /// The same. `progress` hears of the rows done and of all, while it makes the index anew.
+    pub fn open_with(data_dir: &Path, key_file: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<Self> {
         let path = data_dir.join(DB_FILE);
         if !path.try_exists()? {
             return Err(Error::Missing);
         }
         let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
-        let open = AssertUnwindSafe(|| Self::start(sealer, startup_builder().open(path)?, lock));
+        let open = AssertUnwindSafe(|| Self::start_with(sealer, startup_builder().open(path)?, lock, progress));
         catch_unwind(open).unwrap_or_else(|panic| {
             #[cfg(test)]
             if panic.is::<super::Killed>() {
@@ -152,6 +157,10 @@ impl Store {
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
+        Self::start_with(sealer, db, lock, &mut |_, _| {})
+    }
+
+    fn start_with(sealer: Sealer, db: Database, lock: Lock, progress: index::Progress) -> Result<Self> {
         check_schema(&db.begin_read()?, &sealer)?;
         let store = Self {
             sealer,
@@ -163,7 +172,7 @@ impl Store {
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
-        if store.open_index()? {
+        if store.open_index(progress)? {
             store.settle_interrupted_sends()?;
         }
         store.counting.store(true, Ordering::Relaxed);
@@ -176,15 +185,16 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn sum_rows(&self) -> Result<u64> {
-        Self::bytes(&self.db.begin_read()?)
+        Self::bytes(&self.db.begin_read()?, &mut || {})
     }
 
-    fn bytes(tx: &redb::ReadTransaction) -> Result<u64> {
+    fn bytes(tx: &redb::ReadTransaction, step: &mut dyn FnMut()) -> Result<u64> {
         let mut bytes = 0;
         for t in Table::ALL {
             for row in tx.open_table(definition(t))?.iter()? {
                 let (k, v) = row?;
                 bytes += (k.value().len() + v.value().len()) as u64;
+                step();
             }
         }
         Ok(bytes)
@@ -217,7 +227,7 @@ impl Store {
         let meta = tx.open_table(definition(Table::Meta))?;
         let key = |id| sealer.record_key(Table::Meta, id);
         let keys: Option<Vec<DoorKey>> = read_one(&sealer, Table::Meta, &meta, &key(DOOR_KEYS))?;
-        let payload = Self::bytes(&tx)?;
+        let payload = Self::bytes(&tx, &mut || {})?;
         Ok(Snapshot {
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),

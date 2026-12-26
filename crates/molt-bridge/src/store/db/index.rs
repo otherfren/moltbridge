@@ -52,6 +52,12 @@ fn unfinished_id(key: &IdempotencyKey) -> String {
 
 const INDEX_VERSION: u32 = 1;
 
+/// Messages and answers whose references are held at once. A message edited often costs one write per portion.
+const PORTION: usize = 10_000;
+
+/// Rows done, rows in all.
+pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexCheck {
     Ok,
@@ -142,14 +148,29 @@ impl Totals {
     }
 
     fn prune(&mut self, now: i64) {
-        self.received.retain(|_, (_, at)| *at > now - 3600);
+        self.received.retain(|_, (_, at)| recent(*at, now));
     }
+}
+
+fn recent(at: i64, now: i64) -> bool {
+    at > now - 3600
 }
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Refs {
     messages: BTreeMap<u64, String>,
     answers: BTreeMap<u64, String>,
+}
+
+impl Refs {
+    fn len(&self) -> usize {
+        self.messages.len() + self.answers.len()
+    }
+
+    fn contains(&self, part: &Refs) -> bool {
+        let within = |all: &BTreeMap<u64, String>, part: &BTreeMap<u64, String>| part.iter().all(|(seq, r)| all.get(seq) == Some(r));
+        within(&self.messages, &part.messages) && within(&self.answers, &part.answers)
+    }
 }
 
 fn sent(o: &OutboxRecord) -> impl Iterator<Item = [u8; 16]> + '_ {
@@ -250,6 +271,13 @@ impl Tx<'_> {
         } else {
             self.put(Table::Refs, &id, &refs)
         }
+    }
+
+    fn add_references(&self, id: &[u8], mut part: Refs) -> Result<()> {
+        let mut refs: Refs = self.get(Table::Refs, id)?.unwrap_or_default();
+        refs.messages.append(&mut part.messages);
+        refs.answers.append(&mut part.answers);
+        self.put(Table::Refs, id, &refs)
     }
 
     pub(super) fn finish_index(&self) -> Result<()> {
@@ -367,26 +395,45 @@ impl Store {
         Ok(newest.or_else(|| refs.answers.first_key_value()).map(|(_, r)| r.clone()))
     }
 
-    pub(super) fn open_index(&self) -> Result<bool> {
+    pub(super) fn open_index(&self, progress: Progress) -> Result<bool> {
         if let Some(t) = current(&self.db.begin_read()?, &self.sealer)? {
             self.payload.store(t.payload, Ordering::Relaxed);
             return Ok(t.stamp.sending > 0);
         }
-        self.rebuild()
+        self.make_index(progress)
     }
 
+    #[cfg(test)]
     pub(in crate::store) fn rebuild(&self) -> Result<bool> {
+        self.make_index(&mut |_, _| {})
+    }
+
+    /// One commit: a stop on the way leaves the store as it was, and the next start begins anew.
+    fn make_index(&self, progress: Progress) -> Result<bool> {
         let tx = Tx::new(begin_write(&self.db)?, &self.sealer);
         for t in Table::INDEX {
             tx.tx.delete_table(definition(t))?;
             tx.tx.open_table(definition(t))?;
         }
         let read = self.db.begin_read()?;
-        let mut totals = build(&read, &self.sealer, Self::bytes(&read)?,
+        let rows = |t| Ok::<_, Error>(read.open_table(definition(t))?.len()?);
+        // every row for its size, then these two for what they say
+        let mut total = rows(Table::Inbox)? + rows(Table::Outbox)?;
+        for t in Table::ALL {
+            total += rows(t)?;
+        }
+        let mut done = 0;
+        let mut step = || {
+            done += 1;
+            progress(done, total);
+        };
+        let payload = Self::bytes(&read, &mut step)?;
+        let now = unix_now();
+        let mut totals = build(&read, &self.sealer, now, &mut step,
             |id, m| tx.put(Table::Unfinished, id, m),
             |id, row| tx.put(Table::Waiting, id, row),
-            |id, refs| tx.put(Table::Refs, id, refs))?;
-        totals.prune(unix_now());
+            |id, refs| tx.add_references(id, refs))?;
+        totals.payload = payload;
         tx.put(Table::Totals, b"totals", &totals)?;
         self.persist(tx)?;
         self.payload.store(totals.payload, Ordering::Relaxed);
@@ -396,24 +443,40 @@ impl Store {
     /// Checks the stamp and compares a current index with a fresh build.
     pub fn compare_index(&self) -> Result<IndexCheck> {
         let tx = self.db.begin_read()?;
-        compare(&tx, &self.sealer, Self::bytes(&tx)?)
+        compare(&tx, &self.sealer, Self::bytes(&tx, &mut || {})?)
     }
 }
 
+/// Reads every message and answer, and holds only what is still open. Hands on the references in portions.
 fn build(
-    tx: &ReadTransaction, s: &Sealer, payload: u64,
+    tx: &ReadTransaction, s: &Sealer, now: i64, step: &mut dyn FnMut(),
     mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
     mut waiting: impl FnMut(&[u8], &Waiting) -> Result<()>,
-    mut references: impl FnMut(&[u8], &Refs) -> Result<()>,
+    mut references: impl FnMut(&[u8], Refs) -> Result<()>,
 ) -> Result<Totals> {
-    let mut totals = Totals { payload, ..Totals::default() };
+    let mut totals = Totals::default();
     totals.stamp.version = INDEX_VERSION;
     totals.stamp.lineage = get(tx, s, Table::Meta, LINEAGE)?;
     totals.stamp.seq = get(tx, s, Table::Meta, SEQ)?.unwrap_or_default();
     let mut queues: HashMap<TelegramId, Waiting> = HashMap::new();
     let mut refs: HashMap<[u8; 16], Refs> = HashMap::new();
+    let mut held = 0;
+    let mut hand_on = |refs: &mut HashMap<[u8; 16], Refs>, last: bool| {
+        held += 1;
+        if held == PORTION || last {
+            held = 0;
+            for (id, part) in refs.drain() {
+                references(&id, part)?;
+            }
+        }
+        Ok::<_, Error>(())
+    };
     backup::each(tx, s, Table::Inbox, |m: InboxRecord, _| {
+        step();
         totals.message(&m, true);
+        if m.received_at.is_some_and(|at| !recent(at, now)) {
+            totals.received.remove(&m.seq);
+        }
         if m.state == InboxState::New {
             queues.entry(m.chat_id).or_default().insert(m.seq, Unfinished::from(&m));
         } else if m.state != InboxState::Closed {
@@ -422,21 +485,20 @@ fn build(
         if let (None, Some(r)) = (m.report, m.request_id) {
             refs.entry(version_id(m.chat_id, m.message_id)).or_default().messages.insert(m.seq, r);
         }
-        Ok(())
+        hand_on(&mut refs, false)
     })?;
     for (chat, row) in queues {
         waiting(&chat.0.to_le_bytes(), &row)?;
     }
     backup::each(tx, s, Table::Outbox, |o: OutboxRecord, _| {
+        step();
         totals.answer(&o, true);
         for id in sent(&o) {
             refs.entry(id).or_default().answers.insert(o.seq, o.request_id.clone());
         }
-        Ok(())
+        hand_on(&mut refs, false)
     })?;
-    for (id, row) in refs {
-        references(&id, &row)?;
-    }
+    hand_on(&mut refs, true)?;
     Ok(totals)
 }
 
@@ -446,19 +508,33 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<
     let len = |t| tx.open_table(definition(t)).ok()?.len().ok();
     let mut messages = len(Table::Unfinished);
     let mut waiting = len(Table::Waiting);
-    let mut refs = len(Table::Refs);
-    let mut want = build(tx, s, payload,
+    let mut refs = Some(0);
+    let now = unix_now();
+    let mut want = build(tx, s, now, &mut || {},
         |id, m| check_row(tx, s, Table::Unfinished, id, m, &mut messages),
         |id, w| check_row(tx, s, Table::Waiting, id, w, &mut waiting),
-        |id, r| check_row(tx, s, Table::Refs, id, r, &mut refs))?;
+        |id, part| {
+            let row: Option<Refs> = get(tx, s, Table::Refs, id).ok().flatten();
+            refs = refs.filter(|_| row.is_some_and(|r| r.contains(&part))).map(|n| n + part.len());
+            Ok(())
+        })?;
+    want.payload = payload;
     if messages != Some(0) { diff.push("unfinished"); }
     if waiting != Some(0) { diff.push("waiting"); }
-    if refs != Some(0) { diff.push("refs"); }
-    let now = unix_now();
-    want.prune(now);
+    if refs.is_none() || refs != count_refs(tx, s) { diff.push("refs"); }
     got.prune(now);
     if len(Table::Totals) != Some(1) || got != want { diff.push("totals"); }
     Ok(if diff.is_empty() { IndexCheck::Ok } else { IndexCheck::Mismatch(diff) })
+}
+
+/// `None` if a row is damaged or empty.
+fn count_refs(tx: &ReadTransaction, s: &Sealer) -> Option<usize> {
+    let mut n = 0;
+    backup::each(tx, s, Table::Refs, |r: Refs, _| {
+        n += r.len();
+        if r.len() == 0 { Err(Error::Inconsistent) } else { Ok(()) }
+    }).ok()?;
+    Some(n)
 }
 
 fn check_row<T: DeserializeOwned + PartialEq>(
