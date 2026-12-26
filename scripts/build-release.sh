@@ -19,7 +19,7 @@ fail() { echo "build-release: $*" >&2; exit 2; }
 for v in $(compgen -e); do
   case "$v" in
     CARGO_HOME|CARGO_BUILD_JOBS|CARGO_NET_*|CARGO_HTTP_*|CARGO_TERM_*) ;;
-    CARGO*|RUSTC*|RUSTFLAGS|RUSTUP_TOOLCHAIN|TAR_OPTIONS|GZIP) unset "$v" ;;
+    CARGO*|RUSTC*|RUSTFLAGS|RUSTUP_TOOLCHAIN|ICU4X_*|TAR_OPTIONS|GZIP) unset "$v" ;;
   esac
 done
 export LC_ALL=C TZ=UTC
