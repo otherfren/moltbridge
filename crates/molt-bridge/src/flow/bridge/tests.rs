@@ -6,7 +6,7 @@ use super::*;
 use crate::bridge::{DeliveryState as D, Inbound, InboundOp, Incoming, Mark};
 use crate::store::mode::Access;
 use crate::store::{create_key_file, Lineage, Private};
-use crate::testing::dao::{Call, FakeDao};
+use crate::testing::dao::{Call, FakeDao, Limits};
 
 const BOT: &str = "0123456789abcdef";
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -120,9 +120,7 @@ impl World {
             let mut calls = Calls { polls: 100, checks: 100 };
             let mut report = |e| events.push(e);
             r.sync(&mut calls, &mut report).await.expect("sync");
-            let told = r.tell(self.now.get(), &mut calls, &mut report).await.expect("tell");
-            let went = r.deliver(self.now.get(), &mut calls, &mut report).await.expect("deliver");
-            if !told && !went { return events; }
+            if !r.round(self.now.get(), &mut calls, &mut report).await.expect("round") { return events; }
         }
         panic!("rounds without end");
     }
@@ -131,8 +129,7 @@ impl World {
     async fn until_sent(&self, r: &mut R<'_>) {
         let mut calls = Calls { polls: 100, checks: 100 };
         while self.out.count() == 0 {
-            r.tell(self.now.get(), &mut calls, &mut |_| {}).await.expect("tell");
-            r.deliver(self.now.get(), &mut calls, &mut |_| {}).await.expect("deliver");
+            r.round(self.now.get(), &mut calls, &mut |_| {}).await.expect("round");
         }
     }
 
@@ -246,7 +243,8 @@ async fn a_part_in_doubt_is_never_sent_again() {
     assert!(events.contains(&Event::Part { action: id.clone(), part: 0, result: "uncertain" }));
     for _ in 0..5 {
         w.pass(60);
-        w.turn(&mut r).await;
+        // its own doubt is nothing odd: the operator's word is awaited
+        assert_eq!(w.turn(&mut r).await, []);
     }
     assert_eq!(w.out.count(), 1);
     assert_eq!(w.state(&id).await, D::Uncertain);
@@ -329,12 +327,11 @@ async fn a_round_makes_no_call_beyond_its_allowance() {
     assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_none());
     calls.polls = 1;
     assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_some());
-    assert!(!r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell"));
-    assert!(!r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver"));
+    assert!(!r.round(w.now.get(), &mut calls, &mut none).await.expect("round"));
     assert_eq!(w.dao.calls()[before..], [Call::Bots, Call::Customers]);
     assert_eq!(calls, Calls { polls: 0, checks: 0 });
     let mut calls = Calls { polls: 1, checks: 1 };
-    assert!(r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver"));
+    assert!(r.round(w.now.get(), &mut calls, &mut none).await.expect("round"));
     assert_eq!(w.dao.calls()[before + 2..], [Call::Actions, Call::Action]);
     w.turn(&mut r).await;
     assert_eq!(w.state(&id).await, D::Done);
@@ -349,7 +346,7 @@ async fn a_dao_out_of_reach_halts_the_round_and_loses_nothing() {
     let mut calls = Calls { polls: 100, checks: 100 };
     for fault in [b::Error::NotSent, b::Error::MaybeSent, b::Error::Refused(No::NotSynced)] {
         w.dao.fault(fault.clone());
-        let halt = r.tell(w.now.get(), &mut calls, &mut |_| {}).await.expect_err("halt");
+        let halt = r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect_err("halt");
         assert!(matches!(halt, Halt::Dao(e) if e == fault));
     }
     assert_eq!(w.store.due(w.now.get(), "").expect("due").events.len(), 1);
@@ -369,16 +366,18 @@ async fn a_refused_batch_goes_again_one_by_one() {
     let mut calls = Calls { polls: 100, checks: 100 };
     let mut events = Vec::new();
     w.dao.fault(b::Error::Refused(No::BadRequest));
-    assert!(!r.tell(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("tell"));
+    // the messages have the turn
+    r.turns.1 = 3;
+    assert!(!r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round"));
     assert_eq!(events, [Event::Stuck { what: "event", id: String::new(), refusal: No::BadRequest }]);
     let before = w.calls(Call::Events);
-    assert!(r.tell(w.now.get(), &mut calls, &mut |_| {}).await.expect("tell"));
+    assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round"));
     assert_eq!(w.calls(Call::Events) - before, 2);
     assert!(w.store.due(w.now.get(), "").expect("due").events.is_empty());
     w.says(0, "three");
     w.says(1, "four");
     let before = w.calls(Call::Events);
-    assert!(r.tell(w.now.get(), &mut calls, &mut |_| {}).await.expect("tell"));
+    assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round"));
     assert_eq!(w.calls(Call::Events) - before, 1);
 }
 
@@ -514,7 +513,7 @@ async fn the_replies_are_read_page_by_page_whatever_their_order() {
     // one page a round: the list is read on, not begun anew
     for _ in 0..3 {
         let mut calls = Calls { polls: 1, checks: 1000 };
-        r.deliver(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("deliver");
+        r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round");
     }
     assert!(!events.iter().any(|e| matches!(e, Event::Odd { what: "actions", .. })), "{events:?}");
     assert_eq!(w.calls(Call::Actions) - pages, 3);
@@ -534,14 +533,16 @@ async fn a_reply_the_list_named_is_begun_when_a_look_is_free() {
     assert_eq!(w.state(&doubt).await, D::Uncertain);
     let new = w.reply(&mut r, 1, "Yours too.").await;
     let mut none = |_| {};
-    // one look a round, and the list is not read again
-    let mut calls = Calls { polls: 1, checks: 1 };
+    // the list is read while no look is there, and not read again
+    let mut calls = Calls { polls: 1, checks: 0 };
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert!(!w.store.deliveries().expect("rows").iter().any(|d| d.action == new));
     for _ in 0..4 {
         w.pass(30);
-        r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell");
-        r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver");
         calls.checks = 1;
+        r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
     }
+    assert_eq!(calls.polls, 0);
     assert!(w.store.deliveries().expect("rows").iter().any(|d| d.action == new));
 }
 
@@ -558,11 +559,10 @@ async fn admissions_nobody_decided_leave_room_for_the_replies() {
     let mut calls = Calls { polls: 5, checks: 100 };
     let before = (w.calls(Call::Redeem), w.calls(Call::Actions));
     r.sync(&mut calls, &mut none).await.expect("sync");
-    r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell");
-    r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver");
-    // of the three polls left one is kept for the replies and half of the rest goes to admissions
-    assert_eq!((w.calls(Call::Redeem) - before.0, w.calls(Call::Actions) - before.1), (1, 1));
-    assert_eq!(calls.polls, 1);
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    // of the three polls left the list has its turn among the admissions
+    assert_eq!((w.calls(Call::Redeem) - before.0, w.calls(Call::Actions) - before.1), (2, 1));
+    assert_eq!(calls.polls, 0);
     w.turn(&mut r).await;
     assert_eq!(w.state(&id).await, D::Done);
     // an admission nobody decides is asked about ever more rarely
@@ -584,8 +584,8 @@ async fn a_report_goes_even_when_no_other_call_is_left() {
     w.until_sent(&mut r).await;
     w.says(0, "Thanks.");
     assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
-    let mut calls = Calls { polls: 0, checks: 100 };
-    assert!(r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell"));
+    let mut calls = Calls { polls: 0, checks: 1 };
+    assert!(r.round(w.now.get(), &mut calls, &mut none).await.expect("round"));
     let due = w.store.due(w.now.get(), "").expect("due");
     assert!(due.reports.is_empty() && due.events.len() == 1);
 }
@@ -679,11 +679,249 @@ async fn a_machine_that_changes_between_two_parts_stops_the_old_one_at_the_look(
     let mut calls = Calls { polls: 100, checks: 100 };
     let mut events = Vec::new();
     for _ in 0..3 {
-        r.tell(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("tell");
-        r.deliver(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("deliver");
+        r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round");
     }
     assert!(events.contains(&Event::Odd { what: "bot", why: "another machine is named" }));
     assert_eq!(w.out.count(), 1);
     let row = w.store.deliveries().expect("rows").into_iter().find(|d| d.action == id).expect("row");
     assert_eq!(row.next, Some(1));
+}
+
+#[tokio::test]
+async fn a_former_machine_whose_key_changed_too_still_reports() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.until_sent(&mut r).await;
+    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    // the new machine has a key of its own, so this one is no longer shown the bot
+    w.dao.machine(BOT, "mrk_0123456789abcdef_second", &"c".repeat(64));
+    let events = w.turn(&mut r).await;
+    assert!(events.contains(&Event::Odd { what: "bot", why: "not named to this key" }));
+    assert!(w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    assert_eq!(w.out.count(), 1);
+}
+
+#[tokio::test]
+async fn a_reply_waiting_for_its_first_look_outlasts_a_look_that_fails() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let new = w.reply(&mut r, 0, "On its way.").await;
+    let mut none = |_| {};
+    let begun = || w.store.deliveries().expect("rows").iter().any(|d| d.action == new);
+    let pages = w.calls(Call::Actions);
+    // the list names it and no look is there
+    let mut calls = Calls { polls: 1, checks: 0 };
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert!(!begun() && w.calls(Call::Actions) == pages + 1);
+    // the look fails
+    w.dao.fault(b::Error::NotSent);
+    calls.checks = 1;
+    assert!(r.round(w.now.get(), &mut calls, &mut none).await.is_err());
+    assert!(!begun());
+    calls.checks = 1;
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert!(begun());
+    assert_eq!(w.calls(Call::Actions), pages + 1);
+}
+
+#[tokio::test]
+async fn a_single_look_goes_to_each_side_in_turn_however_rarely_it_comes() {
+    // a look every second round, on the even ones and on the odd ones
+    for phase in 0..2 {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        w.admitted(&mut r, 1).await;
+        let doubt = w.reply(&mut r, 0, "On its way.").await;
+        w.out.then(Sent::Uncertain { reason: "no answer" });
+        w.turn(&mut r).await;
+        assert_eq!(w.state(&doubt).await, D::Uncertain);
+        let new = w.reply(&mut r, 1, "Yours too.").await;
+        let mut none = |_| {};
+        for round in 0..8 {
+            w.pass(40);
+            let mut calls = Calls { polls: 1, checks: u32::from(round % 2 == phase) };
+            r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+        }
+        assert!(w.store.deliveries().expect("rows").iter().any(|d| d.action == new), "phase {phase}");
+    }
+}
+
+#[tokio::test]
+async fn a_contact_is_told_beside_admissions_nobody_decides() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    for n in 1..3 {
+        w.intake(n, InboundOp::Redeem { code: Private::new(code(n)), name: Private::new("Aurelia"), username: None });
+    }
+    w.turn(&mut r).await;
+    w.intake(0, InboundOp::Contact { name: Private::new("Aurelia Q"), username: None });
+    assert_eq!(w.store.backlog().expect("backlog"), (2, 1, 0));
+    let mut none = |_| {};
+    // one poll a round beside the one for the list, and both admissions are due in each
+    for _ in 0..4 {
+        w.pass(30);
+        let mut calls = Calls { polls: 2, checks: 0 };
+        r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    }
+    assert_eq!(w.store.backlog().expect("backlog"), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn messages_in_every_round_keep_neither_contacts_nor_the_list_back() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.turn(&mut r).await;
+    w.intake(0, InboundOp::Contact { name: Private::new("Aurelia Q"), username: None });
+    w.dao.limits(&customer(0), Limits { open: 100, bytes: 65_536, per_min: 100, per_hour: 100 });
+    let mut none = |_| {};
+    let before = w.calls(Call::Actions);
+    for _ in 0..6 {
+        w.says(0, "Hello?");
+        w.pass(30);
+        let mut calls = Calls { polls: 2, checks: 0 };
+        r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    }
+    let (_, contacts, waiting) = w.store.backlog().expect("backlog");
+    assert_eq!(contacts, 0);
+    // of six rounds with two polls each, every side had its turns
+    assert!(w.calls(Call::Actions) - before >= 3 && w.dao.heard(&customer(0)) >= 4, "{waiting}");
+}
+
+#[tokio::test]
+async fn a_bridge_that_starts_again_knows_the_budgets_it_was_told() {
+    let w = World::new().await;
+    assert!(w.rounds().told.is_none());
+    let mut r = w.rounds();
+    w.turn(&mut r).await;
+    let told = r.told.map(|b| (b.polls_per_min, b.checks_per_min));
+    assert!(told.is_some());
+    assert_eq!(w.rounds().told.map(|b| (b.polls_per_min, b.checks_per_min)), told);
+}
+
+#[tokio::test]
+async fn at_the_smallest_budget_every_kind_of_call_moves_on_within_eight_rounds() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    w.says(1, "And mine?");
+    // a reply under way whose first part is not reported yet, and one the list has not named
+    w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.until_sent(&mut r).await;
+    let new = w.dao.reply(&customer(1), "Yours too.", w.now.get() + 5000);
+    w.pass(600);
+    // two admissions nobody decides, a contact and a message
+    for n in 2..4 {
+        w.intake(n, InboundOp::Redeem { code: Private::new(code(n)), name: Private::new("Aurelia"), username: None });
+    }
+    w.intake(0, InboundOp::Contact { name: Private::new("Aurelia Q"), username: None });
+    w.says(1, "Hello?");
+    let before = (w.calls(Call::Report), w.calls(Call::Redeem), w.calls(Call::Actions), w.dao.heard(&customer(1)));
+    let asked = w.dao.pending(BOT).len();
+    let moved = |w: &World| [
+        w.calls(Call::Report) > before.0,
+        w.out.count() >= 2,
+        w.store.deliveries().expect("rows").iter().any(|d| d.action == new),
+        w.calls(Call::Actions) > before.2,
+        w.calls(Call::Redeem) >= before.1 + 2 && w.dao.pending(BOT).len() == asked + 2,
+        w.store.backlog().expect("backlog").1 == 0,
+        w.dao.heard(&customer(1)) > before.3,
+    ];
+    assert_eq!(moved(&w), [false; 7]);
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        w.pass(1);
+        let mut calls = Calls { polls: 1, checks: 1 };
+        r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round");
+    }
+    // reports, the reply under way, the new reply, the list, admissions, contacts, messages
+    assert_eq!(moved(&w), [true; 7], "{events:?}");
+}
+
+#[tokio::test]
+async fn a_report_the_dao_refuses_does_not_keep_the_next_one_back() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    w.says(0, "Where is my parcel?");
+    w.says(1, "And mine?");
+    w.turn(&mut r).await;
+    w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    w.dao.reply(&customer(1), "Yours too.", w.now.get() + 5000);
+    w.pass(600);
+    let mut none = |_| {};
+    while w.out.count() < 2 {
+        r.round(w.now.get(), &mut Calls { polls: 100, checks: 100 }, &mut none).await.expect("round");
+    }
+    assert_eq!(w.store.due(w.now.get(), "").expect("due").reports.len(), 2);
+    // one report a round; the first one asked is refused
+    let mut events = Vec::new();
+    w.dao.fault(b::Error::Refused(No::BadRequest));
+    for _ in 0..2 {
+        r.round(w.now.get(), &mut Calls { polls: 0, checks: 1 }, &mut |e| events.push(e)).await.expect("round");
+    }
+    let [Event::Stuck { what: "report", id, .. }] = &events[..] else { panic!("{events:?}") };
+    let due = w.store.due(w.now.get(), "").expect("due").reports;
+    assert!(due.len() == 1 && due[0].action == *id);
+}
+
+#[tokio::test]
+async fn a_hold_lifted_early_lets_the_messages_through() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let before = w.dao.heard(&customer(0));
+    // the message comes before the bridge has read the hold
+    w.dao.hold(&customer(0), 3600);
+    w.says(0, "Hello?");
+    r.round(w.now.get(), &mut Calls { polls: 100, checks: 100 }, &mut |_| {}).await.expect("round");
+    assert_eq!((w.dao.heard(&customer(0)), w.calls(Call::Events) > 0), (before, true));
+    assert!(r.resting.contains_key(&customer(0)));
+    w.dao.release(&customer(0));
+    w.pass(1);
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), before + 1);
+}
+
+#[tokio::test]
+async fn a_part_in_doubt_with_parts_behind_it_is_nothing_odd() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.out.then(Sent::Uncertain { reason: "no answer" });
+    let events = w.turn(&mut r).await;
+    assert!(events.contains(&Event::Part { action: id.clone(), part: 0, result: "uncertain" }));
+    // the DAO names no next part while one is in doubt
+    assert_eq!(w.dao.action(&id).await.expect("action").next, None);
+    for _ in 0..3 {
+        w.pass(60);
+        assert_eq!(w.turn(&mut r).await, []);
+    }
+    assert_eq!(w.out.count(), 1);
+}
+
+#[tokio::test]
+async fn the_intake_counts_what_it_kept_and_what_came_from_strangers() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let step = |n: usize, id: u64| Inbound {
+        id: id.to_string(), context: Private::new(CHATS[n]), at: id, contact_ms: id * 1000,
+        ops: vec![InboundOp::Message(Incoming {
+            event: format!("m:{id}"), edits: None, reply_to: None, at: id, text: Some(Private::new("Hello?")), omitted: None,
+        })],
+    };
+    let steps = [step(0, 901), step(1, 902), step(0, 903)];
+    let counted = w.store.bridge_intake(Mark::Telegram { offset: 904, received_at: 0 }, &steps).expect("intake");
+    assert_eq!(counted, (2, 1));
+    // a step seen before counts as nothing
+    assert_eq!(w.store.bridge_intake(Mark::Telegram { offset: 904, received_at: 0 }, &steps).expect("again"), (0, 0));
 }

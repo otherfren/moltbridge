@@ -427,7 +427,8 @@ async fn begun_is_fixed_parts_follow_in_order_and_done_needs_firm_results() {
     assert_eq!(put(Step::Uncertain { part: 1, reason: Private::new("") }).await, Ok(R::Stored));
     let v = view(&d, &id).await;
     assert!(v.contradicted && matches!(v.results[&0], PartResult::Accepted { .. }));
-    assert_eq!((v.stop, v.next), (Some(Stop::Uncertain), Some(2)));
+    // no part is next while one is in doubt
+    assert_eq!((v.stop, v.next), (Some(Stop::Uncertain), None));
     assert_eq!(put(Step::Done).await, Err(Refused(No::PartBefore { part: 2 })));
     assert_eq!(put(Step::Expired).await, Err(Refused(No::Conflict)));
     assert_eq!(put(accepted(2)).await, Ok(R::Stored));

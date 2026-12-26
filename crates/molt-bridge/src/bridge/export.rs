@@ -119,7 +119,8 @@ mod tests {
         let build = |c| Export::build(42, 123, [0; 32], vec![c]).expect("export").customers.remove(0);
         let long = build(customer(99, CustomerState::Active, &format!("x{}", "é".repeat(512)), Some("X"), Some(&"u".repeat(65))));
         assert_eq!((long.name, long.username.is_none(), long.context), (format!("x{}", "é".repeat(511)), true, "99".into()));
-        assert_eq!(build(customer(99, CustomerState::Active, "", Some("X"), Some("@x"))).name, "X");
+        let at = build(customer(99, CustomerState::Active, "", Some("X"), Some("@x")));
+        assert_eq!((at.name.as_str(), at.username.is_none()), ("X", true));
         let fits = build(customer(99, CustomerState::Active, &"é".repeat(512), None, Some(&"u".repeat(64))));
         assert_eq!((fits.name.len(), fits.username.map(|u| u.expose().len())), (1024, Some(64)));
     }

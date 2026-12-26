@@ -7,18 +7,23 @@ use crate::store::hex;
 use super::super::text_len;
 
 impl Store {
-    pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<()> {
+    /// Counts the messages taken in, and those of chats that are no customer's.
+    pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<(usize, usize)> {
         self.change_bridge(|tx, b| {
+            let (mut taken, mut strangers) = (0, 0);
             for step in steps {
                 let this = (step.id.clone(), step.at);
                 if b.seen.contains(&this) { continue; }
                 b.seen.push(this);
-                take(tx, b, step)?;
+                let (kept, all) = take(tx, b, step)?;
+                taken += kept;
+                strangers += all - kept;
             }
             let extra = b.seen.len().saturating_sub(SEEN_MAX);
             b.seen.drain(..extra);
             b.mark = Some(mark);
-            tx.put(Table::Bridge, ID, b)
+            tx.put(Table::Bridge, ID, b)?;
+            Ok((taken, strangers))
         })
     }
 
@@ -148,9 +153,11 @@ pub(super) fn operation(b: &Bridge, r: &Redemption, cid: &str, hash: &str, step:
     Some(hex(&Sha256::digest(&bytes)))
 }
 
-fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
+/// How many of the step's messages were kept, and how many it had.
+fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
     let context = step.context.expose();
-    if step.ops.is_empty() { return Ok(()); }
+    let all = step.ops.iter().filter(|op| matches!(op, InboundOp::Message(_))).count();
+    if step.ops.is_empty() { return Ok((0, 0)); }
     let cid = b.context(context)?;
     let id = b::customer_id(&b.row.bot, &cid);
     let (at, ms) = (step.at, step.contact_ms);
@@ -160,13 +167,15 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
     });
     if let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? {
         update(&mut pending.contact, step, ms)?;
+        let before = pending.messages.len();
         for m in messages {
             let bytes = pending.messages.iter().map(|m| text_len(&m.text)).sum::<usize>();
             if pending.messages.len() < 10 && bytes + text_len(&m.text) <= 65536 {
                 pending.messages.push(m.clone());
             }
         }
-        return tx.put(Table::Pending, id.as_bytes(), &pending);
+        tx.put(Table::Pending, id.as_bytes(), &pending)?;
+        return Ok((pending.messages.len() - before, all));
     }
     let mut last = 0;
     if let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? {
@@ -187,18 +196,19 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
             for m in messages {
                 p.enqueue(tx, b, m)?;
             }
-            return p.save(tx);
+            p.save(tx)?;
+            return Ok((all, all));
         }
-        if p.row.state != CustomerState::Ended { return Ok(()); }
+        if p.row.state != CustomerState::Ended { return Ok((0, all)); }
         last = p.row.generation;
     }
-    let Some(InboundOp::Redeem { code, name, username }) = step.ops.last() else { return Ok(()) };
-    let Some(raw) = decode::<32>(code.expose()) else { return Ok(()) };
+    let Some(InboundOp::Redeem { code, name, username }) = step.ops.last() else { return Ok((0, all)) };
+    let Some(raw) = decode::<32>(code.expose()) else { return Ok((0, all)) };
     let hash = b::code_hash(&raw);
     let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
-        return Ok(());
+        return Ok((0, all));
     };
-    let Some(gen) = last.checked_add(1) else { return Ok(()) };
+    let Some(gen) = last.checked_add(1) else { return Ok((0, all)) };
     let mut redemption = Redemption {
         bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
         context: Private::new(context), code: code.clone(), gen,
@@ -208,7 +218,8 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
     (c.name, c.username) = (name.clone(), username.clone());
     tx.put(Table::Pending, id.as_bytes(), &Pending {
         redemption, step: step.id.clone(), submitted: false, contact: c, messages: Vec::new(),
-    })
+    })?;
+    Ok((0, all))
 }
 
 pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {

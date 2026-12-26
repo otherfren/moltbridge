@@ -257,8 +257,10 @@ impl Report {
         Ok(())
     }
 
+    // for `switch --check`, once it is given the bot's key
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn dao(&mut self, dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer]) {
-        use crate::bridge::{self, BotState, BridgeRefusal as No, CustomerState as C, Error as CallError};
+        use crate::bridge::{BotState, BridgeRefusal as No, Error as CallError};
 
         let failed = |e| match e {
             CallError::NotSent | CallError::MaybeSent | CallError::Refused(No::Busy | No::NoBridge | No::NotSynced) => {
@@ -281,17 +283,7 @@ impl Report {
             BotState::Ended => return self.stop(Fail::operator("bot ended")),
             BotState::On => self.add("dao", "ok", "bot on"),
         }
-        let secret = bot.secret.as_ref().and_then(|s| bridge::decode::<32>(s.expose())).map(zeroize::Zeroizing::new);
-        let Some(secret) = secret else {
-            return self.stop(Fail::operator("cannot compare customers"));
-        };
-        let mut local = std::collections::HashMap::new();
-        for row in rows {
-            let context = bridge::context_id(&secret, "telegram", account, &row.user_id.0.to_string());
-            local.insert(bridge::customer_id(&bot.bot, &context), row.state == crate::store::CustomerState::Blocked);
-        }
-        let mut after = String::new();
-        let (mut absent, mut blocked, mut kept) = (0, 0, 0);
+        let (mut there, mut after) = (Vec::new(), String::new());
         loop {
             let page = match dao.customers(&bot.bot, &after).await {
                 Ok(page) => page,
@@ -300,41 +292,51 @@ impl Report {
             let last = page.next.is_none() || page.is_empty();
             for row in page.rows {
                 if row.customer <= after { return self.stop(Fail::new("customer page did not advance")); }
-                after = row.customer;
-                if matches!(row.state, C::Ended | C::Unknown) { continue; }
-                match local.remove(&after) {
-                    None => absent += 1,
-                    Some(false) if row.state == C::Blocked => blocked += 1,
-                    Some(true) if row.state == C::Active => kept += 1,
-                    _ => {}
-                }
+                after.clone_from(&row.customer);
+                there.push(row);
             }
             if last { break; }
         }
-        let missing = local.len();
-        let detail = format!(
-            "{missing} missing at DAO, {absent} missing here, {blocked} blocked at DAO, {kept} blocked here"
-        );
-        if missing == 0 && absent == 0 && blocked == 0 {
-            self.add("compare", "ok", &detail);
-        } else {
-            self.failed("compare", Fail::operator(detail));
+        match same_customers(bot, account, rows, &there) {
+            Ok(()) => self.add("compare", "ok", "the same on both sides"),
+            Err(why) => self.failed("compare", Fail::operator(why)),
         }
     }
 }
 
-/// For the switch: the DAO's bot names this machine and account, and the customers are the same.
-pub(super) async fn named(
-    dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer],
-) -> Done<()> {
-    let mut r = Report { names: &["dao", "compare"], code: 0, checks: Vec::new() };
-    r.dao(dao, account, pk, rows).await;
-    match r.checks.iter().find(|c| c["result"] != "ok") {
-        None => Ok(()),
-        Some(c) => {
-            let field = |name: &str| c[name].as_str().unwrap_or_default();
-            Err(Fail { code: if r.code == 0 { OPERATOR } else { r.code }, text: format!("{}: {}", field("check"), field("detail")) })
+/// What `switch` and its check both ask: the customers are the same on both sides, blocked ones too.
+pub(super) fn same_customers(
+    row: &crate::bridge::BotRow, account: &str, here: &[crate::store::Customer], there: &[crate::bridge::CustomerRow],
+) -> Result<(), String> {
+    use crate::bridge::{self, CustomerState as C};
+    let secret = row.secret.as_ref().and_then(|s| bridge::decode::<32>(s.expose())).map(zeroize::Zeroizing::new);
+    let secret = secret.ok_or("cannot compare customers")?;
+    let mut local: std::collections::HashMap<_, _> = here.iter().map(|c| {
+        let context = bridge::context_id(&secret, "telegram", account, &c.user_id.0.to_string());
+        (bridge::customer_id(&row.bot, &context), c.state == crate::store::CustomerState::Blocked)
+    }).collect();
+    let (mut strangers, mut differ) = (Vec::new(), 0);
+    for r in there.iter().filter(|r| !matches!(r.state, C::Ended | C::Unknown)) {
+        match local.remove(&r.customer) {
+            None => strangers.push(r.customer.as_str()),
+            Some(blocked) if blocked != (r.state == C::Blocked) => differ += 1,
+            Some(_) => {}
         }
+    }
+    let mut parts = Vec::new();
+    if !strangers.is_empty() {
+        let n = strangers.len();
+        let more = if n > 20 { format!(" and {} more", n - 20) } else { String::new() };
+        parts.push(format!("{n} at the DAO not in this store: {}{more}", strangers[..n.min(20)].join(" ")));
+    }
+    let missing = local.len() + differ;
+    if missing > 0 {
+        parts.push(format!("{missing} of this store missing or blocked otherwise at the DAO"));
+    }
+    match (strangers.is_empty(), missing) {
+        (true, 0) => Ok(()),
+        (false, 0) => Err(format!("{} - the DAO ends them, or export again", parts[0])),
+        _ => Err(format!("{} - export again", parts.join(", "))),
     }
 }
 
@@ -461,9 +463,13 @@ mod tests {
         }).collect();
         use crate::bridge::Dao;
         assert!(d.customers(BOT, "").await.expect("imported").iter().all(|c| c.context_id.is_none()));
+        // blocked here and active at the DAO: the words `switch` refuses with
         let r = check(&d, "machine", &rows).await;
-        assert_eq!(r.code, 0);
-        assert!(r.checks[1]["detail"].as_str().expect("counts").contains("1 blocked here"));
+        assert_eq!(r.code, OPERATOR);
+        assert_eq!(r.checks[1]["detail"], "1 of this store missing or blocked otherwise at the DAO - export again");
+        d.import(BOT, 1, C::Blocked);
+        let r = check(&d, "machine", &rows).await;
+        assert_eq!((r.code, r.checks[1]["detail"].as_str()), (0, Some("the same on both sides")));
         assert!(d.calls().iter().filter(|c| **c == Call::Customers).count() >= 2);
         d.import(BOT, 2, C::Blocked);
         d.import(BOT, 3, C::Ended);
@@ -471,7 +477,9 @@ mod tests {
         d.import(BOT, 104, C::Active);
         let r = check(&d, "machine", &rows).await;
         assert_eq!(r.code, OPERATOR);
-        assert_eq!(r.checks[1]["detail"], "2 missing at DAO, 1 missing here, 1 blocked at DAO, 1 blocked here");
+        let stranger = crate::bridge::customer_id(BOT, &crate::bridge::context_id(&[3; 32], "telegram", "42", "104"));
+        let both = format!("1 at the DAO not in this store: {stranger}, 3 of this store missing or blocked otherwise at the DAO - export again");
+        assert_eq!(r.checks[1]["detail"], both.as_str());
         d.repeat_page();
         let r = check(&d, "machine", &rows).await;
         assert_eq!(r.checks[1]["result"], "failed");

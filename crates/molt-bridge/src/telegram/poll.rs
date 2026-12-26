@@ -144,8 +144,8 @@ impl Poller {
         let to_bot: Vec<_> = updates.iter().filter(|u| reply(u)).map(|u| u.id).collect();
         let steps = inbound(&decide(updates), &to_bot, cursor.received_at).ok_or(store::Error::Illegal("step of two chats"))?;
         let mark = Mark::Telegram { offset: cursor.offset, received_at: cursor.received_at };
-        self.store.bridge_intake(mark, &steps)?;
-        Ok(IntakeResult::default())
+        let (added, refused) = self.store.bridge_intake(mark, &steps)?;
+        Ok(IntakeResult { added, refused, ..IntakeResult::default() })
     }
 
     fn after(&self, error: &Error, failures: u32, limit: &mut u8) -> Duration {

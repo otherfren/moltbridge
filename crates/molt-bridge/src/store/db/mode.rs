@@ -35,6 +35,9 @@ pub struct Bridge {
     /// The DAO's customers were read to their end once: before that an unknown chat may be a customer.
     #[serde(default)]
     pub synced: bool,
+    /// Polls and checks a minute, as the DAO last named them.
+    #[serde(default)]
+    pub budgets: Option<(u32, u32)>,
 }
 
 /// What the bridge shows the DAO and the messenger.
@@ -144,7 +147,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -172,7 +175,7 @@ impl Store {
     ) -> Result<()> {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -214,6 +217,9 @@ impl Store {
             }
             for row in rows {
                 let known = chats.get(&row.customer).filter(|_| row.state != CustomerState::Ended);
+                if known.is_none() && !matches!(row.state, CustomerState::Ended | CustomerState::Unknown) {
+                    return Err(Error::Illegal("the DAO's customers are not the store's"));
+                }
                 let mut p = person(tx, &b, &CustomerRow { context: known.map(|(chat, _)| Private::new(chat)), ..row.clone() })?;
                 if let Some((chat, c)) = known {
                     let (name, username) = c.profile.named();
@@ -262,7 +268,7 @@ impl Store {
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
             let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
-                access: old.access.clone(), synced: old.synced,
+                access: old.access.clone(), synced: old.synced, budgets: old.budgets,
             };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
@@ -271,6 +277,14 @@ impl Store {
                 return Err(ORDER);
             }
             tx.put(Table::Bridge, ID, &b)
+        })
+    }
+
+    pub fn set_budgets(&self, polls: u32, checks: u32) -> Result<()> {
+        if self.bridge()?.budgets == Some((polls, checks)) { return Ok(()); }
+        self.change_bridge(|tx, b| {
+            b.budgets = Some((polls, checks));
+            tx.put(Table::Bridge, ID, b)
         })
     }
 

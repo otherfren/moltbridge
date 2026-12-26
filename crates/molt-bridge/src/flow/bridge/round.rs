@@ -1,0 +1,302 @@
+use std::collections::{HashSet, VecDeque};
+
+use super::*;
+use crate::bridge::{AdmissionState, EventResult as E, ReportResult};
+use crate::store::mode::Standing;
+
+/// What a call is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    Reports,
+    UnderWay,
+    Fresh,
+    List,
+    Admissions,
+    Contacts,
+    Messages,
+}
+
+/// The kinds each of the DAO's two budgets goes round. A kind gives up its turn only when it has nothing.
+const CHECKS: [Kind; 3] = [Kind::Reports, Kind::UnderWay, Kind::Fresh];
+const POLLS: [Kind; 4] = [Kind::List, Kind::Admissions, Kind::Contacts, Kind::Messages];
+
+/// What a round found to do when it began.
+struct Work {
+    rid: String,
+    bot: String,
+    reports: VecDeque<b::Report>,
+    events: Vec<b::Event>,
+    redemptions: VecDeque<b::Redemption>,
+    contacts: VecDeque<b::Contact>,
+    /// Replies under way this round looked at.
+    seen: HashSet<String>,
+    /// The list of replies is not at its end.
+    list: bool,
+    started: std::time::Instant,
+}
+
+fn contact_key(customer: &str) -> String {
+    format!("contact {customer}")
+}
+
+impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
+    /// Tells the DAO what the store owes it and carries every reply one step on. True if something went.
+    pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let here = self.store.bridge()?;
+        let due = self.store.due(now, &self.after)?;
+        self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
+        self.resting.retain(|_, (until, _)| *until > now);
+        let mut w = Work {
+            rid: here.rid, bot: here.row.bot, events: Vec::new(),
+            reports: self.in_turn(due.reports, |r| r.action.as_str(), Kind::Reports),
+            redemptions: VecDeque::new(), contacts: VecDeque::new(), seen: HashSet::new(), list: true,
+            started: std::time::Instant::now(),
+        };
+        if !self.former {
+            w.events = due.events.into_iter().filter(|e| !self.resting.contains_key(&e.customer)).collect();
+            let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
+            w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
+            let waiting = due.contacts.into_iter().filter(|c| !self.rests(&contact_key(&c.customer), now)).collect();
+            w.contacts = self.in_turn(waiting, |c| c.customer.as_str(), Kind::Contacts);
+        }
+        let mut went = false;
+        loop {
+            let mut called = false;
+            for checks in [true, false] {
+                let ring: &[Kind] = if checks { &CHECKS } else { &POLLS };
+                let from = if checks { self.turns.0 } else { self.turns.1 };
+                let mut next = None;
+                for i in (0..ring.len()).map(|i| (from + i) % ring.len()) {
+                    if self.has(ring[i], &w, now)? {
+                        next = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = next else { continue };
+                if !(if checks { self.check(calls) } else { self.poll(calls) }) { continue; }
+                *(if checks { &mut self.turns.0 } else { &mut self.turns.1 }) = i + 1;
+                called = true;
+                went |= self.one(ring[i], &mut w, now, report).await?;
+            }
+            if !called { return Ok(went); }
+        }
+    }
+
+    /// In the order of their ids, beginning behind the one served last.
+    fn in_turn<T>(&self, mut items: Vec<T>, id: impl Fn(&T) -> &str, kind: Kind) -> VecDeque<T> {
+        items.sort_by(|x, y| id(x).cmp(id(y)));
+        let from = self.served.get(&kind).map_or(0, |last| items.partition_point(|x| id(x) <= last.as_str()));
+        let mut items = VecDeque::from(items);
+        items.rotate_left(from);
+        items
+    }
+
+    fn has(&self, kind: Kind, w: &Work, now: u64) -> Result<bool, Halt> {
+        // a machine the DAO no longer names only reports
+        if self.former && kind != Kind::Reports { return Ok(false); }
+        Ok(match kind {
+            Kind::Reports => !w.reports.is_empty(),
+            Kind::UnderWay => self.under_way(w, now)?.is_some(),
+            Kind::Fresh => self.fresh.iter().any(|action| !self.rests(action, now)),
+            Kind::List => w.list,
+            Kind::Admissions => !w.redemptions.is_empty(),
+            Kind::Contacts => !w.contacts.is_empty(),
+            Kind::Messages => !w.events.is_empty(),
+        })
+    }
+
+    /// The reply to look at next: what is owed is told first, and a stopped reply waits for the DAO to call it ended.
+    fn under_way(&self, w: &Work, now: u64) -> Result<Option<Standing>, Halt> {
+        let local = self.store.deliveries()?.into_iter().filter(|d| {
+            let waits = (d.owes && !d.stopped) || (d.next.is_some() && self.messenger_until > now);
+            !waits && !w.seen.contains(&d.action) && !self.rests(&d.action, now)
+        });
+        Ok(self.in_turn(local.collect(), |d| d.action.as_str(), Kind::UnderWay).pop_front())
+    }
+
+    async fn one(&mut self, kind: Kind, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        match kind {
+            Kind::Reports => match w.reports.pop_front() {
+                Some(r) => self.report(&w.rid, r, now, report).await,
+                None => Ok(false),
+            },
+            Kind::UnderWay => self.look(w, now, report).await,
+            Kind::Fresh => self.begin(now, report).await,
+            Kind::List => self.page(w, report).await,
+            Kind::Admissions => match w.redemptions.pop_front() {
+                Some(r) => self.redeem(&w.rid, r, now, report).await,
+                None => Ok(false),
+            },
+            Kind::Contacts => match w.contacts.pop_front() {
+                Some(c) => self.contact(&w.rid, c, now, report).await,
+                None => Ok(false),
+            },
+            Kind::Messages => self.messages(w, now, report).await,
+        }
+    }
+
+    async fn report(&mut self, rid: &str, r: b::Report, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        self.served.insert(Kind::Reports, r.action.clone());
+        match self.dao.report(self.signed(rid, r.clone())?).await {
+            Ok(told) => {
+                let went = told.result != ReportResult::Unknown;
+                soft(self.store.report_answer(&r, told, now), "report", report)?;
+                Ok(went)
+            }
+            Err(b::Error::Refused(no)) => {
+                let went = soft(self.store.report_refused(&r, &no, now), "report", report)?.unwrap_or(false);
+                if whole(&no) { return Err(Halt::Dao(b::Error::Refused(no))); }
+                report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
+                Ok(went)
+            }
+            Err(e) => Err(Halt::Dao(e)),
+        }
+    }
+
+    /// One batch of messages, or one message after the DAO refused a batch.
+    async fn messages(&mut self, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let batch: Vec<_> = w.events.drain(..if self.single { 1 } else { w.events.len() }).collect();
+        let ids: Vec<_> = batch.iter().map(|e| (e.customer.clone(), e.id())).collect();
+        let mut signed = Vec::new();
+        for e in batch {
+            signed.push(self.signed(&w.rid, e)?);
+        }
+        let results = match self.dao.events(signed).await {
+            Ok(results) if results.len() == ids.len() => results,
+            Ok(_) => return Err(Halt::Dao(b::Error::MaybeSent)),
+            Err(e) => {
+                let alone = ids.len() == 1;
+                item("event", if alone { &ids[0].1 } else { "" }, e, report)?;
+                // one that is refused alone rests, so that it does not hold up the others
+                if alone { self.resting.insert(ids[0].0.clone(), (now + REST, false)); }
+                // the one the DAO does not take is found alone
+                if !alone { self.single = true; }
+                return Ok(false);
+            }
+        };
+        if w.events.is_empty() { self.single = false; }
+        let mut went = false;
+        let mut answers = Vec::new();
+        for ((customer, id), result) in ids.into_iter().zip(results) {
+            let rest = match result {
+                E::Stored | E::Duplicate | E::Conflict | E::TooLarge | E::StaleGeneration => None,
+                E::Limit { retry_after } => Some((now.saturating_add(retry_after), false)),
+                E::Held { until } => Some((until, true)),
+                _ => Some((now + REST, false)),
+            };
+            match rest {
+                Some(until) => { self.resting.insert(customer.clone(), until); }
+                None => went = true,
+            }
+            self.after.clone_from(&customer);
+            answers.push((customer, id, result));
+        }
+        soft(self.store.event_answers(&answers), "event", report)?;
+        Ok(went)
+    }
+
+    async fn redeem(&mut self, rid: &str, r: b::Redemption, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let (context, op) = (r.context.clone(), r.op.clone());
+        self.served.insert(Kind::Admissions, op.clone());
+        let mut went = false;
+        let done = match self.dao.redeem(self.signed(rid, r)?).await {
+            Ok(state) => {
+                // one the members have not decided is asked about ever more rarely
+                self.looked(&op, state != AdmissionState::Pending, now);
+                went = state != AdmissionState::Pending;
+                self.store.redemption_answer(context.expose(), &op, state)
+            }
+            Err(b::Error::Refused(No::WrongGen { gen })) => self.store.wrong_gen(context.expose(), &op, gen),
+            Err(b::Error::Refused(No::OpReused)) => self.store.op_reused(context.expose(), &op),
+            Err(e) => {
+                item("redemption", &op, e, report)?;
+                self.looked(&op, false, now);
+                return Ok(false);
+            }
+        };
+        soft(done, "redemption", report)?;
+        Ok(went)
+    }
+
+    async fn contact(&mut self, rid: &str, c: b::Contact, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let (customer, at_ms) = (c.customer.clone(), c.at_ms);
+        self.served.insert(Kind::Contacts, customer.clone());
+        match self.dao.contact(self.signed(rid, c)?).await {
+            Ok(result) => Ok(soft(self.store.contact_answer(&customer, at_ms, result), "contact", report)?.is_some()),
+            Err(e) => {
+                item("contact", &customer, e, report)?;
+                self.looked(&contact_key(&customer), false, now);
+                Ok(false)
+            }
+        }
+    }
+
+    /// One page of the list: what it names waits in `fresh` until it was looked at.
+    async fn page(&mut self, w: &mut Work, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        use crate::bridge::DeliveryState as S;
+        let page = match self.dao.actions(&w.bot, self.actions.after.as_deref()).await {
+            Ok(page) => page,
+            Err(e) => {
+                self.actions = Paging::default();
+                return Err(Halt::Dao(e));
+            }
+        };
+        let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).collect();
+        for r in page.rows {
+            if matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))
+                && !known.contains(&r.action) && !self.fresh.contains(&r.action)
+            {
+                self.fresh.push_back(r.action);
+            }
+        }
+        if !self.actions.on(page.next, "actions", report) {
+            self.actions = Paging::default();
+            w.list = false;
+        }
+        Ok(false)
+    }
+
+    /// The look at a reply under way, and its next step.
+    async fn look(&mut self, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let Some(d) = self.under_way(w, now)? else { return Ok(false) };
+        w.seen.insert(d.action.clone());
+        self.served.insert(Kind::UnderWay, d.action.clone());
+        let v = match self.dao.action(&d.action).await {
+            Ok(v) => v,
+            Err(b::Error::Refused(No::NotFound)) => {
+                self.looked(&d.action, false, now);
+                return Ok(false);
+            }
+            Err(e) => return Err(Halt::Dao(e)),
+        };
+        if self.other_machine(&v, report) { return Ok(false); }
+        let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
+        let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
+            Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), report).await?,
+            Some(_) => false,
+            None => true,
+        };
+        self.looked(&v.action, moved, now);
+        Ok(moved)
+    }
+
+    /// The first look at a reply the list named. It leaves the queue only when the DAO answered.
+    async fn begin(&mut self, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let Some(i) = self.fresh.iter().position(|action| !self.rests(action, now)) else { return Ok(false) };
+        let action = self.fresh[i].clone();
+        let v = match self.dao.action(&action).await {
+            Ok(v) => Some(v),
+            Err(b::Error::Refused(No::NotFound)) => None,
+            Err(e) => return Err(Halt::Dao(e)),
+        };
+        self.fresh.remove(i);
+        let Some(v) = v else {
+            self.looked(&action, false, now);
+            return Ok(false);
+        };
+        if self.other_machine(&v, report) { return Ok(false); }
+        let begun = soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
+        self.looked(&v.action, begun, now);
+        Ok(begun)
+    }
+}

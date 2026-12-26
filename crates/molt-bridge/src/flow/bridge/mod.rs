@@ -2,8 +2,8 @@
 //! what the DAO released is delivered. A round makes no call beyond what it is allowed.
 
 mod deliver;
+mod round;
 mod run;
-mod tell;
 #[cfg(test)]
 mod tests;
 
@@ -112,8 +112,8 @@ pub struct Rounds<'a, D, M> {
     after: String,
     /// One event a call, after the DAO refused a batch.
     single: bool,
-    /// Customers whose events rest, and until when.
-    resting: HashMap<String, u64>,
+    /// Customers whose events rest, until when, and whether for a hold.
+    resting: HashMap<String, (u64, bool)>,
     /// What did not move, a reply or an admission: when to look again, and the pause before that.
     looks: HashMap<String, (u64, u64)>,
     /// What the DAO last said of its budgets.
@@ -129,8 +129,10 @@ pub struct Rounds<'a, D, M> {
     sync_cost: u32,
     /// The DAO names another machine for the bot: this one sends no part and only reports what it did.
     former: bool,
-    /// Flips every round, so that a single call left goes to each side in turn.
-    odd: bool,
+    /// Whose turn it is among the kinds of calls, for checks and for polls.
+    turns: (usize, usize),
+    /// The one served last of a kind, so that the next of it comes behind.
+    served: HashMap<round::Kind, String>,
     /// The messenger takes nothing before then.
     messenger_until: u64,
     /// No further call and no further part: the bridge is to stop.
@@ -140,10 +142,12 @@ pub struct Rounds<'a, D, M> {
 impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
     pub fn new(dao: &'a D, messenger: &'a M, store: &'a Store) -> Result<Self, Halt> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
+        // a bridge that starts again counts by what the DAO said last
+        let told = store.bridge()?.budgets.map(|(polls_per_min, checks_per_min)| Budgets { polls_per_min, checks_per_min });
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
-            looks: HashMap::new(), told: None, customers: None, actions: Paging::default(), fresh: Default::default(), saved: None,
-            sync_cost: 2, former: false, odd: false, messenger_until: 0,
+            looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), saved: None,
+            sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             stopping: Default::default(),
         })
     }
@@ -154,10 +158,18 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         if self.customers.is_none() {
             if !self.poll(calls) { return Ok(None); }
             self.sync_cost = 1;
-            let bots = self.dao.bots().await.map_err(Halt::Dao)?;
+            let bots = match self.dao.bots().await {
+                Ok(bots) => bots,
+                // the key is shown no bot any more: what this machine did is still to be told
+                Err(b::Error::Refused(No::NoBridge | No::NotYourBot)) => return Ok(Some(self.unnamed(report))),
+                Err(e) => return Err(Halt::Dao(e)),
+            };
             if bots.rid != here.rid { return Err(Halt::OtherDao); }
             self.told = Some(Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min });
-            let row = bots.bots.into_iter().find(|r| r.bot == here.row.bot).ok_or(Halt::Dao(b::Error::Refused(No::NotYourBot)))?;
+            self.store.set_budgets(bots.polls_per_min, bots.checks_per_min)?;
+            let Some(row) = bots.bots.into_iter().find(|r| r.bot == here.row.bot) else {
+                return Ok(Some(self.unnamed(report)));
+            };
             self.former = row.pk != self.key.public();
             if self.former {
                 report(Event::Odd { what: "bot", why: "another machine is named" });
@@ -174,6 +186,16 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             }
             self.sync_cost += 1;
             let page = self.dao.customers(&here.row.bot, paging.after.as_deref().unwrap_or_default()).await.map_err(Halt::Dao)?;
+            for row in &page.rows {
+                // a hold that was lifted or shortened ends the rest it brought
+                if let Some((until, true)) = self.resting.get(&row.customer).copied() {
+                    match row.held_until {
+                        Some(held) if held < until => { self.resting.insert(row.customer.clone(), (held, true)); }
+                        Some(_) => {}
+                        None => { self.resting.remove(&row.customer); }
+                    }
+                }
+            }
             if soft(self.store.take_customers(&page.rows), "customers", report)?.is_some_and(|left| left > 0) {
                 report(Event::Odd { what: "customers", why: "rows not taken" });
             }
@@ -185,6 +207,12 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             }
         }
         Ok(self.told)
+    }
+
+    fn unnamed(&mut self, report: &mut impl FnMut(Event)) -> Budgets {
+        self.former = true;
+        report(Event::Odd { what: "bot", why: "not named to this key" });
+        self.told.unwrap_or(run::UNTOLD)
     }
 
     /// Whether `key` is not to be asked about yet.

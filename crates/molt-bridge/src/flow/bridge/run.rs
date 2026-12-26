@@ -28,7 +28,7 @@ impl Default for Pace {
 }
 
 /// Calls a minute assumed until the DAO names its budgets.
-const UNTOLD: Budgets = Budgets { polls_per_min: 30, checks_per_min: 30 };
+pub(super) const UNTOLD: Budgets = Budgets { polls_per_min: 30, checks_per_min: 30 };
 
 /// How calls come in. A quarter of a minute's count may wait and three quarters come in a minute, so no
 /// minute, wherever it begins, sees more than the DAO's count. Nothing is there at the start: a bridge
@@ -88,9 +88,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                             None => return Ok(None),
                         }
                     }
-                    let told = self.tell(clock(), &mut calls, &mut report).await?;
-                    let went = self.deliver(clock(), &mut calls, &mut report).await?;
-                    Ok::<_, Halt>(Some(told || went))
+                    let went = self.round(clock(), &mut calls, &mut report).await?;
+                    Ok::<_, Halt>(Some(went))
                 };
                 // a part on its way is not cut off: the round is told to stop and ends by itself
                 let mut round = std::pin::pin!(round);

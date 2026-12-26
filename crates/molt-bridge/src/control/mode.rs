@@ -299,7 +299,6 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
         if !dao.speaks().await.map_err(refused)? {
             return Err(Fail::operator("This node does not know the bridge mode."));
         }
-        super::doctor::named(&dao, &account, &machine, &customers).await?;
         let bots = dao.bots().await.map_err(refused)?;
         let row = named(bots.bots, &account, &machine)?;
         let (mut rows, mut after) = (Vec::new(), String::new());
@@ -315,6 +314,7 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
         Ok((bots.rid, row, rows))
     })??;
     let (rid, row, rows) = bots;
+    super::doctor::same_customers(&row, &account, &customers, &rows).map_err(Fail::operator)?;
     store.begin_bridge(&rid, row, &key, &rows, now().saturating_mul(1000))?;
     marker.update(&store)?;
     log::info("switched").write();

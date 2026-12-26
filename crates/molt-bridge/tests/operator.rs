@@ -2559,6 +2559,9 @@ async fn the_switch_takes_a_customer_along_whose_name_is_too_long() {
         customer: molt_bridge::bridge::customer_id(&bot().bot, &context), context_id: None, context: None, generation: 1,
         state: molt_bridge::bridge::CustomerState::Active, held_until: None,
     };
+    // nor to one that names a customer the store does not know
+    let other = molt_bridge::bridge::CustomerRow { customer: "d".repeat(16), ..row.clone() };
+    assert!(store.begin_bridge(&"a".repeat(64), bot(), &key, &[row.clone(), other], 0).is_err());
     store.begin_bridge(&"a".repeat(64), bot(), &key, std::slice::from_ref(&row), 0).expect("switch");
     drop(store);
     // the store opens again, with the name cut at a character and no username
@@ -2597,6 +2600,32 @@ async fn switch_check_after_crash() {
 }
 
 #[tokio::test]
+async fn the_switch_refuses_a_customer_blocked_here_and_active_at_the_dao() {
+    use molt_bridge::bridge::CustomerState;
+    use molt_bridge::testing::dao::FakeDao;
+    use molt_bridge::testing::dao_http::FakeDaoServer;
+
+    const NEW_KEY: &str = "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey";
+    const DAO_BOT: &str = "00000000000000aa";
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("log").await;
+    b.admit().await;
+    b.good(&["block", &ANNA.to_string()]).await;
+    run.stop().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    let dao = std::sync::Arc::new(FakeDao::new(&"a".repeat(64), NEW_KEY));
+    dao.bot(DAO_BOT, &BOT_ID.to_string(), [3; 32], NEW_KEY, &pk);
+    dao.import(DAO_BOT, ANNA, CustomerState::Active);
+    let server = FakeDaoServer::start(dao.clone()).await;
+    b.configure(&server.origin(), &b.telegram.origin(), "off");
+    b.write("bridge-key", NEW_KEY);
+    let new = b.path("bridge-key").to_string_lossy().into_owned();
+    // the words of the check: src/control/doctor.rs, `switch_compare_pages`
+    b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store missing or blocked otherwise at the DAO - export again").await;
+}
+
+#[tokio::test]
 async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     use molt_bridge::bridge::{context_id, customer_id, CustomerState, Dao, DeliveryState};
     use molt_bridge::testing::dao::{Call, FakeDao};
@@ -2622,8 +2651,14 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     let (old, new) = (b.path("api-key"), b.path("bridge-key"));
     let (old, new) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
     // the DAO has to have the customers the bridge has
-    b.bad(&["switch", "--api-key-file", &new], 2, "compare").await;
+    b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store missing or blocked otherwise at the DAO - export again").await;
     dao.import(DAO_BOT, ANNA, CustomerState::Active);
+    // and no other: the refusal names them
+    let id = |chat: i64| customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &chat.to_string()));
+    dao.import(DAO_BOT, STRANGER + 1, CustomerState::Active);
+    let named = format!("1 at the DAO not in this store: {} - the DAO ends them, or export again", id(STRANGER + 1));
+    b.bad(&["switch", "--api-key-file", &new], 2, &named).await;
+    dao.end(&id(STRANGER + 1));
     b.bad(&["switch", "--api-key-file", &old], 2, "new key of its own").await;
     assert!(b.good(&["switch", "--api-key-file", &new]).await.contains("Switched"));
     b.bad(&["switch", "--api-key-file", &new], 2, "already switched").await;
@@ -2631,7 +2666,6 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     dao.import(DAO_BOT, STRANGER, CustomerState::Active);
 
     let run = b.start("log2").await;
-    let id = |chat: i64| customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &chat.to_string()));
     // the chat the store knew is told to the DAO, and no other
     until("contact", || dao.calls().contains(&Call::Contact)).await;
     b.telegram.message(&b.anna(), QUESTION);

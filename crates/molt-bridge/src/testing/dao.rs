@@ -562,7 +562,8 @@ impl Dao for FakeDao {
                 v.results.insert(part, PartResult::Uncertain { reason: Private::new("") });
                 v.next = None;
             }
-            if r.begun_twice() { v.next = None; }
+            // no part is next while one is in doubt
+            if r.begun_twice() || v.results.values().any(|x| matches!(x, PartResult::Uncertain { .. })) { v.next = None; }
             if v.stop.is_none() {
                 v.text = Some(r.text.clone());
             }

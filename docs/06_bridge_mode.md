@@ -52,15 +52,17 @@ tables, a second bot, the test with real nodes.
 - **One round** looks at the bot's row and the customers (every 30 seconds), tells what the store owes, then carries
   every reply one step on: it begins it, sends its next part, or ends it. A round that moved something is followed at
   once by the next.
-- **What is told, in this order:** reports, which are counted apart so that nothing keeps them back; events in one
-  call of at most 32; then contacts and redemptions. One call is kept for the list of replies, and contacts and
-  redemptions get at most half of the rest; a single call left goes to telling and to the replies in turn. A
-  redemption the members have not decided is asked about again after 2 seconds, then 4, up to every 30.
+- **The calls go out in fixed turns**, one ring for each of the DAO's two budgets. Looks and reports: a report of
+  what left, a look at a reply under way, the first look at a reply the list named. Lists and tells: a page of the
+  list of replies, an admission, a contact, a batch of messages (at most 32 events). A kind gives up its turn only
+  when it has nothing, and the turn stays where it was from round to round; within a kind the next one comes behind
+  the one served last. So with one call a round every kind that has work moves on within as many rounds as its ring
+  has kinds. A redemption the members have not decided is asked about again after 2 seconds, then 4, up to every 30.
 - **Nothing is read from the messenger and nothing sent** before it has said that the credential is this bot's, and
   nothing is read before the DAO's customers were read to their end once: until then an unknown chat may be a customer.
 - **Lists** (customers, replies) are read on in the next round when the calls run out; the order of their pages is the
   DAO's. A customer row the store does not take leaves the others of its page untouched. A reply the list named
-  waits until a look is free for it: replies not begun here get half of the looks.
+  waits until its look comes, and leaves that queue only when the DAO answered the look.
 - **The look at bot and customers** comes every 30 seconds, and more rarely where it would take more than a quarter
   of the calls that come in.
 - **An imported customer** comes without a chat. The store keeps the row and knows the chat with the first message
@@ -69,15 +71,16 @@ tables, a second bot, the test with real nodes.
   and no part leaves on an older answer.
 - **Budgets.** The DAO names calls a minute for lists and tells, and for looks and reports. A quarter of a minute's
   count may be saved up and three quarters come in over a minute, counted at each call, so no minute, wherever it
-  begins, sees more than the count. A bridge that starts has nothing saved, so starting again and again brings no
-  call more; until the DAO has named its count, 30 a minute are assumed.
+  begins, sees more than the count. A bridge that starts has nothing saved and counts by what the DAO named last,
+  which the store keeps, so starting again and again brings no call more; before the DAO ever named its count, 30 a
+  minute are assumed.
 - **A reply that does not move** (held, waiting for seats, in doubt, stopped, unknown at this node) is looked at again
   after 2 seconds, then 4, up to every 30. Other customers go on meanwhile.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id.
 - **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
-  for 30 seconds.
+  for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
@@ -89,11 +92,14 @@ tables, a second bot, the test with real nodes.
 - **A machine the DAO no longer names** for the bot sends no part, begins nothing and tells nothing but the reports
   of what it did, whatever its own store says of a reply. It learns it with the look before each part, where the
   action names the bot's machine of that moment (another key, or none: no part), and with the look at the bot's row.
+  A key that is shown no bot any more (`no_bridge`, or the bot is not in its list) is the same case.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
-  for the bot, and the customers have to be the same on both sides: the commit of the switch compares them once more
-  with the list it takes over. The chats the store knows go to the customers the DAO names, in that commit, and each
-  is told to the DAO as a contact.
+  for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not
+  know, nobody missing, nobody blocked on one side only. `switch` and `switch --check` ask that with one function;
+  the refusal names how many differ, and the ids of those only the DAO has. The list compared is the one taken over,
+  and the commit compares it once more. The chats the store knows go to the customers the DAO names, in that commit,
+  and each is told to the DAO as a contact.
 - **A name longer than 1,024 bytes** is cut at a character, and a username that cannot be one (longer than 64 bytes,
   or with `@` in front) is left out: in a contact, at the switch and in the export. Nobody is refused for it.
 - **`setup --bridge`** that was cut off after it wrote the store is ended by running it again.
