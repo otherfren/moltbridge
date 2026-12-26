@@ -136,7 +136,13 @@ impl Poller {
                     }
                 }
             };
-            if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() {
+            let rest = async {
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    () = self.api.renewed() => {}
+                }
+            };
+            if unless(&mut stop, rest).await.is_none() {
                 return Ok(());
             }
         }

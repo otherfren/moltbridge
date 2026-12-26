@@ -246,6 +246,12 @@ fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
         Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
         other => other?,
     };
+    let renewal = matches!(request, Request::NewKey { .. } | Request::NewToken { .. });
+    if renewal && !store.is_bridge() {
+        // the API key mode takes both from the running bridge alone
+        drop(store);
+        return run::unless_ended(socket::call(config, request))?;
+    }
     let api = !store.is_bridge() && store.bot()?.is_some() && store.current_door_key()?.is_some();
     if (!api && !store.is_bridge()) || store.lineage()?.is_none() {
         // before the setup the machine has its key already, so the DAO can name it
@@ -267,6 +273,7 @@ fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
     let reply = match request {
         Request::Identity {} => serde_json::json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}),
         Request::Export { undo } => super::commands::export(&store, *undo)?,
+        Request::NewKey { .. } | Request::NewToken { .. } => super::mode::renew(config, &store, request)?,
         _ => unreachable!(),
     };
     if commits.has_changed().expect("store holds sender") {
@@ -361,7 +368,9 @@ fn act(cli: Cli) -> Done<String> {
     };
     let reply = match request {
         Request::Export { undo: false } => export(&config, &target.expect("clap requires a file"))?,
-        Request::Identity {} | Request::Export { .. } => local(&config, &request)?,
+        Request::Identity {} | Request::Export { .. } | Request::NewKey { .. } | Request::NewToken { .. } => {
+            local(&config, &request)?
+        }
         _ => run::unless_ended(socket::call(&config, &request))??,
     };
     if let Some(warning) = reply["warning"].as_str() {

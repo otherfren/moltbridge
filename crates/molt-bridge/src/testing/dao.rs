@@ -202,6 +202,13 @@ impl FakeDao {
         });
     }
 
+    /// The caller's key has another secret or is another key: the old one is refused, its bots are the new one's.
+    pub fn rekey(&self, key: &str) {
+        let mut s = self.state();
+        let old = std::mem::replace(&mut s.key, key.into());
+        s.bots.values_mut().filter(|b| b.key == old).for_each(|b| b.key = key.into());
+    }
+
     pub fn machine(&self, bot: &str, key: &str, pk: &str) {
         let mut s = self.state();
         let b = s.bots.get_mut(bot).expect("known bot");

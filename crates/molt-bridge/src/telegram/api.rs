@@ -62,6 +62,7 @@ pub enum Doubt {
 pub struct Api {
     http: Client,
     token: Mutex<Private>,
+    renewed: tokio::sync::Notify,
 }
 
 impl fmt::Debug for Api {
@@ -117,14 +118,20 @@ impl Api {
     /// `BadToken` for a token that would not fit into a path.
     pub fn new(http: Client, token: Private) -> Result<Api, Error> {
         fits(&token)?;
-        Ok(Api { http, token: Mutex::new(token) })
+        Ok(Api { http, token: Mutex::new(token), renewed: tokio::sync::Notify::new() })
     }
 
     /// Takes effect with the next call. The caller checks that it is the same bot's.
     pub fn set_token(&self, token: Private) -> Result<(), Error> {
         fits(&token)?;
         *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+        self.renewed.notify_one();
         Ok(())
+    }
+
+    /// Ends once a token was set since the last time this ended: a pause for a refused token need not be waited out.
+    pub async fn renewed(&self) {
+        self.renewed.notified().await;
     }
 
     /// See [`Client::last_reply`].

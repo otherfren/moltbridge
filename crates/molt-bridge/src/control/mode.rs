@@ -231,6 +231,8 @@ impl Machine {
                 },
                 Err(e) => Err(e),
             },
+            Request::NewToken { token } => return told(self.new_token(token).await),
+            Request::NewKey { key } => return told(self.new_key(key).await),
             Request::SwitchCheck { .. } => {
                 let checks = json!([{"check": "store", "result": "failed", "detail": "already switched"}]);
                 return json!({"ok": false, "operator": true, "checks": checks});
@@ -275,6 +277,22 @@ impl Machine {
         }
     }
 
+    async fn new_token(&self, token: Private) -> Done<Value> {
+        token_checked(&self.config, &self.store.bridge()?.row.account, &token).await?;
+        self.store.renew_credential(&token)?;
+        self.telegram.set_token(token).map_err(|e| Fail::new(e.to_string()))?;
+        log::info("token_renewed").write();
+        Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+    }
+
+    async fn new_key(&self, key: Private) -> Done<Value> {
+        key_checked(&self.config, &self.store.bridge()?, &key).await?;
+        self.store.renew_key(&key)?;
+        self.dao.set_key(key);
+        log::info("key_renewed").write();
+        Ok(json!({"ok": true, "done": "API key checked and stored."}))
+    }
+
     fn status(&self) -> store::Result<Value> {
         let b = self.store.bridge()?;
         let due = self.store.due(now(), "")?;
@@ -314,6 +332,53 @@ impl Machine {
             "api_mode": b.leftovers.map(|l| if l.kept { "kept" } else { "there" }),
         }))
     }
+}
+
+fn told(done: Done<Value>) -> Value {
+    done.unwrap_or_else(|e| json!({"ok": false, "operator": e.code == super::OPERATOR, "error": e.text}))
+}
+
+/// A token is taken only when the messenger says it is the bot's this bridge runs.
+async fn token_checked(config: &Config, account: &str, token: &Private) -> Done<()> {
+    let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
+    let (id, _) = super::check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await?;
+    if id.to_string() != account { return Err(Fail::operator("This token is another bot's.")); }
+    Ok(())
+}
+
+/// A key is taken only when the same DAO, asked with it, names this machine for this bot.
+async fn key_checked(config: &Config, b: &crate::store::mode::Bridge, key: &Private) -> Done<()> {
+    if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
+    let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
+    if !dao.speaks().await.map_err(refused)? {
+        return Err(Fail::operator("This node does not know the bridge mode."));
+    }
+    let bots = dao.bots().await.map_err(refused)?;
+    if bots.rid != b.rid { return Err(Fail::operator("Another DAO answers at the door.")); }
+    if !bots.bots.iter().any(|r| r.bot == b.row.bot && r.pk == b.row.pk) {
+        return Err(Fail::operator("The DAO does not name this machine for the bot under this key."));
+    }
+    Ok(())
+}
+
+/// `new-token` and `new-key` with the bridge stopped.
+pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<Value> {
+    let b = store.bridge()?;
+    run::unless_ended(async {
+        match request {
+            Request::NewToken { token } => {
+                token_checked(config, &b.row.account, token).await?;
+                store.renew_credential(token)?;
+                Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+            }
+            Request::NewKey { key } => {
+                key_checked(config, &b, key).await?;
+                store.renew_key(key)?;
+                Ok(json!({"ok": true, "done": "API key checked and stored."}))
+            }
+            _ => Err(Fail::new("no renewal")),
+        }
+    })?
 }
 
 /// `identity` before anything else: the DAO has to name the machine before a bridge can be set up for it.

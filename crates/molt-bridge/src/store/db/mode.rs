@@ -475,6 +475,23 @@ impl Store {
         Ok(self.bridge()?.access)
     }
 
+    /// The messenger's new credential for the same account. The caller asked the messenger whose it is.
+    pub fn renew_credential(&self, credential: &Private) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            b.access.credential = credential.clone();
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
+    /// Another API key for the same bot and machine. The caller asked the DAO with it.
+    pub fn renew_key(&self, key: &Private) -> Result<()> {
+        if crate::store::door_key_id(key.expose()).is_none() { return Err(Error::Illegal("not an API key")); }
+        self.change_bridge(|tx, b| {
+            b.access.key = key.clone();
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
     /// How far the messenger was read.
     pub fn mark(&self) -> Result<Option<Mark>> {
         Ok(self.bridge()?.mark)

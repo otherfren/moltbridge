@@ -24,7 +24,7 @@ const FILE: Limits = Limits { connect: Duration::from_secs(5), total: Duration::
 /// Never shows the key, nor anything the door wrote.
 pub struct Api {
     http: Client,
-    key: Private,
+    key: Mutex<Private>,
     rest: Mutex<Option<Instant>>,
 }
 
@@ -258,7 +258,16 @@ fn is_hex(s: &str, len: usize) -> bool {
 
 impl Api {
     pub fn new(http: Client, key: Private) -> Api {
-        Api { http, key, rest: Mutex::new(None) }
+        Api { http, key: Mutex::new(key), rest: Mutex::new(None) }
+    }
+
+    /// Takes effect with the next call. The caller checks that the DAO names this machine under it.
+    pub fn set_key(&self, key: Private) {
+        *self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    }
+
+    fn key(&self) -> Private {
+        self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Whether this node speaks the bridge's protocol; without it no other call is made.
@@ -280,7 +289,7 @@ impl Api {
     }
 
     async fn call<T: for<'a> Deserialize<'a>>(&self, request: Request) -> Result<T, Error> {
-        match self.http.exchange(&request.bearer(self.key.expose()), LIMITS).await {
+        match self.http.exchange(&request.bearer(self.key().expose()), LIMITS).await {
             Outcome::NotSent(_) => Err(Error::NotSent),
             Outcome::MaybeSent(_) => Err(Error::MaybeSent),
             Outcome::Reply(reply) if reply.status >= 400 => Err(self.refused(&reply)),
@@ -463,7 +472,7 @@ impl Dao for Api {
 
     async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error> {
         if !is_hex(action, 64) || !is_hex(sha256, 64) { return Err(Error::Refused(No::NotFound)); }
-        let request = Request::get(format!("/v1/bridge/actions/{action}/files/{sha256}")).bearer(self.key.expose());
+        let request = Request::get(format!("/v1/bridge/actions/{action}/files/{sha256}")).bearer(self.key().expose());
         let max = usize::try_from(max).unwrap_or(usize::MAX);
         // a refusal is longer than a small file
         let limits = Limits { reply: max.max(OTHER_BYTES), ..FILE };
@@ -482,7 +491,7 @@ impl Dao for Api {
         use sha2::Digest;
         if bytes.is_empty() { return Err(Error::Refused(No::Malformed { why: Private::new("") })); }
         let (size, digest) = (bytes.len() as u64, crate::store::hex(&sha2::Sha256::digest(&bytes)));
-        let request = Request::post_as("/v1/files", "application/octet-stream", bytes).bearer(self.key.expose());
+        let request = Request::post_as("/v1/files", "application/octet-stream", bytes).bearer(self.key().expose());
         match self.http.exchange(&request, Limits { reply: OTHER_BYTES, ..FILE }).await {
             Outcome::NotSent(_) => Err(Error::NotSent),
             Outcome::MaybeSent(_) => Err(Error::MaybeSent),

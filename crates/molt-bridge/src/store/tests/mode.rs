@@ -2042,6 +2042,40 @@ async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
 }
 
 #[tokio::test]
+async fn a_new_token_or_key_is_one_commit_and_leaves_what_is_in_doubt() {
+    for after in [false, true] {
+        let p = Place::new();
+        let (mut s, a, _, id) = reply(&p, 8193).await;
+        tell(&s, &a).await;
+        s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+        s.part_result(&id, Step::Uncertain { part: 0, reason: Private::new("lost") }, 1203).expect("doubt");
+        let before = (s.mark().expect("mark"), due(&s).uncertain, s.deliveries().expect("rows").len(), s.backlog().expect("backlog"));
+        let old = s.bridge_access().expect("access");
+        let (token, key) = (Private::new("42:InventedNewToken"), Private::new("mrk_0123456789abcdef_InventedNewSecret"));
+        for swap in 0..2 {
+            s.kill_at(1, after);
+            let crash = catch_unwind(AssertUnwindSafe(|| if swap == 0 { s.renew_credential(&token) } else { s.renew_key(&key) }));
+            assert!(crash.is_err_and(|e| e.is::<Killed>()));
+            drop(s);
+            s = p.open();
+            s.check_records().expect("after restart");
+            // one or the other, never a half
+            let now = s.bridge_access().expect("access");
+            let (was, new) = if swap == 0 { (&old.credential, &token) } else { (&old.key, &key) };
+            let got = if swap == 0 { &now.credential } else { &now.key };
+            assert!(got == if after { new } else { was });
+            if !after {
+                if swap == 0 { s.renew_credential(&token) } else { s.renew_key(&key) }.expect("again");
+            }
+        }
+        let now = s.bridge_access().expect("access");
+        assert!(now.credential == token && now.key == key);
+        assert!(before == (s.mark().expect("mark"), due(&s).uncertain, s.deliveries().expect("rows").len(), s.backlog().expect("backlog")));
+        assert_eq!(due(&s).uncertain, [(id.clone(), 0)]);
+    }
+}
+
+#[tokio::test]
 async fn a_part_in_doubt_is_resolved_before_the_rest_is_ended() {
     let p = Place::new();
     let (s, a, _, id) = reply(&p, 8193).await;
