@@ -10,6 +10,9 @@ license = "GPL-3.0-or-later"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 
+[profile.release]
+strip = "symbols"
+
 # the stores of the tests seal and hash without end
 [profile.test]
 opt-level = 1
