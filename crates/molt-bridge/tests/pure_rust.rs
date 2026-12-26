@@ -90,10 +90,32 @@ fn check_graph(target: Option<&str>) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let tree = String::from_utf8(out.stdout).expect("utf-8");
     let names: BTreeSet<&str> = tree.lines().filter_map(|l| l.split(' ').next()).collect();
-    for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen"] {
+    for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen", "lettre", "pgp"] {
         assert!(names.contains(expected), "cargo tree does not show {expected}");
     }
     assert_eq!(names.into_iter().filter(|n| banned(n)).collect::<Vec<_>>(), Vec::<&str>::new(), "{target:?}");
+}
+
+/// Its feature `tracing` writes the login to the log; versions before 0.11.26 have open advisories.
+#[test]
+fn lettre_is_recent_and_never_traces() {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["tree", "--workspace", "--locked", "--offline", "-e", "normal,build,dev", "--target", "all"])
+        .args(["--prefix", "none", "-f", "{p}|{f}"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo tree");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let tree = String::from_utf8(out.stdout).expect("utf-8");
+    let found: BTreeSet<&str> = tree.lines().filter_map(|l| l.strip_prefix("lettre v")).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    for line in found {
+        let (version, features) = line.split_once('|').expect("version and features");
+        let numbers: Vec<u32> = version.split('.').map(|n| n.trim().parse().expect("a number")).collect();
+        assert!(numbers >= vec![0, 11, 26], "{version}");
+        let features: BTreeSet<&str> = features.trim_end_matches(" (*)").split(',').collect();
+        assert_eq!(features, BTreeSet::from(["builder", "smtp-transport", "tokio1"]));
+    }
 }
 
 #[test]
