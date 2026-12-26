@@ -74,7 +74,12 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 
 **Both**
 
-- **Limit.** 5 MB a file. Telegram gives a bot files up to 20 MB and takes up to 50 MB; the smaller bound decides.
+- **Limit to the DAO.** The smaller of 5 MB and `files.max_bytes` of the DAO's `capabilities`, which is what the DAO
+  voted for the key (65,536 if nothing was voted). Text and files of one event also stand under the customer's own
+  limit: the upload may pass and the event still answer `too_large`; then the event goes again without the file, with
+  its word and `too_large`. Telegram gives a bot files up to 20 MB.
+- **Limit to the customer.** A reply's file up to 50 MB at the DAO and at Telegram; the bridge takes 20 MB, as it holds
+  one file in memory. Size and `sha256` are both compared: a transfer that broke off is shorter than named.
 - **Budget.** File calls are counted on their own, as many a minute as the DAO's `polls_per_min`, saved up like the
   others.
 - **A former machine** fetches and brings nothing.
@@ -88,6 +93,7 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 
 ## Open
 
-1. The exact byte limit of `POST /v1/files` and of a reply's file at the node, and whether an event's files have a sum.
+1. The why beside the word for a file left out: its field in the event, to be settled with MoltRepublic. Text and word
+   together are taken by the node today.
 2. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
 3. Second bot, the second run with real nodes: `06_bridge_mode.md`.
