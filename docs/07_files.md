@@ -78,6 +78,8 @@ F1 lands alone: it frees the customer's later replies and is the path every late
   voted for the key (65,536 if nothing was voted). Text and files of one event also stand under the customer's own
   limit: the upload may pass and the event still answer `too_large`; then the event goes again without the file, with
   its word and `too_large`. Telegram gives a bot files up to 20 MB.
+- **The operator sees that limit.** `status` and `doctor` say it in one line, for example
+  `files up to 64 KB - the DAO can raise it by vote`, and the setup guide names it with 5 MB as the suggestion.
 - **Limit to the customer.** A reply's file up to 50 MB at the DAO and at Telegram; the bridge takes 20 MB, as it holds
   one file in memory. Size and `sha256` are both compared: a transfer that broke off is shorter than named.
 - **Budget.** File calls are counted on their own, as many a minute as the DAO's `polls_per_min`, saved up like the

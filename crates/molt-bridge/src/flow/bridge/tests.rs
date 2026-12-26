@@ -363,6 +363,43 @@ async fn a_former_machine_ends_no_reply_it_was_shown() {
 }
 
 #[tokio::test]
+async fn a_reply_with_files_sends_its_text_and_says_of_each_file_that_it_did_not_go() {
+    use sha2::Digest;
+    let sha = |bytes: &[u8]| crate::store::hex(&sha2::Sha256::digest(bytes));
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.says(0, "Where is my parcel?");
+    w.turn(&mut r).await;
+    let files: [(&str, &str, &[u8]); 2] = [("a.pdf", "application/pdf", b"one"), ("b.txt", "text/plain", b"two")];
+    let id = w.dao.reply_files(&customer(0), "On its way.", &files, w.now.get() + 5000);
+    // files alone
+    let alone = w.dao.reply_files(&customer(0), "", &files[..1], w.now.get() + 5000);
+    let later = w.dao.reply(&customer(0), "Anything else?", w.now.get() + 5000);
+    for _ in 0..8 {
+        w.pass(600);
+        w.turn(&mut r).await;
+    }
+    let v = w.dao.action(&id).await.expect("action");
+    // the text's parts first, then one a file in their order
+    assert_eq!(v.parts, Some(vec![sha(b"On its way."), sha(b"one"), sha(b"two")]));
+    assert!(matches!(v.results[&0], b::PartResult::Accepted { .. }));
+    for part in [1, 2] {
+        assert!(matches!(&v.results[&part], b::PartResult::Refused { reason } if reason.expose() == "files not supported"));
+    }
+    assert_eq!(v.state, D::Done);
+    let v = w.dao.action(&alone).await.expect("action");
+    assert_eq!(v.parts, Some(vec![sha(b"one")]));
+    assert!(matches!(&v.results[&0], b::PartResult::Refused { reason } if reason.expose() == "files not supported"));
+    assert_eq!(v.state, D::Done);
+    // nothing of a file went out, and the customer's next reply is not held
+    assert_eq!(w.state(&later).await, D::Done);
+    assert_eq!(w.out.count(), 2);
+    assert!(w.store.deliveries().expect("rows").is_empty() && !w.dao.broken());
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
 async fn one_customer_on_hold_keeps_nobody_else_waiting() {
     let w = World::new().await;
     let mut r = w.rounds();

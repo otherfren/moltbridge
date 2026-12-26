@@ -128,6 +128,8 @@ struct Reply {
     expired: bool,
     reports: Vec<Receipt>,
     answers: Vec<String>,
+    /// Name, mime and bytes.
+    files: Vec<(String, String, Vec<u8>)>,
 }
 
 fn code(code: &Private) -> Private {
@@ -353,8 +355,17 @@ impl FakeDao {
         assert_eq!(c.state, C::Active);
         let id = format!("{:064x}", u64::MAX - s.replies.len() as u64);
         let r = Reply { id: id.clone(), customer: customer.into(), gen: c.gen, text: Private::new(text),
-            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new(), answers: Vec::new() };
+            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new(), answers: Vec::new(), files: Vec::new() };
         s.replies.push(r);
+        id
+    }
+
+    /// A reply with files, with a text or alone (`text` empty).
+    pub fn reply_files(&self, customer: &str, text: &str, files: &[(&str, &str, &[u8])], until: u64) -> String {
+        let id = self.reply(customer, text, until);
+        let mut s = self.state();
+        let r = s.replies.iter_mut().find(|r| r.id == id).expect("made");
+        r.files = files.iter().map(|(name, mime, bytes)| (name.to_string(), mime.to_string(), bytes.to_vec())).collect();
         id
     }
 
@@ -607,7 +618,7 @@ impl Dao for FakeDao {
             if s.said_ended.contains(id) && !s.closed(&v) {
                 (v.state, v.stop, v.next) = (D::Uncertain, Some(Stop::Uncertain), None);
             }
-            if v.stop.is_none() {
+            if v.stop.is_none() && !r.text.expose().is_empty() {
                 v.text = Some(r.text.clone());
             }
             Ok(v)
@@ -874,7 +885,11 @@ impl State {
         };
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
-            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, machine: Some(Some(self.bots[bot].pk.clone())), text: None, files: vec![], answers: r.answers.clone(),
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, machine: Some(Some(self.bots[bot].pk.clone())), text: None, answers: r.answers.clone(),
+            files: r.files.iter().map(|(name, mime, bytes)| crate::bridge::File {
+                name: Private::new(name.as_str()), mime: Private::new(mime.as_str()), size: bytes.len() as u64,
+                sha256: crate::store::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            }).collect(),
             begun: r.reports.iter().find(|x| matches!(x.step, Step::Begun { .. }))
                 .map(|x| BegunBy { machine: x.pk.clone(), at: x.at }),
         }

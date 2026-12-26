@@ -2190,6 +2190,44 @@ async fn a_beginning_refused_as_uncertain_leaves_the_reply_to_the_operator() {
 }
 
 #[tokio::test]
+async fn a_file_part_is_refused_in_its_turn_and_never_sent_as_a_text() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "x", &[("a.pdf", "application/pdf", b"one")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    let Step::Begun { parts } = head(&s).step else { panic!("begun") };
+    assert_eq!(parts.len(), 2);
+    tell(&s, &a).await;
+    // the file waits for the text before it, and the text is no file
+    let v = a.action(&id).await.expect("begun");
+    assert!(s.refuse_file(&v, 1, "no", 1201).is_err() && s.refuse_file(&v, 0, "no", 1201).is_err());
+    s.send_part(&v, 0, 1201).expect("text");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("one part told");
+    let rows = s.deliveries().expect("rows");
+    assert!(rows[0].next == Some(1) && rows[0].file);
+    assert!(s.send_part(&v, 1, 1203).is_err());
+    // a store that comes back knows the file as one
+    drop(s);
+    let s = p.open();
+    s.refuse_file(&v, 1, "files not supported", 1203).expect("refused");
+    assert!(s.refuse_file(&v, 1, "files not supported", 1203).is_err());
+    assert!(matches!(&head(&s).step, Step::Refused { part: 1, reason } if reason.expose() == "files not supported"));
+    s.check_records().expect("valid");
+    tell(&s, &a).await;
+    assert!(s.deliveries().expect("rows")[0].complete && !a.broken());
+}
+
+#[tokio::test]
 async fn a_second_settle_sends_nothing_and_its_word_is_told_like_any_report() {
     let p = Place::new();
     let (s, a, _, id) = reply(&p, 8193).await;

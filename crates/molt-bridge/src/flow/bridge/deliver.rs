@@ -45,6 +45,12 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             && !self.stopping.get()) else {
             return Ok(false);
         };
+        if d.file {
+            // told for each file, so the members read why it did not arrive
+            if soft(self.store.refuse_file(v, part, "files not supported", now), "part", report)?.is_none() { return Ok(false); }
+            report(Event::Part { action: d.action.clone(), part, result: "refused" });
+            return Ok(true);
+        }
         let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };
         let answers = v.answers.last().filter(|_| part == 0);
         let asked = std::time::Instant::now();
