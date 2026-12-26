@@ -269,6 +269,19 @@ async fn a_round_opens_only_heads_in_turn() {
     assert_eq!(small, reads(100).await);
 }
 
+#[tokio::test]
+async fn customers_who_rest_take_no_place_in_a_batch() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&(1..=34).map(row).collect::<Vec<_>>()).expect("page");
+    intake(&s, &(1..=34).map(|i| message(i, i, TEXT)).collect::<Vec<_>>());
+    let mut ids: Vec<_> = (1..=34).map(|i| row(i).customer).collect();
+    ids.sort();
+    let rest = &ids[..32];
+    let batch = s.due_without(21, "", |c| rest.contains(&c.to_owned())).expect("due");
+    assert_eq!(batch.events.iter().map(|e| e.customer.clone()).collect::<Vec<_>>(), ids[32..]);
+}
+
 use b::{ActionView, DeliveryState as D, ReportResult as R, ReportTold, Step};
 
 fn told(result: R) -> ReportTold {

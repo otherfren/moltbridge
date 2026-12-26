@@ -741,12 +741,16 @@ async fn a_single_look_goes_to_each_side_in_turn_however_rarely_it_comes() {
         assert_eq!(w.state(&doubt).await, D::Uncertain);
         let new = w.reply(&mut r, 1, "Yours too.").await;
         let mut none = |_| {};
-        for round in 0..8 {
+        let before = w.dao.looks(&doubt);
+        // four looks go to the new reply and its reports, the ones behind them to both
+        for round in 0..12 {
             w.pass(40);
             let mut calls = Calls { polls: 1, checks: u32::from(round % 2 == phase) };
             r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
         }
-        assert!(w.store.deliveries().expect("rows").iter().any(|d| d.action == new), "phase {phase}");
+        assert!(w.dao.looks(&new) > 0, "phase {phase}");
+        // the one in doubt was looked at again too
+        assert!(w.dao.looks(&doubt) > before, "phase {phase}");
     }
 }
 
@@ -799,9 +803,84 @@ async fn a_bridge_that_starts_again_knows_the_budgets_it_was_told() {
     assert!(w.rounds().told.is_none());
     let mut r = w.rounds();
     w.turn(&mut r).await;
-    let told = r.told.map(|b| (b.polls_per_min, b.checks_per_min));
-    assert!(told.is_some());
-    assert_eq!(w.rounds().told.map(|b| (b.polls_per_min, b.checks_per_min)), told);
+    let told = |r: &R<'_>| r.told.map(|b| (b.polls_per_min, b.checks_per_min));
+    assert_eq!(told(&r), Some((60, 600)));
+    assert_eq!(told(&w.rounds()), Some((60, 600)));
+    // and what it says later replaces it
+    w.dao.budgets(30, 90);
+    w.pass(60);
+    w.turn(&mut r).await;
+    assert_eq!(told(&w.rounds()), Some((30, 90)));
+}
+
+#[tokio::test]
+async fn a_message_the_dao_refuses_alone_gives_way_to_the_next_customer() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    w.says(0, "one");
+    w.says(1, "two");
+    let mut stuck = Vec::new();
+    // the batch, then one alone, and after its rest one alone again
+    for _ in 0..3 {
+        w.dao.fault(b::Error::Refused(No::BadRequest));
+        r.turns.1 = 3;
+        let mut calls = Calls { polls: 1, checks: 0 };
+        r.round(w.now.get(), &mut calls, &mut |e| stuck.push(e)).await.expect("round");
+        w.pass(40);
+    }
+    let ids: Vec<_> = stuck.iter().map(|e| match e {
+        Event::Stuck { what: "event", id, .. } => id.as_str(),
+        e => panic!("{e:?}"),
+    }).collect();
+    assert!(ids[0].is_empty() && !ids[1].is_empty() && !ids[2].is_empty() && ids[1] != ids[2], "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_reply_taken_over_in_doubt_is_looked_at_once_in_a_round() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.out.then(Sent::Uncertain { reason: "no answer" });
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Uncertain);
+    // another machine with a store of its own takes the bot over
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (data, key) = (tmp.path().join("data"), tmp.path().join("bridge.key"));
+    create_key_file(&key).expect("key file");
+    let mut store = Store::create(&data, &key).expect("create");
+    store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    w.dao.machine(BOT, KEY, &store.ensure_machine_key().expect("identity").public());
+    let row = w.dao.bots().await.expect("bots").bots.pop().expect("bot");
+    let access = Access { key: Private::new(KEY), credential: Private::new("credential") };
+    store.found_bridge(RID, row, access).expect("bridge");
+    let mut r = Rounds::new(&w.dao, &w.out, &store).expect("rounds");
+    let mut none = |_| {};
+    let mut calls = Calls { polls: 100, checks: 100 };
+    r.sync(&mut calls, &mut none).await.expect("sync");
+    let before = w.calls(Call::Action);
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert!(store.deliveries().expect("rows").iter().any(|d| d.action == id));
+    assert_eq!(w.calls(Call::Action) - before, 1);
+}
+
+#[tokio::test]
+async fn a_reply_the_list_no_longer_names_waits_for_no_look() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    let mut none = |_| {};
+    let mut calls = Calls { polls: 1, checks: 0 };
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert_eq!(r.fresh, [id]);
+    // its time runs out
+    w.pass(6000);
+    calls.polls = 1;
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    assert!(r.fresh.is_empty());
 }
 
 #[tokio::test]

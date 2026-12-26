@@ -62,7 +62,8 @@ tables, a second bot, the test with real nodes.
   nothing is read before the DAO's customers were read to their end once: until then an unknown chat may be a customer.
 - **Lists** (customers, replies) are read on in the next round when the calls run out; the order of their pages is the
   DAO's. A customer row the store does not take leaves the others of its page untouched. A reply the list named
-  waits until its look comes, and leaves that queue only when the DAO answered the look.
+  waits until its look comes, and leaves that queue only when the DAO answered the look, or when the list was read to
+  its end without naming it again. A customer row whose id is not an id makes the whole page count as not answered.
 - **The look at bot and customers** comes every 30 seconds, and more rarely where it would take more than a quarter
   of the calls that come in.
 - **An imported customer** comes without a chat. The store keeps the row and knows the chat with the first message
@@ -78,9 +79,10 @@ tables, a second bot, the test with real nodes.
   after 2 seconds, then 4, up to every 30. Other customers go on meanwhile.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
-  rests for 30 seconds and is named in the log by its id.
+  rests for 30 seconds and is named in the log by its id, and the next customer has the turn.
 - **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
-  for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers.
+  for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers. A customer
+  who rests takes none of the 32 places of a batch.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to

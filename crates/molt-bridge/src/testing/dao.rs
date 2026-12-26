@@ -45,6 +45,8 @@ struct State {
     customers: BTreeMap<String, Customer>,
     replies: Vec<Reply>,
     faults: VecDeque<Error>,
+    budgets: Option<(u32, u32)>,
+    looked: Vec<String>,
     calls: Vec<Call>,
     broken: bool,
     repeat_page: bool,
@@ -253,6 +255,11 @@ impl FakeDao {
         self.state().customers.get(customer).map_or(0, |c| c.events.len())
     }
 
+    /// How often the reply was asked about.
+    pub fn looks(&self, id: &str) -> usize {
+        self.state().looked.iter().filter(|x| *x == id).count()
+    }
+
     pub fn decline(&self, bot: &str, op: &str) {
         self.state().requests.get_mut(&(bot.into(), op.into())).expect("pending redemption").declined = true;
     }
@@ -353,6 +360,10 @@ impl FakeDao {
         self.state().replies.iter_mut().find(|r| r.id == id).expect("known reply").until = None;
     }
 
+    pub fn budgets(&self, polls_per_min: u32, checks_per_min: u32) {
+        self.state().budgets = Some((polls_per_min, checks_per_min));
+    }
+
     pub fn fault(&self, error: Error) {
         self.state().faults.push_back(error);
     }
@@ -447,7 +458,8 @@ impl Dao for FakeDao {
                     }).collect(),
                 }
             }).collect();
-            Ok(Bots { rid: s.rid.clone(), polls_per_min: 60, checks_per_min: 600, bots })
+            let (polls_per_min, checks_per_min) = s.budgets.unwrap_or((60, 600));
+            Ok(Bots { rid: s.rid.clone(), polls_per_min, checks_per_min, bots })
         })
     }
 
@@ -554,6 +566,7 @@ impl Dao for FakeDao {
 
     async fn action(&self, id: &str) -> Result<ActionView, Error> {
         self.call(Call::Action, |s| {
+            s.looked.push(id.into());
             let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;
             let mut v = s.delivery(r, s.now);
             s.own(&v.bot).map_err(|_| No::NotFound)?;

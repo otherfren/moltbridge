@@ -235,6 +235,22 @@ fn delivery(word: &str) -> DeliveryState {
     }
 }
 
+fn customers(c: CustomersTold) -> Result<Page<CustomerRow>, Error> {
+    // an id is all that is ever shown of a customer
+    if c.customers.iter().any(|c| !is_hex(&c.customer, 16)) { return Err(Error::MaybeSent); }
+    let rows = c.customers.into_iter().map(|c| CustomerRow {
+        customer: c.customer, context_id: c.context_id, context: c.context, generation: c.generation,
+        held_until: c.held_until,
+        state: match c.state.as_str() {
+            "active" => CustomerState::Active,
+            "blocked" => CustomerState::Blocked,
+            "ended" => CustomerState::Ended,
+            _ => CustomerState::Unknown,
+        },
+    }).collect();
+    Ok(Page { rows, next: c.next })
+}
+
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
@@ -341,18 +357,7 @@ impl Dao for Api {
             return Err(Error::Refused(No::Malformed { why: Private::new("") }));
         }
         let after = if after.is_empty() { String::new() } else { format!("&after={after}") };
-        let c: CustomersTold = self.get(format!("/v1/bridge/customers?bot={bot}{after}")).await?;
-        let rows = c.customers.into_iter().map(|c| CustomerRow {
-            customer: c.customer, context_id: c.context_id, context: c.context, generation: c.generation,
-            held_until: c.held_until,
-            state: match c.state.as_str() {
-                "active" => CustomerState::Active,
-                "blocked" => CustomerState::Blocked,
-                "ended" => CustomerState::Ended,
-                _ => CustomerState::Unknown,
-            },
-        }).collect();
-        Ok(Page { rows, next: c.next })
+        customers(self.get(format!("/v1/bridge/customers?bot={bot}{after}")).await?)
     }
 
     async fn contact(&self, contact: ByMachine<Contact>) -> Result<ContactResult, Error> {
@@ -451,5 +456,21 @@ impl Dao for Api {
             _ => ReportResult::Unknown,
         };
         Ok(ReportTold { result, stop: stop(a.stop) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_customer_row_with_no_customer_id_is_not_taken() {
+        let page = |customer: &str| customers(serde_json::from_value(serde_json::json!({
+            "customers": [{ "customer": customer, "generation": 1, "state": "active" }], "next": null,
+        })).expect("shape"));
+        assert_eq!(page("00112233445566ff").map(|p| p.rows.len()), Ok(1));
+        for bad in ["", "7314159265", "Aurelia Q", "00112233445566FF", "00112233445566ff0"] {
+            assert_eq!(page(bad).map(|p| p.rows.len()), Err(Error::MaybeSent));
+        }
     }
 }

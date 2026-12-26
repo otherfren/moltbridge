@@ -43,9 +43,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     /// Tells the DAO what the store owes it and carries every reply one step on. True if something went.
     pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let here = self.store.bridge()?;
-        let due = self.store.due(now, &self.after)?;
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
         self.resting.retain(|_, (until, _)| *until > now);
+        let due = self.store.due_without(now, &self.after, |customer| self.resting.contains_key(customer))?;
         let mut w = Work {
             rid: here.rid, bot: here.row.bot, events: Vec::new(),
             reports: self.in_turn(due.reports, |r| r.action.as_str(), Kind::Reports),
@@ -53,7 +53,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             started: std::time::Instant::now(),
         };
         if !self.former {
-            w.events = due.events.into_iter().filter(|e| !self.resting.contains_key(&e.customer)).collect();
+            w.events = due.events;
             let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
             w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
             let waiting = due.contacts.into_iter().filter(|c| !self.rests(&contact_key(&c.customer), now)).collect();
@@ -121,7 +121,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 None => Ok(false),
             },
             Kind::UnderWay => self.look(w, now, report).await,
-            Kind::Fresh => self.begin(now, report).await,
+            Kind::Fresh => self.begin(w, now, report).await,
             Kind::List => self.page(w, report).await,
             Kind::Admissions => match w.redemptions.pop_front() {
                 Some(r) => self.redeem(&w.rid, r, now, report).await,
@@ -168,7 +168,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 let alone = ids.len() == 1;
                 item("event", if alone { &ids[0].1 } else { "" }, e, report)?;
                 // one that is refused alone rests, so that it does not hold up the others
-                if alone { self.resting.insert(ids[0].0.clone(), (now + REST, false)); }
+                if alone {
+                    self.resting.insert(ids[0].0.clone(), (now + REST, false));
+                    self.after.clone_from(&ids[0].0);
+                    if w.events.is_empty() { self.single = false; }
+                }
                 // the one the DAO does not take is found alone
                 if !alone { self.single = true; }
                 return Ok(false);
@@ -238,18 +242,23 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             Ok(page) => page,
             Err(e) => {
                 self.actions = Paging::default();
+                self.listed.clear();
                 return Err(Halt::Dao(e));
             }
         };
         let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).collect();
         for r in page.rows {
-            if matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))
-                && !known.contains(&r.action) && !self.fresh.contains(&r.action)
-            {
-                self.fresh.push_back(r.action);
+            if !matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _)) { continue; }
+            if !known.contains(&r.action) && !self.fresh.contains(&r.action) {
+                self.fresh.push_back(r.action.clone());
             }
+            self.listed.insert(r.action);
         }
+        let whole = page.next.is_none();
         if !self.actions.on(page.next, "actions", report) {
+            // what the whole list no longer names waits for no look
+            if whole { self.fresh.retain(|action| self.listed.contains(action)); }
+            self.listed.clear();
             self.actions = Paging::default();
             w.list = false;
         }
@@ -281,7 +290,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     }
 
     /// The first look at a reply the list named. It leaves the queue only when the DAO answered.
-    async fn begin(&mut self, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+    async fn begin(&mut self, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let Some(i) = self.fresh.iter().position(|action| !self.rests(action, now)) else { return Ok(false) };
         let action = self.fresh[i].clone();
         let v = match self.dao.action(&action).await {
@@ -290,6 +299,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             Err(e) => return Err(Halt::Dao(e)),
         };
         self.fresh.remove(i);
+        w.seen.insert(action.clone());
         let Some(v) = v else {
             self.looked(&action, false, now);
             return Ok(false);

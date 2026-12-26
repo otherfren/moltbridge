@@ -316,6 +316,11 @@ impl Store {
 
     /// Pass the last customer served to rotate the next batch.
     pub fn due(&self, now: u64, after: &str) -> Result<Due> {
+        self.due_without(now, after, |_| false)
+    }
+
+    /// As `due`, without the messages of the customers `rests` names.
+    pub fn due_without(&self, now: u64, after: &str, rests: impl Fn(&str) -> bool) -> Result<Due> {
         self.bridge_mode()?;
         let tx = self.db.begin_read()?;
         let s = &self.sealer;
@@ -335,7 +340,7 @@ impl Store {
         each(&tx, s, Table::People, |p: Person, _| {
             due.dropped += p.dropped;
             if b.row.state == BotState::On {
-                if p.active(now) {
+                if p.active(now) && !rests(&p.row.customer) {
                     if let Some((id, _)) = p.waiting.into_iter().next() {
                         heads.push((p.row.customer, id));
                     }

@@ -123,6 +123,8 @@ pub struct Rounds<'a, D, M> {
     actions: Paging,
     /// Replies the list named that were not looked at yet.
     fresh: std::collections::VecDeque<String>,
+    /// What the pages of the list named so far.
+    listed: std::collections::HashSet<String>,
     /// The calls come in by the clock while the loop runs.
     saved: Option<Saved>,
     /// Calls the last full look at bot and customers took.
@@ -146,7 +148,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let told = store.bridge()?.budgets.map(|(polls_per_min, checks_per_min)| Budgets { polls_per_min, checks_per_min });
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
-            looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), saved: None,
+            looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             stopping: Default::default(),
         })
