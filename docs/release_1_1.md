@@ -18,7 +18,7 @@ Status: PREPARED, not published. The version number, the build and the publicati
 
 - Beside MoltRepublic up to v0.2.1 `invite` is refused, as that node cannot say whether it withholds unchecked text, and
   `doctor` ends with 2. Customers already in go on. `invite --unproven` makes one invitation all the same.
-- The first start reads the whole store once. That took 24 seconds at 1 GB on a busy machine.
+- The first start reads the whole store once. That took 10 to 24 seconds at 1 GB on a busy machine.
 - A normal start no longer checks every page for damage. `backup` does.
 - Install the new service file too.
 

@@ -86,9 +86,13 @@ then a damaged store until systemd gives up.
 store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
 to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
 
-Shared machine:
+Runs of `bbf582f` on a shared machine, load 16 to 20. File / payload is after the refill; the largest is of the first fill.
 
-| Stored | File / payload, largest | Open | `status` | Peak memory |
-|---|---|---|---|---|
-| 100 MB | 2.01 | 3.7 s | 1.6 s | 122 MB |
-| 1024 MB | 1.96 | 33 s | 9.4 s | 999 MB |
+| Stored | Unfinished | File / payload, largest | Open | after a kill | with a new index | `status` | Peak memory |
+|---|---|---|---|---|---|---|---|
+| 10 MB, closed | 50 | 3.01, 4.32 | 0.7 ms | 16 ms | 0.2 s | 3 ms | 29 MB |
+| 100 MB, closed | 50 | 2.76, 4.34 | 42 ms | 11 ms | 3.8 s | 90 ms | 67 MB |
+| 100 MB | 23,945 | 1.75, 2.29 | 0.5 ms | 7 ms | 0.6 s | 30 ms | 41 MB |
+| 1024 MB | 252,233 | 1.72, 2.33 | 4 ms | 6 ms | 10 s | 1.2 s | 167 MB |
+
+`status` reads an entry for each unfinished message, so it grows with them. Neither 1 GB of closed messages nor 10 GB has been measured.
