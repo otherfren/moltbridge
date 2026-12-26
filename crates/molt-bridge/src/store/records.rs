@@ -40,7 +40,7 @@ pub struct Customer {
 }
 
 /// One Telegram message or edit, as intake hands it over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMessage {
     /// Tells apart two edits within one second, which carry the same `edit_date`.
     pub update_id: i64,

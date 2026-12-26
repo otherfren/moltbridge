@@ -86,12 +86,12 @@ pub enum ReportResult {
     Stored, Duplicate, Contradicts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BotState {
     On, Paused, Ended,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CustomerState {
     Active, Blocked, Ended, Unknown,
 }
@@ -113,6 +113,7 @@ pub enum Stop {
     Waits, Displaced, Held { until: u64 }, Paused, GenerationOver, Earlier, Uncertain, Ended, Unknown,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct InviteRow {
     pub invite: String,
     pub code: Private,
@@ -125,6 +126,7 @@ pub struct Bots {
     pub bots: Vec<BotRow>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct BotRow {
     pub bot: String,
     pub provider: String,
@@ -135,6 +137,7 @@ pub struct BotRow {
     pub invites: Vec<InviteRow>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CustomerRow {
     pub customer: String,
     pub context_id: Option<String>,

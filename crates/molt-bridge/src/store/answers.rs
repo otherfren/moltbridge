@@ -209,6 +209,7 @@ impl Store {
     /// Looks at the next `rows` records and deletes what ended more than [`MAP_KEPT`]
     /// before `now`. Returns how many messages went.
     pub fn clean_up(&self, now: i64, sweep: &mut Sweep, rows: usize) -> Result<usize> {
+        self.api_mode()?;
         let before = now.saturating_sub(MAP_KEPT);
         if sweep.versions {
             let old: Vec<Version> = self.page(Table::Versions, sweep, rows)?;

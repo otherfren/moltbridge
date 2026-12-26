@@ -1,5 +1,6 @@
 pub(crate) mod backup;
 pub(crate) mod index;
+pub mod mode;
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -34,7 +35,7 @@ use crate::file::{open_lock, put_made};
 
 pub(super) const DB_FILE: &str = "bridge.redb";
 const LOCK_FILE: &str = "lock";
-const SCHEMA: u32 = 9;
+const SCHEMA: u32 = 10;
 /// The one record key in plain text: a wrong key must fail on it, not miss it.
 const SCHEMA_KEY: &[u8] = b"schema";
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -66,6 +67,7 @@ pub struct Store {
     pub(super) db: Database,
     // after `db`: fields drop in order, the lock goes last
     pub(super) _lock: Lock,
+    bridge: bool,
     commits: watch::Sender<u64>,
     payload: AtomicU64,
     /// Off while opening: an old copy must not count itself up to date.
@@ -124,7 +126,8 @@ impl Store {
     /// Its state at this moment, as a backup has it.
     #[cfg(test)]
     pub(crate) fn copy(&self) -> Result<Self> {
-        let copy = Self::in_memory()?;
+        let mut copy = Self::in_memory()?;
+        copy.bridge = self.bridge;
         let to = begin_write(&copy.db)?;
         backup::rows(&self.db.begin_read()?, &self.sealer, Some(&to), true)?;
         to.commit()?;
@@ -153,18 +156,22 @@ impl Store {
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
-        check_schema(&db.begin_read()?, &sealer)?;
+        let bridge = check_schema(&db.begin_read()?, &sealer, SCHEMA)?;
         let store = Self {
             sealer,
             db,
             _lock: lock,
+            bridge,
             commits: watch::Sender::new(0),
             payload: AtomicU64::new(0),
             counting: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
-        if store.open_index()? {
+        let sending = store.open_index()?;
+        if bridge {
+            store.interrupted_deliveries()?;
+        } else if sending {
             store.settle_interrupted_sends()?;
         }
         store.counting.store(true, Ordering::Relaxed);
@@ -177,12 +184,12 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn sum_rows(&self) -> Result<u64> {
-        Self::bytes(&self.db.begin_read()?)
+        Self::bytes(&self.db.begin_read()?, self.bridge)
     }
 
-    fn bytes(tx: &redb::ReadTransaction) -> Result<u64> {
+    fn bytes(tx: &redb::ReadTransaction, bridge: bool) -> Result<u64> {
         let mut bytes = 0;
-        for t in Table::ALL {
+        for t in Table::records(bridge) {
             for row in tx.open_table(definition(t))?.iter()? {
                 let (k, v) = row?;
                 bytes += (k.value().len() + v.value().len()) as u64;
@@ -214,11 +221,14 @@ impl Store {
                 db.begin_read()?
             }
         };
-        check_schema(&tx, &sealer)?;
+        let bridge = check_schema(&tx, &sealer, SCHEMA)?;
         let meta = tx.open_table(definition(Table::Meta))?;
         let key = |id| sealer.record_key(Table::Meta, id);
         let keys: Option<Vec<DoorKey>> = read_one(&sealer, Table::Meta, &meta, &key(DOOR_KEYS))?;
-        let payload = Self::bytes(&tx)?;
+        if bridge {
+            mode::check(&tx, &sealer)?;
+        }
+        let payload = Self::bytes(&tx, bridge)?;
         Ok(Snapshot {
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),
@@ -240,7 +250,7 @@ impl Store {
     }
 
     pub fn bot(&self) -> Result<Option<Bot>> {
-        self.get(Table::Meta, BOT)
+        self.meta(BOT)
     }
 
     /// Adds a door key `mrk_<id>_<secret>` and returns its generation, which stays the same
@@ -336,6 +346,7 @@ impl Store {
     }
 
     pub fn invites(&self, now: i64) -> Result<Vec<(String, i64)>> {
+        self.api_mode()?;
         let table = self.db.begin_read()?.open_table(definition(Table::Invites))?;
         let mut open = Vec::new();
         for row in table.iter()? {
@@ -402,21 +413,13 @@ impl Store {
     pub fn commit_intake(&self, cursor: Cursor, steps: &[IntakeStep], cap: WaitingCap) -> Result<IntakeResult> {
         self.write(|tx| {
             let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
-            let mut seen: Vec<Seen> = tx.get(Table::Meta, SEEN)?.unwrap_or_default();
             let mut result = IntakeResult::default();
-            for step in steps {
-                let this = Seen { update_id: step.update_id, at: step.at };
-                if seen.contains(&this) {
-                    continue;
-                }
-                seen.push(this);
+            tx.intake(cursor, steps, |step| {
                 for op in &step.ops {
                     tx.apply(bot.id, op, cap, &mut result)?;
                 }
-            }
-            seen.drain(..seen.len().saturating_sub(SEEN_MAX));
-            tx.put(Table::Meta, SEEN, &seen)?;
-            tx.put(Table::Meta, CURSOR, &cursor)?;
+                Ok(())
+            })?;
             Ok(result)
         })
     }
@@ -433,7 +436,7 @@ impl Store {
     }
 
     pub fn cursor(&self) -> Result<Option<Cursor>> {
-        self.get(Table::Meta, CURSOR)
+        self.meta(CURSOR)
     }
 
     /// All messages in arrival order.
@@ -682,18 +685,26 @@ impl Store {
         self.commits.subscribe()
     }
 
+    pub(super) fn api_mode(&self) -> Result<()> {
+        if self.bridge { Err(Error::Illegal("requires API key mode")) } else { Ok(()) }
+    }
+
     pub(super) fn write<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
-        let tx = self.begin()?;
-        let out = f(&tx)?;
-        self.commit(tx).map(|()| out)
+        self.api_mode()?;
+        self.transaction(true, f)
     }
 
     /// For all that follows from one reply: read, decided and stored in one commit, or in none
     /// if nothing follows.
     pub(crate) fn reply<R>(&self, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
+        self.api_mode()?;
+        self.transaction(false, f)
+    }
+
+    pub(super) fn transaction<R>(&self, always: bool, f: impl FnOnce(&Tx) -> Result<R>) -> Result<R> {
         let tx = self.begin()?;
         let out = f(&tx)?;
-        if tx.has_news.get() {
+        if always || tx.has_news.get() {
             self.commit(tx)?;
         }
         Ok(out)
@@ -731,12 +742,16 @@ impl Store {
     }
 
     pub(super) fn get<T: DeserializeOwned>(&self, t: Table, id: &[u8]) -> Result<Option<T>> {
-        let k = self.sealer.record_key(t, id);
-        let table = self.db.begin_read()?.open_table(definition(t))?;
-        read_one(&self.sealer, t, &table, &k)
+        self.api_mode()?;
+        index::get(&self.db.begin_read()?, &self.sealer, t, id)
+    }
+
+    pub(super) fn meta<T: DeserializeOwned>(&self, id: &[u8]) -> Result<Option<T>> {
+        index::get(&self.db.begin_read()?, &self.sealer, Table::Meta, id)
     }
 
     pub(super) fn all<T: DeserializeOwned>(&self, t: Table) -> Result<Vec<T>> {
+        self.api_mode()?;
         read_all(&self.sealer, t, &self.db.begin_read()?.open_table(definition(t))?)
     }
 }
@@ -976,6 +991,21 @@ impl Tx<'_> {
         };
         self.put(Table::Customers, &id, &new)?;
         Ok(Redeemed::Admitted)
+    }
+
+    fn intake(&self, cursor: Cursor, steps: &[IntakeStep], mut apply: impl FnMut(&IntakeStep) -> Result<()>) -> Result<()> {
+        let mut seen: Vec<Seen> = self.get(Table::Meta, SEEN)?.unwrap_or_default();
+        for step in steps {
+            let this = Seen { update_id: step.update_id, at: step.at };
+            if seen.contains(&this) {
+                continue;
+            }
+            seen.push(this);
+            apply(step)?;
+        }
+        seen.drain(..seen.len().saturating_sub(SEEN_MAX));
+        self.put(Table::Meta, SEEN, &seen)?;
+        self.put(Table::Meta, CURSOR, &cursor)
     }
 
     fn apply(&self, bot: i64, op: &IntakeOp, cap: WaitingCap, result: &mut IntakeResult) -> Result<()> {
@@ -1276,7 +1306,7 @@ fn fill(db: &Database, sealer: &Sealer) -> Result<()> {
     for t in Table::ALL {
         tx.open_table(definition(t))?;
     }
-    tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema_value(sealer)?.as_slice())?;
+    tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema_value(sealer, 9)?.as_slice())?;
     Ok(tx.commit()?)
 }
 
@@ -1353,24 +1383,24 @@ fn lock(data_dir: &Path) -> Result<Lock> {
 }
 
 /// Version in plain text for a later build, then the same version sealed.
-fn schema_value(sealer: &Sealer) -> Result<Vec<u8>> {
-    let version = SCHEMA.to_le_bytes();
+fn schema_value(sealer: &Sealer, schema: u32) -> Result<Vec<u8>> {
+    let version = schema.to_le_bytes();
     Ok([version.as_slice(), &sealer.seal(Table::Meta, SCHEMA_KEY, &version)?].concat())
 }
 
-fn check_schema(tx: &redb::ReadTransaction, sealer: &Sealer) -> Result<()> {
+pub(super) fn check_schema(tx: &redb::ReadTransaction, sealer: &Sealer, known: u32) -> Result<bool> {
     let bad = Error::Malformed("meta");
     let table = tx.open_table(definition(Table::Meta))?;
     let Some(value) = table.get(SCHEMA_KEY)? else { return Err(bad) };
     let Some((version, sealed)) = value.value().split_first_chunk::<4>() else { return Err(bad) };
     let found = u32::from_le_bytes(*version);
-    if found != SCHEMA {
-        return Err(Error::Schema { found, known: SCHEMA });
+    if !(9..=known).contains(&found) {
+        return Err(Error::Schema { found, known });
     }
     if sealer.open(Table::Meta, SCHEMA_KEY, sealed)?.as_slice() != version {
         return Err(bad);
     }
-    Ok(())
+    Ok(found == 10)
 }
 
 #[cfg(test)]

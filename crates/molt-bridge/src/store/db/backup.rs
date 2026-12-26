@@ -23,13 +23,14 @@ struct Complete {
 }
 
 pub(super) fn rows(from: &ReadTransaction, sealer: &Sealer, to: Option<&WriteTransaction>, live: bool) -> Result<[u8; 32]> {
+    let records = Table::records(check_schema(from, sealer, SCHEMA)?);
     let tables = from.list_tables()?.filter(|h| !live || !Table::INDEX.iter().any(|t| t.name() == h.name()));
-    if tables.count() != Table::ALL.len() || from.list_multimap_tables()?.next().is_some() {
+    if tables.count() != records.clone().count() || from.list_multimap_tables()?.next().is_some() {
         return Err(Error::Inconsistent);
     }
     let skip = sealer.record_key(Table::Meta, COMPLETE);
     let mut hash = Sha256::new();
-    for t in Table::ALL {
+    for t in records {
         let mut table = to.map(|tx| tx.open_table(definition(t))).transpose()?;
         for row in from.open_table(definition(t))?.iter()? {
             let (k, v) = row?;
@@ -69,8 +70,8 @@ pub(crate) fn make(data: &Path, key: &Path, path: &Path) -> Result<(Lineage, Val
     }
     let db = checked_builder().open(source)?;
     let tx = db.begin_read()?;
-    check_schema(&tx, &sealer)?;
-    let index = index::compare(&tx, &sealer, Store::bytes(&tx)?);
+    let bridge = check_schema(&tx, &sealer, SCHEMA)?;
+    let index = index::compare(&tx, &sealer, Store::bytes(&tx, bridge)?);
     let (lineage, mut report) = fresh(path, &tx, &sealer, None)?;
     report["index"] = match index {
         Ok(index::IndexCheck::Ok) => json!("ok"),
@@ -100,7 +101,7 @@ fn fresh(path: &Path, from: &ReadTransaction, sealer: &Sealer, original: Option<
         copy.close()?;
         let db = checked_builder().open_read_only(fresh)?;
         let tx = db.begin_read()?;
-        check_schema(&tx, sealer)?;
+        check_schema(&tx, sealer, SCHEMA)?;
         let marked = original.is_none();
         let mark = match original {
             Some(mark) => mark,
@@ -120,7 +121,7 @@ pub(crate) fn restore(data: &Path, key: &Path, path: &Path, verify_only: bool) -
     }
     let db = checked_builder().open_read_only(path)?;
     let tx = db.begin_read()?;
-    check_schema(&tx, &sealer).map_err(|e| match e {
+    check_schema(&tx, &sealer, SCHEMA).map_err(|e| match e {
         Error::Unseal(_) => Error::Backup("wrong key"),
         Error::Schema { found, known } if found > known => NEWER,
         e => e,
@@ -165,7 +166,7 @@ fn verify(tx: &ReadTransaction, sealer: &Sealer, mark: Complete, marked: bool) -
 impl Store {
     pub(crate) fn check_records(&self) -> Result<()> {
         let tx = self.db.begin_read()?;
-        check_schema(&tx, &self.sealer)?;
+        check_schema(&tx, &self.sealer, SCHEMA)?;
         records(&tx, &self.sealer, false).map(|_| ())
     }
 }
@@ -184,6 +185,7 @@ pub(super) fn each<T: DeserializeOwned>(
 }
 
 fn records(tx: &ReadTransaction, sealer: &Sealer, marked: bool) -> Result<(Lineage, Value)> {
+    if check_schema(tx, sealer, SCHEMA)? { mode::check(tx, sealer)?; }
     let meta = tx.open_table(definition(Table::Meta))?;
     let mut known = 1 + u64::from(marked);
     macro_rules! field {

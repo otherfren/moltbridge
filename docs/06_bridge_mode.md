@@ -11,7 +11,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
-| M4 | Store for the bridge mode | |
+| M4 | Store for the bridge mode | built; four changes of the contract follow as M4b |
 | M5 | `switch --check` | |
 
 Later, with the real calls: `switch`, intake, delivery, admission.
@@ -61,9 +61,14 @@ the DAO has stored is deleted here in the commit that notes its answer.
 - **Admitted:** the person becomes a customer and the kept messages become events, in one commit. Any other end deletes
   the row with its messages.
 - **A contact** is noted when something of it changed, with a time that rises. `outdated` sets the last time to the DAO's
-  and leaves the contact to be told again.
+  and leaves the contact to be told again. Of a customer whose name is not known here, leaving alone is not told: an empty
+  name would replace the DAO's.
 - **Delivery:** `begun` is a stored report first; no part may be marked `sending` before the DAO has it, nor before the DAO
   has the result of every part before. `sending` is a commit before Telegram is called. The result of a part and its report
   are one commit. Opening the store turns `sending` into `uncertain` with its report. A row goes once its end and all its
   reports are stored at the DAO.
+- **A refusal that is only temporary** puts the part back from `sending` to waiting, without a report.
+- **An end:** `cancelled` and `customer_left` also over an uncertain part, `done` only with a result for every part.
+- **Beginning the bridge mode** needs an API key mode without unfinished work. What that mode leaves in its tables stays for
+  now; `switch` has to delete it.
 - **An action that exists at the DAO with other parts** than this store would cut is not sent: it needs the operator.

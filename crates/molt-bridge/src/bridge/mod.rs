@@ -48,16 +48,27 @@ pub trait Signed {
     }
 }
 
-fn put(out: &mut Vec<u8>, value: impl AsRef<[u8]>) {
+pub(crate) fn put(out: &mut Vec<u8>, value: impl AsRef<[u8]>) {
     let bytes = value.as_ref();
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn fields(values: &[&str]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn fields(values: &[&str]) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(Vec::new());
     for value in values {
         put(&mut out, value);
     }
     out
+}
+
+pub(crate) fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }

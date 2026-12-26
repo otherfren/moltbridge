@@ -96,17 +96,6 @@ struct Reply {
     reports: Vec<Receipt>,
 }
 
-fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
-        return None;
-    }
-    let mut out = [0; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn code(code: &Private) -> Private {
     Private::new(code_hash(&decode(code.expose()).expect("checked code")))
 }

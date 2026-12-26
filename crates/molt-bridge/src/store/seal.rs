@@ -78,9 +78,22 @@ pub(super) enum Table {
     Refs,
     Totals,
     Waiting,
+    Bridge,
+    People,
+    Events,
+    Pending,
+    Deliveries,
 }
 
 impl Table {
+    pub(super) const BRIDGE: [Table; 5] = [
+        Table::Bridge, Table::People, Table::Events, Table::Pending, Table::Deliveries,
+    ];
+
+    pub(super) fn records(bridge: bool) -> impl Iterator<Item = Table> + Clone {
+        Self::ALL.into_iter().chain(Self::BRIDGE.into_iter().filter(move |_| bridge))
+    }
+
     pub(super) const INDEX: [Table; 4] = [Table::Unfinished, Table::Refs, Table::Totals, Table::Waiting];
     pub(super) const ALL: [Table; 8] = [
         Table::Meta,
@@ -107,6 +120,11 @@ impl Table {
             Table::Refs => "refs",
             Table::Totals => "totals",
             Table::Waiting => "waiting",
+            Table::Bridge => "bridge",
+            Table::People => "people",
+            Table::Events => "events",
+            Table::Pending => "pending",
+            Table::Deliveries => "deliveries",
         }
     }
 }
@@ -119,7 +137,7 @@ struct TableKeys {
 }
 
 pub(super) struct Sealer {
-    tables: [TableKeys; Table::ALL.len() + Table::INDEX.len()],
+    tables: [TableKeys; Table::ALL.len() + Table::INDEX.len() + Table::BRIDGE.len()],
     idempotency: Key,
     fingerprint: Key,
 }
@@ -133,7 +151,7 @@ impl Sealer {
                 .expect("32 bytes is a valid HKDF length");
             out
         };
-        let mut tables = Table::ALL.into_iter().chain(Table::INDEX);
+        let mut tables = Table::ALL.into_iter().chain(Table::INDEX).chain(Table::BRIDGE);
         Self {
             tables: std::array::from_fn(|_| {
                 let t = tables.next().expect("table");

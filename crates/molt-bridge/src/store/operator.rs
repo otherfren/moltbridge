@@ -78,12 +78,12 @@ impl Lineage {
 
 impl Store {
     pub fn machine_key(&self) -> Result<Option<MachineKey>> {
-        let seed: Option<Zeroizing<[u8; 32]>> = self.get(Table::Meta, MACHINE)?;
+        let seed: Option<Zeroizing<[u8; 32]>> = self.meta(MACHINE)?;
         Ok(seed.map(|s| MachineKey::from_seed(&s)))
     }
 
     pub(crate) fn ensure_machine_key(&self) -> Result<MachineKey> {
-        self.reply(|tx| {
+        self.transaction(false, |tx| {
             let mut seed = match tx.get::<Zeroizing<[u8; 32]>>(Table::Meta, MACHINE)? {
                 Some(seed) => return Ok(MachineKey::from_seed(&seed)),
                 None => Zeroizing::new([0u8; 32]),
@@ -96,11 +96,11 @@ impl Store {
 
     /// `None` until the setup is done.
     pub fn lineage(&self) -> Result<Option<Lineage>> {
-        self.get(Table::Meta, LINEAGE)
+        self.meta(LINEAGE)
     }
 
     pub fn start_lineage(&self, lineage: &Lineage) -> Result<()> {
-        self.write(|tx| {
+        self.transaction(true, |tx| {
             tx.remove(Table::Meta, FIRST_LINEAGE)?;
             tx.put(Table::Meta, LINEAGE, lineage)
         })
@@ -109,19 +109,19 @@ impl Store {
     /// The lineage a setup chose and has not started yet. It is known here before anywhere
     /// else, so a repeated setup finds its own.
     pub fn first_lineage(&self) -> Result<Option<Lineage>> {
-        self.get(Table::Meta, FIRST_LINEAGE)
+        self.meta(FIRST_LINEAGE)
     }
 
     /// The bot's user name, for links.
     pub fn bot_name(&self) -> Result<Option<String>> {
-        self.get(Table::Meta, BOT_NAME)
+        self.meta(BOT_NAME)
     }
 
     pub fn set_bot_name(&self, name: &str) -> Result<()> {
         if self.bot_name()?.as_deref() == Some(name) {
             return Ok(());
         }
-        self.write(|tx| tx.put(Table::Meta, BOT_NAME, &name))
+        self.transaction(true, |tx| tx.put(Table::Meta, BOT_NAME, &name))
     }
 
     /// Bot, name and key of a setup. Refuses another bot or key id. `current_dead` as for
@@ -140,7 +140,7 @@ impl Store {
 
     /// A renewed token with the bot's name.
     pub fn renew_bot(&self, bot: &Bot, name: &str) -> Result<()> {
-        self.write(|tx| {
+        self.transaction(true, |tx| {
             tx.set_bot(bot)?;
             tx.put(Table::Meta, BOT_NAME, &name)
         })
@@ -148,6 +148,7 @@ impl Store {
 
     /// Unfinished work, totals and customers at one commit.
     pub fn overview(&self) -> Result<Overview> {
+        self.api_mode()?;
         let tx = self.db.begin_read()?;
         let inbox = index::unfinished(&tx, &self.sealer)?;
         let outbox = index::outgoing(&tx, &self.sealer)?;

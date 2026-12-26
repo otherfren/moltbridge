@@ -262,7 +262,7 @@ impl Tx<'_> {
     }
 }
 
-fn get<T: DeserializeOwned>(tx: &ReadTransaction, s: &Sealer, t: Table, id: &[u8]) -> Result<Option<T>> {
+pub(super) fn get<T: DeserializeOwned>(tx: &ReadTransaction, s: &Sealer, t: Table, id: &[u8]) -> Result<Option<T>> {
     read_one(s, t, &tx.open_table(definition(t))?, &s.record_key(t, id))
 }
 
@@ -318,6 +318,7 @@ fn current(tx: &ReadTransaction, s: &Sealer) -> Result<Option<Totals>> {
 impl Store {
     pub(crate) fn for_submit(&self, seen: &Unfinished) -> Result<Option<InboxRecord>> {
         let tx = self.db.begin_read()?;
+        self.api_mode()?;
         let full: Option<InboxRecord> = get(&tx, &self.sealer, Table::Inbox, seen.key.as_str().as_bytes())?;
         let id = unfinished_id(&seen.key);
         let mut row: Option<Unfinished> = get(&tx, &self.sealer, Table::Unfinished, id.as_bytes())?;
@@ -341,6 +342,7 @@ impl Store {
     }
 
     pub(crate) fn unfinished(&self) -> Result<Vec<Unfinished>> {
+        self.api_mode()?;
         unfinished(&self.db.begin_read()?, &self.sealer)
     }
 
@@ -350,6 +352,7 @@ impl Store {
 
     pub(crate) fn submissions(&self) -> Result<(Vec<Unfinished>, Vec<Received>)> {
         let tx = self.db.begin_read()?;
+        self.api_mode()?;
         let recent = totals(&tx, &self.sealer)?.received.into_values().collect();
         let mut rows = unfinished(&tx, &self.sealer)?;
         each_waiting(&tx, &self.sealer, |mut row| {
@@ -382,7 +385,7 @@ impl Store {
             tx.tx.open_table(definition(t))?;
         }
         let read = self.db.begin_read()?;
-        let mut totals = build(&read, &self.sealer, Self::bytes(&read)?,
+        let mut totals = build(&read, &self.sealer, Self::bytes(&read, self.bridge)?,
             |id, m| tx.put(Table::Unfinished, id, m),
             |id, row| tx.put(Table::Waiting, id, row),
             |id, refs| tx.put(Table::Refs, id, refs))?;
@@ -396,7 +399,7 @@ impl Store {
     /// Checks the stamp and compares a current index with a fresh build.
     pub fn compare_index(&self) -> Result<IndexCheck> {
         let tx = self.db.begin_read()?;
-        compare(&tx, &self.sealer, Self::bytes(&tx)?)
+        compare(&tx, &self.sealer, Self::bytes(&tx, self.bridge)?)
     }
 }
 
