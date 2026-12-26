@@ -2915,10 +2915,18 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     assert_eq!(dao.action(&doubted).await.expect("action").state, DeliveryState::Uncertain);
     // a word the DAO does not take is tried again by hand
     dao.fault_at(Call::Report, Error::Refused(BridgeRefusal::NotSynced));
+    let told = || dao.calls().iter().filter(|c| **c == Call::Report).count();
     b.bad(&["settle", &doubted], 2, "Not ended - try again.").await;
     assert!(b.good(&["status"]).await.contains(&line));
+    // one try a command, and none after it
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(told(), reports + 1);
     dao.no_fault();
     assert!(b.good(&["settle", &doubted]).await.contains("Ended."));
+    assert_eq!(told(), reports + 2);
+    // an id the list did not name so is no reply to end
+    b.bad(&["settle", &doubted], 2, "not possible").await;
+    assert_eq!(told(), reports + 2);
     assert_eq!(dao.action(&doubted).await.expect("action").state, DeliveryState::Cancelled);
     assert!(!b.good(&["status"]).await.contains(&line));
     assert_eq!(b.telegram.sent().iter().filter(|s| s.chat_id == ANNA && s.text == ANSWER).count(), 1);

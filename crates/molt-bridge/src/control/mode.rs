@@ -233,8 +233,12 @@ impl Machine {
                 self.store.said_ended_told(&report.action);
                 json!({"ok": true, "done": "Ended."})
             }
-            Ok(_) => failed("The DAO did not store it - try again.".into()),
-            Err(error) => failed(format!("Not ended - try again. DAO: {error}")),
+            Ok(_) => failed("Not ended - try again. The DAO did not store it.".into()),
+            Err(error) => {
+                // as in a round: a key the DAO takes no more ends the reading
+                if matches!(error, bridge::Error::Refused(bridge::BridgeRefusal::InvalidKey)) { self.store.unlisted(); }
+                failed(format!("Not ended - try again. DAO: {error}"))
+            }
         }
     }
 

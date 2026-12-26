@@ -302,9 +302,10 @@ impl Store {
         self.listed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The DAO names another machine, or does not take this key.
+    /// The DAO names another machine, or does not take this key: its replies are not this machine's to end either.
     pub fn unlisted(&self) {
         self.listed.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     pub fn is_bridge(&self) -> bool {

@@ -294,14 +294,19 @@ async fn a_reply_shown_goes_only_with_a_whole_list_that_does_not_name_it() {
     w.says(1, "And mine?");
     w.turn(&mut r).await;
     // the list goes by customer: one stands on its first page, one on its third
-    let (first, many) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
-    let early = w.dao.reply(&customer(first), "Yours.", w.now.get() + 50_000);
+    let (many, last) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+    let early = w.dao.reply(&customer(many), "Yours.", w.now.get() + 50_000);
     w.dao.said_ended(&early);
-    for _ in 0..2 * b::PAGE_MAX {
+    for _ in 1..2 * b::PAGE_MAX {
         w.dao.reply(&customer(many), "On its way.", w.now.get() + 50_000);
     }
+    let late = w.dao.reply(&customer(last), "Yours too.", w.now.get() + 50_000);
+    w.dao.said_ended(&late);
     w.pass(600);
-    let kept = || w.store.said_ended_known().contains(&early);
+    let kept = || {
+        let known = w.store.said_ended_known();
+        known.contains(&early) && known.contains(&late)
+    };
     for _ in 0..400 {
         if kept() { break; }
         let mut calls = Calls { polls: 100, checks: 1000 };
@@ -339,6 +344,22 @@ async fn a_reply_shown_that_the_dao_ended_itself_is_forgotten() {
     w.turn(&mut r).await;
     assert!(w.store.due(w.now.get(), "").expect("due").stopped.is_empty());
     assert!(w.store.said_ended_report(&id).expect("unknown").is_none());
+}
+
+#[tokio::test]
+async fn a_former_machine_ends_no_reply_it_was_shown() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.dao.said_ended(&id);
+    w.turn(&mut r).await;
+    assert!(w.store.said_ended_report(&id).expect("shown").is_some());
+    w.dao.machine(BOT, "mrk_0123456789abcdef_second", &"c".repeat(64));
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert!(w.store.said_ended_report(&id).expect("gone").is_none());
+    assert!(w.store.due(w.now.get(), "").expect("due").stopped.is_empty());
 }
 
 #[tokio::test]

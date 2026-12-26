@@ -126,6 +126,8 @@ Open: a second bot, the second test with real nodes.
   reports `cancelled` as for every stopped reply. With no delivery here, begun or not, nothing is kept: `status` shows it
   with its customer while the DAO's lists of this run name it, it is looked at once, and `settle` has the running bridge
   tell one `cancelled` at once and says what the DAO answered. A word that did not get through is given again by hand.
+  That one call is the operator's and stands outside the bridge's count of calls. A machine the DAO no longer names is
+  shown none and ends none.
   Whether later replies of that customer wait is the DAO's to say (`earlier`).
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
