@@ -228,6 +228,89 @@ async fn a_view_without_the_beginning_ends_no_reply() {
 }
 
 #[tokio::test]
+async fn a_reply_an_earlier_machine_called_ended_waits_for_a_person() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.until_sent(&mut r).await;
+    w.dao.said_ended(&id);
+    for _ in 0..3 {
+        w.pass(600);
+        w.turn(&mut r).await;
+    }
+    // nothing more is sent and nothing is ended from here
+    assert_eq!(w.out.count(), 1);
+    assert_eq!(w.state(&id).await, D::Uncertain);
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.reports.is_empty() && due.stopped == [(id.clone(), "said_ended".to_string())]);
+    w.store.check_records().expect("valid");
+    // the operator's word ends it
+    w.store.drop_delivery(&id).expect("settled");
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Cancelled);
+    assert!(w.out.count() == 1 && w.store.deliveries().expect("rows").is_empty() && !w.dao.broken());
+}
+
+#[tokio::test]
+async fn a_reply_not_begun_that_an_earlier_machine_called_ended_ends_on_the_operators_word() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.dao.said_ended(&id);
+    let reports = w.calls(Call::Report);
+    for _ in 0..3 {
+        w.turn(&mut r).await;
+        w.pass(600);
+    }
+    // never by itself
+    assert!(w.out.count() == 0 && w.store.deliveries().expect("rows").is_empty() && w.calls(Call::Report) == reports);
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.reports.is_empty() && due.stopped == [(id.clone(), "said_ended".to_string())]);
+    assert_eq!(due.doubts, [(id.clone(), customer(0))]);
+    // one look, not one a round
+    let looks = w.calls(Call::Action);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.calls(Call::Action), looks);
+
+    w.store.drop_delivery(&id).expect("settled");
+    assert!(w.store.drop_delivery(&id).is_err());
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.stopped.is_empty() && due.owed == 1 && matches!(due.reports[0].step, b::Step::Cancelled));
+    // the DAO out of reach: the word stays
+    w.dao.fault(b::Error::MaybeSent);
+    let mut calls = Calls { polls: 100, checks: 100 };
+    let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
+    assert_eq!(w.store.due(w.now.get(), "").expect("due").owed, 1);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Cancelled);
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.owed == 0 && due.stopped.is_empty() && w.out.count() == 0 && !w.dao.broken());
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_doubt_the_dao_ended_itself_is_forgotten() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.dao.said_ended(&id);
+    w.turn(&mut r).await;
+    assert_eq!(w.store.due(w.now.get(), "").expect("due").stopped.len(), 1);
+    // its time passes
+    w.pass(6000);
+    w.turn(&mut r).await;
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert!(w.store.due(w.now.get(), "").expect("due").stopped.is_empty());
+    assert!(w.store.drop_delivery(&id).is_err());
+}
+
+#[tokio::test]
 async fn one_customer_on_hold_keeps_nobody_else_waiting() {
     let w = World::new().await;
     let mut r = w.rounds();

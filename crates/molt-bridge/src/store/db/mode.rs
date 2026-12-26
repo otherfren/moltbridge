@@ -44,6 +44,17 @@ pub struct Bridge {
     /// The id of the API key of that mode: the DAO's members revoke it.
     #[serde(default)]
     pub old_key: Option<String>,
+    /// Replies not begun that an earlier machine called ended: a person ends them.
+    #[serde(default)]
+    doubts: Vec<Doubt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Doubt {
+    action: String,
+    customer: String,
+    /// The operator's end of it, until the DAO has it.
+    report: Option<Report>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +106,8 @@ pub struct Due {
     /// All reports the DAO has not stored, of which `reports` holds the next of each reply.
     pub owed: usize,
     pub stopped: Vec<(String, String)>,
+    /// Of `stopped`, those with no delivery here: action and customer.
+    pub doubts: Vec<(String, String)>,
     pub uncertain: Vec<(String, u32)>,
     /// Begun replies that wait for seats: action, have, need.
     pub seats: Vec<(String, u32, u32)>,
@@ -156,7 +169,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, doubts: Vec::new() };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -189,7 +202,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, doubts: Vec::new() };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -218,7 +231,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, doubts: Vec::new() };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -362,7 +375,7 @@ impl Store {
         self.change_bridge(|tx, old| {
             let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
-                old_key: old.old_key.clone(),
+                old_key: old.old_key.clone(), doubts: old.doubts.clone(),
             };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
@@ -420,6 +433,18 @@ impl Store {
         let s = &self.sealer;
         let b: Bridge = get(&tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
         let mut due = Due { conflicts: b.conflicts, ..Due::default() };
+        for d in b.doubts.iter().cloned() {
+            match d.report {
+                Some(r) => {
+                    due.owed += 1;
+                    due.reports.push(r);
+                }
+                None => {
+                    due.stopped.push((d.action.clone(), "said_ended".into()));
+                    due.doubts.push((d.action, d.customer));
+                }
+            }
+        }
         each(&tx, s, Table::Deliveries, |d: Delivery, _| {
             d.due(&mut due);
             Ok(())

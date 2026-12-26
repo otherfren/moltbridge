@@ -226,7 +226,10 @@ impl Machine {
                 "redemptions": redemptions, "contacts": contacts, "customers": customers,
                 "reports": due.owed,
             },
-            "stopped": due.stopped.iter().map(|(reply, why)| json!({"reply": reply, "why": why})).collect::<Vec<_>>(),
+            "stopped": due.stopped.iter().map(|(reply, why)| {
+                let customer = due.doubts.iter().find(|(action, _)| action == reply).map(|(_, customer)| customer);
+                json!({"reply": reply, "why": why, "customer": customer})
+            }).collect::<Vec<_>>(),
             "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,

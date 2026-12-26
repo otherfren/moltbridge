@@ -97,6 +97,9 @@ A bot that moves to a new machine with a new machine key needs a new API key too
 the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
 In `status`, `stopped REPLY not heard` on the old machine means the DAO takes that reply's
 reports from the new machine only: `settle REPLY`.
+`stopped REPLY said ended` means an earlier machine told the DAO the reply had ended. The bridge
+sends nothing of it and does not end it; while it stands, later replies to that customer wait.
+`settle REPLY` reports it as cancelled.
 
 For `export`, choose a new file outside the data directory. Keep it private (mode 0600). It contains
 customer ids, names, usernames, state and reachability. The command prints the count

@@ -97,6 +97,12 @@ fn lasting(stop: Option<Stop>) -> bool {
     matches!(stop, Some(Stop::Displaced | Stop::GenerationOver))
 }
 
+/// An earlier machine said it ended, and the beginning that counts is not that machine's.
+fn said_ended(v: &ActionView) -> bool {
+    v.state == D::Uncertain && v.stop == Some(Stop::Uncertain) && v.next.is_none()
+        && !v.results.values().any(|r| matches!(r, PartResult::Uncertain { .. }))
+}
+
 fn part_of(r: &Report) -> Option<u32> {
     match r.step {
         Step::Accepted { part, .. } | Step::Refused { part, .. } | Step::Uncertain { part, .. } => Some(part),
@@ -240,6 +246,16 @@ impl Delivery {
     }
 }
 
+impl Bridge {
+    /// The place of the doubt whose end `report` is.
+    fn doubt_told(&self, report: &Report) -> Result<Option<usize>> {
+        let Some(i) = self.doubts.iter().position(|d| d.action == report.action) else { return Ok(None) };
+        let same = self.doubts[i].report.as_ref().map(|r| r.signed_bytes(&self.rid)).transpose().map_err(|_| ORDER)?
+            == Some(report.signed_bytes(&self.rid).map_err(|_| ORDER)?);
+        if same { Ok(Some(i)) } else { Err(ORDER) }
+    }
+}
+
 impl Store {
     pub fn begin_delivery(&self, v: &ActionView, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
@@ -321,7 +337,7 @@ impl Store {
                 // a part under way gets its result first; a node that has not heard of `begun` cannot call it ended
                 if d.sending() || (v.parts.is_none() && d.known()) { return Ok(()); }
                 // what a part came to is still told; the report the DAO refused is not
-                let refused = usize::from(d.stopped.as_deref().is_some_and(|word| word != "contradicts"));
+                let refused = usize::from(d.stopped.as_deref().is_some_and(|word| !matches!(word, "contradicts" | "said_ended")));
                 let mut owed = d.reports.split_off(d.next);
                 owed.drain(..refused.min(owed.len()));
                 owed.retain(|r| part_of(r).is_some());
@@ -361,6 +377,14 @@ impl Store {
                 // a refusal keeps its word: it says which report goes
                 if d.stopped.is_none() {
                     d.stopped = Some("contradicts".into());
+                    d.since = None;
+                }
+                return d.save(tx);
+            }
+            if said_ended(v) {
+                // no leave to send or to end: the operator's word ends it
+                if d.stopped.is_none() && !d.ended && !d.sending() {
+                    d.stopped = Some("said_ended".into());
                     d.since = None;
                 }
                 return d.save(tx);
@@ -484,8 +508,43 @@ impl Store {
         })
     }
 
+    /// A reply not begun that an earlier machine called ended: kept for the operator, with no text and no part.
+    pub fn doubt(&self, v: &ActionView) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            if v.bot != b.row.bot || decode::<32>(&v.action).is_none() || decode::<8>(&v.customer).is_none()
+                || !said_ended(v) || v.parts.is_some() || tx.get::<Delivery>(Table::Deliveries, v.action.as_bytes())?.is_some()
+            {
+                return Err(ORDER);
+            }
+            if b.doubts.iter().any(|d| d.action == v.action) { return Ok(()); }
+            b.doubts.push(Doubt { action: v.action.clone(), customer: v.customer.clone(), report: None });
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
+    pub fn doubts(&self) -> Result<Vec<String>> {
+        Ok(self.bridge()?.doubts.into_iter().map(|d| d.action).collect())
+    }
+
+    /// What the DAO's whole list no longer names has ended there.
+    pub fn doubts_listed(&self, listed: &std::collections::HashSet<String>) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let before = b.doubts.len();
+            b.doubts.retain(|d| listed.contains(&d.action));
+            if b.doubts.len() == before { return Ok(()); }
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
     pub fn drop_delivery(&self, action: &str) -> Result<()> {
         self.change_bridge(|tx, b| {
+            if let Some(i) = b.doubts.iter().position(|d| d.action == action) {
+                if b.doubts[i].report.is_some() { return Err(ORDER); }
+                let r = Report { bot: b.row.bot.clone(), action: action.into(), step: Step::Cancelled, at: crate::store::unix_now().max(0) as u64 };
+                r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
+                b.doubts[i].report = Some(r);
+                return tx.put(Table::Bridge, ID, b);
+            }
             let mut d = Delivery::load(tx, action)?;
             // nothing this machine says of it is heard
             if d.stopped.as_deref() == Some("not_heard") { return tx.remove(Table::Deliveries, d.action.as_bytes()); }
@@ -512,6 +571,15 @@ impl Store {
 
     pub fn report_refused(&self, report: &Report, refusal: &No, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
+            if let Some(i) = b.doubt_told(report)? {
+                // a word the DAO will never take is not said again; the rest waits for the list
+                if !matches!(refusal, No::Conflict | No::Malformed { .. } | No::Stopped { .. } | No::BadRequest | No::TooLarge) {
+                    return Ok(false);
+                }
+                b.doubts.remove(i);
+                tx.put(Table::Bridge, ID, b)?;
+                return Ok(true);
+            }
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             if d.closing {
@@ -591,6 +659,12 @@ impl Store {
     /// Whether the row went.
     pub fn report_answer(&self, report: &Report, told: ReportTold, at: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
+            if let Some(i) = b.doubt_told(report)? {
+                if told.result == ReportResult::Unknown { return Ok(false); }
+                b.doubts.remove(i);
+                tx.put(Table::Bridge, ID, b)?;
+                return Ok(true);
+            }
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             // a word of tomorrow: not stored yet, asked again
@@ -678,7 +752,7 @@ impl Delivery {
             && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()
                 && self.head().is_some() && self.reports[self.next..].iter().all(|r| part_of(r).is_some())))
             && (!self.ended || self.stored < self.reports.len())
-            && self.stopped.as_deref().is_none_or(|word| self.since.is_none() && (word == "contradicts"
+            && self.stopped.as_deref().is_none_or(|word| self.since.is_none() && (matches!(word, "contradicts" | "said_ended")
                 || (self.head().is_some() && matches!(word, "conflict" | "malformed" | "displaced" | "generation_over"
                     | "not_begun" | "part_before" | "not_found" | "not_heard"))))
             && self.reports.windows(2).all(|pair| match (part_of(&pair[0]), part_of(&pair[1])) {

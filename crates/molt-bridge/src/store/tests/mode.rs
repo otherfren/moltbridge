@@ -2174,6 +2174,33 @@ async fn a_first_part_that_surely_did_not_leave_is_still_bound_by_the_time() {
 }
 
 #[tokio::test]
+async fn a_doubt_and_the_operators_end_of_it_outlast_a_restart() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let doubt = || ActionView { state: D::Uncertain, stop: Some(Stop::Uncertain), text: None, ..view() };
+    // only a reply not begun that the DAO left to a person
+    assert!(s.doubt(&view()).is_err());
+    assert!(s.doubt(&ActionView { parts: Some(vec!["7".repeat(64)]), ..doubt() }).is_err());
+    s.doubt(&doubt()).expect("kept");
+    s.doubt(&doubt()).expect("once");
+    drop(s);
+    let s = p.open();
+    let d = due(&s);
+    assert!(d.reports.is_empty() && d.stopped == [(RID.to_string(), "said_ended".to_string())]);
+    s.drop_delivery(RID).expect("ended");
+    drop(s);
+    let s = p.open();
+    let d = due(&s);
+    assert!(d.stopped.is_empty() && d.owed == 1 && matches!(d.reports[0].step, Step::Cancelled));
+    s.check_records().expect("valid");
+    // a refusal for now keeps the word, one for good ends it
+    assert!(!s.report_refused(&d.reports[0], &No::NotSynced, 30).expect("kept"));
+    assert_eq!(due(&s).owed, 1);
+    assert!(s.report_refused(&d.reports[0], &No::Stopped { stop: Stop::Ended }, 30).expect("gone"));
+    assert!(due(&s).owed == 0 && s.doubts().expect("doubts").is_empty());
+}
+
+#[tokio::test]
 async fn the_time_ends_nothing_the_dao_knows_more_of() {
     let p = Place::new();
     let (s, a, _, id) = reply(&p, 8193).await;

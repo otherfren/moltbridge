@@ -40,6 +40,7 @@ struct State {
     resting: bool,
     seats: Option<(u32, u32)>,
     unheard: bool,
+    said_ended: std::collections::HashSet<String>,
     bots: BTreeMap<String, Bot>,
     invites: BTreeMap<String, Invite>,
     requests: BTreeMap<(String, String), Operation>,
@@ -213,6 +214,11 @@ impl FakeDao {
     /// The node asked holds a reply's results and not yet its beginning.
     pub fn unheard(&self, on: bool) {
         self.state().unheard = on;
+    }
+
+    /// An earlier machine said this reply ended, and its beginning is not that machine's: a person decides.
+    pub fn said_ended(&self, action: &str) {
+        self.state().said_ended.insert(action.into());
     }
 
     pub fn rest(&self, on: bool) {
@@ -594,6 +600,9 @@ impl Dao for FakeDao {
                 (v.state, v.parts, v.begun, v.next) = (D::Begun, None, None, None);
                 v.stop = Some(Stop::Seats { have: 0, need: 2 });
             }
+            if s.said_ended.contains(id) && !s.closed(&v) {
+                (v.state, v.stop, v.next) = (D::Uncertain, Some(Stop::Uncertain), None);
+            }
             if v.stop.is_none() {
                 v.text = Some(r.text.clone());
             }
@@ -635,6 +644,7 @@ impl State {
             let mut known = s.known.lock().expect("reports");
             let missing = |part| !known.contains(&(m.said.action.clone(), part));
             match &step {
+                Step::Begun { .. } if s.said_ended.contains(&m.said.action) => return Err(No::Stopped { stop: Stop::Uncertain }),
                 Step::Begun { .. } if r.begun() => {}
                 Step::Begun { .. } if m.said.at > s.now + AHEAD_MS / 1000 => return Err(No::Ahead),
                 Step::Begun { .. } => {

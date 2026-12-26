@@ -121,6 +121,9 @@ Open: a second bot, the second test with real nodes.
   to be revoked. A bridge moved with its own backup keeps its machine key and needs neither. A former machine is
   heard only on a reply it began or went on with. A report the DAO refuses with `not_your_bot` or `machine` stops that
   reply as `not_heard` for the operator, whose `settle` deletes it; with `invalid_key` the bridge ends with one line, its key was revoked.
+- **A reply an earlier machine called ended** (`uncertain` with no part in doubt) is no leave to send, begin or end. It
+  stops as `said_ended`; one not begun has a record of its own with the action and the customer, no text. The operator's
+  `settle` reports `cancelled`, kept until the DAO has it. A record the DAO's whole list no longer names goes.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not

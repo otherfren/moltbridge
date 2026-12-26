@@ -133,7 +133,8 @@ fn bridge_status(s: &Value) -> String {
         rows.push(("uncertain", format!("{} part {}", plain(&r["reply"]), r["part"])));
     }
     for r in list(&s["stopped"]) {
-        rows.push(("stopped", format!("{} {}", plain(&r["reply"]), plain(&r["why"]).replace('_', " "))));
+        let of = if r["customer"].is_string() { format!(" - customer {}", plain(&r["customer"])) } else { String::new() };
+        rows.push(("stopped", format!("{} {}{of}", plain(&r["reply"]), plain(&r["why"]).replace('_', " "))));
     }
     if let Some(id) = s["old_key"].as_str() {
         rows.push(("old key", format!("{id} - have it revoked in the DAO")));

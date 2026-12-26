@@ -253,7 +253,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 return Err(Halt::Dao(e));
             }
         };
-        let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).collect();
+        let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).chain(self.store.doubts()?).collect();
         for r in page.rows {
             if matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))
                 && !known.contains(&r.action) && !self.fresh.contains(&r.action)
@@ -266,7 +266,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let whole = page.next.is_none();
         if !self.actions.on(page.next, "actions", report) {
             // what the whole list no longer names waits for no look
-            if whole { self.fresh.retain(|action| self.listed.contains(action)); }
+            if whole {
+                self.fresh.retain(|action| self.listed.contains(action));
+                self.store.doubts_listed(&self.listed)?;
+            }
             self.listed.clear();
             self.actions = Paging::default();
             w.list = false;
@@ -314,6 +317,14 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             return Ok(false);
         };
         if self.other_machine(&v, report) { return Ok(false); }
+        if v.state == b::DeliveryState::Uncertain && v.stop == Some(b::Stop::Uncertain) && v.parts.is_none() {
+            // not begun, and an earlier machine called it ended: it waits for the operator's word
+            if soft(self.store.doubt(&v), "action", report)?.is_some() {
+                report(Event::Odd { what: "action", why: "an earlier machine said it ended" });
+            }
+            self.looked(&v.action, false, now);
+            return Ok(false);
+        }
         let begun = soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
         self.looked(&v.action, begun, now);
         Ok(begun)
