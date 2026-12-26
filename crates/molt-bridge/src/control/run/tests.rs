@@ -20,6 +20,17 @@ fn setup(dir: &std::path::Path, t: &FakeTelegram, d: &FakeDoor) -> Bridge {
     bridge(config, store, bot).expect("bridge")
 }
 
+#[test]
+fn progress_of_the_index_is_a_line_every_few_seconds() {
+    let start = Instant::now();
+    let mut next = start + PROGRESS;
+    let mut at = |s, done| indexing(start + Duration::from_secs(s), &mut next, done, 90).map(|l| l.to_string());
+    assert_eq!(at(4, 10), None);
+    assert_eq!(at(6, 20).as_deref(), Some("level=info event=making_index done=20 total=90"));
+    assert_eq!(at(10, 30), None);
+    assert!(at(11, 40).is_some());
+}
+
 const SHORT: Duration = Duration::from_millis(10);
 
 #[tokio::test]

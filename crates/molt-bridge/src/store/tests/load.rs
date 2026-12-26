@@ -137,6 +137,132 @@ async fn storage_load() {
     println!("peak MB filling={filling} running={running} rebuilding={rebuilding}");
 }
 
+const HISTORY: i64 = 60_000;
+
+/// Closed messages `from..to` as they lie after their request ended, every second one answered. Every
+/// `HISTORY * 2 / 3` the ids repeat as edits. Leaves no index.
+fn closed_history(s: &Store, from: i64, to: i64) {
+    let tx = begin_write(&s.db).expect("write");
+    for t in Table::INDEX {
+        tx.delete_table(definition(t)).expect("drop");
+    }
+    for n in from..to {
+        let edits = HISTORY * 2 / 3;
+        let id = n % edits;
+        let m = NewMessage { chat_id: TelegramId(id / 50 + 1), update_id: n, edit_date: (n >= edits).then_some(n), ..msg(id, "") };
+        let (key, id) = (s.sealer.idempotency_key(42, &m), format!("{n:032x}"));
+        let row = |t: Table, id: &[u8], value: serde_json::Value| {
+            let k = s.sealer.record_key(t, id);
+            let blob = s.sealer.seal(t, &k, value.to_string().as_bytes()).expect("seal");
+            tx.open_table(definition(t)).expect("table").insert(k.as_slice(), blob.as_slice()).expect("insert");
+        };
+        let answered = n % 2 == 0;
+        row(Table::Inbox, key.as_str().as_bytes(), serde_json::json!({
+            "seq": 2 * n, "key": key.as_str(), "chat_id": m.chat_id, "message_id": m.message_id, "date": m.date,
+            "edit_date": m.edit_date, "reply_to": null, "text": null, "omitted": null, "body": null,
+            "request_id": id, "received_at": m.date, "missing": false, "answered": false, "state": InboxState::Closed,
+            "closing": null, "ended": if answered { None } else { Some(Ended::Discarded) }, "closed_at": m.date, "report": null,
+        }));
+        row(Table::Requests, id.as_bytes(), serde_json::json!({
+            "request_id": id, "key": key.as_str(), "chat_id": m.chat_id, "message_id": m.message_id,
+            "answers": if answered { vec![&id] } else { vec![] },
+        }));
+        if answered {
+            row(Table::Outbox, id.as_bytes(), serde_json::json!({
+                "seq": 2 * n + 1, "id": id, "request_id": id, "chat_id": m.chat_id, "is_answer": true,
+                "parts": [{"text": null, "mark": PartMark::Sent { message_id: Some(n + (1 << 40)) }}],
+                "holds": true, "signs": 1, "confirmed": true, "reported": false, "told": false,
+            }));
+        }
+    }
+    tx.commit().expect("commit");
+}
+
+fn child(p: &Place) -> Command {
+    let mut c = Command::new(std::env::current_exe().expect("exe"));
+    c.args(["--exact", "store::tests::load::rebuild_child", "--ignored", "--nocapture"]);
+    c.env("MB_DATA", &p.data).env("MB_KEY", &p.key);
+    c
+}
+
+#[test]
+#[ignore = "child process of the tests below"]
+fn rebuild_child() {
+    let dir = |name| PathBuf::from(std::env::var_os(name).expect("set by the parent"));
+    let stop = std::env::var_os("MB_ABORT").is_some();
+    let mut last = (0, 0);
+    let s = Store::open_with(&dir("MB_DATA"), &dir("MB_KEY"), &mut |done, total| {
+        assert!(done == last.0 + 1 && (total == last.1 || done == 1));
+        last = (done, total);
+        if stop && done * 10 > total * 9 {
+            std::process::abort();
+        }
+    }).expect("open");
+    assert!(last.0 == last.1 && last.0 > 0, "{last:?}");
+    println!("peak={}", peak());
+    s.assert_index();
+    println!("peak={}", peak());
+}
+
+#[test]
+fn neither_rebuild_nor_comparison_holds_the_closed_history() {
+    let p = Place::new();
+    closed_history(&p.create(), 1, HISTORY);
+    // far enough for pages of the index to lie in the file already
+    let killed = child(&p).env("MB_ABORT", "1").output().expect("child");
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&killed.status), Some(6));
+    let db = redb::Database::open(p.data.join(DB_FILE)).expect("after the kill");
+    assert!(db.begin_read().expect("read").open_table(definition(Table::Totals)).is_err(), "half an index");
+    drop(db);
+    let out = child(&p).output().expect("child");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    let peaks: Vec<u64> = text.lines().filter_map(|l| l.split("peak=").nth(1)).map(|mb| mb.parse().expect("MB")).collect();
+    assert!(peaks.len() == 2 && peaks.iter().all(|&mb| mb < 50), "{peaks:?} MB");
+}
+
+/// SHA-256 over the opened rows of the index.
+fn index_digest(s: &Store) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let tx = s.db.begin_read().expect("read");
+    for t in Table::INDEX {
+        for row in tx.open_table(definition(t)).expect("table").iter().expect("rows") {
+            let (k, v) = row.expect("row");
+            hash.update(k.value());
+            hash.update(Sha256::digest(&*s.sealer.open(t, k.value(), v.value()).expect("open")));
+        }
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+#[ignore = "fills MOLT_LOAD_DIR up to MOLT_LOAD_MB (default 1024) of closed history, then makes its index anew"]
+fn storage_rebuild() {
+    let dir = PathBuf::from(std::env::var_os("MOLT_LOAD_DIR").expect("MOLT_LOAD_DIR"));
+    let mb = std::env::var("MOLT_LOAD_MB").map_or(1024, |v| v.parse::<u64>().expect("MB"));
+    let (data, key) = (dir.join("data"), dir.join("bridge.key"));
+    if !key.exists() {
+        fs::create_dir_all(&dir).expect("directory");
+        create_key_file(&key).expect("key");
+        Store::create(&data, &key).expect("create");
+    }
+    let s = Store::open(&data, &key).expect("open");
+    let rows = || s.db.begin_read().expect("read").open_table(definition(Table::Inbox)).expect("inbox").len().expect("rows");
+    while s.sum_rows().expect("bytes") < mb << 20 {
+        let n = rows() as i64;
+        closed_history(&s, n, n + 50_000);
+    }
+    closed_history(&s, 0, 0);
+    let (rows, payload) = (rows(), s.sum_rows().expect("bytes"));
+    drop(s);
+    peak();
+    let start = Instant::now();
+    let s = Store::open(&data, &key).expect("rebuild");
+    let took = start.elapsed();
+    println!("messages={rows} payload={payload} rebuild={took:?} peak_mb={} index={}", peak(), index_digest(&s));
+}
+
 #[tokio::test]
 async fn closed_history_does_not_add_reads() {
     async fn reads(n: i64) -> [usize; 3] {

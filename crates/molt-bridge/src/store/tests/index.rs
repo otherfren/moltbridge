@@ -63,6 +63,70 @@ fn index_stamp() {
 }
 
 #[test]
+fn a_rebuild_says_what_the_commits_wrote() {
+    let s = Place::new().create();
+    s.start_lineage(&Lineage::new().expect("random")).expect("lineage");
+    let now = unix_now();
+    for i in 1..=8 {
+        let version = NewMessage { update_id: i, edit_date: (i > 1).then_some(now + i), ..msg(1 + i % 2, &format!("v{i}")) };
+        s.commit_batch(i + 1, &[version]).expect("version");
+        let key = s.inbox().expect("read").into_iter().max_by_key(|m| m.seq).expect("version").key;
+        if i > 6 {
+            continue;
+        }
+        s.store_body(&key, &Private::new("{}"), 1).expect("body");
+        // half of them outside the hour that is counted
+        s.store_request_id(&key, &format!("r{i}"), now - 1200 * i).expect("taken");
+        if i == 5 {
+            continue;
+        }
+        if i > 3 {
+            s.close_request(&key, Ended::Discarded).expect("close");
+            continue;
+        }
+        let id = format!("a{i}");
+        s.store_answer(&NewAnswer { request_id: format!("r{i}"), ..answer(&id, &["one", "two"]) }).expect("answer");
+        if i == 3 {
+            s.fail_answer(&id).expect("failed");
+            continue;
+        }
+        for part in 0..2 {
+            s.mark_part(&id, part, PartMark::Sending).expect("sending");
+            // the first answer names one message for both parts
+            let message_id = Some(900 + if i == 1 { 0 } else { part as i64 });
+            s.mark_part(&id, part, PartMark::Sent { message_id }).expect("sent");
+        }
+    }
+    let opened = || Table::INDEX.map(|t| {
+        raw_get(&s, t).into_iter().map(|(k, v)| (s.sealer.open(t, &k, &v).expect("open").to_vec(), k)).collect::<Vec<_>>()
+    });
+    let written = opened();
+    assert!(written.iter().all(|rows| !rows.is_empty()));
+    s.assert_index();
+    s.rebuild().expect("rebuild");
+    assert!(opened() == written, "another index");
+}
+
+#[test]
+fn a_reference_too_many_or_changed_is_a_mismatch() {
+    let s = Place::new().create();
+    open_request(&s);
+    let (k, v) = raw_get(&s, Table::Refs).pop().expect("row");
+    for refs in [r#"{"messages":{"1":"r1","2":"r2"},"answers":{}}"#, r#"{"messages":{"1":"r2"},"answers":{}}"#,
+        r#"{"messages":{"1":"r1"},"answers":{"1":"r1"}}"#, "damaged"]
+    {
+        raw_put(&s, Table::Refs, &k, &s.sealer.seal(Table::Refs, &k, refs.as_bytes()).expect("seal"));
+        assert_eq!(s.compare_index().expect("compare"), IndexCheck::Mismatch(vec!["refs"]), "{refs}");
+    }
+    raw_put(&s, Table::Refs, &k, &v);
+    s.assert_index();
+    for refs in [r#"{"messages":{"9":"r9"},"answers":{}}"#, r#"{"messages":{},"answers":{}}"#] {
+        raw_put(&s, Table::Refs, b"nobody", &s.sealer.seal(Table::Refs, b"nobody", refs.as_bytes()).expect("seal"));
+        assert_eq!(s.compare_index().expect("compare"), IndexCheck::Mismatch(vec!["refs"]), "{refs}");
+    }
+}
+
+#[test]
 fn index_mismatch_does_not_stop_backup() {
     let p = Place::new();
     let s = p.create();

@@ -150,13 +150,18 @@ impl Store {
 
     /// Opens an existing store. Parts left in `sending` become uncertain.
     pub fn open(data_dir: &Path, key_file: &Path) -> Result<Self> {
+        Self::open_with(data_dir, key_file, &mut |_, _| {})
+    }
+
+    /// The same. `progress` hears of the rows done and of all, while it makes the index anew.
+    pub fn open_with(data_dir: &Path, key_file: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<Self> {
         let path = data_dir.join(DB_FILE);
         if !path.try_exists()? {
             return Err(Error::Missing);
         }
         let sealer = unlock(data_dir, key_file)?;
         let lock = lock(data_dir)?;
-        let open = AssertUnwindSafe(|| Self::start(sealer, startup_builder().open(path)?, lock));
+        let open = AssertUnwindSafe(|| Self::start_with(sealer, startup_builder().open(path)?, lock, progress));
         catch_unwind(open).unwrap_or_else(|panic| {
             #[cfg(test)]
             if panic.is::<super::Killed>() {
@@ -169,6 +174,10 @@ impl Store {
     }
 
     fn start(sealer: Sealer, db: Database, lock: Lock) -> Result<Self> {
+        Self::start_with(sealer, db, lock, &mut |_, _| {})
+    }
+
+    fn start_with(sealer: Sealer, db: Database, lock: Lock, progress: index::Progress) -> Result<Self> {
         let bridge = check_schema(&db.begin_read()?, &sealer, SCHEMA)?;
         let store = Self {
             sealer,
@@ -181,7 +190,7 @@ impl Store {
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };
-        let sending = store.open_index()?;
+        let sending = store.open_index(progress)?;
         if bridge {
             store.interrupted_deliveries()?;
         } else if sending {
@@ -197,15 +206,16 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn sum_rows(&self) -> Result<u64> {
-        Self::bytes(&self.db.begin_read()?, self.bridge)
+        Self::bytes(&self.db.begin_read()?, self.bridge, &mut || {})
     }
 
-    fn bytes(tx: &redb::ReadTransaction, bridge: bool) -> Result<u64> {
+    fn bytes(tx: &redb::ReadTransaction, bridge: bool, step: &mut dyn FnMut()) -> Result<u64> {
         let mut bytes = 0;
         for t in Table::records(bridge) {
             for row in tx.open_table(definition(t))?.iter()? {
                 let (k, v) = row?;
                 bytes += (k.value().len() + v.value().len()) as u64;
+                step();
             }
         }
         Ok(bytes)
@@ -241,7 +251,7 @@ impl Store {
         if bridge {
             mode::check(&tx, &sealer)?;
         }
-        let payload = Self::bytes(&tx, bridge)?;
+        let payload = Self::bytes(&tx, bridge, &mut || {})?;
         let switch = if switch && !bridge {
             let seed: Option<Zeroizing<[u8; 32]>> = index::get(&tx, &sealer, Table::Meta, super::operator::MACHINE)?;
             let note: Option<ExportNote> = index::get(&tx, &sealer, Table::Meta, EXPORTED)?;

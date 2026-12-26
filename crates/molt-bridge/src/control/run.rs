@@ -20,6 +20,9 @@ use crate::{consulate, telegram};
 /// Above the grace that answers on their way get. The service file allows more.
 const STOP_MAX: Duration = Duration::from_secs(25);
 
+/// Between two lines about the index being made.
+const PROGRESS: Duration = Duration::from_secs(5);
+
 /// Between looks at a full disk.
 const FULL: Duration = Duration::from_secs(10);
 
@@ -30,9 +33,23 @@ pub(super) fn restored() -> Fail {
     )
 }
 
+fn indexing(now: Instant, next: &mut Instant, done: u64, total: u64) -> Option<log::Line> {
+    if now < *next {
+        return None;
+    }
+    *next = now + PROGRESS;
+    Some(log::info("making_index").with("done", done).with("total", total))
+}
+
 /// `None` before the setup.
 pub(super) fn open(config: &Config) -> Done<Option<Store>> {
-    match Store::open(&config.data_dir, &config.key_file) {
+    let mut next = Instant::now() + PROGRESS;
+    let mut progress = |done, total| {
+        if let Some(line) = indexing(Instant::now(), &mut next, done, total) {
+            line.write();
+        }
+    };
+    match Store::open_with(&config.data_dir, &config.key_file, &mut progress) {
         Ok(store) => Ok(Some(store)),
         Err(store::Error::Missing) => Ok(None),
         Err(store::Error::Io(_)) if !config.key_file.exists() => {
