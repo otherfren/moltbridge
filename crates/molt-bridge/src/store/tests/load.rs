@@ -182,3 +182,30 @@ async fn backlog_does_not_add_reads() {
     }
     assert_eq!(reads(5).await, reads(100).await);
 }
+
+#[test]
+fn a_closed_message_gives_its_pages_back() {
+    use redb::ReadableTable;
+    let p = Place::new();
+    let s = p.create();
+    for n in 0..20 {
+        s.add_customer(&customer(n + 1)).expect("customer");
+        let batch: Vec<_> = (1..=20).map(|i| NewMessage {
+            chat_id: TelegramId(n + 1), ..msg(20 * n + i, &"x".repeat(4000))
+        }).collect();
+        s.commit_batch(20 * n + 21, &batch).expect("batch");
+        for new in &batch {
+            s.write(|tx| {
+                let mut m = tx.message(&s.sealer.idempotency_key(42, new))?.expect("message");
+                tx.close(&mut m, Ended::Withdrawn)?;
+                tx.put_message(&m)
+            }).expect("close");
+        }
+    }
+    assert_eq!(s.payload(), s.sum_rows().expect("raw sum"));
+    let tx = begin_write(&s.db).expect("write");
+    let table = tx.open_table(definition(Table::Inbox)).expect("inbox");
+    let bytes: usize = table.iter().expect("rows").map(|r| r.map(|(k, v)| k.value().len() + v.value().len()).expect("row")).sum();
+    let pages = table.stats().expect("stats").leaf_pages() * 4096;
+    assert!(pages < 3 * bytes as u64, "{pages} for {bytes}");
+}
