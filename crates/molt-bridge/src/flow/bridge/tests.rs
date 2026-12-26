@@ -1077,7 +1077,7 @@ async fn an_imported_customer_is_known_once_it_writes_and_the_list_is_read_on() 
     let mut none = |_| {};
     let mut calls = Calls { polls: 2, checks: 0, files: 100 };
     // as after a start: the messenger waits for the list's end
-    w.store.unlisted();
+    w.store.unlisted("");
     assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_none());
     assert!(!w.store.bridge().expect("bridge").synced && !w.store.listed());
     for whole in [false, true] {
@@ -1653,6 +1653,48 @@ async fn a_report_the_dao_refuses_does_not_keep_the_next_one_back() {
 }
 
 #[tokio::test]
+async fn what_keeps_a_run_from_its_work_is_there_for_status() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    let seen = w.store.seen(w.now.get());
+    assert!(seen.unnamed.is_none() && seen.held.is_empty() && seen.resting.is_empty());
+    // a customer over the DAO's limit, and one under a hold with a reply that waits for its end
+    let id = w.reply(&mut r, 1, "Later.").await;
+    w.dao.limits(&customer(0), Limits { open: 9, bytes: 65_536, per_min: 1, per_hour: 20 });
+    w.says(0, "One.");
+    w.says(0, "Two.");
+    w.dao.hold(&customer(1), 900);
+    w.says(1, "Still there?");
+    w.turn(&mut r).await;
+    let seen = w.store.seen(w.now.get());
+    assert_eq!(seen.resting.get(&customer(0)).map(|rest| rest.1), Some("limit"));
+    assert_eq!(seen.held.get(&id), Some(&(customer(1), "held", Some(w.now.get() + 900))));
+    // each ends with its time or with the DAO's word
+    w.dao.release(&customer(1));
+    w.pass(60);
+    w.turn(&mut r).await;
+    let seen = w.store.seen(w.now.get());
+    assert!(seen.held.is_empty() && seen.resting.is_empty(), "{:?} {:?}", seen.held, seen.resting);
+    // the bot paused
+    let id = w.reply(&mut r, 0, "Paused.").await;
+    w.dao.pause(BOT, true);
+    w.turn(&mut r).await;
+    assert_eq!(w.store.seen(w.now.get()).held.get(&id), Some(&(customer(0), "paused", None)));
+    w.dao.pause(BOT, false);
+    // another machine is named: said until this one is named again
+    let own = w.store.bridge().expect("bridge").row.pk;
+    w.dao.machine(BOT, KEY, &"c".repeat(64));
+    w.turn(&mut r).await;
+    assert_eq!(w.store.seen(w.now.get()).unnamed, Some("another machine is named"));
+    w.dao.machine(BOT, KEY, &own);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.store.seen(w.now.get()).unnamed, None);
+}
+
+#[tokio::test]
 async fn a_hold_lifted_early_lets_the_messages_through() {
     let w = World::new().await;
     let mut r = w.rounds();
@@ -1701,7 +1743,7 @@ async fn a_hold_made_shorter_lets_the_messages_through_at_its_new_end() {
     w.pass(31);
     w.turn(&mut r).await;
     assert_eq!(w.dao.heard(&customer(0)), before);
-    assert_eq!(r.resting.get(&customer(0)), Some(&(end, true)));
+    assert_eq!(r.resting.get(&customer(0)), Some(&(end, "held")));
     w.pass(29);
     w.turn(&mut r).await;
     assert_eq!(w.dao.heard(&customer(0)), before + 1);

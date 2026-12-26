@@ -93,6 +93,33 @@ To go back before step 5: empty the data directory, `restore` the backup, start 
 `run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from
 before the switch: it would read Telegram again and send a second time.
 
+### A new bot straight in the bridge mode
+
+A bot that never ran in the API key mode needs no `switch`. In this order:
+
+1. `identity`. It creates the store and prints the machine key. It prints the same key every time.
+2. The members create an API key for the bridge alone (`consulate_key_create`). Its `bytes` limits a
+   message with its files: 5000000 is the suggestion, the default is 64 KiB.
+3. The members propose the bot (`consulate_bot_create`) with Telegram's numeric bot id as `account` and
+   the machine key from step 1, and vote.
+4. `setup --bridge --token-file TOKENFILE --api-key-file KEYFILE`. It refuses until the DAO names this
+   machine for the bot. If it was cut off, run it again.
+5. `doctor`, then start the service.
+
+### Another machine
+
+Only the machine the DAO names for the bot reads Telegram and sends. To move the bot:
+
+1. Stop the old bridge first. While both run, the old one still tells the DAO what it had sent, but a
+   reply it had begun and not finished stops there.
+2. On the new machine: `identity`, a new API key, then the members vote the new machine key into the
+   bot (`consulate_bot_edit`) and revoke the old API key (`consulate_key_revoke`).
+3. `setup --bridge` on the new machine, as above.
+
+What the old machine had begun and could not report is a gap the DAO shows as uncertain: the members
+decide it there. Messages Telegram delivered to the old machine in its last seconds and the DAO did
+not get are lost; ask customers who wrote during the move.
+
 A bot that moves to a new machine with a new machine key needs a new API key too; the DAO refuses
 the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
 In `status`, `stopped REPLY not heard` on the old machine means the DAO takes that reply's
@@ -102,6 +129,47 @@ sends nothing of it and does not end it; the DAO holds later replies to that cus
 `settle REPLY` reports it as cancelled. Where the line names a customer, the bridge must be running and
 tells the DAO at once: if it says `Not ended - try again`, give the command again.
 Known limit: a reply ended with `settle` that a node does not know for an hour stops again and takes a second `settle`; nothing is sent to the customer by it.
+
+### New key or token in the bridge mode
+
+Both commands work with the bridge running or stopped. Customers, what waits and what is in doubt stay.
+
+`new-token --token-file TOKENFILE`: after `/revoke` at @BotFather. The bridge asks Telegram whose
+token it is and takes it only for the same bot.
+
+`new-key --api-key-file KEYFILE`: the bridge asks the DAO with the new key and takes it only when the
+DAO names this machine for the bot under it.
+
+- An ordinary renewal: a member proposes `consulate_key_renew`. The old secret stays valid for a day,
+  so give the bridge the new one within that time; nothing stops.
+- After a leak: the members renew with `overlap_secs: 0`. The old secret ends at once, and the bridge
+  stands still until it has the new one.
+- A revoked key cannot be renewed. The members create another key (`consulate_key_create`) and vote it
+  into the bot with the same machine key (`consulate_bot_edit`); then `new-key`. A customer's file on
+  its way at that moment is brought again.
+
+### Files
+
+A customer's document, photo, audio, voice message, video or animation goes to the DAO with the
+message, up to the size the DAO voted for the bridge's key and at most 5 MB. `status` and `doctor`
+show the size: `files from customers up to 64 KB - the DAO can raise it by vote`. Members raise it
+with `bytes` of the key (`consulate_key_edit`). A file that is too large, gone at Telegram or
+refused is left out: the members see its kind and why, the customer is told nothing.
+A reply's files reach the customer as documents, each up to 20 MB, after the text.
+
+### What `status` shows in the bridge mode
+
+| It shows | Do |
+|---|---|
+| `machine  another machine is named` or `not named to this key` | This bridge reads and sends nothing. If that is wrong, the members name this machine key for the bot. If it is right, stop this bridge |
+| `machine  API key refused` | The DAO takes this key no more: [`new-key`](#new-key-or-token-in-the-bridge-mode) |
+| `telegram  failing for 12 min - ...` | Telegram cannot be read: the reason follows. `token refused`: [`new-token`](#new-key-or-token-in-the-bridge-mode). `another poller`: a second program reads with the same token |
+| `dao  ...` | The last round ended early with this word; the bridge tries again by itself |
+| `waiting  REPLY for seats, 1 of 2` | Too few nodes of the DAO are online for the next part. It goes on when they are back. To give it up: `settle REPLY` shows how many parts were sent, `settle REPLY --rest` ends it; the rest is not sent |
+| `waiting  REPLY customer held` or `bot paused` | The DAO keeps the reply back. Nothing to do here |
+| `customer  ID over the DAO's limit` | Their messages wait in the bridge for the time shown |
+| `uncertain  REPLY part 2` | The connection broke during a send. Look at the chat, then `resolve REPLY 2 sent` or `failed` |
+| `stopped  REPLY ...` | See above: `settle REPLY` |
 
 For `export`, choose a new file outside the data directory. Keep it private (mode 0600). It contains
 customer ids, names, usernames, state and reachability. The command prints the count

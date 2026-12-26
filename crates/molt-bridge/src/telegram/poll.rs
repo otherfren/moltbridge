@@ -49,6 +49,8 @@ pub enum Event {
     Failed { error: Error, pause: Duration },
     /// The batch did not move the offset.
     Stuck { unreadable: usize, pause: Duration },
+    /// Telegram answers again, with nothing new.
+    Back,
 }
 
 pub struct Poller {
@@ -127,6 +129,7 @@ impl Poller {
                         }
                         // a long poll that did not wait
                         None => {
+                            if failures > 0 { report(Event::Back); }
                             failures = 0;
                             self.pace.first.saturating_sub(start.elapsed())
                         }

@@ -124,8 +124,8 @@ pub struct Rounds<'a, D, M> {
     after: String,
     /// One event a call, after the DAO refused a batch.
     single: bool,
-    /// Customers whose events rest, until when, and whether for a hold.
-    resting: HashMap<String, (u64, bool)>,
+    /// Customers whose events rest, until when, and why: `held`, `limit` or `wait`.
+    resting: HashMap<String, (u64, &'static str)>,
     /// What did not move, a reply or an admission: when to look again, and the pause before that.
     looks: HashMap<String, (u64, u64)>,
     /// What the DAO last said of its budgets.
@@ -183,7 +183,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                 // the key is shown no bot any more: what this machine did is still to be told
                 Err(b::Error::Refused(No::NoBridge | No::NotYourBot)) => return Ok(Some(self.unnamed(report))),
                 Err(b::Error::Refused(No::InvalidKey)) => {
-                    self.store.unlisted();
+                    self.store.unlisted("API key refused");
                     // the key of a machine that was replaced is revoked: nothing of it is heard any more
                     return Err(if self.former { Halt::Former } else { Halt::Dao(b::Error::Refused(No::InvalidKey)) });
                 }
@@ -197,7 +197,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             };
             self.former = row.pk != self.key.public();
             if self.former {
-                self.store.unlisted();
+                self.store.unlisted("another machine is named");
                 report(Event::Odd { what: "bot", why: "another machine is named" });
                 return Ok(self.told);
             }
@@ -214,11 +214,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             let page = self.dao.customers(&here.row.bot, paging.after.as_deref().unwrap_or_default()).await.map_err(Halt::Dao)?;
             for row in &page.rows {
                 // a hold that was lifted or shortened ends the rest it brought
-                if let Some((until, true)) = self.resting.get(&row.customer).copied() {
+                if let Some((until, "held")) = self.resting.get(&row.customer).copied() {
                     match row.held_until {
-                        Some(held) if held < until => { self.resting.insert(row.customer.clone(), (held, true)); }
+                        Some(held) if held < until => self.rest(&row.customer, held, "held"),
                         Some(_) => {}
-                        None => { self.resting.remove(&row.customer); }
+                        None => {
+                            self.resting.remove(&row.customer);
+                            self.store.rests(&row.customer, None);
+                        }
                     }
                 }
             }
@@ -239,9 +242,15 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         Ok(self.told)
     }
 
+    /// The customer's events wait until `until`, and `status` says why.
+    fn rest(&mut self, customer: &str, until: u64, why: &'static str) {
+        self.resting.insert(customer.into(), (until, why));
+        self.store.rests(customer, Some((until, why)));
+    }
+
     fn unnamed(&mut self, report: &mut impl FnMut(Event)) -> Budgets {
         self.former = true;
-        self.store.unlisted();
+        self.store.unlisted("not named to this key");
         report(Event::Odd { what: "bot", why: "not named to this key" });
         self.told.unwrap_or(run::UNTOLD)
     }

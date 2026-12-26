@@ -109,7 +109,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             let least = pace.minute.mul_f64(8.0 / 3.0 / f64::from(budgets.polls_per_min.max(1)));
             // a key the DAO takes no more: the messenger is not this machine's to read, whichever call said so
             if matches!(ended, Err(Halt::Dao(b::Error::Refused(No::InvalidKey)))) {
-                self.store.unlisted();
+                self.store.unlisted("API key refused");
                 if self.former { return Err(Halt::Former); }
             }
             let pause = match ended {

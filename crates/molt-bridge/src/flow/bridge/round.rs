@@ -142,7 +142,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                             Err(e) => {
                                 let (customer, event) = (x.customer.clone(), x.event.clone());
                                 w.bring.pop_front();
-                                self.resting.insert(customer, (now + REST, false));
+                                self.rest(&customer, now + REST, "wait");
                                 item("file", &event, e, report)?;
                                 return Ok(false);
                             }
@@ -153,7 +153,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                         if soft(self.store.event_file_failed(&x.customer, &x.event), "file", report)? == Some(true) {
                             Some("gone")
                         } else {
-                            self.resting.insert(x.customer.clone(), (now.saturating_add(wait.max(1)), false));
+                            let customer = x.customer.clone();
+                            self.rest(&customer, now.saturating_add(wait.max(1)), "wait");
                             None
                         }
                     }
@@ -264,7 +265,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 item("event", if alone { &ids[0].1 } else { "" }, e, report)?;
                 // one that is refused alone rests, so that it does not hold up the others
                 if alone {
-                    self.resting.insert(ids[0].0.clone(), (now + REST, false));
+                    self.rest(&ids[0].0, now + REST, "wait");
                     self.after.clone_from(&ids[0].0);
                     if w.events.is_empty() { self.single = false; }
                 }
@@ -279,12 +280,12 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         for ((customer, id), result) in ids.into_iter().zip(results) {
             let rest = match result {
                 E::Stored | E::Duplicate | E::Conflict | E::TooLarge | E::StaleGeneration => None,
-                E::Limit { retry_after } => Some((now.saturating_add(retry_after), false)),
-                E::Held { until } => Some((until, true)),
-                _ => Some((now + REST, false)),
+                E::Limit { retry_after } => Some((now.saturating_add(retry_after), "limit")),
+                E::Held { until } => Some((until, "held")),
+                _ => Some((now + REST, "wait")),
             };
             match rest {
-                Some(until) => { self.resting.insert(customer.clone(), until); }
+                Some((until, why)) => self.rest(&customer, until, why),
                 None => went = true,
             }
             self.after.clone_from(&customer);
@@ -348,6 +349,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             {
                 self.fresh.push_back(r.action.clone());
             }
+            self.store.held_seen(&r);
             // whatever its state: what the list names keeps its place
             self.listed.insert(r.action);
         }
@@ -357,6 +359,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             if whole {
                 self.fresh.retain(|action| self.listed.contains(action));
                 self.store.said_ended_listed(&self.listed);
+                self.store.held_listed(&self.listed);
             }
             self.listed.clear();
             self.actions = Paging::default();

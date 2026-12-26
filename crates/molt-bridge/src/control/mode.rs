@@ -25,6 +25,8 @@ pub(super) struct Machine {
     started: Instant,
     /// Why the last round ended early, while that still holds.
     halted: std::sync::Mutex<Option<String>>,
+    /// Since when reading the messenger fails, and the last error.
+    reading: std::sync::Mutex<Option<(Instant, String)>>,
     /// The messenger said that the credential is this bot's: nothing is read or sent before.
     checked: watch::Sender<bool>,
     /// What the API key mode left is gone, or a run went on beside it before: nothing is read or told before.
@@ -44,6 +46,7 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
         store: Arc::new(store),
         started: Instant::now(),
         halted: Default::default(),
+        reading: Default::default(),
         checked: watch::channel(false).0,
         cleared: watch::channel(false).0,
         config,
@@ -99,18 +102,34 @@ impl Machine {
                         pause = told.min(Duration::from_secs(3600));
                     }
                     log::warn("bot_not_checked").with("error", &error).with("retry_s", pause.as_secs()).write();
+                    self.read(Some(error.to_string()));
                 }
             }
             if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() { return Ok(()); }
             pause = (pause * 2).min(Duration::from_secs(60));
         }
         log::info("bot_checked").write();
+        self.read(None);
         let mut cleared = self.cleared.subscribe();
         if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
         self.checked.send_replace(true);
         // who writes is judged by the DAO's list as this run read it, and only while this is the bot's machine
         let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
-        poller.run(stop, || self.store.listed(), |e| log::updates(&e).write()).await
+        poller.run(stop, || self.store.listed(), |e| {
+            log::updates(&e).write();
+            match e {
+                telegram::Event::Failed { error, .. } => self.read(Some(error.to_string())),
+                telegram::Event::Stuck { .. } => self.read(Some("telegram: unreadable updates".into())),
+                telegram::Event::Batch { .. } | telegram::Event::Back => self.read(None),
+            }
+        }).await
+    }
+
+    /// Reading the messenger failed with `error`, or works again.
+    fn read(&self, error: Option<String>) {
+        let mut reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = reading.as_ref().map_or_else(Instant::now, |(since, _)| *since);
+        *reading = error.map(|error| (since, error));
     }
 
     /// The first run after `switch`: once the DAO names this machine for the bot under the new key, what the
@@ -250,7 +269,7 @@ impl Machine {
             Ok(_) => failed("Not ended - try again. The DAO did not store it.".into()),
             Err(error) => {
                 // as in a round: a key the DAO takes no more ends the reading
-                if matches!(error, bridge::Error::Refused(bridge::BridgeRefusal::InvalidKey)) { self.store.unlisted(); }
+                if matches!(error, bridge::Error::Refused(bridge::BridgeRefusal::InvalidKey)) { self.store.unlisted("API key refused"); }
                 failed(format!("Not ended - try again. DAO: {error}"))
             }
         }
@@ -261,12 +280,23 @@ impl Machine {
         let due = self.store.due(now(), "")?;
         let (redemptions, contacts, customers) = self.store.backlog()?;
         let halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let seen = self.store.seen(now());
+        let left = |until: u64| until.saturating_sub(now());
         Ok(json!({
             "mode": "bridge",
             "up": self.started.elapsed().as_secs(),
             "bot": b.row.bot,
             "state": log::word(b.row.state),
             "dao": halted,
+            "machine": seen.unnamed,
+            "telegram": reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
+            "held": seen.held.iter().map(|(reply, (customer, why, until))| {
+                json!({"reply": reply, "customer": customer, "why": why, "seconds": until.map(left)})
+            }).collect::<Vec<_>>(),
+            "resting": seen.resting.iter().filter(|(_, (_, why))| *why == "limit").map(|(customer, (until, _))| {
+                json!({"customer": customer, "seconds": left(*until)})
+            }).collect::<Vec<_>>(),
             "waiting": {
                 "redemptions": redemptions, "contacts": contacts, "customers": customers,
                 "reports": due.owed,

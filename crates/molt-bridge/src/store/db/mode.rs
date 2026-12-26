@@ -128,6 +128,17 @@ pub struct Due {
     pub dropped: u64,
 }
 
+/// What this run met that keeps it from its work, for `status`. Nothing of it is kept.
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// Why the messenger is not this machine's to read.
+    pub unnamed: Option<&'static str>,
+    /// Replies the DAO keeps back: customer, the word for it, and until when if it said.
+    pub held: std::collections::BTreeMap<String, (String, &'static str, Option<u64>)>,
+    /// Customers whose messages rest: until when, and why.
+    pub resting: std::collections::BTreeMap<String, (u64, &'static str)>,
+}
+
 /// Tables of the API key mode that must be empty at the switch.
 pub(super) const WORK: [Table; 3] = [Table::Waiting, Table::Unfinished, Table::Shelf];
 
@@ -318,7 +329,48 @@ impl Store {
             tx.put(Table::Bridge, ID, b)
         })?;
         self.listed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.seen_mut().unnamed = None;
         Ok(())
+    }
+
+    /// What this run met, without what is over at `now`.
+    pub fn seen(&self, now: u64) -> Seen {
+        let mut seen = self.seen_mut().clone();
+        seen.resting.retain(|_, (until, _)| *until > now);
+        seen.held.retain(|_, (_, _, until)| until.is_none_or(|t| t > now));
+        seen
+    }
+
+    fn seen_mut(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A customer's messages rest until `until`; `None` ends it.
+    pub fn rests(&self, customer: &str, rest: Option<(u64, &'static str)>) {
+        let mut seen = self.seen_mut();
+        match rest {
+            Some(rest) => { seen.resting.insert(customer.into(), rest); }
+            None => { seen.resting.remove(customer); }
+        }
+    }
+
+    /// A row of the DAO's list: whether the reply is kept back there.
+    pub fn held_seen(&self, row: &b::ActionRow) {
+        let word = match row.stop {
+            Some(b::Stop::Held { until }) => Some(("held", Some(until))),
+            Some(b::Stop::Paused) => Some(("paused", None)),
+            _ => None,
+        };
+        let mut seen = self.seen_mut();
+        match word {
+            Some((word, until)) => { seen.held.insert(row.action.clone(), (row.customer.clone(), word, until)); }
+            None => { seen.held.remove(&row.action); }
+        }
+    }
+
+    /// The whole list was read: what it no longer names is kept back no more.
+    pub fn held_listed(&self, listed: &std::collections::HashSet<String>) {
+        self.seen_mut().held.retain(|action, _| listed.contains(action));
     }
 
     /// Whether the messenger may be read: who writes is judged by the DAO's list of this run.
@@ -336,7 +388,8 @@ impl Store {
     }
 
     /// The DAO names another machine, or does not take this key: its replies are not this machine's to end either.
-    pub fn unlisted(&self) {
+    pub fn unlisted(&self, why: &'static str) {
+        self.seen_mut().unnamed = Some(why);
         self.listed.store(false, std::sync::atomic::Ordering::Relaxed);
         self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }

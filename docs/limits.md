@@ -1,7 +1,9 @@
 # Known limits
 
-- One bot, one DAO, one key, private chats, text. Of a photo or file the DAO sees only that
-  there was one, and its caption.
+- One bot, one DAO, one key, private chats. In the API key mode text only: of a photo or file
+  the DAO sees only that there was one, and its caption. In the bridge mode files go both ways: a
+  customer's up to 5 MB and what the DAO voted, a reply's up to 20 MB each. An album arrives as
+  single messages.
 - Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
   messages or 1 MiB; what comes on top is dropped and counted in `status`.
 - [Storage pressure](operation.md#storage) pauses intake at 90% of the budget or below
@@ -15,3 +17,6 @@
 - An answer that was sent cannot be recalled, also if the DAO changes its mind.
 - A paused Consulate takes no requests and releases no answers. Messages wait in the
   bridge, up to ten minutes longer than the pause.
+- Bridge mode: with a small `polls_per_min` everything is slow, also what has a budget of its own.
+  At 1 a minute a round comes about every 160 seconds, and a raised budget is noticed after some
+  minutes.

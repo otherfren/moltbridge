@@ -206,6 +206,17 @@ async fn a_reply_that_waits_for_seats_is_ended_on_the_operators_word() {
     assert!(!b.good(&["status"]).await.contains(&id));
     b.bad(&["settle", &id, "--rest"], 2, "not possible").await;
     assert!(b.telegram.sent().iter().all(|s| s.chat_id != ANNA));
+    // a reply the DAO keeps back for a hold is shown with its customer
+    b.dao.seats(2, 2);
+    b.dao.hold(&customer(), 3000);
+    let held = b.dao.reply(&customer(), ANSWER, b.now.get() + 5000);
+    b.pass(600);
+    let line = format!("waiting    {held} customer held, ");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains(&line) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}\n{}", b.good(&["status"]).await, run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let log = run.stop().await;
     assert!(!b.dao.broken(), "{log}");
 }

@@ -94,6 +94,7 @@ pub struct Store {
     files_max: std::sync::atomic::AtomicU64,
     /// Replies with no delivery here that an earlier machine called ended, by the DAO's list of this run.
     said: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    seen: std::sync::Mutex<mode::Seen>,
     #[cfg(feature = "testing")]
     pub(super) crash: super::answers::Crash,
 }
@@ -200,6 +201,7 @@ impl Store {
             listed: AtomicBool::new(false),
             files_max: std::sync::atomic::AtomicU64::new(u64::MAX),
             said: Default::default(),
+            seen: Default::default(),
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };

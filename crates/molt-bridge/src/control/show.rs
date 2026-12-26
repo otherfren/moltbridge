@@ -135,6 +135,12 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
     rows.push(("mode", "bridge".into()));
     rows.push(("bot", format!("{} - {}", plain(&s["bot"]), plain(&s["state"]))));
+    if let Some(why) = s["machine"].as_str() {
+        rows.push(("machine", format!("{why} - nothing new is read or told here")));
+    }
+    if let Some(error) = s["telegram"]["error"].as_str() {
+        rows.push(("telegram", format!("failing for {} - {error}", age(s["telegram"]["failing"].as_i64().unwrap_or_default()))));
+    }
     rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
     rows.push(("files", plain(&s["files"])));
@@ -142,6 +148,17 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("conflicts", s["conflicts"].to_string()));
     for r in list(&s["seats"]) {
         rows.push(("waiting", format!("{} for seats, {} of {}", plain(&r["reply"]), r["have"], r["need"])));
+    }
+    for r in list(&s["held"]) {
+        let why = match (r["why"].as_str(), r["seconds"].as_i64()) {
+            (Some("held"), Some(s)) => format!("customer held, {} left", age(s)),
+            _ => "bot paused".into(),
+        };
+        rows.push(("waiting", format!("{} {why} - customer {}", plain(&r["reply"]), plain(&r["customer"]))));
+    }
+    for r in list(&s["resting"]) {
+        let left = age(r["seconds"].as_i64().unwrap_or_default());
+        rows.push(("customer", format!("{} over the DAO's limit, messages wait {left}", plain(&r["customer"]))));
     }
     for r in list(&s["uncertain"]) {
         rows.push(("uncertain", format!("{} part {}", plain(&r["reply"]), r["part"])));
@@ -270,6 +287,33 @@ mod tests {
         assert!(!show("ok").contains("index"));
         assert!(!show("rebuild").contains("index"));
         assert!(show("mismatch").ends_with("The index does not match the messages. Restoring this backup repairs it."));
+    }
+
+    #[test]
+    fn the_bridge_says_what_keeps_it_from_its_work() {
+        let quiet = json!({"mode": "bridge", "up": 5, "bot": "00000000000000aa", "state": "on", "waiting": {}});
+        let text = bridge_status(&quiet);
+        for row in ["machine", "telegram", "waiting", "customer "] {
+            assert!(!text.lines().any(|l| l.starts_with(row)), "{text}");
+        }
+        let mut s = quiet;
+        s["machine"] = json!("another machine is named");
+        s["telegram"] = json!({"failing": 720, "error": "telegram: token refused"});
+        s["held"] = json!([
+            {"reply": "r1", "customer": "c1", "why": "held", "seconds": 840},
+            {"reply": "r2", "customer": "c2", "why": "paused", "seconds": null},
+        ]);
+        s["resting"] = json!([{"customer": "c3", "seconds": 40}]);
+        let text = bridge_status(&s);
+        for line in [
+            "machine    another machine is named - nothing new is read or told here",
+            "telegram   failing for 12 min - telegram: token refused",
+            "waiting    r1 customer held, 14 min left - customer c1",
+            "waiting    r2 bot paused - customer c2",
+            "customer   c3 over the DAO's limit, messages wait 40 s",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
     }
 
     #[test]

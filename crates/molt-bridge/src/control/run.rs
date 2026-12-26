@@ -330,6 +330,7 @@ async fn telegram_updates(
                 b.dropped.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
                 b.waits.clear("updates");
             }
+            telegram::Event::Back => b.waits.clear("updates"),
         }
     };
     poller.run(stop, || b.storage().reason.is_none(), report).await
