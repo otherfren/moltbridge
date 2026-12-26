@@ -147,12 +147,23 @@ impl Delivery {
         };
     }
 
+    /// The time of the `begun` on this disk; none for a reply taken over.
+    fn begun_at(&self) -> Option<u64> {
+        self.reports.first().filter(|r| matches!(r.step, Step::Begun { .. })).map(|r| r.at)
+    }
+
     /// Another `begun` than the one on this disk counts at the DAO.
-    fn not_its_own(&self, b: &Bridge, v: &ActionView) -> bool {
-        match (&v.begun, self.reports.first()) {
-            (Some(by), Some(Report { step: Step::Begun { .. }, at, .. })) => by.machine != b.row.pk || by.at != *at,
-            _ => false,
-        }
+    fn foreign(&self, b: &Bridge, v: &ActionView) -> bool {
+        self.begun_at().is_some_and(|at| v.begun.as_ref().is_some_and(|by| by.machine != b.row.pk || by.at != at))
+    }
+
+    /// The `begun` that counts is named and is the one on this disk, or the reply was taken over.
+    fn its_own(&self, b: &Bridge, v: &ActionView) -> bool {
+        self.begun_at().is_none_or(|at| v.begun.as_ref().is_some_and(|by| by.machine == b.row.pk && by.at == at))
+    }
+
+    fn unsent(&self) -> bool {
+        self.parts.iter().all(|p| p.mark == Mark::Waiting)
     }
 
     fn sending(&self) -> bool {
@@ -275,23 +286,21 @@ impl Store {
             let cancelling = d.head().is_some_and(|r| matches!(r.step, Step::Cancelled));
             let ended = matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
             if (d.stopped.is_some() || cancelling) && (ended || v.stop == Some(Stop::Ended)) {
-                // a node that has not heard of `begun` yet cannot call it ended
-                if v.parts.is_none() && d.known() { return Ok(()); }
+                // a part under way gets its result first; a node that has not heard of `begun` cannot call it ended
+                if d.sending() || (v.parts.is_none() && d.known()) { return Ok(()); }
                 return tx.remove(Table::Deliveries, d.action.as_bytes());
             }
             d.known |= v.parts.is_some();
             d.heard(v.stop);
-            if lasting(v.stop) {
-                d.give_up(tx, b, at)?;
-                return d.save(tx);
-            }
-            if d.not_its_own(b, v) && d.stopped.is_none() && !d.ended {
+            // neither sent nor ended by this copy
+            if d.foreign(b, v) && d.stopped.is_none() && !d.ended {
                 d.stopped = Some("contradicts".into());
                 d.since = None;
                 return d.save(tx);
             }
             // no leave for the first part in time: it never leaves
-            if d.seats.is_some() && v.until.is_some_and(|t| t <= at) && d.parts.iter().all(|p| p.mark == Mark::Waiting) {
+            let late = d.unsent() && v.parts.is_some() && v.until.is_some_and(|t| t <= at);
+            if lasting(v.stop) || (late && d.stopped.is_none()) {
                 d.give_up(tx, b, at)?;
                 return d.save(tx);
             }
@@ -315,6 +324,8 @@ impl Store {
                 return d.save(tx);
             }
             if !matches!(v.state, D::Begun | D::Done) { return Err(ORDER); }
+            // results are taken once its own reports are told
+            if v.state == D::Begun && d.head().is_some() { return d.save(tx); }
             d.take_results(v)?;
             if v.state == D::Done {
                 if v.next.is_some() || v.results.len() != d.parts.len() { return Err(ORDER); }
@@ -333,7 +344,8 @@ impl Store {
                 return Err(ORDER);
             }
             d.take_results(v)?;
-            if d.over || d.not_its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
+            let late = d.unsent() && v.until.is_none_or(|t| t <= now);
+            if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
                 .any(|other| other.customer == d.customer && other.stopped.is_some())
             {
                 return Err(ORDER);
@@ -418,6 +430,12 @@ impl Store {
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             let initial = !d.known() && matches!(report.step, Step::Begun { .. });
+            if let (No::Stopped { stop }, false) = (refusal, initial) {
+                if lasting(Some(*stop)) && matches!(report.step, Step::Begun { .. }) {
+                    d.over = true;
+                    d.save(tx)?;
+                }
+            }
             let refusal = match refusal {
                 No::Stopped { .. } if !initial && matches!(report.step, Step::Begun { .. }) => &No::NotBegun,
                 other => other,
@@ -480,10 +498,9 @@ impl Store {
             d.check_head(b, report)?;
             // a word of tomorrow: not stored yet, asked again
             if told.result == ReportResult::Unknown {
-                if lasting(told.stop) {
-                    d.give_up(tx, b, at)?;
-                    d.save(tx)?;
-                }
+                d.heard(told.stop);
+                if lasting(told.stop) { d.give_up(tx, b, at)?; }
+                d.save(tx)?;
                 return Ok(false);
             }
             d.next += 1;

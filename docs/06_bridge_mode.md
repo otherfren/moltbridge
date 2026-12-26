@@ -10,7 +10,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 |---|---|---|
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
-| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `f4ca4c8b` |
+| M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `68f4eae7` |
 | M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
 | M5 | `switch --check` | built; asks the DAO once the real calls are here |
 
@@ -86,7 +86,7 @@ the DAO has stored is deleted here in the commit that notes its answer.
   to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;
   an uncertain part stays uncertain at the DAO. Once heard, such a stop is kept: no part leaves after it, whatever a node that
   is behind says later. It ends a reply taken over from another machine too. A node that does not hold the `begun` yet ends nothing.
-- **A part leaves only what enough seats hold** (MoltRepublic docs/17; the names follow its examples file once they are there).
+- **A part leaves only what enough seats hold** (MoltRepublic docs/17).
   Under the stop `seats` nothing is sent and the bridge asks for the action again; `status` shows the reply as waiting for
   seats. Without leave for the first part by `until` the reply never leaves: the bridge reports `cancelled`. Results count
   whenever they come. If the `begun` that counts at the DAO is not the one on this disk, the bridge neither sends nor ends:

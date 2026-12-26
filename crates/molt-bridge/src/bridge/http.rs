@@ -160,14 +160,21 @@ struct ViewTold {
     text: Option<Private>,
     files: Vec<File>,
     answers: Vec<String>,
-    #[serde(default)]
-    begun: Option<BegunTold>,
+    begun: MaybeBegun,
 }
 
 #[derive(Deserialize)]
 struct BegunTold {
     machine: String,
     at: u64,
+}
+
+/// `null` is none that counts; a missing field is no answer.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeBegun {
+    Some(BegunTold),
+    None(()),
 }
 
 #[derive(Deserialize)]
@@ -420,7 +427,10 @@ impl Dao for Api {
             stop: if unknown { Some(Stop::Unknown) } else { stop(v.stop) },
             next: v.next, parts: v.parts, results, contradicted: v.contradicted,
             text: v.text.filter(|_| !unknown), files: v.files, answers: v.answers,
-            begun: v.begun.map(|b| BegunBy { machine: b.machine, at: b.at }),
+            begun: match v.begun {
+                MaybeBegun::Some(b) => Some(BegunBy { machine: b.machine, at: b.at }),
+                MaybeBegun::None(()) => None,
+            },
         })
     }
 

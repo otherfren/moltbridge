@@ -166,6 +166,7 @@ async fn run(api: &Api, call: &Value, request: Option<&Value>) -> Result<Value, 
                 "action": v.action, "bot": v.bot, "customer": v.customer, "gen": v.gen, "state": word(&v.state),
                 "until": v.until, "stop": stop(v.stop), "next": v.next, "parts": v.parts, "results": results,
                 "contradicted": v.contradicted, "text": secret(&v.text), "files": files, "answers": v.answers,
+                "begun": v.begun.as_ref().map(|b| json!({"machine": b.machine, "at": b.at})),
             })
         }
         ("POST", "/v1/bridge/receipts") => {
