@@ -665,6 +665,41 @@ async fn a_second_instance_is_refused_and_a_stale_socket_replaced() {
     assert_eq!(fs::read(b.socket()).expect("kept"), b"a file");
 }
 
+/// As the first process of a container a signal without a handler would be ignored.
+#[tokio::test]
+async fn a_stop_during_the_opening_of_the_store_ends_with_0() {
+    use molt_bridge::store::{Customer, CustomerState, NewMessage, Private, Profile, Store, TelegramId};
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
+    let text = "x".repeat(4000);
+    for chat in 1..=60 {
+        let profile = Profile { first_name: Private::new("Test"), last_name: None, username: None };
+        store.add_customer(&Customer { user_id: TelegramId(chat), state: CustomerState::Active, profile }).expect("add");
+        let batch: Vec<_> = (1..=80).map(|n| NewMessage {
+            update_id: 100 * chat + n, chat_id: TelegramId(chat), message_id: n, date: 1_800_000_000, edit_date: None,
+            reply_to: None, text: Some(Private::new(text.clone())), omitted: None,
+        }).collect();
+        store.commit_batch(100 * chat + 81, &batch).expect("batch");
+    }
+    drop(store);
+    let db = redb::Database::open(b.path("data/bridge.redb")).expect("open");
+    let tx = db.begin_write().expect("write");
+    tx.delete_table(redb::TableDefinition::<&[u8], &[u8]>::new("refs")).expect("drop");
+    tx.commit().expect("commit");
+    db.close().expect("close");
+
+    let mut run = b.spawn("run.log", &["run"]);
+    // it locks the store first, then makes the index
+    let pid = format!(" {} ", run.child.id());
+    until("locked", || fs::read_to_string("/proc/locks").expect("locks").contains(&pid)).await;
+    run.signal(Signal::TERM);
+    assert_eq!(run.code(Duration::from_secs(20)).await, 0, "{}", run.log());
+    assert!(!run.log().contains("event=ready"), "too late:\n{}", run.log());
+    assert!(b.telegram.polls().is_empty() && b.door.submits().is_empty());
+    assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
+}
+
 #[tokio::test]
 async fn a_stop_during_a_send_is_bounded_and_leaves_it_uncertain() {
     let mut b = Bench::new().await;
@@ -1095,6 +1130,64 @@ async fn two_bridges_do_not_share_a_socket() {
     run.stop().await;
     assert!(!socket.exists());
     b.start("other.log").await.stop().await;
+}
+
+#[tokio::test]
+async fn two_instances_in_the_same_directories_stay_apart() {
+    let (mut a, mut b) = (Bench::new().await, Bench::new().await);
+    let own = fs::read_to_string(b.path("config.toml")).expect("config");
+    let place = |b: &Bench, data: PathBuf, key: PathBuf, marker: Option<PathBuf>| {
+        let config = own.replace(&b.path("data").display().to_string(), &data.display().to_string());
+        b.write("config.toml", &config.replace(&b.path("keys/store.key").display().to_string(), &key.display().to_string()));
+        if let Some(marker) = marker {
+            b.also(&format!("marker_file = \"{}\"", marker.display()));
+        }
+    };
+    let (key_a, key_b, marker_b) = (a.path("keys/store.key"), a.path("keys/second.key"), a.path("keys/second.key.state"));
+    place(&b, a.path("data-2"), key_b.clone(), None);
+    a.setup().await;
+    b.setup().await;
+    assert_ne!(fs::read(&key_a).expect("key"), fs::read(&key_b).expect("key"));
+    let (run_a, run_b) = (a.start("run.log").await, b.start("run.log").await);
+    let names = |dir: &str| {
+        let files = fs::read_dir(a.path(dir)).expect("dir").map(|f| f.expect("entry").file_name().into_string().expect("name"));
+        // a marker is replaced once a second, over a name of its own
+        files.filter(|f| !f.ends_with(".new")).collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names("data"), names("data-2"));
+    assert!(names("data").contains("control.sock"));
+    let keys = ["second.key", "second.key.state", "second.key.state.lock", "store.key", "store.key.state", "store.key.state.lock"];
+    assert_eq!(names("keys"), keys.map(String::from).into());
+
+    a.admit().await;
+    let customers = |o: Output| serde_json::from_slice::<Value>(&o.stdout).expect("json")["customers"].as_array().expect("list").len();
+    assert_eq!(customers(a.run(&["customers", "--json"]).await), 1);
+    assert_eq!(customers(b.run(&["customers", "--json"]).await), 0);
+
+    // the second config on the store of the first, running and stopped
+    run_b.stop().await;
+    place(&b, a.path("data"), key_b.clone(), None);
+    b.bad(&["run"], 1, "already running").await;
+    a.good(&["status"]).await;
+    run_a.stop().await;
+    let marker = fs::read(&marker_b).expect("marker");
+    for command in ["run", "setup"] {
+        b.bad(&[command], 2, "wrong key").await;
+    }
+    for marker_file in [marker_b.clone(), b.path("no-marker")] {
+        place(&b, a.path("data"), key_a.clone(), Some(marker_file));
+        for command in ["run", "setup"] {
+            b.bad(&[command], 2, "--accept-restored-state").await;
+        }
+    }
+    assert_eq!(fs::read(&marker_b).expect("marker"), marker);
+
+    place(&b, a.path("data-2"), key_b, None);
+    let (run_a, run_b) = (a.start("again.log").await, b.start("again.log").await);
+    assert_eq!(customers(a.run(&["customers", "--json"]).await), 1);
+    run_a.stop().await;
+    b.good(&["status"]).await;
+    run_b.stop().await;
 }
 
 #[tokio::test]
@@ -2200,6 +2293,85 @@ async fn an_older_program_and_back() {
     assert_eq!(b.doctor(true, 0).await["index"]["detail"], "matches the messages");
     run.stop().await;
     assert_eq!(b.door.requests().len(), 2);
+}
+
+/// The places of the Containerfile, with `bwrap` in place of a container engine.
+#[tokio::test]
+#[ignore = "needs bwrap and BRIDGE, a static program"]
+async fn the_layout_of_the_container() {
+    assert!(std::env::var_os("BRIDGE").is_some(), "BRIDGE");
+    let mut b = Bench::new().await;
+    for dir in ["data", "keys", "secrets", "backup"] {
+        fs::create_dir(b.path(dir)).expect("dir");
+        fs::set_permissions(b.path(dir), fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    for secret in ["token", "api-key"] {
+        fs::copy(b.path(secret), b.path("secrets").join(secret)).expect("copy");
+    }
+    b.write("config.toml", &format!(
+        "door = \"{}\"\ntelegram = \"{}\"\ntor = \"off\"\ndata_dir = \"/var/lib/molt-bridge\"\n\
+         key_file = \"/var/lib/molt-bridge-key/store.key\"\nmarker_file = \"/var/lib/molt-bridge-key/marker\"\n\
+         [limits]\nper_minute = {MANY}\nper_hour = {MANY}\npolls_per_minute = {MANY}",
+        b.door.origin(), b.telegram.origin(),
+    ));
+    let (bridge, dir) = (b.program.display().to_string(), b.tmp.path().display().to_string());
+    let engine = |mounts: &str| format!(
+        "#!/bin/sh\nshift 2\nexec bwrap --unshare-all --share-net --uid 65532 --gid 65532 --clearenv --as-pid-1 --die-with-parent \\\n\
+         --ro-bind '{bridge}' /usr/local/bin/molt-bridge --ro-bind '{dir}/config.toml' /etc/molt-bridge/config.toml --ro-bind '{dir}/secrets' /secrets --bind '{dir}/backup' /backup \\\n\
+         {mounts} --remount-ro / /usr/local/bin/molt-bridge \"$@\"\n",
+    );
+    let (data, keys) = (format!("--bind '{dir}/data' /var/lib/molt-bridge"), format!("--bind '{dir}/keys' /var/lib/molt-bridge-key"));
+    let (script, setup) = (b.path("engine"), ["setup", "--token-file", "/secrets/token", "--api-key-file", "/secrets/api-key"]);
+    let write = |mounts: &str| {
+        fs::write(&script, engine(mounts)).expect("script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("mode");
+    };
+    b.program = script.clone();
+
+    // a mount that was forgotten
+    for mounts in [&data, &keys] {
+        write(mounts);
+        let out = b.call(&setup, "").await;
+        assert!(!out.status.success() && text(&out).contains("Read-only file system"), "{}", text(&out));
+        assert_eq!(fs::read_dir(b.path("data")).expect("dir").count(), 0);
+        for f in fs::read_dir(b.path("keys")).expect("dir") {
+            fs::remove_file(f.expect("entry").path()).expect("remove");
+        }
+    }
+    write(&format!("{data} {keys}"));
+    b.good(&setup).await;
+    b.good(&["doctor"]).await;
+    let mut run = b.start("run.log").await;
+    b.admit().await;
+    b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    assert!(b.path("data/bridge.redb").exists() && b.path("keys/store.key").exists() && b.path("keys/marker").exists());
+
+    // the first process of its namespace gets no default for a signal
+    let bwrap = run.child.id();
+    let inner = fs::read_to_string(format!("/proc/{bwrap}/task/{bwrap}/children")).expect("children");
+    let inner = Pid::from_raw(inner.trim().parse().expect("one child")).expect("pid");
+    kill_process(inner, Signal::TERM).expect("signal");
+    assert_eq!(run.code(Duration::from_secs(5)).await, 0, "{}", run.log());
+    let mut run = b.start("again.log").await;
+    b.until_status("still open", |s| s["messages"]["open"] == 1).await;
+    b.good(&["status"]).await;
+    // --die-with-parent takes the bridge along
+    run.child.kill().expect("kill");
+    run.child.wait().expect("wait");
+
+    b.good(&["backup", "/backup/one"]).await;
+    b.good(&["restore", "/backup/one", "--verify", "--key-file", "/var/lib/molt-bridge-key/store.key"]).await;
+    fs::rename(b.path("keys/marker"), b.path("marker")).expect("rename");
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+    fs::rename(b.path("marker"), b.path("keys/marker")).expect("rename");
+    fs::rename(b.path("keys/store.key"), b.path("store.key")).expect("rename");
+    b.bad(&["run"], 2, "key file is missing").await;
+    fs::rename(b.path("store.key"), b.path("keys/store.key")).expect("rename");
+    fs::rename(b.path("data/bridge.redb"), b.path("lost")).expect("rename");
+    b.good(&["restore", "/backup/one"]).await;
+    let _run = b.start("restored.log").await;
+    b.until_status("still open", |s| s["messages"]["open"] == 1).await;
 }
 
 struct Unit(&'static str, PathBuf);

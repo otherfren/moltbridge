@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::watch;
 
 use super::commands::Bridge;
@@ -89,7 +89,29 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
     ended
 }
 
+/// Asks to end, also as the first process of a container, which gets no default for a signal.
+struct Signals(Signal, Signal);
+
+impl Signals {
+    fn new() -> Done<Signals> {
+        match [SignalKind::terminate(), SignalKind::interrupt()].map(signal) {
+            [Ok(term), Ok(int)] => Ok(Signals(term, int)),
+            _ => Err(Fail::new("no signal handler")),
+        }
+    }
+
+    async fn ended(&mut self) {
+        tokio::select! { _ = self.0.recv() => {}, _ = self.1.recv() => {} }
+    }
+}
+
 fn run_once(config: Config, accept_restored: bool) -> Done<()> {
+    block_on(open_and_serve(config, accept_restored))?
+}
+
+async fn open_and_serve(config: Config, accept_restored: bool) -> Done<()> {
+    // before the store: making its index takes a while
+    let mut signals = Signals::new()?;
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
@@ -106,7 +128,12 @@ fn run_once(config: Config, accept_restored: bool) -> Done<()> {
     }
 
     let bridge = Arc::new(bridge(config, store, bot)?);
-    block_on(serve(bridge, marker))?
+    // the runtime sees a signal only once it waits
+    if tokio::time::timeout(Duration::from_millis(1), signals.ended()).await.is_ok() {
+        log::info("stopped").write();
+        return Ok(());
+    }
+    serve(bridge, marker, signals).await
 }
 
 pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Bridge> {
@@ -128,9 +155,7 @@ pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Brid
     })
 }
 
-async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
-    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
-    let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+async fn serve(b: Arc<Bridge>, marker: Marker, mut signals: Signals) -> Done<()> {
     let socket = socket::Socket::bind(&b.config.socket).await?;
     b.storage();
     log::info("ready")
@@ -152,7 +177,7 @@ async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     });
     let ended = tokio::select! {
         ended = &mut all => ended.map_err(Fail::from),
-        _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+        () = signals.ended() => {
             log::info("stopping").write();
             stop.send_replace(true);
             match tokio::time::timeout(STOP_MAX, &mut all).await {
