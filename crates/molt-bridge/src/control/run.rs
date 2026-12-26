@@ -1,8 +1,9 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::watch;
 
 use super::commands::Bridge;
@@ -20,6 +21,9 @@ use crate::{consulate, telegram};
 /// Above the grace that answers on their way get. The service file allows more.
 const STOP_MAX: Duration = Duration::from_secs(25);
 
+/// Between two lines about the index being made.
+const PROGRESS: Duration = Duration::from_secs(5);
+
 /// Between looks at a full disk.
 const FULL: Duration = Duration::from_secs(10);
 
@@ -30,11 +34,37 @@ pub(super) fn restored() -> Fail {
     )
 }
 
+fn indexing(now: Instant, next: &mut Instant, done: u64, total: u64) -> Option<log::Line> {
+    if now < *next {
+        return None;
+    }
+    *next = now + PROGRESS;
+    Some(log::info("making_index").with("done", done).with("total", total))
+}
+
 /// `None` before the setup.
 pub(super) fn open(config: &Config) -> Done<Option<Store>> {
-    match Store::open(&config.data_dir, &config.key_file) {
+    open_unless(config, &AtomicBool::new(false))
+}
+
+/// Also `None` if `stop` cut the making of the index short.
+fn open_unless(config: &Config, stop: &AtomicBool) -> Done<Option<Store>> {
+    let mut next = Instant::now() + PROGRESS;
+    let mut reached = (0, 0);
+    let mut progress = |done, total| {
+        if let Some(line) = indexing(Instant::now(), &mut next, done, total) {
+            line.write();
+        }
+        reached = (done, total);
+        !stop.load(Ordering::Relaxed)
+    };
+    match Store::open_with(&config.data_dir, &config.key_file, &mut progress) {
         Ok(store) => Ok(Some(store)),
         Err(store::Error::Missing) => Ok(None),
+        Err(store::Error::Stopped) => {
+            log::info("making_index_stopped").with("done", reached.0).with("total", reached.1).write();
+            Ok(None)
+        }
         Err(store::Error::Io(_)) if !config.key_file.exists() => {
             Err(missing_key())
         }
@@ -75,22 +105,81 @@ pub(super) fn unfinished() -> Fail {
     Fail::operator("The setup is not finished: run setup again.")
 }
 
-pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
-    let places = [Some(config.data_dir.clone()), config.marker_file.parent().map(Into::into)];
-    let free = || places.iter().flatten().filter_map(|p| super::storage::disk(p)).map(|(free, _)| free).min();
-    let ended = run_once(config, accept_restored);
-    if let Err(Fail { code: super::FAILED, text }) = &ended {
-        // systemd gives up after a few quick restarts
-        if free().is_some_and(super::storage::is_full) {
-            log::alert("disk_full").with("error", text.replace('\n', " ")).write();
-            let _ = unless_ended(super::storage::room(free, FULL));
-        }
-    }
-    ended
+pub(super) fn run(load: impl FnOnce() -> Done<Config>, accept_restored: bool) -> Done<()> {
+    block_on(async {
+        // the first process of a container gets no default for a signal: what comes before this is lost
+        let mut signals = Signals::new()?;
+        let config = load()?;
+        let places = [Some(config.data_dir.clone()), config.marker_file.parent().map(Into::into)];
+        let free = || places.iter().flatten().filter_map(|p| super::storage::disk(p)).map(|(free, _)| free).min();
+        let ended = open_and_serve(config, accept_restored, &mut signals).await;
+        await_room(&ended, &mut signals, free, FULL).await;
+        ended
+    })?
 }
 
-fn run_once(config: Config, accept_restored: bool) -> Done<()> {
-    let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
+/// On a full disk, as systemd gives up after a few quick restarts.
+async fn await_room(ended: &Done<()>, signals: &mut Signals, free: impl Fn() -> Option<u64>, pause: Duration) {
+    let Err(Fail { code: super::FAILED, text }) = ended else { return };
+    if signals.asked || !free().is_some_and(super::storage::is_full) {
+        return;
+    }
+    log::alert("disk_full").with("error", text.replace('\n', " ")).write();
+    tokio::select! {
+        () = signals.ended() => {}
+        () = super::storage::room(free, pause) => {}
+    }
+}
+
+/// What asks the bridge to end.
+pub(super) struct Signals {
+    term: Signal,
+    int: Signal,
+    asked: bool,
+}
+
+impl Signals {
+    fn new() -> Done<Signals> {
+        match [SignalKind::terminate(), SignalKind::interrupt()].map(signal) {
+            [Ok(term), Ok(int)] => Ok(Signals { term, int, asked: false }),
+            _ => Err(Fail::new("no signal handler")),
+        }
+    }
+
+    pub(super) async fn ended(&mut self) {
+        tokio::select! { _ = self.term.recv() => {}, _ = self.int.recv() => {} }
+        self.asked = true;
+    }
+
+    /// The runtime sees a signal only once it waits.
+    pub(super) async fn asked_by_now(&mut self) -> bool {
+        self.asked || tokio::time::timeout(Duration::from_millis(1), self.ended()).await.is_ok()
+    }
+}
+
+/// `work` on another thread, as the runtime hears no signal while its own is busy. It is told of a stop and ends itself.
+async fn heard<T: Send + 'static>(signals: &mut Signals, work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> T {
+    let stop = Arc::new(AtomicBool::new(signals.asked_by_now().await));
+    let told = stop.clone();
+    let mut working = tokio::task::spawn_blocking(move || work(&told));
+    let done = tokio::select! {
+        biased;
+        () = signals.ended() => {
+            stop.store(true, Ordering::Relaxed);
+            working.await
+        }
+        done = &mut working => done,
+    };
+    done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Signals) -> Done<()> {
+    let places = config.clone();
+    let store = match heard(signals, move |stop| open_unless(&places, stop)).await? {
+        Some(store) => store,
+        None if signals.asked => return Ok(()),
+        None => return Err(Fail::operator("No bridge here yet: run setup first.")),
+    };
     let marker = Marker::new(&config.marker_file)?;
     let bot = if store.is_bridge() {
         None
@@ -112,10 +201,18 @@ fn run_once(config: Config, accept_restored: bool) -> Done<()> {
 
     let Some(bot) = bot else {
         let machine = Arc::new(super::mode::machine(config, store)?);
-        return block_on(super::mode::serve(machine, marker))?;
+        if signals.asked_by_now().await {
+            log::info("stopped").write();
+            return Ok(());
+        }
+        return super::mode::serve(machine, marker, signals).await;
     };
     let bridge = Arc::new(bridge(config, store, bot)?);
-    block_on(serve(bridge, marker))?
+    if signals.asked_by_now().await {
+        log::info("stopped").write();
+        return Ok(());
+    }
+    serve(bridge, marker, signals).await
 }
 
 pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Bridge> {
@@ -137,9 +234,7 @@ pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Brid
     })
 }
 
-async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
-    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
-    let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+async fn serve(b: Arc<Bridge>, marker: Marker, signals: &mut Signals) -> Done<()> {
     let socket = socket::Socket::bind(&b.config.socket).await?;
     b.storage();
     log::info("ready")
@@ -161,7 +256,7 @@ async fn serve(b: Arc<Bridge>, marker: Marker) -> Done<()> {
     });
     let ended = tokio::select! {
         ended = &mut all => ended.map_err(Fail::from),
-        _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+        () = signals.ended() => {
             log::info("stopping").write();
             stop.send_replace(true);
             match tokio::time::timeout(STOP_MAX, &mut all).await {

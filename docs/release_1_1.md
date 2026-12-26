@@ -18,7 +18,7 @@ Status: PREPARED, not published. The version number, the build and the publicati
 
 - Beside MoltRepublic up to v0.2.1 `invite` is refused, as that node cannot say whether it withholds unchecked text, and
   `doctor` ends with 2. Customers already in go on. `invite --unproven` makes one invitation all the same.
-- The first start reads the whole store once. That took 10 to 26 seconds at 1 GB on a busy machine.
+- The first start after the update can take some minutes with a very large store.
 - A normal start no longer checks every page for damage. `backup` does.
 - Install the new service file too.
 
@@ -28,8 +28,11 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 
 | | How | Result |
 |---|---|---|
+| Same bytes | `scripts/build-release.sh` in two directories, each with its own cargo home | the same checksum |
+| The release program itself | all 72 tests of `operator`, with `BRIDGE` naming it | passed, the next two among them |
 | Service file | `the_service_outlasts_an_outage_and_stays_down_on_damage`, under `systemctl --user` | passed; the parts only root can do are not covered |
-| Upgrade, going back, upgrade again, with a kill | `an_older_program_and_back`, program of `f603ff0` | passed |
+| Upgrade, going back, upgrade again, with a kill | `an_older_program_and_back`, release build of `f603ff0` | passed |
+| [The setup guide](setup_telegram.md), steps 3 to 5, then `backup` and `restore --verify` | its commands in a namespace of `bwrap`, with a made-up Telegram and DAO | passed. Not covered: steps 1 and 2, `useradd`, the owner of the two directories, `sudo -u`, `systemctl enable` as root, the prompt of `setup` (read from stdin), Tor |
 | Real nodes | all eight tests of [Real nodes](development.md#real-nodes) | passed, see [Recorded runs](development.md#recorded-runs) |
 
 | Away | Shown | Backlog and recovery |
@@ -49,7 +52,10 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 4. Version number, build, checksums, signature and publication.
 
 ```sh
-cargo build --release --locked -p molt-bridge
-(cd target/release && sha256sum molt-bridge > molt-bridge.sha256)
-sha256sum -c molt-bridge.sha256   # where it is installed
+scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed, and SHA256SUMS
+(cd dist && sha256sum -c SHA256SUMS)
 ```
+
+The same commit gives the same bytes wherever the checkout and cargo's home lie. The programs are static and linked by the
+toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc; more in [Platforms](development.md#platforms). A plain `cargo build` writes the path of
+cargo's home into the program. Tried on one machine only.

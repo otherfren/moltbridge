@@ -279,6 +279,9 @@ fn export(config: &Config, file: &Path) -> Done<serde_json::Value> {
 }
 
 fn act(cli: Cli) -> Done<String> {
+    if let Command::Run { accept_restored_state } = cli.command {
+        return run::run(|| Config::load(&cli.config), accept_restored_state).map(|()| String::new());
+    }
     let config = Config::load(&cli.config)?;
     if let Command::Backup { file } | Command::Export { file: Some(file), .. } = &cli.command {
         let path = real(file);
@@ -288,7 +291,7 @@ fn act(cli: Cli) -> Done<String> {
     }
     let mut target = None;
     let request = match cli.command {
-        Command::Doctor { .. } | Command::Switch { check: true, .. } => unreachable!(),
+        Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } => unreachable!(),
         Command::Switch { check: false, api_key_file } => {
             let done = super::mode::switch(&config, api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck {}, &done) });
@@ -323,7 +326,6 @@ fn act(cli: Cli) -> Done<String> {
             let report = backup::restore(&config.data_dir, key, &file, verify).map_err(backup_failed)?;
             return Ok(show::backup(report, marked, !verify, cli.json));
         }
-        Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Identity => Request::Identity {},
         Command::Status => Request::Status {},
         Command::Invite { valid, unproven } => Request::Invite { seconds: valid, unproven },
