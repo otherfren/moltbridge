@@ -1,7 +1,7 @@
 # Stage 1: one Telegram bot
 
 Status: BUILT, decided 2026-12-24, all seven steps, tried with the real Telegram. Implements the first part of
-[MoltBridge](01_moltbridge.md). Setup: [setup_telegram.md](setup_telegram.md). Customers are connected only once the
+[MoltBridge](../01_moltbridge.md). Setup: [setup_telegram.md](../setup_telegram.md). Customers are connected only once the
 pre-check in MoltRepublic (`docs/13_client_text_precheck.md` there) works.
 
 ## Scope

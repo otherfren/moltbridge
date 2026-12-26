@@ -1,8 +1,8 @@
 # Stage 1.1: operating one Telegram bot
 
-Status: DESIGN, being built. Covers section 2 of the [roadmap](03_roadmap.md); the rules of
-[stage 1](02_stage_1_telegram.md) stay as they are. A part counts as built once its box in the
-roadmap is ticked.
+Status: BUILT 2026-12-26, not yet released. Covers the [roadmap of stage 1.1](03_roadmap_stage_1_1.md); the rules of
+[stage 1](02_stage_1_telegram.md) stay as they are.
+What is left: [release list](../release_1_1.md).
 
 No change here alters a stored record or the schema number. So any build of stage 1 opens the
 store again, and going back means installing the older binary. The [index](#index) is extra: an

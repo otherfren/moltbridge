@@ -2,9 +2,10 @@
 
 - [Architecture and implementation plan](01_moltbridge.md): the whole of MoltBridge, most of it
   not built yet, with the changes it needs in MoltRepublic
-- [Stage 1](02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
-- [Stage 1.1](04_stage_1_1.md): what its operation gets next, as designed
-- [Roadmap](03_roadmap.md): what comes after stage 1, and what is done
+- [Stage 1](archive/02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
+- [Stage 1.1](archive/04_stage_1_1.md): how its operation works, as designed
+- [Roadmap](03_roadmap.md): what is not done yet
+- [Archive](archive/): finished plans
 
 MoltBridge and MoltRepublic release independently. They share the versioned Consulate API.
 The regular suite uses a fake Telegram and a fake door. It needs loopback and Unix sockets.
