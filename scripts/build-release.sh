@@ -5,24 +5,31 @@
 # wherever checkout, cargo and rustup lie. dist/ is also the context of the Containerfile.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+[ $# -eq 0 ] || { echo "usage: scripts/build-release.sh" >&2; exit 2; }
+unset CDPATH CARGO_BUILD_TARGET CARGO_INCREMENTAL
+for v in $(compgen -e CARGO_PROFILE_RELEASE_); do unset "$v"; done
+# cargo hands its home on as it is named, so name it by its real path
+mkdir -p "${CARGO_HOME:=$HOME/.cargo}"
+CARGO_HOME="$(cd "$CARGO_HOME" && pwd -P)"
+export CARGO_HOME
+cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 export LC_ALL=C TZ=UTC
 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
 export SOURCE_DATE_EPOCH
 sysroot="$(rustc --print sysroot)"
 remap=(
   "--remap-path-prefix=$PWD=/build"
-  "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo"
+  "--remap-path-prefix=$CARGO_HOME/registry/src=/cargo"
   "--remap-path-prefix=$sysroot=/rust"
 )
-# takes the place of any RUSTFLAGS of the caller
+# replaces RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and the rustflags of cargo's config
 CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${remap[*]}")"
 export CARGO_ENCODED_RUSTFLAGS
 
+rm -rf dist target/*-unknown-linux-musl/release/molt-bridge
 cargo build --release --locked -p molt-bridge --target-dir target \
   --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
 
-rm -rf dist
 # owner and mode a new named volume takes over
 mkdir -p dist/state/molt-bridge dist/state/molt-bridge-key
 chmod 700 dist/state/*
