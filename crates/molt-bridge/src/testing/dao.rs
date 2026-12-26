@@ -420,20 +420,23 @@ impl Dao for FakeDao {
                     }).collect(),
                 }
             }).collect();
-            Ok(Bots { rid: s.rid.clone(), bots })
+            Ok(Bots { rid: s.rid.clone(), polls_per_min: 60, checks_per_min: 600, bots })
         })
     }
 
-    async fn customers(&self, bot: &str, after: &str) -> Result<Vec<CustomerRow>, Error> {
+    async fn customers(&self, bot: &str, after: &str) -> Result<Page<CustomerRow>, Error> {
         self.call(Call::Customers, |s| {
             s.own(bot)?;
             let after = if s.repeat_page { "" } else { after };
             let rows = s.customers.iter().filter(|(id, c)| c.bot == bot && id.as_str() > after && c.out <= s.gate);
-            Ok(rows.take(PAGE_MAX).map(|(id, c)| CustomerRow {
+            let mut rows = rows.map(|(id, c)| CustomerRow {
                 customer: id.clone(), context_id: c.context.clone(),
                 context: c.contact.as_ref().map(|c| c.context.clone()), generation: c.gen, state: c.state,
                 held_until: c.hold.filter(|t| *t > s.now),
-            }).collect())
+            });
+            let page: Vec<_> = rows.by_ref().take(PAGE_MAX).collect();
+            let next = rows.next().and(page.last()).map(|c| c.customer.clone());
+            Ok(Page { rows: page, next })
         })
     }
 
@@ -504,17 +507,21 @@ impl Dao for FakeDao {
         })
     }
 
-    async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Vec<ActionRow>, Error> {
+    async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Page<ActionRow>, Error> {
         self.call(Call::Actions, |s| {
             s.own(bot)?;
             let mut rows: Vec<_> = s.replies.iter().filter(|r| r.visible(s.gate) && s.customers[&r.customer].bot == bot)
                 .collect();
             rows.sort_by_key(|r| (&r.customer, r.until.is_some()));
             let from = after.and_then(|id| rows.iter().position(|r| r.id == id)).map_or(0, |i| i + 1);
-            Ok(rows.into_iter().skip(from).filter_map(|r| {
+            let mut rows = rows.into_iter().skip(from).filter_map(|r| {
                 let v = s.delivery(r, s.now);
-                (!s.closed(&v)).then_some(ActionRow { action: v.action, customer: v.customer, state: v.state })
-            }).take(PAGE_MAX).collect())
+                let stop = s.stop(r, &v);
+                (!s.closed(&v)).then_some(ActionRow { action: v.action, customer: v.customer, state: v.state, stop, answers: v.answers })
+            });
+            let page: Vec<_> = rows.by_ref().take(PAGE_MAX).collect();
+            let next = rows.next().and(page.last()).map(|a| a.action.clone());
+            Ok(Page { rows: page, next })
         })
     }
 
@@ -795,7 +802,7 @@ impl State {
         };
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
-            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![],
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![], answers: vec![],
         }
     }
 

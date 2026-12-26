@@ -17,6 +17,12 @@ pub(super) struct Delivery {
     since: Option<u64>,
     stopped: Option<String>,
     ended: bool,
+    /// Under a stop that never goes away: nothing more is sent.
+    #[serde(default)]
+    over: bool,
+    /// The DAO has a `begun` of this reply.
+    #[serde(default)]
+    known: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,9 +135,15 @@ impl Delivery {
         self.parts.iter().any(|p| p.mark == Mark::Sending)
     }
 
-    /// Under a lasting stop a begun reply is ended, after what is still to be told of it.
+    /// A lasting stop was heard of: no part is sent any more, and a reply the DAO holds as begun is ended.
     fn give_up(&mut self, tx: &Tx, b: &Bridge, at: u64) -> Result<()> {
-        if self.ended || self.stopped.is_some() || self.stored == 0 || self.sending() { return Ok(()); }
+        self.over = true;
+        self.settle(tx, b, at)
+    }
+
+    /// The end follows what is still to be told, once no part is under way.
+    fn settle(&mut self, tx: &Tx, b: &Bridge, at: u64) -> Result<()> {
+        if !self.over || self.ended || self.stopped.is_some() || !self.known || self.sending() { return Ok(()); }
         let p: Option<Person> = tx.get(Table::People, self.customer.as_bytes())?;
         let left = p.and_then(|p| p.contact).is_some_and(|c| !c.reachable);
         self.ended = true;
@@ -178,12 +190,14 @@ impl Store {
             }
             let doubt = v.state == D::Uncertain;
             let conflict = v.stop == Some(Stop::Contradicts);
-            if doubt && !conflict && v.stop != Some(Stop::Uncertain) { return Err(ORDER); }
-            if !doubt { ready(tx, b, v, at)?; }
+            // begun at the DAO and never to go on: taken only to be ended
+            let over = lasting(v.stop) && v.parts.is_some();
+            if doubt && !conflict && !over && v.stop != Some(Stop::Uncertain) { return Err(ORDER); }
+            if !doubt && !over { ready(tx, b, v, at)?; }
             let texts = v.text.as_ref().map(|t| split(t.expose())).unwrap_or_default();
             let mut digests: Vec<_> = texts.iter().map(|t| digest(t)).collect();
             if let Some(parts) = &v.parts {
-                if doubt && v.text.is_none() {
+                if (doubt || over) && v.text.is_none() {
                     digests.clone_from(parts);
                 } else if parts != &digests {
                     return Err(Error::Illegal("parts differ - check delivery"));
@@ -198,20 +212,20 @@ impl Store {
             if !(1..=1024).contains(&digests.len()) || n > digests.len()
                 || v.results.keys().copied().ne(0..n as u32)
                 || ((!doubt || v.next.is_some()) && v.next != next)
-                || (reported && !doubt) || (doubt && !reported && !conflict)
+                || (reported && !doubt) || (doubt && !reported && !conflict && !over)
             {
                 return Err(ORDER);
             }
             let mut d = Delivery {
                 action: v.action.clone(), customer: v.customer.clone(), gen: v.gen, ended: false,
                 parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None,
-                stopped: conflict.then(|| "contradicts".into()),
+                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(),
             };
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark });
             }
-            if tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
+            if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
                     && other.head().is_some_and(|r| matches!(r.step, Step::Begun { .. })))))
             {
@@ -224,6 +238,7 @@ impl Store {
                 d.parts.get_mut(n).ok_or(ORDER)?.mark = Mark::Uncertain;
                 d.report(b, Step::Uncertain { part: n as u32, reason: Private::new("store lost") }, at)?;
             }
+            if over { d.give_up(tx, b, at)?; }
             if !d.valid(b) { return Err(ORDER); }
             d.save(tx)
         })
@@ -236,6 +251,8 @@ impl Store {
             let cancelling = d.head().is_some_and(|r| matches!(r.step, Step::Cancelled));
             let ended = matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
             if (d.stopped.is_some() || cancelling) && (ended || v.stop == Some(Stop::Ended)) {
+                // a node that has not heard of `begun` yet cannot call it ended
+                if v.parts.is_none() && d.known { return Ok(()); }
                 return tx.remove(Table::Deliveries, d.action.as_bytes());
             }
             if lasting(v.stop) {
@@ -280,7 +297,7 @@ impl Store {
                 return Err(ORDER);
             }
             d.take_results(v)?;
-            if d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
+            if d.over || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
                 .any(|other| other.customer == d.customer && other.stopped.is_some())
             {
                 return Err(ORDER);
@@ -306,16 +323,18 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
             d.result(b, step, at, Mark::Sending)?;
+            d.settle(tx, b, at)?;
             d.save(tx)
         })
     }
 
     /// The messenger refused it for now and surely did not send it.
-    pub fn part_not_sent(&self, action: &str, part: u32) -> Result<()> {
-        self.change_bridge(|tx, _| {
+    pub fn part_not_sent(&self, action: &str, part: u32, at: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
             let p = d.parts.get_mut(part as usize).filter(|p| p.mark == Mark::Sending).ok_or(ORDER)?;
             p.mark = Mark::Waiting;
+            d.settle(tx, b, at)?;
             d.save(tx)
         })
     }
@@ -422,11 +441,14 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
+            // a word of tomorrow: not stored yet, asked again
+            if told.result == ReportResult::Unknown { return Ok(false); }
             d.next += 1;
             if d.next > d.stored {
                 d.stored = d.next;
                 d.since = None;
             }
+            d.known = true;
             let idle = d.head().is_none() && !d.sending();
             if told.result == ReportResult::Contradicts && matches!(report.step, Step::Begun { .. }) {
                 d.stopped = Some("contradicts".into());
@@ -434,7 +456,7 @@ impl Store {
             } else if idle && d.ended {
                 tx.remove(Table::Deliveries, d.action.as_bytes())?;
                 return Ok(true);
-            } else if idle && lasting(told.stop) {
+            } else if lasting(told.stop) {
                 d.give_up(tx, b, at)?;
             }
             d.save(tx)?;

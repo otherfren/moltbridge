@@ -268,7 +268,7 @@ fn view() -> ActionView {
     ActionView {
         action: RID.into(), bot: BOT.into(), customer: row(CHAT).customer, gen: 1, state: D::Waiting,
         until: Some(9000), stop: None, next: None, parts: None, results: Default::default(),
-        contradicted: false, text: Some(Private::new("x".repeat(8193))), files: vec![],
+        contradicted: false, text: Some(Private::new("x".repeat(8193))), files: vec![], answers: vec![],
     }
 }
 
@@ -718,9 +718,9 @@ async fn a_part_refused_for_now_goes_again_and_only_while_it_was_sending() {
     let Step::Begun { parts } = due(&s).reports.remove(0).step else { panic!("begun") };
     ack(&s);
     (v.parts, v.next, v.state) = (Some(parts), Some(0), D::Begun);
-    assert!(matches!(s.part_not_sent(RID, 0), Err(Error::Illegal(_))));
+    assert!(matches!(s.part_not_sent(RID, 0, 0), Err(Error::Illegal(_))));
     s.send_part(&v, 0, 2).expect("first try");
-    s.part_not_sent(RID, 0).expect("later");
+    s.part_not_sent(RID, 0, 0).expect("later");
     drop(s);
     let s = p.open();
     assert!(due(&s).reports.is_empty(), "no doubt after a restart");
@@ -917,7 +917,7 @@ async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result()
         let s = place.open();
         if !after { s.begin_delivery(&v, 1202).expect("take over"); }
         assert!(s.send_part(&v, 0, 1203).is_err());
-        assert!(s.part_not_sent(&id, 0).is_err());
+        assert!(s.part_not_sent(&id, 0, 0).is_err());
         assert!(due(&s).reports.is_empty() && due(&s).uncertain == [(id.clone(), 0)]);
         old.part_result(&id, accepted(0), 1202).expect("late result");
         let acceptance = || d.report(signed(&old, due(&old).reports.remove(0)));
@@ -940,7 +940,7 @@ async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result()
         let v = d.action(&id).await.expect("settled");
         s.send_part(&v, 2, 1206).expect("next");
         assert!(due(&s).uncertain.is_empty());
-        s.part_not_sent(&id, 2).expect("retry");
+        s.part_not_sent(&id, 2, 0).expect("retry");
         drop(s);
         let s = place.open();
         let v = ActionView { text: None, ..v };
@@ -1130,7 +1130,8 @@ async fn refusal_table() {
     use No::*;
     use Stop::*;
     let mut cases = vec![NoBridge, NotSynced, Busy, NotYourBot, Machine, Malformed { why: Private::new("fiction") },
-        NotFound, Conflict, OpReused, WrongGen { gen: 2 }, Ahead, UnknownCustomer, NotBegun, PartBefore { part: 2 }];
+        NotFound, Conflict, OpReused, WrongGen { gen: 2 }, Ahead, UnknownCustomer, NotBegun, PartBefore { part: 2 },
+        InvalidKey, Forbidden, RateLimited, TooLarge, BadRequest, Other { status: 409 }];
     cases.extend([Waits, Displaced, Held { until: 1 }, Paused, GenerationOver, Earlier, Uncertain, Contradicts, Ended, Unknown]
         .map(|stop| Stopped { stop }));
     for no in cases {
@@ -1156,7 +1157,8 @@ async fn refusal_table() {
             }
             NotBegun => assert!(matches!(head(&s).step, Step::Begun { .. })),
             PartBefore { .. } | NotFound | NoBridge | NotSynced | Busy | Machine | NotYourBot | OpReused | WrongGen { .. }
-            | Ahead | UnknownCustomer | Stopped { stop: Waits | Held { .. } | Paused | Earlier | Uncertain | Contradicts | Unknown } => {
+            | Ahead | UnknownCustomer | InvalidKey | Forbidden | RateLimited | TooLarge | BadRequest | Other { .. }
+            | Stopped { stop: Waits | Held { .. } | Paused | Earlier | Uncertain | Contradicts | Unknown } => {
                 assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
             }
         }
@@ -1617,4 +1619,81 @@ async fn a_stop_that_passes_ends_nothing() {
     }
     a.advance(600);
     s.send_part(&a.action(&id).await.expect("free"), 0, 1900).expect("send");
+}
+
+#[tokio::test]
+async fn a_lasting_stop_is_kept_while_a_part_is_under_way() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let behind = a.node();
+    s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+    a.block(&row(CHAT).customer);
+    s.delivery_results(&a.action(&id).await.expect("stopped"), 1202).expect("view");
+    s.part_not_sent(&id, 0, 1203).expect("not sent");
+    assert!(s.send_part(&behind.action(&id).await.expect("stale"), 0, 1204).is_err());
+    assert!(matches!(head(&s).step, Step::Cancelled));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_lasting_stop_is_kept_while_reports_are_repeated() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_part(&v, 0, 1201).expect("send");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    assert!(!s.report_refused(&head(&s), &No::NotBegun, 1203).expect("behind"));
+    let stop = ReportTold { result: R::Duplicate, stop: Some(Stop::GenerationOver) };
+    s.report_answer(&head(&s), stop, 1204).expect("begun again");
+    assert!(matches!(head(&s).step, Step::Accepted { part: 0, .. }));
+    s.report_answer(&head(&s), told(R::Stored), 1205).expect("result");
+    assert!(matches!(head(&s).step, Step::Cancelled));
+    let next = ActionView { next: Some(1), results: [(0, b::PartResult::Accepted { reference: "10".into() })].into(), ..v };
+    assert!(s.send_part(&next, 1, 1206).is_err());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_lasting_stop_ends_a_reply_another_machine_began() {
+    let doubt = |stop| ActionView {
+        state: D::Uncertain, stop: Some(stop), text: None, parts: Some(vec![RID.into()]),
+        results: [(0, b::PartResult::Uncertain { reason: Private::new("") })].into(), ..view()
+    };
+    for known in [true, false] {
+        let p = Place::new();
+        let (s, _) = setup(&p).await;
+        if known {
+            s.begin_delivery(&doubt(Stop::Uncertain), 1).expect("take over");
+            s.delivery_results(&doubt(Stop::GenerationOver), 2).expect("view");
+        } else {
+            s.begin_delivery(&doubt(Stop::Displaced), 2).expect("take over to end it");
+        }
+        drop(s);
+        let s = p.open();
+        assert!(matches!(head(&s).step, Step::Cancelled) && due(&s).uncertain.is_empty(), "known {known}");
+        s.report_answer(&head(&s), ReportTold { result: R::Stored, stop: Some(Stop::Ended) }, 3).expect("end");
+        assert!(raw_get(&s, Table::Deliveries).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_knows_no_begun_ends_no_reply() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    a.block(&row(CHAT).customer);
+    let v = a.action(&id).await.expect("stopped");
+    s.delivery_results(&v, 1300).expect("view");
+    let behind = ActionView {
+        state: D::Waiting, stop: Some(Stop::Ended), parts: None, next: None, results: Default::default(), text: None, ..v
+    };
+    let _ = s.delivery_results(&behind, 1301);
+    assert!(matches!(head(&s).step, Step::Cancelled));
+    tell(&s, &a).await;
+    assert!(raw_get(&s, Table::Deliveries).is_empty() && !a.broken());
 }

@@ -243,8 +243,8 @@ impl Report {
                 Ok(page) => page,
                 Err(e) => return self.stop(failed(e)),
             };
-            if page.is_empty() { break; }
-            for row in page {
+            let last = page.next.is_none() || page.is_empty();
+            for row in page.rows {
                 if row.customer <= after { return self.stop(Fail::new("customer page did not advance")); }
                 after = row.customer;
                 if matches!(row.state, C::Ended | C::Unknown) { continue; }
@@ -255,6 +255,7 @@ impl Report {
                     _ => {}
                 }
             }
+            if last { break; }
         }
         let missing = local.len();
         let detail = format!(

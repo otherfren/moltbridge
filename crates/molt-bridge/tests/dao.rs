@@ -143,7 +143,7 @@ async fn only_the_named_bridge_and_machine() {
     assert!(matches!(d.bots().await, Err(Refused(No::NoBridge))));
     let second = "00000000000000bb";
     d.bot(second, "43", SECRET, "mine", &key(2).public());
-    let Bots { rid, bots } = d.bots().await.expect("own bots");
+    let Bots { rid, bots, .. } = d.bots().await.expect("own bots");
     assert_eq!(rid, "a".repeat(64));
     assert_eq!(bots.len(), 1);
     assert!(bots[0].bot == second && bots[0].pk == key(2).public() && bots[0].secret.is_some());
@@ -327,7 +327,7 @@ async fn customers_page_by_id_and_actions_by_customer_then_block() {
     let last = d.customers(BOT, &rows[99].customer).await.expect("second page");
     assert!(last.len() == 1 && last[0].customer > rows[99].customer);
     let mut ids = Vec::new();
-    for row in rows.iter().chain(&last).rev() {
+    for row in rows.iter().chain(last.iter()).rev() {
         ids.push(d.reply(&row.customer, "answer", 2000));
     }
     d.advance(600);

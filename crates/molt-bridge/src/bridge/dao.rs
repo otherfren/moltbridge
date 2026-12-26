@@ -26,6 +26,19 @@ pub enum Error {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BridgeRefusal {
+    #[error("invalid_key")]
+    InvalidKey,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("rate_limited")]
+    RateLimited,
+    #[error("too_large")]
+    TooLarge,
+    #[error("bad_request")]
+    BadRequest,
+    /// A word this version does not know, taken by its status.
+    #[error("other")]
+    Other { status: u16 },
     #[error("no_bridge")]
     NoBridge,
     #[error("not_synced")]
@@ -88,6 +101,8 @@ pub enum ContactResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportResult {
     Stored, Duplicate, Contradicts,
+    /// A word this version does not know: not stored, asked again.
+    Unknown,
 }
 
 /// What became of a report, and why nothing more of its reply may be sent now.
@@ -109,7 +124,7 @@ pub enum CustomerState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryState {
-    Waiting, Begun, Uncertain, Done, Cancelled, Expired, CustomerLeft,
+    Waiting, Begun, Uncertain, Done, Cancelled, Expired, CustomerLeft, Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +149,9 @@ pub struct InviteRow {
 pub struct Bots {
     /// The DAO's id, in everything a machine key signs.
     pub rid: String,
+    /// Calls a minute for the key; a look at one action and a report count under `checks_per_min`.
+    pub polls_per_min: u32,
+    pub checks_per_min: u32,
     pub bots: Vec<BotRow>,
 }
 
@@ -164,6 +182,23 @@ pub struct ActionRow {
     pub action: String,
     pub customer: String,
     pub state: DeliveryState,
+    pub stop: Option<Stop>,
+    /// Messenger ids of the messages this reply closes; empty when the seat no longer has them.
+    pub answers: Vec<String>,
+}
+
+/// `next` is the `after` of the page that follows; `None` on the last.
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub next: Option<String>,
+}
+
+impl<T> std::ops::Deref for Page<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.rows
+    }
 }
 
 pub struct ActionView {
@@ -180,17 +215,18 @@ pub struct ActionView {
     pub contradicted: bool,
     pub text: Option<Private>,
     pub files: Vec<File>,
+    pub answers: Vec<String>,
 }
 
 /// One bridge's authenticated connection to the DAO.
 #[allow(async_fn_in_trait)]
 pub trait Dao {
     async fn bots(&self) -> Result<Bots, Error>;
-    async fn customers(&self, bot: &str, after: &str) -> Result<Vec<CustomerRow>, Error>;
+    async fn customers(&self, bot: &str, after: &str) -> Result<Page<CustomerRow>, Error>;
     async fn contact(&self, contact: ByMachine<Contact>) -> Result<ContactResult, Error>;
     async fn redeem(&self, redemption: ByMachine<Redemption>) -> Result<AdmissionState, Error>;
     async fn events(&self, events: Vec<ByMachine<Event>>) -> Result<Vec<EventResult>, Error>;
-    async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Vec<ActionRow>, Error>;
+    async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Page<ActionRow>, Error>;
     async fn action(&self, id: &str) -> Result<ActionView, Error>;
     async fn report(&self, report: ByMachine<Report>) -> Result<ReportTold, Error>;
 }
