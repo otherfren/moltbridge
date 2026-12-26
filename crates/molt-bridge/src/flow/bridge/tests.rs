@@ -208,6 +208,26 @@ async fn under_seats_nothing_leaves_and_the_looks_thin_out() {
 }
 
 #[tokio::test]
+async fn a_view_without_the_beginning_ends_no_reply() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.until_sent(&mut r).await;
+    w.dao.unheard(true);
+    w.turn(&mut r).await;
+    w.pass(30);
+    w.turn(&mut r).await;
+    let rows = w.store.deliveries().expect("rows");
+    assert!(rows.len() == 1 && rows[0].complete && !rows[0].owes);
+    w.dao.unheard(false);
+    w.pass(30);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    assert!(w.store.deliveries().expect("rows").is_empty() && !w.dao.broken());
+}
+
+#[tokio::test]
 async fn one_customer_on_hold_keeps_nobody_else_waiting() {
     let w = World::new().await;
     let mut r = w.rounds();

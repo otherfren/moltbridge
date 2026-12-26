@@ -122,39 +122,8 @@ impl Report {
         };
         if switch {
             let data = state.switch.ok_or_else(|| Fail::operator("already switched"))?;
-            if let storage::State::Paused(reason) = space.state {
-                return Err(Fail::operator(format!("paused - {}", super::log::word(reason))));
-            }
-            if let IndexCheck::Mismatch(_) = state.index? {
-                return Err(Fail::operator("index mismatch - make a backup and restore it"));
-            }
-            self.add("store", "ok", "setup complete, marker current");
-            if data.machine.is_some() {
-                self.add("machine", "ok", "present");
-            } else {
-                self.failed("machine", Fail::operator("run identity first"));
-            }
-            let n = data.customers.len();
-            let mut detail = if n == 1 { "1 customer".into() } else { format!("{n} customers") };
-            if let Some(at) = data.exported {
-                detail.push_str(&format!(" - admission stopped since {at}"));
-            }
-            let customers: Vec<_> = data.customers.clone();
-            match crate::bridge::export::Export::rows(data.customers) {
-                Ok(_) => self.add("customers", "ok", &detail),
-                Err(why) => self.failed("customers", Fail::operator(format!("{detail} - {why}"))),
-            }
-            let mut problems = Vec::new();
-            if data.uncertain > 0 { problems.push(format!("{} uncertain - resolve", data.uncertain)); }
-            if data.undecided > 0 { problems.push(format!("{} undecided - decide", data.undecided)); }
-            if problems.is_empty() {
-                self.add("answers", "ok", "no decisions pending");
-            } else {
-                self.failed("answers", Fail::operator(problems.join(", ")));
-            }
-            let messages = if data.unfinished == 1 { "message" } else { "messages" };
-            let answers = if data.answers == 1 { "answer" } else { "answers" };
-            self.add("requests", "ok", &format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers));
+            self.here(space.state, &data, state.index)?;
+            let customers = data.customers;
             let Request::SwitchCheck { key: Some(new) } = request else {
                 self.stop(Fail::operator("--api-key-file not given"));
                 return Ok(());
@@ -168,7 +137,7 @@ impl Report {
             match dao.speaks().await {
                 Ok(true) => self.dao(&dao, &bot.id.to_string(), &machine, &customers).await,
                 Ok(false) => self.stop(Fail::operator("This node does not know the bridge mode.")),
-                Err(e) => self.stop(Fail::new(e.to_string())),
+                Err(e) => self.stop(super::mode::refused(e)),
             }
             return Ok(());
         }
@@ -272,48 +241,74 @@ impl Report {
         Ok(())
     }
 
+    /// What `switch` is refused for in this store.
+    fn here(&mut self, space: storage::State, data: &crate::store::Switch, index: Result<IndexCheck, Error>) -> Done<()> {
+        if let storage::State::Paused(reason) = space {
+            return Err(Fail::operator(format!("paused - {}", super::log::word(reason))));
+        }
+        if let IndexCheck::Mismatch(_) = index? {
+            return Err(Fail::operator("index mismatch - make a backup and restore it"));
+        }
+        self.add("store", "ok", "setup complete, marker current");
+        if data.machine.is_some() {
+            self.add("machine", "ok", "present");
+        } else {
+            self.failed("machine", Fail::operator("run identity first"));
+        }
+        let n = data.customers.len();
+        let mut detail = if n == 1 { "1 customer".into() } else { format!("{n} customers") };
+        if let Some(at) = data.exported {
+            detail.push_str(&format!(" - admission stopped since {at}"));
+        }
+        match crate::bridge::export::Export::rows(data.customers.clone()) {
+            Ok(_) => self.add("customers", "ok", &detail),
+            Err(why) => self.failed("customers", Fail::operator(format!("{detail} - {why}"))),
+        }
+        let mut problems = Vec::new();
+        if data.uncertain > 0 { problems.push(format!("{} uncertain - resolve", data.uncertain)); }
+        if data.undecided > 0 { problems.push(format!("{} undecided - decide", data.undecided)); }
+        if problems.is_empty() {
+            self.add("answers", "ok", "no decisions pending");
+        } else {
+            self.failed("answers", Fail::operator(problems.join(", ")));
+        }
+        let messages = if data.unfinished == 1 { "message" } else { "messages" };
+        let answers = if data.answers == 1 { "answer" } else { "answers" };
+        let detail = format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers);
+        if data.unfinished > 0 || data.answers > 0 || data.work > 0 {
+            self.failed("requests", Fail::operator(detail));
+        } else {
+            self.add("requests", "ok", &detail);
+        }
+        Ok(())
+    }
+
     /// What `switch` would be refused for at the DAO.
     async fn dao(&mut self, dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer]) {
-        use crate::bridge::{BotState, BridgeRefusal as No, Error as CallError};
-
-        let failed = |e| match e {
-            CallError::NotSent | CallError::MaybeSent | CallError::Refused(No::Busy | No::NoBridge | No::NotSynced) => {
-                Fail::new(e.to_string())
+        let (rid, bot, there) = match super::mode::asked(dao, account, pk).await {
+            Ok(told) => told,
+            Err(e) => return self.stop(e),
+        };
+        self.add("dao", "ok", "bot on");
+        match same_customers(&bot, account, rows, &there) {
+            Ok(()) if crate::store::mode::takes(&rid, bot, rows, &there).is_err() => {
+                self.failed("compare", Fail::operator("the DAO's rows cannot be taken over"));
             }
-            _ => Fail::operator(e.to_string()),
-        };
-        let bots = match dao.bots().await {
-            Ok(bots) => bots.bots,
-            Err(e) => return self.stop(failed(e)),
-        };
-        let mut named = bots.iter().filter(|b| b.provider == "telegram" && b.account == account);
-        let Some(bot) = named.find(|b| b.pk == pk) else {
-            return self.stop(Fail::operator("The DAO does not name this machine for the bot."));
-        };
-        match bot.state {
-            BotState::Paused => return self.stop(Fail::operator("bot paused")),
-            BotState::Ended => return self.stop(Fail::operator("bot ended")),
-            BotState::On => self.add("dao", "ok", "bot on"),
-        }
-        let (mut there, mut after) = (Vec::new(), String::new());
-        loop {
-            let page = match dao.customers(&bot.bot, &after).await {
-                Ok(page) => page,
-                Err(e) => return self.stop(failed(e)),
-            };
-            let last = page.next.is_none() || page.is_empty();
-            for row in page.rows {
-                if row.customer <= after { return self.stop(Fail::new("customer page did not advance")); }
-                after.clone_from(&row.customer);
-                there.push(row);
-            }
-            if last { break; }
-        }
-        match same_customers(bot, account, rows, &there) {
             Ok(()) => self.add("compare", "ok", "the same on both sides"),
             Err(why) => self.failed("compare", Fail::operator(why)),
         }
     }
+}
+
+/// The first thing in this store `switch` is refused for: what its check shows.
+pub(super) fn blocked(config: &Config, store: &Store) -> Done<()> {
+    let state = Store::inspect(&config.data_dir, &config.key_file, Some(store), true)?;
+    let data = state.switch.ok_or_else(|| Fail::operator("already switched"))?;
+    let space = storage::current(config, state.payload, storage::disk(&config.data_dir), storage::State::Ok);
+    let mut r = Report { names: SWITCH, code: 0, checks: Vec::new() };
+    r.here(space.state, &data, state.index)?;
+    let failed = r.checks.iter().find(|c| c["result"] == "failed");
+    failed.map_or(Ok(()), |c| Err(Fail::operator(c["detail"].as_str().unwrap_or_default())))
 }
 
 /// What `switch` and its check both ask: the customers are the same on both sides, blocked ones too.
@@ -498,7 +493,34 @@ mod tests {
         assert_eq!(r.checks[1]["detail"], both.as_str());
         d.repeat_page();
         let r = check(&d, "machine", &rows).await;
-        assert_eq!(r.checks[1]["result"], "failed");
+        assert_eq!((r.code, r.checks[0]["detail"].as_str()), (FAILED, Some("customer page did not advance")));
+    }
+
+    #[tokio::test]
+    async fn the_check_refuses_what_the_commit_would_not_take() {
+        use crate::bridge::{customer_id, CustomerRow};
+        use crate::store::mode::takes;
+        let bot = || crate::bridge::BotRow {
+            bot: BOT.into(), provider: "telegram".into(), account: "42".into(), pk: "machine".into(),
+            state: crate::bridge::BotState::On, secret: Some(Private::new("03".repeat(32))), invites: vec![],
+        };
+        let rid = "a".repeat(64);
+        let row = CustomerRow {
+            customer: customer_id(BOT, &crate::bridge::context_id(&[3; 32], "telegram", "42", "7")),
+            context_id: None, context: None, generation: 1, held_until: None, state: C::Active,
+        };
+        let here = [Customer {
+            user_id: TelegramId(7), state: CustomerState::Active,
+            profile: Profile { first_name: Private::new("fictional"), last_name: None, username: None },
+        }];
+        takes(&rid, bot(), &here, std::slice::from_ref(&row)).expect("taken");
+        assert!(takes(&rid, bot(), &here, &[CustomerRow { generation: 0, ..row.clone() }]).is_err());
+        assert!(takes(&rid, bot(), &here, &[CustomerRow { context_id: Some("d".repeat(64)), ..row.clone() }]).is_err());
+        assert!(takes("no id", bot(), &here, &[row]).is_err());
+        let d = FakeDao::new("no id", "seat");
+        d.bot(BOT, "42", [3; 32], "seat", "machine");
+        let r = check(&d, "machine", &[]).await;
+        assert_eq!((r.code, r.checks[1]["detail"].as_str()), (OPERATOR, Some("the DAO's rows cannot be taken over")));
     }
 
     #[tokio::test]

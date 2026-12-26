@@ -219,7 +219,26 @@ fn named(bots: Vec<bridge::BotRow>, account: &str, machine: &str) -> Done<bridge
     Ok(row)
 }
 
-fn refused(e: bridge::Error) -> Fail {
+/// What `switch` and its check both read at the DAO: the bot's row for this machine and all its customers.
+pub(super) async fn asked(
+    dao: &impl bridge::Dao, account: &str, machine: &str,
+) -> Done<(String, bridge::BotRow, Vec<bridge::CustomerRow>)> {
+    let bots = dao.bots().await.map_err(refused)?;
+    let row = named(bots.bots, account, machine)?;
+    let (mut rows, mut after) = (Vec::new(), String::new());
+    loop {
+        let page = dao.customers(&row.bot, &after).await.map_err(refused)?;
+        rows.extend(page.rows);
+        match page.next {
+            Some(next) if next > after => after = next,
+            Some(_) => return Err(Fail::new("customer page did not advance")),
+            None => break,
+        }
+    }
+    Ok((bots.rid, row, rows))
+}
+
+pub(super) fn refused(e: bridge::Error) -> Fail {
     use bridge::BridgeRefusal as No;
     match e {
         bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NoBridge | No::NotSynced | No::RateLimited) => {
@@ -287,30 +306,18 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
     let marker = Marker::new(&config.marker_file)?;
     if marker.standing(&store)? != Standing::Current { return Err(run::restored()); }
     let machine = store.machine_key()?.ok_or_else(|| Fail::operator("run identity first"))?.public();
+    super::doctor::blocked(config, &store)?;
     let key = super::secret::read("New API key", key_file)?;
     own_key(&old.secret, &key)?;
     let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
     let account = bot.id.to_string();
     let customers = store.customers()?;
-    let bots = run::unless_ended(async {
+    let (rid, row, rows) = run::unless_ended(async {
         if !dao.speaks().await.map_err(refused)? {
             return Err(Fail::operator("This node does not know the bridge mode."));
         }
-        let bots = dao.bots().await.map_err(refused)?;
-        let row = named(bots.bots, &account, &machine)?;
-        let (mut rows, mut after) = (Vec::new(), String::new());
-        loop {
-            let page = dao.customers(&row.bot, &after).await.map_err(refused)?;
-            rows.extend(page.rows);
-            match page.next {
-                Some(next) if next > after => after = next,
-                Some(_) => return Err(Fail::new("customer page did not advance")),
-                None => break,
-            }
-        }
-        Ok((bots.rid, row, rows))
+        asked(&dao, &account, &machine).await
     })??;
-    let (rid, row, rows) = bots;
     super::doctor::same_customers(&row, &account, &customers, &rows).map_err(Fail::operator)?;
     store.begin_bridge(&rid, row, &key, &rows, now().saturating_mul(1000))?;
     marker.update(&store)?;

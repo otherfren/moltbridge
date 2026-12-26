@@ -16,7 +16,29 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |
 | M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; a first run against two real nodes, `switch` not among it |
 
-Open: what the API key mode leaves in its tables, a second bot, the second test with real nodes.
+Open: the end of the API key mode (below), a second bot, the second test with real nodes.
+
+## The end of the API key mode (plan)
+
+`switch` leaves the tables and the key of the API key mode as they are. The first `run` in the bridge mode removes them.
+
+- **Record.** The bridge's row gets `leftovers`: `there` (after `switch`) or `removed`, and beside `there` whether a
+  run has begun. A store set up with `setup --bridge` has `removed` from the start.
+- **`switch`** prints one line more: the backup from before is the way back until the first `run`.
+- **The first `run`** asks `bots()` with the new key before it reads Telegram or tells a contact. Only an answer that
+  names this machine for this bot counts. Then one commit: it checks once more that no message waits, no reply is
+  uncertain and every customer of the old tables is a person of the bridge; it deletes the tables of the API key mode
+  and the old API key and writes `removed`. If the check fails the tables stay, `status` says so in one line, and the
+  bridge goes on.
+- **Telegram's mark and the steps seen** are the bridge's since `switch`; the removal does not touch them. No update
+  twice, none lost.
+- **`status`** names the id of the old key and that it should be revoked in the DAO. After the first run it says that
+  a backup from before the switch must not be started: it would read updates and send a second time.
+- **The way back.** A backup from before `switch` starts in the old mode as long as the bridge mode has not run. An
+  older version refuses a switched store as before.
+- **Tests.** A cut after each step; the backup from before the switch starts in the old mode after a `switch` without
+  a `run`; an update that came between `switch` and the first `run` is read once; a store with work left keeps its
+  tables.
 
 ## Rules
 
@@ -102,7 +124,12 @@ Open: what the API key mode leaves in its tables, a second bot, the second test 
   know, nobody missing, nobody blocked on one side only. `switch` and `switch --check --api-key-file` ask that with one function, the check also while the bridge runs;
   the refusal names how many differ, and the ids of those only the DAO has. The list compared is the one taken over,
   and the commit compares it once more. The chats the store knows go to the customers the DAO names, in that commit,
-  and each is told to the DAO as a contact.
+  and each is told to the DAO as a contact. What the check refuses in the store, `switch` refuses with the same words
+  before it asks for the key: a paused storage, a decision that waits, and messages or answers not finished, with
+  their count. What the commit would not take of the DAO's rows (a generation 0, a context id that is not the
+  customer's) the check refuses as well.
+- **A report over the socket** (`doctor`, `switch --check`) is given up when its asker goes: it may hold a key.
+- **A view without the beginning** (`parts` null under `seats`) is no leave: no part and no end follows it.
 - **A name longer than 1,024 bytes** is cut at a character, and a username that cannot be one (longer than 64 bytes,
   or with `@` in front) is left out: in a contact, at the switch and in the export. Nobody is refused for it.
 - **`setup --bridge`** that was cut off after it wrote the store is ended by running it again.
@@ -179,6 +206,6 @@ the DAO has stored is deleted here in the commit that notes its answer.
   byte for byte. `not_found`, to `begun` too, is asked again. Only when a node that otherwise answers has said such a word for
   an hour, counted anew after a start, does `not_found` delete the row and do the other two stop the delivery.
 - **An end:** `cancelled` and `customer_left` also over an uncertain part, `done` only with a result for every part.
-- **Beginning the bridge mode** needs an API key mode without unfinished work. What that mode leaves in its tables stays for
-  now; `switch` has to delete it.
+- **Beginning the bridge mode** needs an API key mode without unfinished work. What that mode leaves in its tables stays
+  until the first run removes it (plan above).
 - **An action that exists at the DAO with other parts** than this store would cut is not sent: it needs the operator.

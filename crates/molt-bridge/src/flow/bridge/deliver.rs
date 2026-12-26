@@ -35,7 +35,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 
     /// `v` is the DAO's word of this moment: no part leaves on an older one.
     pub(super) async fn step(&mut self, d: &Standing, v: &ActionView, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
-        if d.owes || d.stopped || d.idle || v.state != S::Begun { return Ok(false); }
+        // a view without the beginning is no leave, for an end either
+        if d.owes || d.stopped || d.idle || v.state != S::Begun || v.parts.is_none() { return Ok(false); }
         if d.complete {
             return Ok(soft(self.store.end_delivery(&d.action, Step::Done, now), "end", report)?.is_some());
         }

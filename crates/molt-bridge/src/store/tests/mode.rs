@@ -1811,9 +1811,11 @@ async fn a_view_whose_begun_is_still_on_its_way_changes_nothing() {
     (v.parts, v.begun, v.next, v.stop) = (None, None, None, Some(Stop::Seats { have: 0, need: 2 }));
     s.delivery_results(&v, 1203).expect("nothing odd");
     assert_eq!(due(&s).seats, [(id.clone(), 0, 2)]);
+    assert!(before == stands());
     v.results.clear();
     v.stop = Some(Stop::Seats { have: 1, need: 2 });
     s.delivery_results(&v, 1204).expect("nothing odd");
+    assert!(before == stands());
     s.delivery_results(&a.action(&id).await.expect("view"), 1205).expect("whole again");
     assert!(before == stands() && due(&s).seats.is_empty());
     s.check_records().expect("valid");

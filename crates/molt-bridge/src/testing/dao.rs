@@ -39,6 +39,7 @@ struct State {
     gate: u64,
     resting: bool,
     seats: Option<(u32, u32)>,
+    unheard: bool,
     bots: BTreeMap<String, Bot>,
     invites: BTreeMap<String, Invite>,
     requests: BTreeMap<(String, String), Operation>,
@@ -206,6 +207,11 @@ impl FakeDao {
     /// How many seats hold the latest report of a begun reply, of how many it takes.
     pub fn seats(&self, have: u32, need: u32) {
         self.state().seats = Some((have, need));
+    }
+
+    /// The node asked holds a reply's results and not yet its beginning.
+    pub fn unheard(&self, on: bool) {
+        self.state().unheard = on;
     }
 
     pub fn rest(&self, on: bool) {
@@ -577,6 +583,10 @@ impl Dao for FakeDao {
             }
             // no part is next while one is in doubt
             if r.begun_twice() || v.results.values().any(|x| matches!(x, PartResult::Uncertain { .. })) { v.next = None; }
+            if s.unheard && v.parts.is_some() {
+                (v.state, v.parts, v.begun, v.next) = (D::Begun, None, None, None);
+                v.stop = Some(Stop::Seats { have: 0, need: 2 });
+            }
             if v.stop.is_none() {
                 v.text = Some(r.text.clone());
             }

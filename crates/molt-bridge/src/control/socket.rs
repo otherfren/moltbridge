@@ -131,7 +131,13 @@ fn refusal(why: &str) -> Value {
 async fn talk<F: Future<Output = Value>>(mut stream: UnixStream, owner: u32, answer: impl Fn(Request) -> F) {
     let peer = stream.peer_cred().map(|c| c.uid());
     let reply = if peer.is_ok_and(|uid| may_use(uid, owner)) {
+        let mut more = [0u8; 1];
         match read(&mut stream).await {
+            // a report nobody waits for is given up: it may hold a key
+            Ok(request) if matches!(request, Request::Doctor { .. } | Request::SwitchCheck { .. }) => tokio::select! {
+                reply = answer(request) => reply,
+                _ = stream.read(&mut more) => return,
+            },
             Ok(request) => answer(request).await,
             Err(why) => refusal(why),
         }
@@ -239,6 +245,37 @@ mod tests {
         };
         let said = tokio::select! { said = client => said, _ = server => panic!("ended") };
         (said, asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_report_whose_asker_left_is_given_up() {
+        struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.take().expect("once").send(());
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("s");
+        let socket = Socket::bind(&path).await.expect("bind");
+        let (_stop, stopped) = watch::channel(false);
+        let (tx, given_up) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let server = socket.serve(rustix::process::geteuid().as_raw(), stopped, move |_| {
+            let held = Dropped(tx.lock().expect("lock").take());
+            async move {
+                std::future::pending::<()>().await;
+                drop(held);
+                json!({})
+            }
+        });
+        let client = async {
+            let mut s = UnixStream::connect(&path).await.expect("connect");
+            s.write_all(b"{\"command\":\"switch_check\"}\n").await.expect("write");
+            drop(s);
+            given_up.await.expect("given up");
+        };
+        tokio::select! { () = client => {}, _ = server => panic!("ended") };
     }
 
     #[tokio::test]

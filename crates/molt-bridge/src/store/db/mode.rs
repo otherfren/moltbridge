@@ -84,6 +84,9 @@ pub struct Due {
     pub dropped: u64,
 }
 
+/// Tables of the API key mode that must be empty at the switch.
+pub(super) const WORK: [Table; 3] = [Table::Waiting, Table::Unfinished, Table::Shelf];
+
 impl Bridge {
     pub fn access(&self) -> Access {
         self.access.clone()
@@ -113,10 +116,31 @@ impl Bridge {
         }
     }
 
+    fn takes(&self, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
+        let mut chats = std::collections::HashMap::new();
+        for c in here {
+            let chat = c.user_id.0.to_string();
+            chats.insert(b::customer_id(&self.row.bot, &self.context(&chat)?), chat);
+        }
+        for row in rows {
+            let known = chats.get(&row.customer).filter(|_| row.state != CustomerState::Ended);
+            intake::settle(self, None, &CustomerRow { context: known.map(Private::new), ..row.clone() })?;
+        }
+        Ok(())
+    }
+
     fn context(&self, chat: &str) -> Result<String> {
         let secret = self.secret()?;
         Ok(b::context_id(&secret, &self.row.provider, &self.row.account, chat))
     }
+}
+
+/// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
+pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
+    let access = Access { key: Private::new("-"), credential: Private::new("-") };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None };
+    if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
+    b.takes(here, rows)
 }
 
 pub(super) fn read(tx: &redb::ReadTransaction, sealer: &crate::store::seal::Sealer) -> Result<Option<Bridge>> {
@@ -188,7 +212,7 @@ impl Store {
                 || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
                 return Err(Error::Illegal("invalid bridge"));
             }
-            for t in [Table::Waiting, Table::Unfinished, Table::Shelf] {
+            for t in WORK {
                 if !tx.tx.open_table(definition(t))?.is_empty()? {
                     return Err(Error::Illegal("finish API key work first"));
                 }
@@ -202,6 +226,8 @@ impl Store {
                 let chat = c.customer.user_id.0.to_string();
                 chats.insert(b::customer_id(&b.row.bot, &b.context(&chat)?), (chat, c.customer));
             }
+            let here: Vec<_> = chats.values().map(|(_, c)| c.clone()).collect();
+            b.takes(&here, rows)?;
             // the customers are compared in the commit that takes them over
             let named = |c: &crate::store::Customer| rows.iter().find(|r| {
                 chats.get(&r.customer).is_some_and(|(_, known)| known.user_id == c.user_id)

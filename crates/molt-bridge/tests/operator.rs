@@ -2696,7 +2696,7 @@ async fn switch_check_running() {
     b.until_status("open", |s| s["messages"]["open"] == 1).await;
     let checks = b.switch_check().await;
     assert_eq!(checks[2]["detail"], "1 customer");
-    assert_eq!(checks[4]["detail"], "1 message, 0 answers unfinished");
+    assert_eq!((&checks[4]["result"], &checks[4]["detail"]), (&json!("failed"), &json!("1 message, 0 answers unfinished")));
     assert!(!checks.to_string().contains(pk.trim()));
     let file = b.path("list");
     b.good(&["export", file.to_str().expect("path")]).await;
@@ -2706,14 +2706,19 @@ async fn switch_check_running() {
         assert!(!find(&out.stdout, private));
     }
     assert!(find(&out.stdout, &format!("admission stopped since {at}")));
-    // with a key the running bridge asks the DAO: this door knows no bridge mode
+    // with a key the running bridge asks the DAO: this door does not know the key
     b.write("bridge-key", "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey");
     let new = b.path("bridge-key").to_string_lossy().into_owned();
     let out = b.run(&["switch", "--check", "--api-key-file", &new, "--json"]).await;
     let report: Value = serde_json::from_slice(&out.stdout).expect("report");
     assert_eq!((&report["checks"][5]["check"], &report["checks"][5]["result"]), (&json!("dao"), &json!("failed")));
-    assert!(report["checks"][5]["detail"] != "--api-key-file not given" && !find(&out.stdout, "InventedSecret"));
+    assert_eq!(report["checks"][5]["detail"], "DAO: invalid_key");
+    assert!(!find(&out.stdout, "InventedSecret"));
     run.stop().await;
+    // `switch` is refused for the same, before it asks for anything
+    let out = b.run(&["switch", "--api-key-file", &new]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(find(&out.stderr, "1 message, 0 answers unfinished"));
 }
 
 #[tokio::test]

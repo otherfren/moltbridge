@@ -222,10 +222,10 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
     Ok((0, all))
 }
 
-pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
-    let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
+/// The row as it would be kept; what it must not be is refused here, with or without a store.
+pub(super) fn settle(b: &Bridge, old: Option<&Person>, row: &CustomerRow) -> Result<CustomerRow> {
     let mut next = row.clone();
-    if let Some(p) = &old {
+    if let Some(p) = old {
         next.context_id = next.context_id.or_else(|| p.row.context_id.clone());
         next.context = next.context.or_else(|| p.row.context.clone());
     }
@@ -240,6 +240,12 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     }) {
         return Err(ORDER);
     }
+    Ok(next)
+}
+
+pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
+    let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
+    let mut next = settle(b, old.as_ref(), row)?;
     let Some(mut p) = old else {
         return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0 });
     };

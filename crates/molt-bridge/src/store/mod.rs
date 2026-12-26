@@ -16,7 +16,7 @@ pub use db::Store;
 pub(crate) use db::door_key_id;
 pub use db::mode;
 pub use db::index::{IndexCheck, Unfinished};
-pub(crate) use db::{backup, unix_now, Snapshot, Tx};
+pub(crate) use db::{backup, unix_now, Snapshot, Switch, Tx};
 pub use operator::{Keys, Lineage, Overview, Removal};
 pub use records::{
     BatchResult, Bot, Cursor, Customer, CustomerState, DoorKey, Dropped, Ended, InboxRecord, InboxState,
