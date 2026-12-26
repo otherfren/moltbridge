@@ -55,7 +55,7 @@ pub(super) enum Request {
     Remove { customer: i64, discard: bool },
     /// Parts count from 1.
     Resolve { answer: String, part: u32, arrived: bool },
-    Settle { answer: String },
+    Settle { answer: String, #[serde(default)] rest: bool },
     Decide { message: String, keys: Keys, again: bool },
     NewKey { key: Private },
     NewToken { token: Private },
@@ -147,7 +147,7 @@ impl Bridge {
             Request::Unblock { customer } => self.unblock(TelegramId(customer)),
             Request::Remove { customer, discard } => self.remove(TelegramId(customer), discard).map_err(told),
             Request::Resolve { answer, part, arrived } => self.resolve(&answer, part, arrived).map_err(told),
-            Request::Settle { answer } => self.settle(&answer).map_err(told),
+            Request::Settle { answer, .. } => self.settle(&answer).map_err(told),
             Request::Decide { message, keys, again } => self.decide(&message, keys, again).map_err(told),
             Request::NewKey { key } => match self.renewing.try_lock() {
                 Ok(_alone) => self.new_key(key).await,

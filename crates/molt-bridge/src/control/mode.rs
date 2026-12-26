@@ -193,9 +193,23 @@ impl Machine {
                 };
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
-            Request::Settle { answer } => match self.store.said_ended_report(&answer) {
+            Request::Settle { answer, rest } => match self.store.said_ended_report(&answer) {
                 Ok(Some(report)) => return self.end(report).await,
-                Ok(None) => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+                Ok(None) => match self.store.drop_delivery(&answer) {
+                    // not stopped for the operator: it may be one that waits, to be ended on a second word
+                    Err(store::Error::Illegal(_)) => match self.store.delivery_rest(&answer) {
+                        Ok((sent, all)) if !rest => {
+                            let error = format!("{sent} of {all} parts sent - the rest will not be. To end it: settle {answer} --rest");
+                            return json!({"ok": false, "operator": true, "error": error});
+                        }
+                        Ok(_) => self.store.end_rest(&answer, now()).map(|()| {
+                            log::info("reply_ended").with("reply", &answer).write();
+                            json!({"done": "Ended."})
+                        }),
+                        Err(e) => Err(e),
+                    },
+                    done => done.map(|()| json!({"done": "Ended."})),
+                },
                 Err(e) => Err(e),
             },
             Request::SwitchCheck { .. } => {

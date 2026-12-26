@@ -116,7 +116,12 @@ enum Command {
         outcome: Outcome,
     },
     /// Let the door drop a failed answer the DAO was not told of
-    Settle { answer: String },
+    Settle {
+        answer: String,
+        /// Bridge mode: end a reply that waits, after `settle` showed what was sent
+        #[arg(long)]
+        rest: bool,
+    },
     /// Send an undecided message again, or close it
     Decide {
         message: String,
@@ -347,7 +352,7 @@ fn act(cli: Cli) -> Done<String> {
         Command::Resolve { answer, part, outcome } => {
             Request::Resolve { answer, part, arrived: outcome == Outcome::Sent }
         }
-        Command::Settle { answer } => Request::Settle { answer },
+        Command::Settle { answer, rest } => Request::Settle { answer, rest },
         Command::Decide { message, keys, what } => Request::Decide { message, keys, again: what == Decision::Again },
         Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
         Command::NewToken { token_file } => {

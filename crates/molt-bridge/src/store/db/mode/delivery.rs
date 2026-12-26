@@ -202,6 +202,15 @@ impl Delivery {
         self.report(b, step, at)
     }
 
+    /// Nothing on its way, nothing owed and nothing in doubt.
+    fn rest(&self) -> Result<(usize, usize)> {
+        if self.stopped.is_some() || self.ended || self.closing || self.sending() || self.head().is_some() || !self.known() {
+            return Err(ORDER);
+        }
+        if self.uncertain().is_some() { return Err(Error::Illegal("a part is uncertain - resolve it first")); }
+        Ok((self.parts.iter().filter(|p| p.mark.firm()).count(), self.parts.len()))
+    }
+
     /// The DAO holds a `begun` of this reply.
     fn known(&self) -> bool {
         self.known || self.stored > 0
@@ -568,6 +577,25 @@ impl Store {
             }
             d.ended = true;
             d.report(b, step, at)?;
+            d.save(tx)
+        })
+    }
+
+    /// A reply at rest, for the operator who ends it: how many of its parts have a result, and how many it has.
+    pub fn delivery_rest(&self, action: &str) -> Result<(usize, usize)> {
+        self.bridge_mode()?;
+        let tx = self.db.begin_read()?;
+        let d: Option<Delivery> = get(&tx, &self.sealer, Table::Deliveries, action.as_bytes())?;
+        d.ok_or(ORDER)?.rest()
+    }
+
+    /// The operator's end of a reply at rest, whatever the DAO waits for: one `cancelled`, and nothing more is sent.
+    pub fn end_rest(&self, action: &str, at: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut d = Delivery::load(tx, action)?;
+            d.rest()?;
+            (d.ended, d.seats) = (true, None);
+            d.report(b, Step::Cancelled, at)?;
             d.save(tx)
         })
     }

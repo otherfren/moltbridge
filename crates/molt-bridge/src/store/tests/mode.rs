@@ -2011,6 +2011,52 @@ async fn a_part_leaves_only_what_enough_seats_hold() {
 }
 
 #[tokio::test]
+async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    // its beginning is owed
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1200).is_err());
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (0, 3));
+    a.seats(2, 2);
+    s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+    // a part is on its way
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1203).is_err());
+    s.part_result(&id, accepted(0), 1203).expect("sent");
+    // its result is owed
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1203).is_err());
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 3));
+    assert_eq!(due(&s).seats, [(id.clone(), 1, 2)]);
+    s.end_rest(&id, 1204).expect("ended");
+    assert!(matches!(head(&s).step, Step::Cancelled) && due(&s).seats.is_empty());
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1205).is_err());
+    assert!(s.send_part(&a.action(&id).await.expect("waits"), 1, 1205).is_err());
+    s.check_records().expect("valid");
+    // the DAO takes the end while the seats are missing
+    tell(&s, &a).await;
+    assert_eq!(a.action(&id).await.expect("ended").state, D::Cancelled);
+    assert!(raw_get(&s, Table::Deliveries).is_empty() && !a.broken());
+}
+
+#[tokio::test]
+async fn a_part_in_doubt_is_resolved_before_the_rest_is_ended() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+    s.part_result(&id, Step::Uncertain { part: 0, reason: Private::new("lost") }, 1203).expect("doubt");
+    tell(&s, &a).await;
+    assert!(matches!(s.delivery_rest(&id), Err(crate::store::Error::Illegal(why)) if why.contains("resolve")));
+    assert!(s.end_rest(&id, 1204).is_err());
+    s.resolve_delivery(&id, accepted(0), 1205).expect("resolved");
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 3));
+}
+
+#[tokio::test]
 async fn a_reply_without_seats_by_its_time_never_leaves() {
     for sent in [false, true] {
         let p = Place::new();

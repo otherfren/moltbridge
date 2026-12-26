@@ -172,6 +172,45 @@ impl Bench {
 }
 
 #[tokio::test]
+async fn a_reply_that_waits_for_seats_is_ended_on_the_operators_word() {
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.message(&b.anna(), QUESTION);
+    until("event", || b.dao.heard(&customer()) == 1).await;
+    b.dao.seats(1, 2);
+    let id = b.dao.reply(&customer(), ANSWER, b.now.get() + 5000);
+    b.pass(600);
+    let line = format!("{id} for seats, 1 of 2");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains(&line) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // shown first, ended only on the second word
+    b.bad(&["settle", &id], 2, "0 of 1 parts sent - the rest will not be").await;
+    assert_eq!(b.state(&id).await, DeliveryState::Begun);
+    assert!(b.good(&["settle", &id, "--rest"]).await.contains("Ended."));
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Cancelled {
+        assert!(start.elapsed() < Duration::from_secs(60), "not ended:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!b.good(&["status"]).await.contains(&id));
+    b.bad(&["settle", &id, "--rest"], 2, "not possible").await;
+    assert!(b.telegram.sent().iter().all(|s| s.chat_id != ANNA));
+    let log = run.stop().await;
+    assert!(!b.dao.broken(), "{log}");
+}
+
+#[tokio::test]
 async fn files_go_both_ways_through_a_running_bridge() {
     let b = Bench::new().await;
     let pk = b.good(&["identity"]).await.trim().to_owned();
