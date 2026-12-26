@@ -237,12 +237,6 @@ impl Api {
         Api { http, key, rest: Mutex::new(None) }
     }
 
-    /// How long the door asked to be left alone, by its last refusal with a wait.
-    pub fn rest(&self) -> Option<Duration> {
-        let until = (*self.rest.lock().unwrap_or_else(PoisonError::into_inner))?;
-        Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
-    }
-
     /// Whether this node speaks the bridge's protocol; without it no other call is made.
     pub async fn speaks(&self) -> Result<bool, Error> {
         let c: Capabilities = self.get("/v1/capabilities".into()).await?;
@@ -315,6 +309,11 @@ fn said<'a, T>(m: &'a ByMachine<T>) -> Said<'a, T> {
 }
 
 impl Dao for Api {
+    fn rest(&self) -> Option<Duration> {
+        let until = (*self.rest.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
     async fn bots(&self) -> Result<Bots, Error> {
         let b: BotsTold = self.get("/v1/bridge/bots".into()).await?;
         let bots = b.bots.into_iter().map(|b| BotRow {

@@ -74,6 +74,9 @@ impl Mark {
     }
 }
 
+/// The most parts a `begun` may name at the DAO.
+const PARTS_MAX: usize = 63;
+
 fn digest(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
@@ -287,7 +290,12 @@ impl Store {
             {
                 return Err(ORDER);
             }
-            if v.parts.is_none() {
+            if v.parts.is_none() && digests.len() > PARTS_MAX {
+                // the DAO takes no `begun` of so many parts: nothing leaves, and the end is told
+                for p in &mut d.parts { p.text = None; }
+                (d.ended, d.settled) = (true, true);
+                d.report(b, Step::Cancelled, at)?;
+            } else if v.parts.is_none() {
                 d.report(b, Step::Begun { parts: digests }, at)?;
             } else if v.state == D::Begun {
                 // begun under this key by a store that is lost: the next part may have been sent
@@ -417,6 +425,20 @@ impl Store {
             let mut d = Delivery::load(tx, action)?;
             d.result(b, step, at, Mark::Sending)?;
             d.settle(tx, b, at)?;
+            d.save(tx)
+        })
+    }
+
+    /// The messenger refused the part because the customer takes nothing more: the reply ends with it.
+    pub fn part_refused_left(&self, action: &str, part: u32, reason: Private, at: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut d = Delivery::load(tx, action)?;
+            d.result(b, Step::Refused { part, reason }, at, Mark::Sending)?;
+            d.settle(tx, b, at)?;
+            if d.stopped.is_none() && !d.ended && !d.closing {
+                d.ended = true;
+                d.report(b, Step::CustomerLeft, at)?;
+            }
             d.save(tx)
         })
     }

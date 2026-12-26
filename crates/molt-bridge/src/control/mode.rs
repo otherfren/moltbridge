@@ -12,7 +12,7 @@ use super::config::Config;
 use super::marker::{Marker, Standing};
 use super::{log, run, socket, Done, Fail};
 use crate::bridge::{self, BotState, Dao, Step};
-use crate::flow::bridge::{Event, Pace, Rounds};
+use crate::flow::bridge::{Event, Halt, Pace, Rounds};
 use crate::flow::unless;
 use crate::store::{self, unix_now, Private, Store};
 use crate::telegram;
@@ -26,6 +26,8 @@ pub(super) struct Machine {
     started: Instant,
     /// Why the last round ended early, while that still holds.
     halted: std::sync::Mutex<Option<String>>,
+    /// The messenger said that the credential is this bot's: nothing is read or sent before.
+    checked: watch::Sender<bool>,
 }
 
 fn now() -> u64 {
@@ -41,6 +43,7 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
         store: Arc::new(store),
         started: Instant::now(),
         halted: Default::default(),
+        checked: watch::channel(false).0,
         config,
     })
 }
@@ -56,20 +59,20 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker) -> Done<()> {
     let owner = rustix::process::geteuid().as_raw();
     let mut all = std::pin::pin!(async {
         tokio::try_join!(
-            m.updates(stopped.clone()),
+            async { m.updates(stopped.clone()).await.map_err(Fail::from) },
             m.rounds(stopped.clone()),
-            marker.follow(&m.store, stopped.clone()),
-            socket.serve(owner, stopped.clone(), move |r| handler.clone().answer(r)),
+            async { marker.follow(&m.store, stopped.clone()).await.map_err(Fail::from) },
+            async { socket.serve(owner, stopped.clone(), move |r| handler.clone().answer(r)).await.map_err(Fail::from) },
         )
         .map(|_| ())
     });
     let ended = tokio::select! {
-        ended = &mut all => ended.map_err(Fail::from),
+        ended = &mut all => ended,
         _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
             log::info("stopping").write();
             stop.send_replace(true);
             match tokio::time::timeout(Duration::from_secs(40), &mut all).await {
-                Ok(ended) => ended.map_err(Fail::from),
+                Ok(ended) => ended,
                 Err(_) => Err(Fail::new("not stopped in time")),
             }
         }
@@ -101,20 +104,30 @@ impl Machine {
             pause = (pause * 2).min(Duration::from_secs(60));
         }
         log::info("bot_checked").write();
+        self.checked.send_replace(true);
+        // an unknown chat may be a customer until the DAO's list was read once
+        while !self.store.bridge()?.synced {
+            if unless(&mut stop, tokio::time::sleep(Duration::from_secs(1))).await.is_none() { return Ok(()); }
+        }
         let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
         poller.run(stop, || true, |e| log::updates(&e).write()).await
     }
 
-    async fn rounds(&self, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
-        let mut rounds = match Rounds::new(&self.dao, &*self.telegram, &self.store) {
-            Ok(rounds) => rounds,
-            Err(crate::flow::bridge::Halt::Store(e)) => return Err(e),
-            Err(_) => return Err(store::Error::Illegal("no machine key")),
+    async fn rounds(&self, mut stop: watch::Receiver<bool>) -> Done<()> {
+        let ended = |halt| match halt {
+            Halt::Store(e) => Fail::from(e),
+            Halt::OtherDao => Fail::operator("Another DAO answers at the door."),
+            halt => Fail::operator(halt.to_string()),
         };
+        let mut checked = self.checked.subscribe();
+        if !matches!(unless(&mut stop, checked.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
+        let mut rounds = Rounds::new(&self.dao, &*self.telegram, &self.store).map_err(ended)?;
         let report = |e: Event| {
             let mut halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match e {
-                Event::Stuck { what, refusal } => log::warn("refused").with("what", what).with("word", refusal).write(),
+                Event::Stuck { what, id, refusal } => {
+                    log::warn("refused").with("what", what).with("id", id).with("word", refusal).write();
+                }
                 Event::Odd { what, why } => log::warn("not_taken").with("what", what).with("why", why).write(),
                 Event::Part { action, part, result } => {
                     log::info("part").with("reply", action).with("part", part + 1).with("result", result).write();
@@ -129,7 +142,7 @@ impl Machine {
                 }
             }
         };
-        rounds.run(stop, Pace::default(), now, report).await
+        rounds.run(stop, Pace::default(), now, report).await.map_err(ended)
     }
 
     pub async fn answer(self: Arc<Self>, request: Request) -> Value {
@@ -137,8 +150,9 @@ impl Machine {
             Request::Identity {} => self.store.ensure_machine_key().map(|k| json!({"machine_key": k.public()})),
             Request::Status {} => self.status(),
             // parts count from 1 for the operator
+            Request::Resolve { part: 0, .. } => Err(store::Error::Illegal("parts count from 1")),
             Request::Resolve { answer, part, arrived } => {
-                let part = part.saturating_sub(1);
+                let part = part - 1;
                 let step = if arrived {
                     Step::Accepted { part, reference: "operator".into() }
                 } else {
@@ -147,6 +161,11 @@ impl Machine {
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
             Request::Settle { answer } => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+            Request::SwitchCheck {} => {
+                let checks = json!([{"check": "store", "result": "failed", "detail": "already switched"}]);
+                return json!({"ok": false, "operator": true, "checks": checks});
+            }
+            Request::Doctor { offline } => return super::doctor::bridge_running(&self.config, &self.store, offline).await,
             _ => return json!({"ok": false, "operator": true, "error": "not in the bridge mode"}),
         };
         match done {
@@ -162,6 +181,7 @@ impl Machine {
     fn status(&self) -> store::Result<Value> {
         let b = self.store.bridge()?;
         let due = self.store.due(now(), "")?;
+        let (redemptions, contacts, customers) = self.store.backlog()?;
         let halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         Ok(json!({
             "mode": "bridge",
@@ -170,7 +190,7 @@ impl Machine {
             "state": log::word(b.row.state),
             "dao": halted,
             "waiting": {
-                "redemptions": due.redemptions.len(), "contacts": due.contacts.len(), "customers": due.events.len(),
+                "redemptions": redemptions, "contacts": contacts, "customers": customers,
                 "reports": due.reports.len(),
             },
             "stopped": due.stopped.iter().map(|(reply, why)| json!({"reply": reply, "why": why})).collect::<Vec<_>>(),
@@ -215,8 +235,16 @@ fn refused(e: bridge::Error) -> Fail {
 /// A new bridge, straight in the bridge mode, for the machine `identity` made.
 pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_file: Option<&std::path::Path>) -> Done<Value> {
     let mut store = run::open(config)?.ok_or_else(|| Fail::operator("Run identity first."))?;
-    if store.is_bridge() || store.bot()?.is_some() { return Err(Fail::operator("Already set up.")); }
     let marker = Marker::new(&config.marker_file)?;
+    if store.is_bridge() && store.first_lineage()?.is_some() {
+        // a setup that was cut off after it wrote the store ends here
+        marker.check_unclaimed(Some(&store))?;
+        let claim = marker.lock()?;
+        marker.start(&store)?;
+        drop(claim);
+        return Ok(json!({"ok": true, "done": "Setup finished. Bridge mode."}));
+    }
+    if store.is_bridge() || store.bot()?.is_some() { return Err(Fail::operator("Already set up.")); }
     marker.check_unclaimed(Some(&store))?;
     let machine = store.machine_key()?.ok_or_else(|| Fail::operator("Run identity first."))?.public();
     let token = super::secret::read("Bot token", token_file)?;
@@ -244,10 +272,11 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
 
 /// The bot's key at the DAO is a key of its own: the one of the API key mode cannot be it.
 fn own_key(old: &Private, new: &Private) -> Done<()> {
-    if crate::store::door_key_id(new.expose()).is_none() {
+    let Some(id) = crate::store::door_key_id(new.expose()) else {
         return Err(Fail::operator("This is not an API key."));
-    }
-    if old == new {
+    };
+    // a renewed key keeps its id
+    if crate::store::door_key_id(old.expose()) == Some(id) {
         return Err(Fail::operator("This is the key of the API key mode. The bot needs a new key of its own."));
     }
     Ok(())
@@ -271,10 +300,22 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
             return Err(Fail::operator("This node does not know the bridge mode."));
         }
         super::doctor::named(&dao, &account, &machine, &customers).await?;
-        dao.bots().await.map_err(refused)
+        let bots = dao.bots().await.map_err(refused)?;
+        let row = named(bots.bots, &account, &machine)?;
+        let (mut rows, mut after) = (Vec::new(), String::new());
+        loop {
+            let page = dao.customers(&row.bot, &after).await.map_err(refused)?;
+            rows.extend(page.rows);
+            match page.next {
+                Some(next) if next > after => after = next,
+                Some(_) => return Err(Fail::new("customer page did not advance")),
+                None => break,
+            }
+        }
+        Ok((bots.rid, row, rows))
     })??;
-    let row = named(bots.bots, &account, &machine)?;
-    store.begin_bridge(&bots.rid, row, &key)?;
+    let (rid, row, rows) = bots;
+    store.begin_bridge(&rid, row, &key, &rows, now().saturating_mul(1000))?;
     marker.update(&store)?;
     log::info("switched").write();
     Ok(json!({"ok": true, "done": "Switched to the bridge mode."}))
@@ -290,6 +331,8 @@ mod tests {
         let e = own_key(&old, &old).expect_err("old key");
         assert!(e.code == super::super::OPERATOR && e.text.contains("new key of its own"));
         assert!(own_key(&old, &Private::new("not a key")).is_err());
+        let renewed = own_key(&old, &Private::new("mrk_0123456789abcdef_second")).expect_err("the same key, renewed");
+        assert!(renewed.text.contains("new key of its own"));
         own_key(&old, &Private::new("mrk_fedcba9876543210_second")).expect("another key");
     }
 }

@@ -31,7 +31,6 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut went = false;
         let local = self.store.deliveries()?;
         let known: HashSet<_> = local.iter().map(|d| d.action.clone()).collect();
-        self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
 
         for d in local {
             // what is owed is told first; a stopped reply waits for the DAO to call it ended
@@ -41,7 +40,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             if !self.check(calls) { return Ok(went); }
             let v = match self.dao.action(&d.action).await {
                 Ok(v) => v,
-                Err(b::Error::Refused(No::NotFound)) => continue,
+                Err(b::Error::Refused(No::NotFound)) => {
+                    self.looked(&d.action, false, now);
+                    continue;
+                }
                 Err(e) => return Err(Halt::Dao(e)),
             };
             let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
@@ -54,19 +56,20 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             went |= moved;
         }
 
-        let mut after = None;
         let mut fresh = Vec::new();
         while self.poll(calls) {
-            let page = self.dao.actions(&bot, after.as_deref()).await.map_err(Halt::Dao)?;
+            let page = match self.dao.actions(&bot, self.actions.after.as_deref()).await {
+                Ok(page) => page,
+                Err(e) => {
+                    self.actions = Paging::default();
+                    return Err(Halt::Dao(e));
+                }
+            };
             fresh.extend(page.rows.into_iter().filter(|r| !known.contains(&r.action)
                 && matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))));
-            match page.next {
-                Some(next) if after.as_ref().is_none_or(|a| next > *a) => after = Some(next),
-                Some(_) => {
-                    report(Event::Odd { what: "actions", why: "page repeats" });
-                    break;
-                }
-                None => break,
+            if !self.actions.on(page.next, "actions", report) {
+                self.actions = Paging::default();
+                break;
             }
         }
         for row in fresh {
@@ -74,7 +77,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             if !self.check(calls) { return Ok(went); }
             let v = match self.dao.action(&row.action).await {
                 Ok(v) => v,
-                Err(b::Error::Refused(No::NotFound)) => continue,
+                Err(b::Error::Refused(No::NotFound)) => {
+                    self.looked(&row.action, false, now);
+                    continue;
+                }
                 Err(e) => return Err(Halt::Dao(e)),
             };
             let begun = soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
@@ -82,20 +88,6 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             went |= begun;
         }
         Ok(went)
-    }
-
-    fn rests(&self, action: &str, now: u64) -> bool {
-        self.looks.get(action).is_some_and(|(until, _)| *until > now)
-    }
-
-    /// A reply that did not move is looked at again after a pause that doubles.
-    fn looked(&mut self, action: &str, moved: bool, now: u64) {
-        if moved {
-            self.looks.remove(action);
-        } else {
-            let pause = self.looks.get(action).map_or(LOOK_FIRST, |(_, pause)| (pause * 2).min(LOOK_MAX));
-            self.looks.insert(action.into(), (now + pause, pause));
-        }
     }
 
     /// `v` is the DAO's word of this moment: no part leaves on an older one.
@@ -110,18 +102,21 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         };
         let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };
         let answers = v.answers.last().filter(|_| part == 0);
+        let asked = std::time::Instant::now();
         let sent = self.messenger.send(context.expose(), text.expose(), answers.map(String::as_str)).await;
-        let at = now;
+        // the answer may have been long in coming
+        let at = now.saturating_add(asked.elapsed().as_secs());
         let result = match sent {
             Sent::Accepted { reference } => {
                 self.store.part_result(&d.action, Step::Accepted { part, reference }, at)?;
                 "accepted"
             }
-            Sent::Refused { reason, left } => {
+            Sent::Refused { reason, left: true } => {
+                self.store.part_refused_left(&d.action, part, Private::new(reason), at)?;
+                "refused"
+            }
+            Sent::Refused { reason, left: false } => {
                 self.store.part_result(&d.action, Step::Refused { part, reason: Private::new(reason) }, at)?;
-                if left {
-                    soft(self.store.end_delivery(&d.action, Step::CustomerLeft, at), "end", report)?;
-                }
                 "refused"
             }
             Sent::Uncertain { reason } => {
@@ -130,7 +125,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
             Sent::NotSent { wait } => {
                 self.store.part_not_sent(&d.action, part, at)?;
-                self.messenger_until = now.saturating_add(wait);
+                self.messenger_until = at.saturating_add(wait).saturating_add(1);
                 "not_sent"
             }
         };

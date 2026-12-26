@@ -232,7 +232,7 @@ fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
         Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
         other => other?,
     };
-    let api = store.bot()?.is_some() && store.current_door_key()?.is_some();
+    let api = !store.is_bridge() && store.bot()?.is_some() && store.current_door_key()?.is_some();
     if (!api && !store.is_bridge()) || store.lineage()?.is_none() {
         // before the setup the machine has its key already, so the DAO can name it
         if let (Request::Identity {}, false, None) = (request, api, store.lineage()?) {

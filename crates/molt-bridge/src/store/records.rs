@@ -32,6 +32,18 @@ pub struct Profile {
     pub username: Option<Private>,
 }
 
+impl Profile {
+    /// The full name, and the username if there is one.
+    pub fn named(&self) -> (Private, Option<Private>) {
+        let first = self.first_name.expose();
+        let name = match self.last_name.as_ref().map(Private::expose) {
+            Some(last) if !last.is_empty() => Private::new(format!("{first} {last}")),
+            _ => self.first_name.clone(),
+        };
+        (name, self.username.clone().filter(|u| !u.expose().is_empty()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Customer {
     pub user_id: TelegramId,

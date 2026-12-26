@@ -5,6 +5,8 @@ use redb::{ReadableDatabase, ReadableTableMetadata};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use intake::{contact, person};
+
 use crate::bridge::{
     self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Incoming, Mark, Redemption, Report,
 };
@@ -30,6 +32,9 @@ pub struct Bridge {
     /// Id and time of the last steps taken.
     seen: Vec<(String, u64)>,
     access: Access,
+    /// The DAO's customers were read to their end once: before that an unknown chat may be a customer.
+    #[serde(default)]
+    pub synced: bool,
 }
 
 /// What the bridge shows the DAO and the messenger.
@@ -75,6 +80,10 @@ pub struct Due {
 }
 
 impl Bridge {
+    pub fn access(&self) -> Access {
+        self.access.clone()
+    }
+
     fn valid(&self) -> bool {
         let account = match self.row.provider.as_str() {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
@@ -105,6 +114,10 @@ impl Bridge {
     }
 }
 
+pub(super) fn read(tx: &redb::ReadTransaction, sealer: &crate::store::seal::Sealer) -> Result<Option<Bridge>> {
+    get(tx, sealer, Table::Bridge, ID)
+}
+
 /// One commit: the tables of the bridge mode, its schema and the bridge.
 fn enter(tx: &Tx, b: &Bridge) -> Result<()> {
     for t in Table::BRIDGE {
@@ -129,7 +142,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -149,11 +162,12 @@ impl Store {
         Ok(())
     }
 
-    /// The switch from the API key mode. `key` is the API key the bot names.
-    pub fn begin_bridge(&mut self, rid: &str, row: BotRow, key: &Private) -> Result<()> {
+    /// The switch from the API key mode. `key` is the API key the bot names, `rows` all its customers
+    /// as the DAO has them: the chats this store knows go with them.
+    pub fn begin_bridge(&mut self, rid: &str, row: BotRow, key: &Private, rows: &[CustomerRow], at_ms: u64) -> Result<()> {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -174,10 +188,37 @@ impl Store {
             if !tx.outgoing()?.is_empty() {
                 return Err(Error::Illegal("finish outgoing answers first"));
             }
-            enter(tx, &b)
+            enter(tx, &b)?;
+            let mut chats = std::collections::HashMap::new();
+            for c in tx.all::<crate::store::records::CustomerRecord>(Table::Customers)? {
+                let chat = c.customer.user_id.0.to_string();
+                chats.insert(b::customer_id(&b.row.bot, &b.context(&chat)?), (chat, c.customer));
+            }
+            for row in rows {
+                let known = chats.get(&row.customer).filter(|_| row.state != CustomerState::Ended);
+                let mut p = person(tx, &b, &CustomerRow { context: known.map(|(chat, _)| Private::new(chat)), ..row.clone() })?;
+                if let Some((chat, c)) = known {
+                    let (name, username) = c.profile.named();
+                    p.contact = Some(Contact {
+                        reachable: c.state != crate::store::CustomerState::Left, name, username,
+                        ..contact(&b, &row.customer, chat, at_ms)
+                    });
+                }
+                p.save(tx)?;
+            }
+            Ok(())
         })?;
         self.bridge = true;
         Ok(())
+    }
+
+    /// The DAO's customers were read to their end.
+    pub fn customers_whole(&self) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            if b.synced { return Ok(()); }
+            b.synced = true;
+            tx.put(Table::Bridge, ID, b)
+        })
     }
 
     pub fn is_bridge(&self) -> bool {
@@ -201,7 +242,7 @@ impl Store {
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
             let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
-                access: old.access.clone(),
+                access: old.access.clone(), synced: old.synced,
             };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
@@ -220,6 +261,23 @@ impl Store {
     /// How far the messenger was read.
     pub fn mark(&self) -> Result<Option<Mark>> {
         Ok(self.bridge()?.mark)
+    }
+
+    /// What waits for the DAO, told now or not: admissions, contacts, customers with messages.
+    pub fn backlog(&self) -> Result<(usize, usize, usize)> {
+        self.bridge_mode()?;
+        let tx = self.db.begin_read()?;
+        let (mut redemptions, mut contacts, mut customers) = (0, 0, 0);
+        each(&tx, &self.sealer, Table::Pending, |_: Pending, _| {
+            redemptions += 1;
+            Ok(())
+        })?;
+        each(&tx, &self.sealer, Table::People, |p: Person, _| {
+            contacts += usize::from(!p.told && p.contact.is_some() && p.row.state != CustomerState::Ended);
+            customers += usize::from(!p.waiting.is_empty());
+            Ok(())
+        })?;
+        Ok((redemptions, contacts, customers))
     }
 
     /// Pass the last customer served to rotate the next batch.
@@ -290,16 +348,18 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     let mut waiting = HashMap::new();
     each(tx, s, Table::People, |p: Person, key| {
         let r = p.row;
-        let cid = r.context_id.ok_or(Error::Inconsistent)?;
-        if key != s.record_key(Table::People, r.customer.as_bytes()) || r.generation == 0
-            || decode::<32>(&cid).is_none() || b::customer_id(&b.row.bot, &cid) != r.customer
+        let placed = match &r.context_id {
+            Some(cid) => decode::<32>(cid).is_some() && b::customer_id(&b.row.bot, cid) == r.customer,
+            None => r.context.is_none() && p.contact.is_none() && p.waiting.is_empty(),
+        };
+        if key != s.record_key(Table::People, r.customer.as_bytes()) || r.generation == 0 || !placed
             || p.waiting.len() > WAITING_CAP.messages || (p.told && p.contact.is_none())
             || (!p.waiting.is_empty() && matches!(r.state, CustomerState::Blocked | CustomerState::Ended))
         {
             return Err(Error::Inconsistent);
         }
         if let Some(chat) = &r.context {
-            if b.context(chat.expose())? != cid { return Err(Error::Inconsistent); }
+            if Some(b.context(chat.expose())?) != r.context_id { return Err(Error::Inconsistent); }
         }
         if let Some(c) = p.contact {
             contact(&c)?;

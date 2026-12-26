@@ -65,6 +65,8 @@ pub(crate) struct Switch {
 
 pub(crate) struct Snapshot {
     pub switch: Option<Switch>,
+    /// In the bridge mode.
+    pub bridge: Option<mode::Bridge>,
     pub bot: Option<Bot>,
     pub key: Option<DoorKey>,
     pub lineage: Option<super::Lineage>,
@@ -257,6 +259,7 @@ impl Store {
         };
         Ok(Snapshot {
             switch,
+            bridge: if bridge { mode::read(&tx, &sealer)? } else { None },
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),
             lineage: read_one(&sealer, Table::Meta, &meta, &key(super::operator::LINEAGE))?,

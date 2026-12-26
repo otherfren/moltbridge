@@ -2552,7 +2552,7 @@ async fn switch_check_export_limits_and_already_switched() {
     store.begin_bridge(&"a".repeat(64), molt_bridge::bridge::BotRow {
         bot: "b".repeat(16), provider: "telegram".into(), account: BOT_ID.to_string(), pk: pk.trim().into(),
         state: molt_bridge::bridge::BotState::On, secret: Some(Private::new("c".repeat(64))), invites: vec![],
-    }, &Private::new("mrk_0123456789abcdef_bridge")).expect("switch");
+    }, &Private::new("mrk_0123456789abcdef_bridge"), &[], 0).expect("switch");
     drop(store);
     assert_eq!(b.switch_check().await[0]["detail"], "already switched");
 }
@@ -2583,4 +2583,59 @@ async fn switch_check_after_crash() {
     let checks = b.switch_check().await;
     assert_eq!(checks[0]["result"], "failed");
     assert_eq!(checks[0]["detail"], b.doctor(true, 0).await["store"]["detail"]);
+}
+
+#[tokio::test]
+async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
+    use molt_bridge::bridge::{context_id, customer_id, CustomerState, Dao, DeliveryState};
+    use molt_bridge::testing::dao::{Call, FakeDao};
+    use molt_bridge::testing::dao_http::FakeDaoServer;
+
+    const NEW_KEY: &str = "mrk_fedcba9876543210_InventedSecretOfTheBotsOwnKey";
+    const DAO_BOT: &str = "00000000000000aa";
+    const STRANGER: i64 = 7_314_159_299;
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let run = b.start("log").await;
+    b.admit().await;
+    run.stop().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+
+    let dao = std::sync::Arc::new(FakeDao::new(&"a".repeat(64), NEW_KEY));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_secs();
+    dao.advance(now);
+    dao.bot(DAO_BOT, &BOT_ID.to_string(), [3; 32], NEW_KEY, &pk);
+    let server = FakeDaoServer::start(dao.clone()).await;
+    b.configure(&server.origin(), &b.telegram.origin(), "off");
+    b.write("bridge-key", NEW_KEY);
+    let (old, new) = (b.path("api-key"), b.path("bridge-key"));
+    let (old, new) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+    // the DAO has to have the customers the bridge has
+    b.bad(&["switch", "--api-key-file", &new], 2, "compare").await;
+    dao.import(DAO_BOT, ANNA, CustomerState::Active);
+    b.bad(&["switch", "--api-key-file", &old], 2, "new key of its own").await;
+    assert!(b.good(&["switch", "--api-key-file", &new]).await.contains("Switched"));
+    b.bad(&["switch", "--api-key-file", &new], 2, "already switched").await;
+    // a customer the DAO takes in later, of a chat this store never saw
+    dao.import(DAO_BOT, STRANGER, CustomerState::Active);
+
+    let run = b.start("log2").await;
+    let id = |chat: i64| customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &chat.to_string()));
+    // the chat the store knew is told to the DAO, and no other
+    until("contact", || dao.calls().contains(&Call::Contact)).await;
+    b.telegram.message(&b.anna(), QUESTION);
+    until("event", || dao.heard(&id(ANNA)) == 1).await;
+    let reply = dao.reply(&id(ANNA), ANSWER, now + 5000);
+    dao.advance(600);
+    until("sent", || b.telegram.sent().iter().any(|s| s.chat_id == ANNA && s.text == ANSWER)).await;
+    let start = Instant::now();
+    while dao.action(&reply).await.expect("action").state != DeliveryState::Done {
+        assert!(start.elapsed() < Duration::from_secs(60), "not done:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = run.log();
+    run.stop().await;
+    assert_eq!(dao.calls().iter().filter(|c| **c == Call::Contact).count(), 1, "{log}");
+    assert_eq!(dao.heard(&id(STRANGER)), 0);
+    assert!(!dao.broken(), "{log}");
 }

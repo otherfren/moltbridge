@@ -7,7 +7,7 @@ mod tell;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, Signed};
 use crate::store::{self, Store};
@@ -62,8 +62,8 @@ pub enum Halt {
 /// For the operator. Safe to log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The DAO refuses one thing; it stays and is tried again.
-    Stuck { what: &'static str, refusal: No },
+    /// The DAO refuses one thing; it stays and is tried again. `id` is its id at the DAO, if one thing was sent.
+    Stuck { what: &'static str, id: String, refusal: No },
     /// The store does not take what the DAO said.
     Odd { what: &'static str, why: &'static str },
     Part { action: String, part: u32, result: &'static str },
@@ -80,6 +80,28 @@ pub struct Budgets {
     pub checks_per_min: u32,
 }
 
+/// How far a list was read; it is read on in the next round when the calls run out.
+#[derive(Default)]
+struct Paging {
+    after: Option<String>,
+    seen: HashSet<String>,
+}
+
+impl Paging {
+    /// False if the list is at its end, or names a page it named before.
+    fn on(&mut self, next: Option<String>, what: &'static str, report: &mut impl FnMut(Event)) -> bool {
+        match next {
+            Some(next) if self.seen.insert(next.clone()) => {
+                self.after = Some(next);
+                return true;
+            }
+            Some(_) => report(Event::Odd { what, why: "page repeats" }),
+            None => {}
+        }
+        false
+    }
+}
+
 pub struct Rounds<'a, D, M> {
     dao: &'a D,
     messenger: &'a M,
@@ -91,8 +113,13 @@ pub struct Rounds<'a, D, M> {
     single: bool,
     /// Customers whose events rest, and until when.
     resting: HashMap<String, u64>,
-    /// Replies that did not move: when to look again, and the pause before that.
+    /// What did not move, a reply or an admission: when to look again, and the pause before that.
     looks: HashMap<String, (u64, u64)>,
+    /// What the DAO last said of its budgets.
+    told: Option<Budgets>,
+    /// The customers are being read.
+    customers: Option<Paging>,
+    actions: Paging,
     /// The messenger takes nothing before then.
     messenger_until: u64,
     /// No further call and no further part: the bridge is to stop.
@@ -104,33 +131,56 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
-            looks: HashMap::new(), messenger_until: 0, stopping: Default::default(),
+            looks: HashMap::new(), told: None, customers: None, actions: Paging::default(), messenger_until: 0,
+            stopping: Default::default(),
         })
     }
 
-    /// The bot's row and the customers as the DAO has them.
+    /// The bot's row and the customers as the DAO has them. `None` until the customers are read to their end.
     pub async fn sync(&mut self, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<Option<Budgets>, Halt> {
-        if !self.poll(calls) { return Ok(None); }
         let here = self.store.bridge()?;
-        let bots = self.dao.bots().await.map_err(Halt::Dao)?;
-        if bots.rid != here.rid { return Err(Halt::OtherDao); }
-        let budgets = Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min };
-        let row = bots.bots.into_iter().find(|r| r.bot == here.row.bot).ok_or(Halt::Dao(b::Error::Refused(No::NotYourBot)))?;
-        soft(self.store.set_bridge(&here.rid, row), "bot", report)?;
-        let mut after = String::new();
-        while self.poll(calls) {
-            let page = self.dao.customers(&here.row.bot, &after).await.map_err(Halt::Dao)?;
-            soft(self.store.take_customers(&page.rows), "customers", report)?;
-            match page.next {
-                Some(next) if next > after => after = next,
-                Some(_) => {
-                    report(Event::Odd { what: "customers", why: "page repeats" });
-                    break;
-                }
-                None => break,
+        if self.customers.is_none() {
+            if !self.poll(calls) { return Ok(None); }
+            let bots = self.dao.bots().await.map_err(Halt::Dao)?;
+            if bots.rid != here.rid { return Err(Halt::OtherDao); }
+            self.told = Some(Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min });
+            let row = bots.bots.into_iter().find(|r| r.bot == here.row.bot).ok_or(Halt::Dao(b::Error::Refused(No::NotYourBot)))?;
+            soft(self.store.set_bridge(&here.rid, row), "bot", report)?;
+            self.customers = Some(Paging::default());
+        }
+        // a call that fails begins the list anew
+        while let Some(mut paging) = self.customers.take() {
+            if !self.poll(calls) {
+                self.customers = Some(paging);
+                return Ok(None);
+            }
+            let page = self.dao.customers(&here.row.bot, paging.after.as_deref().unwrap_or_default()).await.map_err(Halt::Dao)?;
+            if soft(self.store.take_customers(&page.rows), "customers", report)?.is_some_and(|left| left > 0) {
+                report(Event::Odd { what: "customers", why: "rows not taken" });
+            }
+            let last = page.next.is_none();
+            if paging.on(page.next, "customers", report) {
+                self.customers = Some(paging);
+            } else if last {
+                self.store.customers_whole()?;
             }
         }
-        Ok(Some(budgets))
+        Ok(self.told)
+    }
+
+    /// Whether `key` is not to be asked about yet.
+    fn rests(&self, key: &str, now: u64) -> bool {
+        self.looks.get(key).is_some_and(|(until, _)| *until > now)
+    }
+
+    /// What did not move is looked at again after a pause that doubles.
+    fn looked(&mut self, key: &str, moved: bool, now: u64) {
+        if moved {
+            self.looks.remove(key);
+        } else {
+            let pause = self.looks.get(key).map_or(LOOK_FIRST, |(_, pause)| (pause * 2).min(LOOK_MAX));
+            self.looks.insert(key.into(), (now + pause, pause));
+        }
     }
 
     fn poll(&self, calls: &mut Calls) -> bool {
@@ -154,10 +204,10 @@ fn whole(no: &No) -> bool {
 }
 
 /// The one thing stays; the round goes on.
-fn item(what: &'static str, error: b::Error, report: &mut impl FnMut(Event)) -> Result<(), Halt> {
+fn item(what: &'static str, id: &str, error: b::Error, report: &mut impl FnMut(Event)) -> Result<(), Halt> {
     match error {
         b::Error::Refused(refusal) if !whole(&refusal) => {
-            report(Event::Stuck { what, refusal });
+            report(Event::Stuck { what, id: id.into(), refusal });
             Ok(())
         }
         e => Err(Halt::Dao(e)),

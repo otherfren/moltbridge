@@ -22,13 +22,19 @@ impl Store {
         })
     }
 
-    pub fn take_customers(&self, rows: &[CustomerRow]) -> Result<()> {
+    /// The rows not taken are counted: one of them does not hold back the others.
+    pub fn take_customers(&self, rows: &[CustomerRow]) -> Result<usize> {
         self.change_bridge(|tx, b| {
             if rows.len() > b::PAGE_MAX { return Err(ORDER); }
+            let mut left = 0;
             for row in rows {
-                person(tx, b, row)?.save(tx)?;
+                match person(tx, b, row) {
+                    Ok(p) => p.save(tx)?,
+                    Err(Error::Illegal(_)) => left += 1,
+                    Err(e) => return Err(e),
+                }
             }
-            Ok(())
+            Ok(left)
         })
     }
 
@@ -78,10 +84,11 @@ impl Store {
                     p
                 }
                 _ => person(tx, b, &CustomerRow {
-                    customer: id, context_id: Some(cid), context: None, generation,
+                    customer: id, context_id: Some(cid.clone()), context: None, generation,
                     state: CustomerState::Active, held_until: None,
                 })?,
             };
+            p.row.context_id = Some(cid);
             p.row.context = Some(Private::new(context));
             p.contact = Some(pending.contact);
             p.told = false;
@@ -163,7 +170,10 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
     }
     let mut last = 0;
     if let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? {
+        // found by the customer id, which is made of the context id: a row that names another is not this chat's
+        if p.row.context_id.as_ref().is_some_and(|known| *known != cid) { return Err(Error::Inconsistent); }
         if p.row.state == CustomerState::Active {
+            p.row.context_id = Some(cid.clone());
             p.row.context = Some(Private::new(context));
             // without a name yet, only a profile makes a contact: an empty name would replace the DAO's
             if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, InboundOp::Contact { .. })) {
@@ -201,7 +211,7 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<()> {
     })
 }
 
-fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
+pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = row.clone();
     if let Some(p) = &old {
@@ -213,7 +223,8 @@ fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
         if next.context_id.as_ref().is_some_and(|id| *id != cid) { return Err(ORDER); }
         next.context_id = Some(cid);
     }
-    if next.generation == 0 || next.context_id.as_ref().is_none_or(|cid| {
+    // without a context id the customer was imported: its chat is known once it writes
+    if next.generation == 0 || next.context_id.as_ref().is_some_and(|cid| {
         decode::<32>(cid).is_none() || b::customer_id(&b.row.bot, cid) != row.customer
     }) {
         return Err(ORDER);
@@ -241,7 +252,7 @@ fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     Ok(p)
 }
 
-fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
+pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     Contact {
         bot: b.row.bot.clone(), customer: id.into(), context: Private::new(chat), at_ms,
         reachable: true, name: Private::new(""), username: None,

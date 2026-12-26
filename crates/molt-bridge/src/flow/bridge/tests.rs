@@ -11,20 +11,32 @@ use crate::testing::dao::{Call, FakeDao};
 const BOT: &str = "0123456789abcdef";
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "mrk_0123456789abcdef_first";
-const CHATS: [&str; 2] = ["7314159265", "7314159266"];
+const CHATS: [&str; 4] = ["7314159265", "7314159266", "7314159267", "7314159268"];
 
 /// A messenger that takes what it is told to, and everything else.
 #[derive(Default)]
 struct Out {
     sent: Mutex<Vec<(String, String, Option<String>)>>,
     next: Mutex<VecDeque<Sent>>,
+    /// The store's commits, and their count at each send.
+    commits: Mutex<Option<tokio::sync::watch::Receiver<u64>>>,
+    at_send: Mutex<Vec<u64>>,
+    slow: Cell<bool>,
 }
 
 impl Messenger for Out {
     async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent {
-        let mut sent = self.sent.lock().expect("sent");
-        sent.push((context.into(), text.into(), answers.map(Into::into)));
-        let reference = sent.len().to_string();
+        if let Some(commits) = &*self.commits.lock().expect("commits") {
+            self.at_send.lock().expect("at").push(*commits.borrow());
+        }
+        let reference = {
+            let mut sent = self.sent.lock().expect("sent");
+            sent.push((context.into(), text.into(), answers.map(Into::into)));
+            sent.len().to_string()
+        };
+        if self.slow.get() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference })
     }
 }
@@ -73,7 +85,9 @@ impl World {
         let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
         let access = Access { key: Private::new(KEY), credential: Private::new("credential") };
         store.found_bridge(RID, row, access).expect("bridge");
-        World { _tmp: tmp, store, dao, out: Out::default(), now: Cell::new(0), step: Cell::new(0) }
+        let out = Out::default();
+        *out.commits.lock().expect("commits") = Some(store.commits());
+        World { _tmp: tmp, store, dao, out, now: Cell::new(0), step: Cell::new(0) }
     }
 
     fn rounds(&self) -> R<'_> {
@@ -111,6 +125,15 @@ impl World {
             if !told && !went { return events; }
         }
         panic!("rounds without end");
+    }
+
+    /// Rounds until a part went to the messenger; the round ends with it.
+    async fn until_sent(&self, r: &mut R<'_>) {
+        let mut calls = Calls { polls: 100, checks: 100 };
+        while self.out.count() == 0 {
+            r.tell(self.now.get(), &mut calls, &mut |_| {}).await.expect("tell");
+            r.deliver(self.now.get(), &mut calls, &mut |_| {}).await.expect("deliver");
+        }
     }
 
     /// Customer `n` comes in by their invitation.
@@ -151,8 +174,7 @@ async fn a_reply_leaves_part_by_part_and_ends_done() {
     assert_eq!(sent.len(), 3);
     assert!(sent.iter().all(|(chat, _, _)| chat == CHATS[0]));
     assert_eq!(sent.iter().map(|(_, text, _)| text.len()).sum::<usize>(), 8193);
-    // only the first part is tied to the customer's message
-    assert_eq!(sent.iter().filter(|(_, _, answers)| answers.is_some()).count(), usize::from(sent[0].2.is_some()));
+    assert!(sent.iter().all(|(_, _, answers)| answers.is_none()));
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Part { result: "accepted", .. })).count(), 3);
     assert_eq!(w.state(&id).await, D::Done);
     assert!(w.store.deliveries().expect("rows").is_empty() && !w.dao.broken());
@@ -257,7 +279,7 @@ async fn a_part_surely_not_sent_waits_and_goes_again() {
     let id = w.reply(&mut r, 0, "On its way.").await;
     w.out.then(Sent::NotSent { wait: 5 });
     w.turn(&mut r).await;
-    w.pass(4);
+    w.pass(5);
     w.turn(&mut r).await;
     assert_eq!(w.out.count(), 1);
     assert_eq!(w.state(&id).await, D::Begun);
@@ -303,14 +325,17 @@ async fn a_round_makes_no_call_beyond_its_allowance() {
     let before = w.dao.calls().len();
     let mut calls = Calls { polls: 1, checks: 0 };
     let mut none = |_| {};
+    // the customers are read on in the next round
+    assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_none());
+    calls.polls = 1;
     assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_some());
     assert!(!r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell"));
     assert!(!r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver"));
-    assert_eq!(w.dao.calls()[before..], [Call::Bots]);
+    assert_eq!(w.dao.calls()[before..], [Call::Bots, Call::Customers]);
     assert_eq!(calls, Calls { polls: 0, checks: 0 });
     let mut calls = Calls { polls: 1, checks: 1 };
     assert!(r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver"));
-    assert_eq!(w.dao.calls()[before + 1..], [Call::Actions, Call::Action]);
+    assert_eq!(w.dao.calls()[before + 2..], [Call::Actions, Call::Action]);
     w.turn(&mut r).await;
     assert_eq!(w.state(&id).await, D::Done);
 }
@@ -345,7 +370,7 @@ async fn a_refused_batch_goes_again_one_by_one() {
     let mut events = Vec::new();
     w.dao.fault(b::Error::Refused(No::BadRequest));
     assert!(!r.tell(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("tell"));
-    assert_eq!(events, [Event::Stuck { what: "event", refusal: No::BadRequest }]);
+    assert_eq!(events, [Event::Stuck { what: "event", id: String::new(), refusal: No::BadRequest }]);
     let before = w.calls(Call::Events);
     assert!(r.tell(w.now.get(), &mut calls, &mut |_| {}).await.expect("tell"));
     assert_eq!(w.calls(Call::Events) - before, 2);
@@ -365,6 +390,17 @@ async fn another_dao_is_not_talked_to() {
     let mut r = Rounds::new(&other, &w.out, &w.store).expect("rounds");
     let mut calls = Calls { polls: 100, checks: 100 };
     assert!(matches!(r.sync(&mut calls, &mut |_| {}).await, Err(Halt::OtherDao)));
+    // and the loop ends: it is no fault that passes
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let run = r.run(stopped, quick(), || 0, |_| {});
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("ends");
+    assert!(matches!(ended, Err(Halt::OtherDao)));
+}
+
+/// A minute of 60 ms.
+fn quick() -> Pace {
+    let ms = std::time::Duration::from_millis;
+    Pace { idle: ms(5), sync: ms(1000), first: ms(5), longest: ms(20), minute: ms(60) }
 }
 
 #[tokio::test]
@@ -377,9 +413,8 @@ async fn the_loop_waits_for_the_dao_carries_a_reply_out_and_ends_when_told() {
     w.dao.fault(b::Error::NotSent);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let ms = Duration::from_millis;
-    let pace = Pace { idle: ms(5), sync: ms(1000), first: ms(5), longest: ms(20) };
     let events = Mutex::new(Vec::new());
-    let run = r.run(stopped, pace, || w.now.get(), |e| events.lock().expect("events").push(e));
+    let run = r.run(stopped, quick(), || w.now.get(), |e| events.lock().expect("events").push(e));
     let watch = async {
         for _ in 0..500 {
             if w.out.count() == 1 && w.store.deliveries().expect("rows").is_empty() { break; }
@@ -395,4 +430,186 @@ async fn the_loop_waits_for_the_dao_carries_a_reply_out_and_ends_when_told() {
     let resumed = events.iter().position(|e| *e == Event::Resumed).expect("resumed");
     assert!(halted < resumed);
     assert!(!w.dao.broken());
+}
+
+#[tokio::test]
+async fn the_first_part_is_tied_to_the_message_it_answers() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.dao.answers(&id, &["m:7", "m:9"]);
+    w.turn(&mut r).await;
+    let sent = w.out.sent.lock().expect("sent").clone();
+    let tied: Vec<_> = sent.iter().map(|(_, _, answers)| answers.as_deref()).collect();
+    assert_eq!(tied, [Some("m:9"), None, None]);
+}
+
+#[tokio::test]
+async fn a_customer_who_left_ends_the_reply_in_the_commit_of_the_refusal() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.out.then(Sent::Refused { reason: "blocked", left: true });
+    w.until_sent(&mut r).await;
+    // a bridge that dies here must not go on to the next part
+    assert_eq!(*w.store.commits().borrow() - w.out.at_send.lock().expect("at")[0], 1);
+    let row = w.store.deliveries().expect("rows").into_iter().find(|d| d.action == id).expect("row");
+    assert!(row.idle && row.owes);
+}
+
+#[tokio::test]
+async fn an_imported_customer_is_known_once_it_writes_and_the_list_is_read_on() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    // three pages, none of them with a chat
+    w.dao.import(BOT, CHATS[0].parse().expect("chat"), b::CustomerState::Active);
+    for chat in 1..=2 * b::PAGE_MAX as i64 {
+        w.dao.import(BOT, chat, b::CustomerState::Active);
+    }
+    w.pass(600);
+    let mut none = |_| {};
+    let mut calls = Calls { polls: 2, checks: 0 };
+    assert!(r.sync(&mut calls, &mut none).await.expect("sync").is_none());
+    assert!(!w.store.bridge().expect("bridge").synced);
+    for whole in [false, true] {
+        calls.polls = 1;
+        assert_eq!(r.sync(&mut calls, &mut none).await.expect("sync").is_some(), whole);
+        assert_eq!(w.store.bridge().expect("bridge").synced, whole);
+    }
+    // one look at the bot's row beside the one that made this world
+    assert_eq!((w.calls(Call::Bots), w.calls(Call::Customers)), (2, 3));
+    w.says(0, "Where is my parcel?");
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert_eq!(due.events.len(), 1);
+    assert_eq!(due.events[0].customer, customer(0));
+    assert!(w.turn(&mut r).await.is_empty());
+    let id = w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    w.store.check_records().expect("valid");
+    assert!(!w.dao.broken());
+}
+
+#[tokio::test]
+async fn the_replies_are_read_page_by_page_whatever_their_order() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.says(0, "Where is my parcel?");
+    w.turn(&mut r).await;
+    for _ in 0..2 * b::PAGE_MAX + 1 {
+        w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    }
+    w.pass(600);
+    let mut events = Vec::new();
+    let (before, pages) = (w.calls(Call::Action), w.calls(Call::Actions));
+    // one page a round: the list is read on, not begun anew
+    for _ in 0..3 {
+        let mut calls = Calls { polls: 1, checks: 1000 };
+        r.deliver(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("deliver");
+    }
+    assert!(!events.iter().any(|e| matches!(e, Event::Odd { what: "actions", .. })), "{events:?}");
+    assert_eq!(w.calls(Call::Actions) - pages, 3);
+    // a later reply to the same customer waits for the one before it
+    assert!(w.calls(Call::Action) > before);
+}
+
+#[tokio::test]
+async fn admissions_nobody_decided_leave_room_for_the_replies() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    for n in 1..4 {
+        w.intake(n, InboundOp::Redeem { code: Private::new(code(n)), name: Private::new("Aurelia"), username: None });
+    }
+    let mut none = |_| {};
+    let mut calls = Calls { polls: 5, checks: 100 };
+    let before = (w.calls(Call::Redeem), w.calls(Call::Actions));
+    r.sync(&mut calls, &mut none).await.expect("sync");
+    r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell");
+    r.deliver(w.now.get(), &mut calls, &mut none).await.expect("deliver");
+    // two of the three polls left went to admissions, the third to the replies
+    assert_eq!((w.calls(Call::Redeem) - before.0, w.calls(Call::Actions) - before.1), (2, 1));
+    assert_eq!(calls.polls, 0);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    // an admission nobody decides is asked about ever more rarely
+    let before = w.calls(Call::Redeem);
+    for _ in 0..60 {
+        w.pass(1);
+        w.turn(&mut r).await;
+    }
+    assert!((9..=18).contains(&(w.calls(Call::Redeem) - before)), "{}", w.calls(Call::Redeem) - before);
+}
+
+#[tokio::test]
+async fn a_report_goes_even_when_no_other_call_is_left() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.reply(&mut r, 0, "On its way.").await;
+    let mut none = |_| {};
+    w.until_sent(&mut r).await;
+    w.says(0, "Thanks.");
+    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    let mut calls = Calls { polls: 0, checks: 100 };
+    assert!(r.tell(w.now.get(), &mut calls, &mut none).await.expect("tell"));
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.reports.is_empty() && due.events.len() == 1);
+}
+
+#[tokio::test]
+async fn a_stop_lets_the_part_on_its_way_end_and_sends_no_other() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.out.slow.set(true);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = r.run(stopped, quick(), || w.now.get(), |_| {});
+    let watch = async {
+        while w.out.count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        stop.send_replace(true);
+    };
+    let (ended, ()) = tokio::join!(run, watch);
+    ended.expect("run");
+    assert_eq!(w.out.count(), 1);
+    let row = w.store.deliveries().expect("rows").into_iter().find(|d| d.action == id).expect("row");
+    assert_eq!(row.next, Some(1));
+}
+
+#[tokio::test]
+async fn a_stranger_with_the_name_of_an_imported_customer_is_nobody() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.dao.import(BOT, CHATS[0].parse().expect("chat"), b::CustomerState::Active);
+    w.turn(&mut r).await;
+    let named = || InboundOp::Contact { name: Private::new("Aurelia"), username: Some(Private::new("aurelia_q")) };
+    // the stranger writes first, under the name the customer has
+    w.intake(1, named());
+    w.says(1, "Where is my parcel?");
+    assert_eq!(w.store.backlog().expect("backlog"), (0, 0, 0));
+    let before = w.dao.calls().len();
+    w.turn(&mut r).await;
+    assert!(!w.dao.calls()[before..].iter().any(|c| matches!(c, Call::Contact | Call::Events)));
+    // only the chat whose context id makes the customer's id is the customer
+    w.intake(0, named());
+    w.says(0, "And mine?");
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert_eq!(due.events.len(), 1);
+    assert!(due.events[0].customer == customer(0) && due.contacts[0].context.expose() == CHATS[0]);
+    w.turn(&mut r).await;
+    let id = w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    let sent = w.out.sent.lock().expect("sent").clone();
+    assert!(sent.len() == 1 && sent[0].0 == CHATS[0]);
+    w.store.check_records().expect("valid");
 }

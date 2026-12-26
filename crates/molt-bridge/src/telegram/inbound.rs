@@ -1,7 +1,7 @@
 //! Telegram's updates as the bridge mode takes them.
 
 use crate::bridge::{Inbound, InboundOp, Incoming, ReplyTo, KINDS};
-use crate::store::{IntakeOp, IntakeStep, NewMessage, Private, Profile, TelegramId};
+use crate::store::{IntakeOp, IntakeStep, NewMessage, Private, TelegramId};
 
 /// `to_bot` holds the update ids of replies to the bot. `None`: a step is not of one private chat.
 pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], received_at: i64) -> Option<Vec<Inbound>> {
@@ -25,13 +25,13 @@ pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], received_at: i64) -> Option
             contact_ms: if at == 0 { received_at.max(0) as u64 } else { at }.saturating_mul(1000),
             ops: step.ops.iter().map(|op| match op {
                 IntakeOp::Profile { profile, .. } => {
-                    let (name, username) = named(profile);
+                    let (name, username) = profile.named();
                     InboundOp::Contact { name, username }
                 }
                 IntakeOp::Left(_) => InboundOp::Left,
                 IntakeOp::Returned(_) => InboundOp::Returned,
                 IntakeOp::Redeem { code, profile, .. } => {
-                    let (name, username) = named(profile);
+                    let (name, username) = profile.named();
                     InboundOp::Redeem { code: code.clone(), name, username }
                 }
                 IntakeOp::Message(m) => InboundOp::Message(incoming(m, ours)),
@@ -43,15 +43,6 @@ pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], received_at: i64) -> Option
 
 pub fn context(chat: TelegramId) -> Private {
     Private::new(chat.0.to_string())
-}
-
-fn named(profile: &Profile) -> (Private, Option<Private>) {
-    let first = profile.first_name.expose();
-    let name = match profile.last_name.as_ref().map(Private::expose) {
-        Some(last) if !last.is_empty() => Private::new(format!("{first} {last}")),
-        _ => profile.first_name.clone(),
-    };
-    (name, profile.username.clone().filter(|u| !u.expose().is_empty()))
 }
 
 fn incoming(m: &NewMessage, ours: bool) -> Incoming {

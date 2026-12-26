@@ -11,6 +11,8 @@ use crate::telegram;
 const SWITCH: &[&str] = &["store", "machine", "customers", "answers", "requests", "dao", "compare"];
 const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "index", "telegram", "door", "protection"];
 
+const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao"];
+
 struct Report {
     names: &'static [&'static str],
     code: u8,
@@ -99,6 +101,12 @@ impl Report {
     async fn inspect(
         &mut self, config: &Config, live: Option<&Bridge>, marker: Marker, state: crate::store::Snapshot, request: Request,
     ) -> Done<()> {
+        if let Some(b) = state.bridge {
+            if matches!(request, Request::SwitchCheck {}) { return Err(Fail::operator("already switched")); }
+            self.names = BRIDGE;
+            let standing = marker.compare(state.lineage)?;
+            return self.bridge(config, b, standing, matches!(request, Request::Doctor { offline: true })).await;
+        }
         let (Some(bot), Some(key)) = (state.bot, state.key) else { return Err(run::unfinished()) };
         match marker.compare(state.lineage)? {
             Standing::Current => {}
@@ -197,6 +205,54 @@ impl Report {
             Protection::On { .. } => self.add("protection", "ok", &detail),
             _ if node.temporary() => self.failed("protection", Fail::new(detail)),
             _ => self.failed("protection", Fail::operator(detail)),
+        }
+        Ok(())
+    }
+
+    /// The checks of a store in the bridge mode.
+    async fn bridge(&mut self, config: &Config, b: crate::store::mode::Bridge, standing: Standing, offline: bool) -> Done<()> {
+        use crate::bridge::{self, BotState, BridgeRefusal as No, Dao, Error as CallError};
+
+        match standing {
+            Standing::Current => {}
+            Standing::New => return Err(run::unfinished()),
+            Standing::Old => return Err(run::restored()),
+        }
+        self.add("store", "ok", "setup complete, marker current, bridge mode");
+        if offline {
+            self.skip("offline");
+            return Ok(());
+        }
+        let access = b.access();
+        let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
+        match check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await {
+            Ok((id, name)) if id.to_string() == b.row.account => self.add("telegram", "ok", &format!("@{name}")),
+            Ok(_) => self.failed("telegram", Error::OtherBot.into()),
+            Err(e) => self.failed("telegram", e),
+        }
+        let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, access.key);
+        let told = async {
+            if !dao.speaks().await? { return Ok(None); }
+            dao.bots().await.map(Some)
+        };
+        let no = |text: &str| Fail::operator(text);
+        match told.await {
+            Err(e @ (CallError::NotSent | CallError::MaybeSent)) => self.failed("dao", Fail::new(e.to_string())),
+            Err(e @ CallError::Refused(No::Busy | No::NoBridge | No::NotSynced | No::RateLimited)) => {
+                self.failed("dao", Fail::new(e.to_string()));
+            }
+            Err(e) => self.failed("dao", no(&e.to_string())),
+            Ok(None) => self.failed("dao", no("this node does not know the bridge mode")),
+            Ok(Some(bots)) if bots.rid != b.rid => self.failed("dao", no("another DAO answers")),
+            Ok(Some(bots)) => match bots.bots.iter().find(|r| r.bot == b.row.bot) {
+                None => self.failed("dao", no("bot not named")),
+                Some(r) if r.pk != b.row.pk => self.failed("dao", no("another machine is named")),
+                Some(r) => match r.state {
+                    BotState::On => self.add("dao", "ok", "bot on"),
+                    BotState::Paused => self.add("dao", "ok", "bot paused"),
+                    BotState::Ended => self.failed("dao", no("bot ended")),
+                },
+            },
         }
         Ok(())
     }
@@ -302,6 +358,18 @@ pub(super) async fn running(b: &Bridge, request: Request) -> Value {
         let state = tokio::task::spawn_blocking(move || Store::inspect(&dir, &key, Some(&store), switch))
             .await.map_err(|_| Fail::new("store check interrupted"))??;
         report.inspect(config, Some(b), marker, state, request).await
+    }.await;
+    if let Err(e) = result {
+        report.stop(e);
+    }
+    json!({"ok": report.code == 0, "operator": report.code == OPERATOR, "checks": report.checks})
+}
+
+pub(super) async fn bridge_running(config: &Config, store: &Store, offline: bool) -> Value {
+    let mut report = Report { names: &BRIDGE[3..], code: 0, checks: Vec::new() };
+    let result = async {
+        let standing = Marker::new(&config.marker_file)?.standing(store)?;
+        report.bridge(config, store.bridge()?, standing, offline).await
     }.await;
     if let Err(e) = result {
         report.stop(e);

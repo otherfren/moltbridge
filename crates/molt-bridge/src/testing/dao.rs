@@ -122,6 +122,7 @@ struct Reply {
     out: u64,
     expired: bool,
     reports: Vec<Receipt>,
+    answers: Vec<String>,
 }
 
 fn code(code: &Private) -> Private {
@@ -242,6 +243,16 @@ impl FakeDao {
         i.closed = Some((out, A::Ended));
     }
 
+    /// The operations of the bot's redemptions, decided or not.
+    pub fn pending(&self, bot: &str) -> Vec<String> {
+        self.state().requests.keys().filter(|(b, _)| b == bot).map(|(_, op)| op.clone()).collect()
+    }
+
+    /// How many events of the customer the DAO holds.
+    pub fn heard(&self, customer: &str) -> usize {
+        self.state().customers.get(customer).map_or(0, |c| c.events.len())
+    }
+
     pub fn decline(&self, bot: &str, op: &str) {
         self.state().requests.get_mut(&(bot.into(), op.into())).expect("pending redemption").declined = true;
     }
@@ -322,9 +333,15 @@ impl FakeDao {
         assert_eq!(c.state, C::Active);
         let id = format!("{:064x}", u64::MAX - s.replies.len() as u64);
         let r = Reply { id: id.clone(), customer: customer.into(), gen: c.gen, text: Private::new(text),
-            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new() };
+            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new(), answers: Vec::new() };
         s.replies.push(r);
         id
+    }
+
+    /// The messenger's ids of the customer's messages a reply answers.
+    pub fn answers(&self, id: &str, references: &[&str]) {
+        let mut s = self.state();
+        s.replies.iter_mut().find(|r| r.id == id).expect("known reply").answers = references.iter().map(|r| r.to_string()).collect();
     }
 
     pub fn discard(&self, id: &str) {
@@ -812,7 +829,7 @@ impl State {
         };
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
-            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![], answers: vec![],
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![], answers: r.answers.clone(),
             begun: r.reports.iter().find(|x| matches!(x.step, Step::Begun { .. }))
                 .map(|x| BegunBy { machine: x.pk.clone(), at: x.at }),
         }

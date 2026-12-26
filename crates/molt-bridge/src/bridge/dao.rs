@@ -239,4 +239,9 @@ pub trait Dao {
     async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Page<ActionRow>, Error>;
     async fn action(&self, id: &str) -> Result<ActionView, Error>;
     async fn report(&self, report: ByMachine<Report>) -> Result<ReportTold, Error>;
+
+    /// How long the DAO asked to be left alone, by its last refusal that named a wait.
+    fn rest(&self) -> Option<std::time::Duration> {
+        None
+    }
 }

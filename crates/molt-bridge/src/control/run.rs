@@ -92,10 +92,13 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
 fn run_once(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
-    let bot = match (store.bot()?, store.current_door_key()?) {
-        _ if store.is_bridge() => None,
-        (Some(bot), Some(_)) => Some(bot),
-        _ => return Err(unfinished()),
+    let bot = if store.is_bridge() {
+        None
+    } else {
+        match (store.bot()?, store.current_door_key()?) {
+            (Some(bot), Some(_)) => Some(bot),
+            _ => return Err(unfinished()),
+        }
     };
     match marker.standing(&store)? {
         Standing::Current => marker.update(&store)?,

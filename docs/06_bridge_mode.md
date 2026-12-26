@@ -49,28 +49,46 @@ tables, a second bot, the test with real nodes.
 
 ## Rounds
 
-- **One round** looks at the bot's row and the customers (every 30 seconds), tells what the store owes (redemptions,
-  contacts, events in one call of at most 32, reports), then carries every reply one step on: it begins it, sends its
-  next part, or ends it. A round that moved something is followed at once by the next.
+- **One round** looks at the bot's row and the customers (every 30 seconds), tells what the store owes, then carries
+  every reply one step on: it begins it, sends its next part, or ends it. A round that moved something is followed at
+  once by the next.
+- **What is told, in this order:** reports, which are counted apart so that nothing keeps them back; events in one
+  call of at most 32; then contacts and redemptions, with at most half of the calls left, so the look at the replies
+  always gets its share. A redemption the members have not decided is asked about again after 2 seconds, then 4, up
+  to every 30.
+- **Nothing is read from the messenger and nothing sent** before it has said that the credential is this bot's, and
+  nothing is read before the DAO's customers were read to their end once: until then an unknown chat may be a customer.
+- **Lists** (customers, replies) are read on in the next round when the calls run out; the order of their pages is the
+  DAO's. A customer row the store does not take leaves the others of its page untouched.
+- **An imported customer** comes without a chat. The store keeps the row and knows the chat with the first message
+  from it.
 - **The look before a part** is the DAO's word of that moment: `GET /v1/bridge/actions/{id}` and the part are one step,
   and no part leaves on an older answer.
-- **Budgets.** The DAO names calls a minute for lists and tells, and for looks and reports. The bridge saves up at most
-  half a minute's worth and makes no call beyond; a round that runs out goes on in the next.
-- **A reply that does not move** (held, waiting for seats, in doubt, stopped) is looked at again after 2 seconds, then
-  4, up to every 30. Other customers go on meanwhile.
+- **Budgets.** The DAO names calls a minute for lists and tells, and for looks and reports. A quarter of a minute's
+  count may be saved up and three quarters come in over a minute, so no minute, wherever it begins, sees more than
+  the count. A bridge that starts has the two calls of a first look and nothing saved.
+- **A reply that does not move** (held, waiting for seats, in doubt, stopped, unknown at this node) is looked at again
+  after 2 seconds, then 4, up to every 30. Other customers go on meanwhile.
+- **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
-  stays and is named in the log.
+  rests for 30 seconds and is named in the log by its id.
 - **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
   for 30 seconds.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
-  reply ends `customer_left`; else the next part goes), surely not sent (nothing more goes out before the wait it
-  names is over), or in doubt. Only the first part is shown as a reply to the customer's message.
+  reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
+  before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
+  the customer's message.
 - **A stop** lets the call under way end, a part included, and makes no further one.
 - **The DAO out of reach or refusing the bridge as a whole** ends the round; the next comes after 1 second, doubling
-  to 60. Nothing is dropped.
-- **`switch`** runs with the bridge stopped and asks for the bot's new API key. The key of the API key mode is
-  refused: the bot's key is one of its own. With it the DAO has to name this machine and this account for the bot,
-  and the customers have to be the same on both sides.
+  to 60, and not before a wait the DAO named. It begins with the look at the bot's row. Nothing is dropped.
+- **Another DAO at the door** ends the service.
+- **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
+  API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
+  for the bot, and the customers have to be the same on both sides. The chats the store knows go to the customers the
+  DAO names, in the commit of the switch, and each is told to the DAO as a contact.
+- **`setup --bridge`** that was cut off after it wrote the store is ended by running it again.
+- **`doctor`** in the bridge mode checks the store, the messenger and the DAO: that it speaks the protocol, is the
+  same DAO, and names this machine for the bot.
 
 ## Store
 
