@@ -77,14 +77,18 @@ pub struct Poll {
     pub allowed_updates: Vec<String>,
 }
 
+/// A document: name, type and bytes.
+pub type Document = (String, String, Vec<u8>);
+
 /// One message Telegram accepted.
 #[derive(Clone, PartialEq)]
 pub struct Sent {
     pub chat_id: i64,
     pub message_id: i64,
     pub text: String,
-    /// The whole request.
+    /// The whole request; of a document its fields.
     pub params: Value,
+    pub file: Option<Document>,
 }
 
 // a failed assertion prints these
@@ -476,6 +480,8 @@ fn error(code: u16, description: &str) -> Reply {
 
 async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let path = request.uri().path().to_owned();
+    let form = request.headers().get("content-type").and_then(|v| v.to_str().ok()?.strip_prefix("multipart/form-data; boundary="))
+        .map(str::to_owned);
     let body = request.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
     let Some((token, method)) = path.strip_prefix("/bot").and_then(|p| p.split_once('/')) else {
         return error(404, "Not Found");
@@ -484,8 +490,17 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         return error(401, "Unauthorized");
     }
     let method = method.to_ascii_lowercase();
-    let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
-    if method == "sendmessage" {
+    let mut file = None;
+    let params: Value = match form {
+        Some(boundary) => {
+            let Some((fields, document)) = read_form(&boundary, &body) else { return error(400, "Bad Request: form not read") };
+            file = document;
+            fields
+        }
+        None if body.is_empty() => json!({}),
+        None => serde_json::from_slice(&body)?,
+    };
+    if method == "sendmessage" || method == "senddocument" {
         shared.lock().sends += 1;
         let chat_id = params["chat_id"].as_i64();
         shared.pass(|s| chat_id.is_some_and(|id| s.stalled.contains(&id))).await;
@@ -510,6 +525,12 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         "sendmessage" => {
             let chat_id = params["chat_id"].as_i64();
             let done = send_message(&mut shared.lock(), params);
+            shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
+            done
+        }
+        "senddocument" => {
+            let chat_id = params["chat_id"].as_i64();
+            let done = send_document(&mut shared.lock(), params, file);
             shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
             done
         }
@@ -621,6 +642,71 @@ fn send_message(s: &mut State, params: Value) -> Reply {
         "date": s.now,
         "text": text,
     });
-    s.sent.push(Sent { chat_id, message_id, text, params });
+    s.sent.push(Sent { chat_id, message_id, text, params, file: None });
+    reply(200, ok(message))
+}
+
+/// The fields of a form as an object, numbers and objects read as such, and its one file. Strict: this is what the bridge writes.
+fn read_form(boundary: &str, body: &[u8]) -> Option<(Value, Option<Document>)> {
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let first = format!("--{boundary}\r\n");
+    let last = format!("\r\n--{boundary}--\r\n");
+    let between = format!("\r\n--{boundary}\r\n");
+    let mut rest = body.strip_prefix(first.as_bytes())?.strip_suffix(last.as_bytes())?;
+    let mut fields = serde_json::Map::new();
+    let mut file = None;
+    loop {
+        let (part, more) = match find(rest, between.as_bytes()) {
+            Some(at) => (&rest[..at], Some(&rest[at + between.len()..])),
+            None => (rest, None),
+        };
+        let at = find(part, b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&part[..at]).ok()?;
+        let content = &part[at + 4..];
+        let mut lines = head.split("\r\n");
+        let disposition = lines.next()?.strip_prefix("Content-Disposition: form-data; name=\"")?;
+        match disposition.split_once("\"; filename=\"") {
+            Some((name, filename)) => {
+                let mime = lines.next()?.strip_prefix("Content-Type: ")?;
+                if name != "document" || file.is_some() || lines.next().is_some() { return None; }
+                file = Some((filename.strip_suffix('"')?.to_owned(), mime.to_owned(), content.to_vec()));
+            }
+            None => {
+                let text = std::str::from_utf8(content).ok()?;
+                if lines.next().is_some() { return None; }
+                fields.insert(disposition.strip_suffix('"')?.to_owned(), serde_json::from_str(text).unwrap_or_else(|_| json!(text)));
+            }
+        }
+        match more {
+            Some(more) => rest = more,
+            None => return Some((Value::Object(fields), file)),
+        }
+    }
+}
+
+fn send_document(s: &mut State, params: Value, file: Option<Document>) -> Reply {
+    let (Some(chat_id), Some(file)) = (params["chat_id"].as_i64(), file) else {
+        return error(400, "Bad Request: chat_id or document is missing");
+    };
+    if file.2.is_empty() {
+        return error(400, "Bad Request: file must be non-empty");
+    }
+    if file.2.len() > 50_000_000 {
+        return error(413, "Request Entity Too Large");
+    }
+    if !s.met.contains(&chat_id) {
+        return error(400, "Bad Request: chat not found");
+    }
+    if s.blocked.contains(&chat_id) {
+        return error(403, "Forbidden: bot was blocked by the user");
+    }
+    let message_id = s.take_message_id();
+    let message = json!({
+        "message_id": message_id,
+        "chat": {"id": chat_id, "type": "private"},
+        "date": s.now,
+        "document": {"file_id": format!("sent-{message_id}"), "file_name": file.0, "mime_type": file.1, "file_size": file.2.len()},
+    });
+    s.sent.push(Sent { chat_id, message_id, text: String::new(), params, file: Some(file) });
     reply(200, ok(message))
 }

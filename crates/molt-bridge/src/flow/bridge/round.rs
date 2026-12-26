@@ -76,7 +76,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 if !(if checks { self.check(calls) } else { self.poll(calls) }) { continue; }
                 *(if checks { &mut self.turns.0 } else { &mut self.turns.1 }) = i + 1;
                 called = true;
-                went |= self.one(ring[i], &mut w, now, report).await?;
+                went |= self.one(ring[i], &mut w, now, calls, report).await?;
             }
             if !called { return Ok(went); }
         }
@@ -114,14 +114,16 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         Ok(self.in_turn(local.collect(), |d| d.action.as_str(), Kind::UnderWay).pop_front())
     }
 
-    async fn one(&mut self, kind: Kind, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+    async fn one(
+        &mut self, kind: Kind, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
+    ) -> Result<bool, Halt> {
         match kind {
             Kind::Reports => match w.reports.pop_front() {
                 Some(r) => self.report(&w.rid, r, now, report).await,
                 None => Ok(false),
             },
-            Kind::UnderWay => self.look(w, now, report).await,
-            Kind::Fresh => self.begin(w, now, report).await,
+            Kind::UnderWay => self.look(w, now, calls, report).await,
+            Kind::Fresh => self.begin(w, now, calls, report).await,
             Kind::List => self.page(w, report).await,
             Kind::Admissions => match w.redemptions.pop_front() {
                 Some(r) => self.redeem(&w.rid, r, now, report).await,
@@ -278,7 +280,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     }
 
     /// The look at a reply under way, and its next step.
-    async fn look(&mut self, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+    async fn look(&mut self, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let Some(d) = self.under_way(w, now)? else { return Ok(false) };
         w.seen.insert(d.action.clone());
         self.served.insert(Kind::UnderWay, d.action.clone());
@@ -293,7 +295,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         if self.other_machine(&v, report) { return Ok(false); }
         let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
         let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
-            Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), report).await?,
+            Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), calls, report).await?,
             Some(_) => false,
             None => true,
         };
@@ -302,7 +304,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     }
 
     /// The first look at a reply the list named. It leaves the queue only when the DAO answered.
-    async fn begin(&mut self, w: &mut Work, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+    async fn begin(&mut self, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let Some(i) = self.fresh.iter().position(|action| !self.rests(action, now)) else { return Ok(false) };
         let action = self.fresh[i].clone();
         let v = match self.dao.action(&action).await {
@@ -324,6 +326,19 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             self.looked(&v.action, false, now);
             return Ok(false);
         }
+        // nothing begins whose files cannot be had: each is fetched once and dropped, and fetched again at its turn
+        if v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none() {
+            let from = self.had.get(&v.action).copied().unwrap_or(0);
+            for (i, f) in v.files.iter().enumerate().skip(from) {
+                if matches!(self.fetch(&v.action, f, calls, report).await?, deliver::Fetched::NotNow) {
+                    self.fresh.push_back(v.action.clone());
+                    self.looked(&v.action, i > from, now);
+                    return Ok(i > from);
+                }
+                self.had.insert(v.action.clone(), i + 1);
+            }
+        }
+        self.had.remove(&v.action);
         let begun = soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
         self.looked(&v.action, begun, now);
         Ok(begun)

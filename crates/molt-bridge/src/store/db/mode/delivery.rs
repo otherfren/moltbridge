@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::bridge::{ActionView, BridgeRefusal as No, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
+use crate::bridge::{ActionView, BridgeRefusal as No, File, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
 use crate::store::hex;
 
 #[derive(Serialize, Deserialize)]
@@ -45,7 +45,7 @@ pub struct Standing {
     pub idle: bool,
     /// The part to send next, once every part before has a firm result.
     pub next: Option<u32>,
-    /// That part is a file.
+    /// That part is a file, or not known to be a text.
     pub file: bool,
     pub complete: bool,
 }
@@ -108,6 +108,25 @@ fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<Private> {
         return Err(ORDER);
     }
     p.row.context.ok_or(ORDER)
+}
+
+/// The reply whose part `part` waits and may leave now by the DAO's word `v`, and the customer's context.
+fn turn(tx: &Tx, b: &Bridge, v: &ActionView, part: u32, now: u64) -> Result<(Private, Delivery)> {
+    let chat = ready(tx, b, v, now)?;
+    let mut d = Delivery::load(tx, &v.action)?;
+    if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
+        return Err(ORDER);
+    }
+    d.take_results(v)?;
+    let late = d.unsent() && v.until.is_none_or(|t| t <= now);
+    if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
+        .any(|other| other.customer == d.customer && other.stopped.is_some())
+    {
+        return Err(ORDER);
+    }
+    d.fill(b, v)?;
+    if d.parts.get(part as usize).is_none_or(|p| p.mark != Mark::Waiting) { return Err(ORDER); }
+    Ok((chat, d))
 }
 
 /// A stop that never goes away.
@@ -450,20 +469,8 @@ impl Store {
     /// The customer's context at the messenger, and the text.
     pub fn send_part(&self, v: &ActionView, part: u32, now: u64) -> Result<(Private, Private)> {
         self.change_bridge(|tx, b| {
-            let chat = ready(tx, b, v, now)?;
-            let mut d = Delivery::load(tx, &v.action)?;
-            if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
-                return Err(ORDER);
-            }
-            d.take_results(v)?;
-            let late = d.unsent() && v.until.is_none_or(|t| t <= now);
-            if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
-                .any(|other| other.customer == d.customer && other.stopped.is_some())
-            {
-                return Err(ORDER);
-            }
-            d.fill(b, v)?;
-            let p = d.parts.get_mut(part as usize).filter(|p| p.mark == Mark::Waiting && p.file.is_none()).ok_or(ORDER)?;
+            let (chat, mut d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_none()).ok_or(ORDER)?;
             let text = p.text.clone().ok_or(ORDER)?;
             p.mark = Mark::Sending;
             d.seats = None;
@@ -472,23 +479,34 @@ impl Store {
         })
     }
 
+    /// The file the part is that may leave now; `None` for a text.
+    pub fn part_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Option<File>> {
+        self.change_bridge(|tx, b| {
+            let (_, d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get(part as usize).ok_or(ORDER)?;
+            let file = p.file.as_ref().map(|f| File { name: f.name.clone(), mime: f.mime.clone(), size: f.size, sha256: p.digest.clone() });
+            d.save(tx)?;
+            Ok(file)
+        })
+    }
+
+    /// The customer's context at the messenger, for a file part that leaves now.
+    pub fn send_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Private> {
+        self.change_bridge(|tx, b| {
+            let (chat, mut d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_some()).ok_or(ORDER)?;
+            p.mark = Mark::Sending;
+            d.seats = None;
+            d.save(tx)?;
+            Ok(chat)
+        })
+    }
+
     /// A file part that does not go: told as refused with `reason`, under the rules a part is sent by.
     pub fn refuse_file(&self, v: &ActionView, part: u32, reason: &str, now: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
-            ready(tx, b, v, now)?;
-            let mut d = Delivery::load(tx, &v.action)?;
-            if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
-                return Err(ORDER);
-            }
-            d.take_results(v)?;
-            let late = d.unsent() && v.until.is_none_or(|t| t <= now);
-            if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
-                .any(|other| other.customer == d.customer && other.stopped.is_some())
-            {
-                return Err(ORDER);
-            }
-            d.fill(b, v)?;
-            if !d.parts.get(part as usize).is_some_and(|p| p.mark == Mark::Waiting && p.file.is_some()) { return Err(ORDER); }
+            let (_, mut d) = turn(tx, b, v, part, now)?;
+            if d.parts.get(part as usize).is_none_or(|p| p.file.is_none()) { return Err(ORDER); }
             d.result(b, Step::Refused { part, reason: Private::new(reason) }, now, Mark::Waiting)?;
             d.seats = None;
             d.save(tx)
@@ -751,7 +769,7 @@ impl Store {
                 stopped: d.stopped.is_some(),
                 idle: d.closing || d.ended || d.over,
                 next: d.parts.get(firm).filter(|p| p.mark == Mark::Waiting).map(|_| firm as u32),
-                file: d.parts.get(firm).is_some_and(|p| p.file.is_some()),
+                file: d.parts.get(firm).is_some_and(|p| p.text.is_none()),
                 complete: firm == d.parts.len(),
                 action: d.action,
                 customer: d.customer,

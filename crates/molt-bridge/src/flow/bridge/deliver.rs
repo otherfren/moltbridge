@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::{ActionView, DeliveryState as S, Step};
+use crate::bridge::{ActionView, DeliveryState as S, File, Step, FILE_OUT_MAX};
 use crate::store::mode::Standing;
 use crate::store::Private;
 
@@ -20,6 +20,8 @@ pub enum Sent {
 pub trait Messenger {
     /// `answers`: the messenger's id of the customer's message this text replies to.
     async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent;
+    /// A file under its name, without a caption.
+    async fn send_file(&self, context: &str, file: &File, bytes: Vec<u8>, answers: Option<&str>) -> Sent;
 }
 
 impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
@@ -35,7 +37,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     }
 
     /// `v` is the DAO's word of this moment: no part leaves on an older one.
-    pub(super) async fn step(&mut self, d: &Standing, v: &ActionView, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+    pub(super) async fn step(
+        &mut self, d: &Standing, v: &ActionView, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
+    ) -> Result<bool, Halt> {
         // a view without the beginning is no leave, for an end either
         if d.owes || d.stopped || d.idle || v.state != S::Begun || v.parts.is_none() { return Ok(false); }
         if d.complete {
@@ -45,16 +49,42 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             && !self.stopping.get()) else {
             return Ok(false);
         };
-        if d.file {
-            // told for each file, so the members read why it did not arrive
-            if soft(self.store.refuse_file(v, part, "files not supported", now), "part", report)?.is_none() { return Ok(false); }
-            report(Event::Part { action: d.action.clone(), part, result: "refused" });
-            return Ok(true);
-        }
-        let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };
-        let answers = v.answers.last().filter(|_| part == 0);
+        let file = if d.file { soft(self.store.part_file(v, part, now), "part", report)?.flatten() } else { None };
+        let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
         let asked = std::time::Instant::now();
-        let sent = self.messenger.send(context.expose(), text.expose(), answers.map(String::as_str)).await;
+        let sent = if let Some(file) = file {
+            // the look after the fetch is kept back first, so that no file is fetched for nothing
+            if !self.check(calls) {
+                self.starved = true;
+                return Ok(false);
+            }
+            let bytes = match self.fetch(&v.action, &file, calls, report).await? {
+                Fetched::Bytes(bytes) => bytes,
+                Fetched::Never(reason) => {
+                    // told for each file, so the members read why it did not arrive
+                    if soft(self.store.refuse_file(v, part, reason, now), "part", report)?.is_none() { return Ok(false); }
+                    report(Event::Part { action: d.action.clone(), part, result: "refused" });
+                    return Ok(true);
+                }
+                Fetched::NotNow => return Ok(false),
+            };
+            // the fetch may have taken long, and no part leaves on an older word: the file is dropped if this one says so
+            let v = match self.dao.action(&d.action).await {
+                Ok(v) => v,
+                Err(b::Error::Refused(No::NotFound)) => return Ok(false),
+                Err(e) => return Err(Halt::Dao(e)),
+            };
+            let now = now.saturating_add(asked.elapsed().as_secs());
+            if self.other_machine(&v, report) || soft(self.store.delivery_results(&v, now), "action", report)?.is_none() {
+                return Ok(false);
+            }
+            let Some(context) = soft(self.store.send_file(&v, part, now), "part", report)? else { return Ok(false) };
+            let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
+            self.messenger.send_file(context.expose(), &file, bytes, answers).await
+        } else {
+            let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };
+            self.messenger.send(context.expose(), text.expose(), answers).await
+        };
         // `now` is the time of the look; the answer may have been long in coming
         let at = now.saturating_add(asked.elapsed().as_secs());
         let result = match sent {
@@ -84,4 +114,34 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         report(Event::Part { action: d.action.clone(), part, result });
         Ok(result != "not_sent")
     }
+
+    /// One file of a reply from the DAO, whole and checked. A call of the files' budget.
+    pub(super) async fn fetch(
+        &mut self, action: &str, file: &File, calls: &mut Calls, report: &mut impl FnMut(Event),
+    ) -> Result<Fetched, Halt> {
+        if file.size > FILE_OUT_MAX { return Ok(Fetched::Never("too large")); }
+        if !self.file(calls) {
+            self.starved = true;
+            return Ok(Fetched::NotNow);
+        }
+        Ok(match self.dao.file(action, &file.sha256, file.size).await {
+            Ok(bytes) if file.holds(&bytes) => Fetched::Bytes(bytes),
+            Ok(_) | Err(b::Error::Refused(No::TooLarge)) => Fetched::Never("not the file named"),
+            Err(b::Error::Refused(No::NotFound)) => Fetched::Never("not found"),
+            // the look that follows says why
+            Err(b::Error::Refused(No::Stopped { .. })) => Fetched::NotNow,
+            Err(e) => {
+                item("file", action, e, report)?;
+                Fetched::NotNow
+            }
+        })
+    }
+}
+
+/// What came of asking the DAO for a file.
+pub(super) enum Fetched {
+    Bytes(Vec<u8>),
+    /// It will never be had: the part is refused with this reason.
+    Never(&'static str),
+    NotNow,
 }

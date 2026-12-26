@@ -1,6 +1,6 @@
 # Files in the bridge mode
 
-Status: PLAN, nothing built. A customer's file reaches the DAO with their message, and a reply's files reach the customer.
+Status: PLAN. F1 to F3 built, F4 open. A customer's file reaches the DAO with their message, and a reply's files reach the customer.
 The contract is MoltRepublic `docs/17_bots_and_customers.md` at `5d467170` ("Members' files", "Files") and
 `crates/molt-bridge/tests/bridge_calls_v1.json`. The API key mode stays as it is: it takes no files.
 
@@ -45,9 +45,11 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 - **The bytes are not kept.** Before `begun` every file is fetched once and hashed while it streams, then dropped, so
   nothing begins that cannot be had. At the part's turn it is fetched again. One file is in memory at a time, never a
   reply's files together, and nothing of a file is written to the bridge's disk.
+- **No file leaves on an older word.** A fetch may take minutes. After it the reply is looked at again, and the file is
+  dropped if that look says stop. The look is kept back from the budget before the fetch begins.
 - **What cannot be sent is refused, not held.** A file the DAO does not give (`not_found`), one whose bytes do not match,
-  one over the size the messenger takes, one the messenger refuses: `refused` with a short reason, and the next part
-  goes. `stopped` and `not_synced` are no refusal: the part waits as a text part does under a stop.
+  one over the size the messenger takes, one the messenger refuses: `refused` with a short reason (`not found`,
+  `not the file named`, `too large`, or the messenger's), and the next part goes. `stopped` and `not_synced` are no refusal: the part waits as a text part does under a stop.
 - **Reply mark and caption.** Only the first part of a delivery answers the customer's message. A file goes without a
   caption, under its name.
 

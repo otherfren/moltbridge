@@ -28,6 +28,8 @@ const REST: u64 = 30;
 pub struct Calls {
     pub polls: u32,
     pub checks: u32,
+    /// Files fetched and brought, counted on their own.
+    pub files: u32,
 }
 
 impl Calls {
@@ -37,6 +39,10 @@ impl Calls {
 
     fn check(&mut self) -> bool {
         take(&mut self.checks)
+    }
+
+    fn file(&mut self) -> bool {
+        take(&mut self.files)
     }
 }
 
@@ -140,6 +146,10 @@ pub struct Rounds<'a, D, M> {
     served: HashMap<round::Kind, String>,
     /// The messenger takes nothing before then.
     messenger_until: u64,
+    /// The files' budget ran out under the last step: it is tried again soon, not ever more rarely.
+    starved: bool,
+    /// Files of a reply not begun that the DAO gave whole, by action: how many from the first.
+    had: HashMap<String, usize>,
     /// No further call and no further part: the bridge is to stop.
     stopping: std::rc::Rc<std::cell::Cell<bool>>,
 }
@@ -153,7 +163,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
-            stopping: Default::default(),
+            starved: false, had: HashMap::new(), stopping: Default::default(),
         })
     }
 
@@ -234,7 +244,9 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 
     /// What did not move is looked at again after a pause that doubles.
     fn looked(&mut self, key: &str, moved: bool, now: u64) {
-        if moved {
+        if std::mem::take(&mut self.starved) {
+            self.looks.insert(key.into(), (now + LOOK_FIRST, LOOK_FIRST));
+        } else if moved {
             self.looks.remove(key);
         } else {
             let pause = self.looks.get(key).map_or(LOOK_FIRST, |(_, pause)| (pause * 2).min(LOOK_MAX));
@@ -257,6 +269,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
     fn check(&mut self, calls: &mut Calls) -> bool {
         self.fill(calls);
         !self.stopping.get() && calls.check()
+    }
+
+    fn file(&mut self, calls: &mut Calls) -> bool {
+        self.fill(calls);
+        !self.stopping.get() && calls.file()
     }
 
     fn signed<T: Signed>(&self, rid: &str, said: T) -> Result<ByMachine<T>, Halt> {

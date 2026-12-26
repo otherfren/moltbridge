@@ -64,6 +64,24 @@ type Reply = Result<Response<Full<Bytes>>, io::Error>;
 
 async fn answer(dao: Arc<FakeDao>, request: Request<Incoming>) -> Reply {
     let (head, body) = request.into_parts();
+    let key = head.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+    let file = head.uri.path().strip_prefix("/v1/bridge/actions/").and_then(|rest| rest.split_once("/files/"));
+    if let (true, Some((action, sha256)), true) = (key.is_some_and(|k| dao.takes(k)), file, head.method == Method::GET) {
+        return match dao.file(action, sha256, u64::MAX).await {
+            // the connection ends after a file
+            Ok(bytes) => Ok(Response::builder().status(200).header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONNECTION, "close").body(Full::from(bytes)).expect("reply")),
+            Err(Error::Refused(no)) => refuse(&no),
+            Err(Error::NotSent | Error::MaybeSent) => Err(io::ErrorKind::ConnectionAborted.into()),
+        };
+    }
+    if head.uri.path() == "/v1/files" && head.method == Method::POST && key.is_some_and(|k| dao.takes(k)) {
+        return match upload(&dao, &head, body).await {
+            Ok(body) => reply(201, None, &body),
+            Err(Error::Refused(no)) => refuse(&no),
+            Err(Error::NotSent | Error::MaybeSent) => Err(io::ErrorKind::ConnectionAborted.into()),
+        };
+    }
     match call(&dao, &head, body).await {
         Ok(body) => reply(200, None, &body),
         Err(Error::Refused(no)) => refuse(&no),
@@ -130,6 +148,22 @@ async fn read<T: DeserializeOwned>(head: &Parts, body: Incoming, max: usize) -> 
     serde_json::from_slice(&all).map_err(|_| bad())
 }
 
+/// `POST /v1/files`: the bytes as the body, with their length.
+async fn upload(dao: &FakeDao, head: &Parts, body: Incoming) -> Result<Value, Error> {
+    if head.headers.get(header::CONTENT_LENGTH).is_none() {
+        return Err(Error::Refused(No::Other { status: 411 }));
+    }
+    let max = usize::try_from(dao.files_max().await?).unwrap_or(usize::MAX);
+    let all = match Limited::new(body, max).collect().await {
+        Ok(all) => all.to_bytes(),
+        Err(e) if e.is::<LengthLimitError>() => return Err(Error::Refused(No::TooLarge)),
+        Err(_) => return Err(Error::MaybeSent),
+    };
+    let sha256 = crate::store::hex(&<sha2::Sha256 as sha2::Digest>::digest(&all));
+    dao.upload(all.to_vec()).await?;
+    Ok(json!({"sha256": sha256, "size": all.len()}))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Said<T> {
@@ -164,6 +198,7 @@ async fn call(dao: &FakeDao, head: &Parts, body: Incoming) -> Result<Value, Erro
     Ok(match (get, path) {
         (true, "/v1/capabilities") => json!({
             "schema_version": 1, "scope": "local_node", "consulate": "active", "bridge_protocols": [PROTOCOL],
+            "files": {"accepted": true, "max_bytes": dao.files_max().await?, "max_files": 8},
             "text_precheck": {"supported": true, "configured": true, "withholding_enforced": true, "last_observed_run": "ok"},
         }),
         (true, "/v1/bridge/bots") => {

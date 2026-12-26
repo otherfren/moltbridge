@@ -44,7 +44,8 @@ pub struct Limits {
 pub struct Request {
     pub(super) path: String,
     bearer: Option<String>,
-    json: Option<Vec<u8>>,
+    /// Content type and bytes.
+    body: Option<(String, Bytes)>,
 }
 
 #[must_use]
@@ -67,11 +68,16 @@ pub struct Reply {
 
 impl Request {
     pub fn get(path: impl Into<String>) -> Request {
-        Request { path: path.into(), bearer: None, json: None }
+        Request { path: path.into(), bearer: None, body: None }
     }
 
     pub fn post(path: impl Into<String>, json: impl Into<Vec<u8>>) -> Request {
-        Request { path: path.into(), bearer: None, json: Some(json.into()) }
+        Request::post_as(path, "application/json", json.into())
+    }
+
+    /// A body that is not JSON; its type must fit into a header.
+    pub fn post_as(path: impl Into<String>, content_type: &str, body: Vec<u8>) -> Request {
+        Request { path: path.into(), bearer: None, body: Some((content_type.into(), body.into())) }
     }
 
     pub fn bearer(mut self, key: impl Into<String>) -> Request {
@@ -82,7 +88,7 @@ impl Request {
 
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.json.is_some() { "Request(POST)" } else { "Request(GET)" })
+        f.write_str(if self.body.is_some() { "Request(POST)" } else { "Request(GET)" })
     }
 }
 
@@ -241,7 +247,7 @@ impl Request {
             return Err(Kind::Request);
         }
         let mut b = http::Request::builder()
-            .method(if self.json.is_some() { Method::POST } else { Method::GET })
+            .method(if self.body.is_some() { Method::POST } else { Method::GET })
             .uri(self.path.as_str())
             .header(header::HOST, authority)
             .header(header::CONNECTION, "close");
@@ -250,10 +256,10 @@ impl Request {
             value.set_sensitive(true);
             b = b.header(header::AUTHORIZATION, value);
         }
-        if self.json.is_some() {
-            b = b.header(header::CONTENT_TYPE, "application/json");
+        if let Some((content_type, _)) = &self.body {
+            b = b.header(header::CONTENT_TYPE, HeaderValue::try_from(content_type.as_str()).map_err(|_| Kind::Request)?);
         }
-        b.body(Full::from(self.json.clone().unwrap_or_default())).map_err(|_| Kind::Request)
+        b.body(Full::from(self.body.as_ref().map(|(_, bytes)| bytes.clone()).unwrap_or_default())).map_err(|_| Kind::Request)
     }
 }
 

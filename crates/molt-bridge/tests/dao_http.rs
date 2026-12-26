@@ -496,6 +496,62 @@ async fn a_cut_call_has_run_or_not_and_the_client_cannot_know() {
     }
 }
 
+fn sha(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn a_file_of_a_reply_comes_whole_or_with_the_word_why_not() {
+    let t = Twins::of(admitted(1).await).await;
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    let files: [(&str, &str, &[u8]); 2] = [("a.bin", "application/octet-stream", &bytes), ("b.txt", "text/plain", b"two")];
+    let id = t.served.reply_files(&person(1), "", &files, 90_000);
+    t.served.advance(600);
+    assert_eq!(t.api.file(&id, &sha(&bytes), 300_000).await, Ok(bytes.clone()));
+    // cut off at the size asked for, whatever the DAO sends
+    assert_eq!(t.api.file(&id, &sha(&bytes), 299_999).await, Err(Error::Refused(No::TooLarge)));
+    assert_eq!(t.api.file(&id, &sha(b"none"), 9).await, Err(Error::Refused(No::NotFound)));
+    assert_eq!(t.api.file(&id, "../bots", 9).await, Err(Error::Refused(No::NotFound)));
+    assert_eq!(t.api.file("0", &sha(b"two"), 9).await, Err(Error::Refused(No::NotFound)));
+    t.served.fault(Error::MaybeSent);
+    assert_eq!(t.api.file(&id, &sha(b"two"), 9).await, Err(Error::MaybeSent));
+    t.served.hold(&person(1), 600);
+    assert!(matches!(t.api.file(&id, &sha(b"two"), 9).await, Err(Error::Refused(No::Stopped { stop: Stop::Held { .. } }))));
+    let stranger = api(&t.server.origin(), "another key");
+    assert_eq!(stranger.file(&id, &sha(b"two"), 9).await, Err(Error::Refused(No::InvalidKey)));
+}
+
+#[tokio::test]
+async fn an_upload_is_held_for_its_event_up_to_the_size_the_dao_says() {
+    let t = Twins::of(admitted(1).await).await;
+    assert_eq!(t.api.files_max().await, Ok(65_536));
+    assert_eq!(t.api.upload(vec![7; 65_537]).await, Err(Error::Refused(No::TooLarge)));
+    assert!(matches!(t.api.upload(Vec::new()).await, Err(Error::Refused(No::Malformed { .. }))));
+    t.served.set_files_max(5_000_000);
+    assert_eq!(t.api.files_max().await, Ok(5_000_000));
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    let file = File { name: Private::new("a.bin"), mime: Private::new("application/octet-stream"), size: 70_000, sha256: sha(&bytes) };
+    let with = |id| {
+        let mut e = event(1, id);
+        e.files = vec![File { name: file.name.clone(), mime: file.mime.clone(), size: file.size, sha256: file.sha256.clone() }];
+        signed(e, 1)
+    };
+    t.served.limits(&person(1), Limits { open: 5, bytes: 100_000, per_min: 5, per_hour: 20 });
+    assert_eq!(t.api.events(vec![with(30)]).await, Ok(vec![EventResult::FileMissing]));
+    assert_eq!(t.api.upload(bytes.clone()).await, Ok(()));
+    assert_eq!(t.api.events(vec![with(30)]).await, Ok(vec![EventResult::Stored]));
+    assert_eq!(t.served.files_of(&person(1)), [("a.bin".to_owned(), bytes.clone())]);
+    // after its hour the upload is gone
+    t.served.advance(3600);
+    assert_eq!(t.api.events(vec![with(31)]).await, Ok(vec![EventResult::FileMissing]));
+    // an answer that was lost leaves it unknown
+    t.served.fault(Error::MaybeSent);
+    assert_eq!(t.api.upload(bytes).await, Err(Error::MaybeSent));
+    let stranger = api(&t.server.origin(), "another key");
+    assert_eq!(stranger.upload(vec![1]).await, Err(Error::Refused(No::InvalidKey)));
+}
+
 #[tokio::test]
 async fn another_key_reaches_nothing_and_a_stopped_server_nobody() {
     let t = Twins::of(dao()).await;

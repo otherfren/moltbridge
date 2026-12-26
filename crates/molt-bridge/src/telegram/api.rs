@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 
+use super::multipart;
 use super::types::{Batch, User};
 use crate::json::{object, object_bytes};
 use crate::net::{self, Client, Limits, Outcome, Reply, Request};
@@ -17,6 +18,8 @@ const CONNECT: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(20);
 const SMALL_REPLY: usize = 1 << 20;
 const BATCH_REPLY: usize = 8 << 20;
+/// A file of 20 MB at a megabit a second.
+const FILE: Duration = Duration::from_secs(160);
 /// When Telegram says 429 without a time.
 const RETRY_DEFAULT: Duration = Duration::from_secs(5);
 
@@ -142,6 +145,29 @@ impl Api {
         }
         let read = |raw: &RawValue| object::<SentMessage>(raw.get()).map(|m| m.message_id);
         let sent = self.call("sendMessage", Some(body), limits(Duration::ZERO, SMALL_REPLY), read).await;
+        sent.map_err(|e| match e {
+            Error::Rejected { status: 403, .. } => Error::Blocked,
+            e => e,
+        })
+    }
+
+    /// A file under `name`, without a caption. Returns the message id.
+    pub async fn send_document(&self, chat: TelegramId, name: &str, mime: &str, bytes: Vec<u8>, to: Option<i64>) -> Result<i64, Error> {
+        let mut fields = vec![("chat_id", chat.0.to_string())];
+        if let Some(id) = to {
+            fields.push(("reply_parameters", json!({"message_id": id, "allow_sending_without_reply": true}).to_string()));
+        }
+        let unsent = |kind| Error::NotSent(net::Error { host: String::new(), kind });
+        let boundary = multipart::boundary(&fields, &bytes).ok_or_else(|| unsent(net::Kind::Random))?;
+        let body = multipart::body(&boundary, &fields, "document", name, mime, bytes);
+        let path = format!("/bot{}/sendDocument", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose());
+        let request = Request::post_as(path, &format!("multipart/form-data; boundary={boundary}"), body);
+        let read = |raw: &RawValue| object::<SentMessage>(raw.get()).map(|m| m.message_id);
+        let sent = match self.http.exchange(&request, limits(FILE, SMALL_REPLY)).await {
+            Outcome::NotSent(e) => Err(Error::NotSent(e)),
+            Outcome::MaybeSent(e) => Err(Error::MaybeSent(Doubt::Net(e))),
+            Outcome::Reply(reply) => judge(&reply, read),
+        };
         sent.map_err(|e| match e {
             Error::Rejected { status: 403, .. } => Error::Blocked,
             e => e,

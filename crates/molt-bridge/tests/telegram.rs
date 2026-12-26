@@ -143,6 +143,47 @@ async fn a_message_goes_out_plain_and_without_a_preview() {
 }
 
 #[tokio::test]
+async fn a_document_goes_out_with_its_bytes_its_name_and_its_type() {
+    let t = FakeTelegram::start().await;
+    let eve = met(&t);
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).chain(*b"\r\n--").collect();
+    let id = api(&t).send_document(eve, "Bericht \u{e4}\"\r\n.pdf", "application/pdf", bytes.clone(), Some(7)).await.expect("send");
+    let sent = t.sent();
+    assert_eq!((sent.len(), sent[0].message_id), (1, id));
+    let (name, mime, got) = sent[0].file.clone().expect("file");
+    assert_eq!((name.as_str(), mime.as_str()), ("Bericht \u{e4}.pdf", "application/pdf"));
+    assert!(got == bytes);
+    let want = json!({"chat_id": 5, "reply_parameters": {"message_id": 7, "allow_sending_without_reply": true}});
+    assert_eq!(sent[0].params, want);
+    api(&t).send_document(eve, "", "no type", vec![1], None).await.expect("send");
+    let sent = t.sent();
+    assert_eq!(sent[1].params, json!({"chat_id": 5}));
+    assert_eq!(sent[1].file, Some(("file".into(), "application/octet-stream".into(), vec![1])));
+}
+
+#[tokio::test]
+async fn a_document_is_refused_or_in_doubt_as_a_message_is() {
+    let cases = [
+        (Fault::retry_after(7), Some(Error::RetryAfter(Duration::from_secs(7))), false),
+        (Fault::blocked(), Some(Error::Blocked), false),
+        (Fault::error(400, "Bad Request: chat not found"), Some(Error::Rejected { status: 400, description: "chat not found" }), false),
+        (Fault::Before(Break::Cut), None, false),
+        (Fault::After(Break::Cut), None, true),
+    ];
+    for (fault, want, taken) in cases {
+        let t = FakeTelegram::start().await;
+        let eve = met(&t);
+        t.fault("sendDocument", fault);
+        let e = api(&t).send_document(eve, "a.txt", "text/plain", b"one".to_vec(), None).await.expect_err("fault");
+        match want {
+            Some(want) => assert_eq!(e, want),
+            None => assert!(matches!(e, Error::MaybeSent(Doubt::Net(_))), "{e:?}"),
+        }
+        assert_eq!(t.sent().len() == 1, taken);
+    }
+}
+
+#[tokio::test]
 async fn a_poll_asks_for_three_kinds_and_stays_below_fifty_seconds() {
     let t = FakeTelegram::start().await;
     t.message(&aurelia(), "hi");
