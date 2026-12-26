@@ -198,9 +198,12 @@ fn backup_failed(e: Error) -> Fail {
 }
 
 fn act(cli: Cli) -> Done<String> {
+    if let Command::Run { accept_restored_state } = cli.command {
+        return run::run(|| Config::load(&cli.config), accept_restored_state).map(|()| String::new());
+    }
     let config = Config::load(&cli.config)?;
     let request = match cli.command {
-        Command::Doctor { .. } => unreachable!(),
+        Command::Doctor { .. } | Command::Run { .. } => unreachable!(),
         Command::Setup { token_file, api_key_file } => {
             let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });
@@ -220,7 +223,6 @@ fn act(cli: Cli) -> Done<String> {
             let report = backup::restore(&config.data_dir, key, &file, verify).map_err(backup_failed)?;
             return Ok(show::backup(report, marked, !verify, cli.json));
         }
-        Command::Run { accept_restored_state } => return run::run(config, accept_restored_state).map(|()| String::new()),
         Command::Status => Request::Status {},
         Command::Invite { valid, unproven } => Request::Invite { seconds: valid, unproven },
         Command::Invites => Request::Invites {},

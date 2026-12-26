@@ -22,6 +22,33 @@ fn setup(dir: &std::path::Path, t: &FakeTelegram, d: &FakeDoor) -> Bridge {
 
 const SHORT: Duration = Duration::from_millis(10);
 
+#[test]
+#[ignore = "child process of the test below"]
+fn stopped_child() {
+    let ended = Err(Fail::new("no space left"));
+    let term = || rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM).expect("signal");
+    let waited = block_on(async {
+        for taken in [true, false] {
+            let mut signals = Signals::new().unwrap_or_else(|e| panic!("{}", e.text));
+            term();
+            if taken {
+                signals.ended().await;
+            }
+            let wait = await_room(&ended, &mut signals, || Some(0), SHORT);
+            tokio::time::timeout(Duration::from_secs(5), wait).await.expect("still waiting for room");
+        }
+    });
+    assert!(waited.is_ok());
+}
+
+/// In a process of its own: the signal reaches every test of one.
+#[test]
+fn a_stop_ends_the_wait_for_room_also_if_it_came_first() {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("exe"));
+    let out = child.args(["--exact", "control::run::tests::stopped_child", "--ignored"]).output().expect("child");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
 #[tokio::test]
 async fn disk_pause_stops_intake_and_shows_in_status() {
     let dir = tempfile::tempdir().expect("directory");

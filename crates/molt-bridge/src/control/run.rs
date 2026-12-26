@@ -75,43 +75,54 @@ pub(super) fn unfinished() -> Fail {
     Fail::operator("The setup is not finished: run setup again.")
 }
 
-pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
-    let places = [Some(config.data_dir.clone()), config.marker_file.parent().map(Into::into)];
-    let free = || places.iter().flatten().filter_map(|p| super::storage::disk(p)).map(|(free, _)| free).min();
-    let ended = run_once(config, accept_restored);
-    if let Err(Fail { code: super::FAILED, text }) = &ended {
-        // systemd gives up after a few quick restarts
-        if free().is_some_and(super::storage::is_full) {
-            log::alert("disk_full").with("error", text.replace('\n', " ")).write();
-            let _ = unless_ended(super::storage::room(free, FULL));
-        }
-    }
-    ended
+pub(super) fn run(load: impl FnOnce() -> Done<Config>, accept_restored: bool) -> Done<()> {
+    block_on(async {
+        // the first process of a container gets no default for a signal: what comes before this is lost
+        let mut signals = Signals::new()?;
+        let config = load()?;
+        let places = [Some(config.data_dir.clone()), config.marker_file.parent().map(Into::into)];
+        let free = || places.iter().flatten().filter_map(|p| super::storage::disk(p)).map(|(free, _)| free).min();
+        let ended = open_and_serve(config, accept_restored, &mut signals).await;
+        await_room(&ended, &mut signals, free, FULL).await;
+        ended
+    })?
 }
 
-/// Asks to end, also as the first process of a container, which gets no default for a signal.
-struct Signals(Signal, Signal);
+/// On a full disk, as systemd gives up after a few quick restarts.
+async fn await_room(ended: &Done<()>, signals: &mut Signals, free: impl Fn() -> Option<u64>, pause: Duration) {
+    let Err(Fail { code: super::FAILED, text }) = ended else { return };
+    if signals.asked || !free().is_some_and(super::storage::is_full) {
+        return;
+    }
+    log::alert("disk_full").with("error", text.replace('\n', " ")).write();
+    tokio::select! {
+        () = signals.ended() => {}
+        () = super::storage::room(free, pause) => {}
+    }
+}
+
+/// What asks the bridge to end.
+struct Signals {
+    term: Signal,
+    int: Signal,
+    asked: bool,
+}
 
 impl Signals {
     fn new() -> Done<Signals> {
         match [SignalKind::terminate(), SignalKind::interrupt()].map(signal) {
-            [Ok(term), Ok(int)] => Ok(Signals(term, int)),
+            [Ok(term), Ok(int)] => Ok(Signals { term, int, asked: false }),
             _ => Err(Fail::new("no signal handler")),
         }
     }
 
     async fn ended(&mut self) {
-        tokio::select! { _ = self.0.recv() => {}, _ = self.1.recv() => {} }
+        tokio::select! { _ = self.term.recv() => {}, _ = self.int.recv() => {} }
+        self.asked = true;
     }
 }
 
-fn run_once(config: Config, accept_restored: bool) -> Done<()> {
-    block_on(open_and_serve(config, accept_restored))?
-}
-
-async fn open_and_serve(config: Config, accept_restored: bool) -> Done<()> {
-    // before the store: making its index takes a while
-    let mut signals = Signals::new()?;
+async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Signals) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
     let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
@@ -155,7 +166,7 @@ pub(super) fn bridge(config: Config, store: Store, bot: store::Bot) -> Done<Brid
     })
 }
 
-async fn serve(b: Arc<Bridge>, marker: Marker, mut signals: Signals) -> Done<()> {
+async fn serve(b: Arc<Bridge>, marker: Marker, signals: &mut Signals) -> Done<()> {
     let socket = socket::Socket::bind(&b.config.socket).await?;
     b.storage();
     log::info("ready")

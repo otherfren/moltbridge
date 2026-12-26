@@ -701,6 +701,27 @@ async fn a_stop_during_the_opening_of_the_store_ends_with_0() {
 }
 
 #[tokio::test]
+async fn a_stop_before_the_config_is_read_ends_with_0() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let config = fs::read(b.path("config.toml")).expect("config");
+    fs::remove_file(b.path("config.toml")).expect("remove");
+    // a read of it waits for the writer
+    assert!(Command::new("mkfifo").arg(b.path("config.toml")).status().expect("mkfifo").success());
+    let mut run = b.spawn("run.log", &["run"]);
+    let status = format!("/proc/{}/status", run.child.id());
+    until("a handler for SIGTERM", || {
+        let status = fs::read_to_string(&status).expect("status");
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).expect("caught");
+        u64::from_str_radix(caught.trim(), 16).expect("mask") & (1 << 14) != 0
+    }).await;
+    run.signal(Signal::TERM);
+    fs::write(b.path("config.toml"), config).expect("write");
+    assert_eq!(run.code(Duration::from_secs(20)).await, 0, "{}", run.log());
+    assert!(!run.log().contains("event=ready"), "too late:\n{}", run.log());
+}
+
+#[tokio::test]
 async fn a_stop_during_a_send_is_bounded_and_leaves_it_uncertain() {
     let mut b = Bench::new().await;
     b.setup().await;
