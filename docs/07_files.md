@@ -17,8 +17,10 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md` at `5d467170` ("Mem
 ## Libraries
 
 Nothing new. Telegram's `getFile`, the download and `sendDocument` (multipart) go through the HTTP client the bridge has
-(pure-Rust TLS, the Tor dialer); a multipart body of one field and one file is written by hand in the fake and the client
-as `reqwest` is not in the tree. SHA-256 is `sha2`, in the tree.
+(`hyper`, pure-Rust TLS, the Tor dialer). The multipart body is written by hand: the bridge only writes it, never reads
+one, and for one file with fixed fields, so a crate would bring a parser and a client nobody needs. The boundary is
+random and checked not to stand in the content; the file name goes without CR, LF, quotes and control characters,
+its non-ASCII kept; a test pins the exact bytes. SHA-256 is `sha2`, in the tree.
 
 ## Steps
 
@@ -40,9 +42,9 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 - **Double sending.** A file part is marked as leaving before the call to the messenger and gets one of `accepted`,
   `refused`, `uncertain` after it, as a text part does. An interrupted one is `uncertain` and is never sent again by
   itself; `resolve` settles it.
-- **The bytes are not kept.** Before `begun` every file is fetched once and checked (digest, size), so nothing begins
-  that cannot be had; the bytes stay in memory for this run, at most one reply's files. At the part's turn they are taken
-  from there or fetched again. Nothing of a file is written to the bridge's disk.
+- **The bytes are not kept.** Before `begun` every file is fetched once and hashed while it streams, then dropped, so
+  nothing begins that cannot be had. At the part's turn it is fetched again. One file is in memory at a time, never a
+  reply's files together, and nothing of a file is written to the bridge's disk.
 - **What cannot be sent is refused, not held.** A file the DAO does not give (`not_found`), one whose bytes do not match,
   one over the size the messenger takes, one the messenger refuses: `refused` with a short reason, and the next part
   goes. `stopped` and `not_synced` are no refusal: the part waits as a text part does under a stop.
@@ -52,7 +54,10 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 **A customer's file (F4)**
 
 - **Kinds taken:** `document`, `photo` (the largest size within the limit), `audio`, `voice`, `video`, `video_note`,
-  `animation`. A sticker and everything else keeps its word as today.
+  `animation`. A sticker and everything else keeps its word as today. An album is single messages and stays so.
+- **The download.** Telegram's address for a file holds the bot token. The host is the configured one, `file_path` is
+  taken only without scheme, host, `..` and query, no redirect is followed, and the address is in no log, error text
+  or `status`. The size is cut off while reading, whatever Telegram said before. Same proxy setting as every Telegram call.
 - **When it is fetched.** At intake the store keeps Telegram's file id, name, mime and size with the waiting message,
   sealed, no bytes. When the event has its turn the bridge fetches the bytes, brings them to the DAO, and stores the
   digest with the message; from then on the event's bytes are fixed. `file_missing` (the hour passed) brings the
@@ -60,8 +65,10 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 - **A file without a name** gets one from the message id, as the contract says; a missing mime is
   `application/octet-stream`.
 - **What cannot be brought** (over the limit, gone at Telegram, refused by the DAO for good): the event goes without
-  it and with the word for its kind, as today; with a caption the text goes and the word is lost, as today. The bridge
-  writes nothing to the customer about it.
+  it, with the word for its kind and a short why (`too_large`, `gone`, `refused`). A caption never goes alone: text and
+  word go together, also for a sticker or another kind with a caption. This addition to the event is settled with
+  MoltRepublic, with a shared example in both repositories. The bridge writes nothing to the customer about it.
+- **The limit per customer counts files.** (How: to be written here with F4.)
 - **Order.** A message whose file is not brought yet holds that customer's later messages, as a message the DAO has not
   taken does.
 
