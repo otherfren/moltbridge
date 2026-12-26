@@ -956,10 +956,14 @@ async fn a_refused_removal_changes_nothing_and_a_discard_says_what_goes() {
     b.bad(&["remove", &anna, "--discard"], 1, "open at the DAO").await;
     b.good(&["block", &anna]).await;
     let answers = open.map(|id| b.door.answer(&id));
-    let before = b.until_status("held", |s| s["held"]["customer_blocked"] == 3).await;
+    let mut before = b.until_status("held", |s| s["held"]["customer_blocked"] == 3).await;
     b.bad(&["remove", &anna], 1, "--discard").await;
-    let after = b.status().await;
+    let mut after = b.status().await;
     for what in ["messages", "answers", "held"] {
+        // the clock goes on between the two
+        for s in [&mut before, &mut after] {
+            s[what].as_object_mut().expect("counts").remove("oldest_waiting_s");
+        }
         assert_eq!(before[what], after[what]);
     }
     let said = b.good(&["remove", &anna, "--discard"]).await;
