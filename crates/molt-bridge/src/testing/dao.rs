@@ -1,0 +1,687 @@
+//! One DAO seat with a hand-driven clock.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Mutex, MutexGuard};
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use zeroize::Zeroizing;
+
+use crate::bridge::*;
+use crate::store::{hex, Private};
+use AdmissionState as A;
+use BridgeRefusal as No;
+use CustomerState as C;
+use DeliveryState as D;
+use EventResult as E;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    Bots, Customers, Contact, Redeem, Events, Actions, Action, Report,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub open: usize,
+    pub bytes: usize,
+    pub per_min: usize,
+    pub per_hour: usize,
+}
+
+pub struct FakeDao(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    rid: String,
+    key: String,
+    now: u64,
+    gate: u64,
+    resting: bool,
+    bots: BTreeMap<String, Bot>,
+    invites: BTreeMap<String, Invite>,
+    requests: BTreeMap<(String, String), (Redemption, bool)>,
+    customers: BTreeMap<String, Customer>,
+    replies: Vec<Reply>,
+    faults: VecDeque<Error>,
+    calls: Vec<Call>,
+    broken: bool,
+}
+
+struct Bot {
+    account: String,
+    secret: Zeroizing<[u8; 32]>,
+    key: String,
+    pk: String,
+    paused: bool,
+}
+
+impl Bot {
+    fn context(&self, chat: &Private) -> String {
+        context_id(&self.secret, "telegram", &self.account, chat.expose())
+    }
+}
+
+struct Invite {
+    bot: String,
+    code: Private,
+    until: u64,
+    closed: Option<(u64, A)>,
+}
+
+struct Customer {
+    bot: String,
+    context: String,
+    gen: u32,
+    state: C,
+    out: u64,
+    hold: Option<u64>,
+    limits: Limits,
+    contact: Option<Contact>,
+    events: BTreeMap<String, Intake>,
+}
+
+struct Intake {
+    at: u64,
+    open: bool,
+    contents: BTreeSet<String>,
+}
+
+struct Reply {
+    id: String,
+    customer: String,
+    gen: u32,
+    text: Private,
+    until: Option<u64>,
+    out: u64,
+    began: Option<String>,
+    reports: Vec<Receipt>,
+}
+
+fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn code(code: &Private) -> Private {
+    Private::new(code_hash(&decode(code.expose()).expect("checked code")))
+}
+
+fn malformed(why: &'static str) -> No {
+    No::Malformed { why: Private::new(why) }
+}
+
+impl FakeDao {
+    pub fn new(rid: &str, key: &str) -> Self {
+        Self(Mutex::new(State { rid: rid.into(), key: key.into(), ..State::default() }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().expect("DAO state")
+    }
+
+    pub fn bot(&self, bot: &str, account: &str, secret: [u8; 32], key: &str, pk: &str) {
+        self.state().bots.insert(bot.into(), Bot {
+            account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(), paused: false,
+        });
+    }
+
+    pub fn machine(&self, bot: &str, key: &str, pk: &str) {
+        let mut s = self.state();
+        let b = s.bots.get_mut(bot).expect("known bot");
+        b.key = key.into();
+        b.pk = pk.into();
+    }
+
+    pub fn advance(&self, secs: u64) {
+        let mut s = self.state();
+        s.now += secs;
+        if !s.resting {
+            s.gate += secs;
+        }
+    }
+
+    pub fn rest(&self, on: bool) {
+        self.state().resting = on;
+    }
+
+    pub fn pause(&self, bot: &str, on: bool) {
+        self.state().bots.get_mut(bot).expect("known bot").paused = on;
+    }
+
+    pub fn invite(&self, bot: &str, invite: &str, raw: &Private, until: u64) {
+        let mut s = self.state();
+        let code = code(raw);
+        assert!(until > s.now && !s.invites.contains_key(invite) && !s.invites.values().any(|i| i.code == code));
+        s.invites.insert(invite.into(), Invite { bot: bot.into(), code, until, closed: None });
+    }
+
+    pub fn end_invite(&self, id: &str) {
+        let mut s = self.state();
+        let out = s.gate + 600;
+        let i = s.invites.get_mut(id).expect("known invitation");
+        assert!(i.closed.is_none());
+        i.closed = Some((out, A::Ended));
+    }
+
+    pub fn decline(&self, bot: &str, op: &str) {
+        self.state().requests.get_mut(&(bot.into(), op.into())).expect("pending redemption").1 = true;
+    }
+
+    pub fn admit(&self, bot: &str, op: &str) {
+        let mut s = self.state();
+        let (r, declined) = &s.requests[&(bot.into(), op.into())];
+        let b = &s.bots[bot];
+        let context = b.context(&r.context);
+        let id = customer_id(bot, &context);
+        let i = &s.invites[&r.invite];
+        assert!(!declined && !b.paused && !s.resting && i.closed.is_none() && s.now < i.until && i.code == code(&r.code));
+        let gen = s.customers.get(&id).map_or(1, |c| {
+            assert_eq!(c.state, C::Ended);
+            c.gen + 1
+        });
+        let invite = r.invite.clone();
+        let out = s.gate + 600;
+        s.invites.get_mut(&invite).expect("open invitation").closed = Some((out, A::Used));
+        let c = s.customers.entry(id).or_insert_with(|| Customer {
+            bot: bot.into(), context, gen, state: C::Active, out, hold: None, contact: None, events: BTreeMap::new(),
+            limits: Limits { open: 3, bytes: 65_536, per_min: 5, per_hour: 20 },
+        });
+        c.gen = gen;
+        c.state = C::Active;
+        c.out = out;
+    }
+
+    pub fn limits(&self, customer: &str, limits: Limits) {
+        self.state().customers.get_mut(customer).expect("known customer").limits = limits;
+    }
+
+    pub fn hold(&self, customer: &str, secs: u64) {
+        assert!((1..=3 * 86_400).contains(&secs));
+        let mut s = self.state();
+        let until = s.now + secs;
+        s.customers.get_mut(customer).expect("known customer").hold = Some(until);
+    }
+
+    pub fn release(&self, customer: &str) {
+        self.state().customers.get_mut(customer).expect("known customer").hold = None;
+    }
+
+    pub fn block(&self, customer: &str) {
+        self.close(customer, C::Blocked);
+    }
+
+    pub fn end(&self, customer: &str) {
+        self.close(customer, C::Ended);
+    }
+
+    fn close(&self, customer: &str, state: C) {
+        let mut s = self.state();
+        let c = s.customers.get_mut(customer).expect("known customer");
+        for event in c.events.values_mut() {
+            event.open = false;
+        }
+        c.state = state;
+        c.hold = None;
+    }
+
+    pub fn bring_back(&self, customer: &str) {
+        let mut s = self.state();
+        let out = s.gate + 600;
+        let c = s.customers.get_mut(customer).expect("known customer");
+        assert_eq!(c.state, C::Blocked);
+        c.state = C::Active;
+        c.gen += 1;
+        c.out = out;
+        c.hold = None;
+    }
+
+    pub fn reply(&self, customer: &str, text: &str, until: u64) -> String {
+        let mut s = self.state();
+        assert!(until > s.now && until - s.now <= REPLY_WAIT_MAX);
+        let c = &s.customers[customer];
+        assert_eq!(c.state, C::Active);
+        let id = format!("{:064x}", u64::MAX - s.replies.len() as u64);
+        let r = Reply { id: id.clone(), customer: customer.into(), gen: c.gen, text: Private::new(text),
+            until: Some(until), out: s.gate + 600, began: None, reports: Vec::new() };
+        s.replies.push(r);
+        id
+    }
+
+    pub fn discard(&self, id: &str) {
+        let mut s = self.state();
+        s.customers.values_mut().find_map(|c| c.events.get_mut(id)).expect("known event").open = false;
+    }
+
+    pub fn displace(&self, id: &str) {
+        self.state().replies.iter_mut().find(|r| r.id == id).expect("known reply").until = None;
+    }
+
+    pub fn fault(&self, error: Error) {
+        self.state().faults.push_back(error);
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.state().calls.clone()
+    }
+
+    pub fn broken(&self) -> bool {
+        self.state().broken
+    }
+
+    fn call<T>(&self, call: Call, run: impl FnOnce(&mut State) -> Result<T, No>) -> Result<T, Error> {
+        let mut s = self.state();
+        s.calls.push(call);
+        let lost = match s.faults.pop_front() {
+            Some(Error::MaybeSent) => true,
+            Some(e) => return Err(e),
+            None => false,
+        };
+        let result = if call != Call::Report && !s.bots.values().any(|b| b.key == s.key) {
+            Err(No::NoBridge)
+        } else {
+            run(&mut s)
+        };
+        s.broken |= matches!(result, Err(No::NotBegun | No::PartBefore { .. }
+            | No::Malformed { .. } | No::Conflict | No::Machine));
+        if lost { Err(Error::MaybeSent) } else { result.map_err(Error::Refused) }
+    }
+}
+
+impl State {
+    fn own(&self, bot: &str) -> Result<&Bot, No> {
+        self.bots.get(bot).filter(|b| b.key == self.key).ok_or(No::NotYourBot)
+    }
+
+    fn verify<T: Signed>(&self, m: &ByMachine<T>) -> Result<(), No> {
+        let bytes = m.said.signed_bytes(&self.rid).map_err(malformed)?;
+        let pk = VerifyingKey::from_bytes(&decode(&m.pk).ok_or(No::Machine)?).map_err(|_| No::Machine)?;
+        let sig = Signature::from_bytes(&decode(&m.sig).ok_or(No::Machine)?);
+        pk.verify_strict(&bytes, &sig).map_err(|_| No::Machine)
+    }
+
+    fn check<T: Signed>(&self, bot: &str, m: &ByMachine<T>) -> Result<&Bot, No> {
+        let b = self.own(bot)?;
+        if b.pk != m.pk {
+            return Err(No::Machine);
+        }
+        self.verify(m)?;
+        Ok(b)
+    }
+
+    fn admission(&self, r: &Redemption, declined: bool) -> A {
+        let context = self.bots[&r.bot].context(&r.context);
+        if let Some(c) = self.customers.get(&customer_id(&r.bot, &context)).filter(|c| c.state != C::Ended) {
+            return if self.gate < c.out { A::Pending } else if c.state == C::Active { A::Admitted } else { A::Blocked };
+        }
+        let Some(i) = self.invites.get(&r.invite) else { return A::WrongCode };
+        if i.bot != r.bot || i.code != code(&r.code) {
+            return A::WrongCode;
+        }
+        match i.closed {
+            Some((out, _)) if self.gate < out => A::Pending,
+            Some((_, state)) => state,
+            None if declined => A::Declined,
+            None if self.now >= i.until => A::Expired,
+            None => A::Pending,
+        }
+    }
+}
+
+impl Dao for FakeDao {
+    async fn bots(&self) -> Result<Bots, Error> {
+        self.call(Call::Bots, |s| {
+            let bots = s.bots.iter().filter(|(_, b)| b.key == s.key).map(|(id, b)| {
+                let open = s.invites.iter().filter(|(_, i)| i.bot == *id && i.closed.is_none() && i.until > s.now);
+                BotRow {
+                    bot: id.clone(), provider: "telegram".into(), account: b.account.clone(), pk: b.pk.clone(),
+                    state: if b.paused || s.resting { BotState::Paused } else { BotState::On },
+                    secret: Some(Private::new(hex(&*b.secret))),
+                    invites: open.map(|(id, i)| InviteRow {
+                        invite: id.clone(), code: i.code.clone(), until: i.until,
+                    }).collect(),
+                }
+            }).collect();
+            Ok(Bots { rid: s.rid.clone(), bots })
+        })
+    }
+
+    async fn customers(&self, bot: &str, after: &str) -> Result<Vec<CustomerRow>, Error> {
+        self.call(Call::Customers, |s| {
+            s.own(bot)?;
+            let rows = s.customers.iter().filter(|(id, c)| c.bot == bot && id.as_str() > after && c.out <= s.gate);
+            Ok(rows.take(PAGE_MAX).map(|(id, c)| CustomerRow {
+                customer: id.clone(), context_id: Some(c.context.clone()),
+                context: c.contact.as_ref().map(|c| c.context.clone()), gen: c.gen, state: c.state,
+                held_until: c.hold.filter(|t| *t > s.now),
+            }).collect())
+        })
+    }
+
+    async fn redeem(&self, m: ByMachine<Redemption>) -> Result<A, Error> {
+        self.call(Call::Redeem, |s| {
+            s.check(&m.said.bot, &m)?;
+            let r = m.said;
+            let key = (r.bot.clone(), r.op.clone());
+            let held = s.requests.get(&key);
+            if held.is_some_and(|(old, _)| old.signed_bytes(&s.rid) != r.signed_bytes(&s.rid)) {
+                return Err(No::Conflict);
+            }
+            let state = s.admission(&r, held.is_some_and(|(_, declined)| *declined));
+            if state == A::Pending && held.is_none() {
+                s.requests.insert(key, (r, false));
+            }
+            Ok(state)
+        })
+    }
+
+    async fn contact(&self, m: ByMachine<Contact>) -> Result<ContactResult, Error> {
+        self.call(Call::Contact, |s| {
+            let b = s.check(&m.said.bot, &m)?;
+            let r = m.said;
+            if r.at_ms > s.now.saturating_mul(1000).saturating_add(AHEAD_MS) {
+                return Err(No::Ahead);
+            }
+            let context = b.context(&r.context);
+            let c = s.customers.get_mut(&r.customer).filter(|c| c.state != C::Ended).ok_or(No::UnknownCustomer)?;
+            if let Some(old) = &c.contact {
+                if old.signed_bytes(&s.rid) == r.signed_bytes(&s.rid) {
+                    return Ok(ContactResult::Stored);
+                }
+                if old.at_ms >= r.at_ms {
+                    return Ok(ContactResult::Outdated { at_ms: old.at_ms });
+                }
+            }
+            if c.bot != r.bot || c.context != context {
+                return Err(malformed("wrong context"));
+            }
+            c.contact = Some(r);
+            Ok(ContactResult::Stored)
+        })
+    }
+
+    async fn events(&self, events: Vec<ByMachine<Event>>) -> Result<Vec<E>, Error> {
+        self.call(Call::Events, |s| {
+            if !(1..=EVENTS_MAX).contains(&events.len()) {
+                return Err(malformed("invalid event count"));
+            }
+            for m in &events {
+                s.check(&m.said.bot, m)?;
+            }
+            let mut stuck = BTreeSet::new();
+            Ok(events.into_iter().map(|m| {
+                let e = m.said;
+                if stuck.contains(&e.customer) {
+                    return E::AfterEarlier;
+                }
+                let result = s.event(&e);
+                if matches!(result, E::Limit { .. } | E::Held { .. } | E::Paused | E::FileMissing) {
+                    stuck.insert(e.customer);
+                }
+                result
+            }).collect())
+        })
+    }
+
+    async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Vec<ActionRow>, Error> {
+        self.call(Call::Actions, |s| {
+            s.own(bot)?;
+            let mut rows: Vec<_> = s.replies.iter().filter(|r| r.visible(s.gate) && s.customers[&r.customer].bot == bot)
+                .collect();
+            rows.sort_by_key(|r| (&r.customer, r.until.is_some()));
+            let from = after.and_then(|id| rows.iter().position(|r| r.id == id)).map_or(0, |i| i + 1);
+            Ok(rows.into_iter().skip(from).filter_map(|r| {
+                let v = s.delivery(r);
+                (!s.closed(&v)).then_some(ActionRow { action: v.action, customer: v.customer, state: v.state })
+            }).take(PAGE_MAX).collect())
+        })
+    }
+
+    async fn action(&self, id: &str) -> Result<ActionView, Error> {
+        self.call(Call::Action, |s| {
+            let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;
+            let mut v = s.delivery(r);
+            s.own(&v.bot).map_err(|_| No::NotFound)?;
+            v.stop = s.stop(r, &v);
+            if v.stop.is_none() {
+                v.text = Some(r.text.clone());
+            }
+            Ok(v)
+        })
+    }
+
+    async fn report(&self, m: ByMachine<Report>) -> Result<ReportResult, Error> {
+        self.call(Call::Report, |s| {
+            let b = s.bots.get(&m.said.bot).ok_or(No::NotYourBot)?;
+            s.verify(&m)?;
+            let r = s.replies.iter().position(|r| r.id == m.said.action && r.visible(s.gate)
+                && s.customers[&r.customer].bot == m.said.bot);
+            let past = r.is_some_and(|i| s.replies[i].began.as_ref() == Some(&m.pk) && b.pk != m.pk);
+            if !past && (b.key != s.key || b.pk != m.pk) {
+                return Err(if b.key == s.key { No::Machine } else { No::NotYourBot });
+            }
+            let i = r.ok_or(No::NotFound)?;
+            let r = &s.replies[i];
+            let digest = m.said.content();
+            if r.reports.iter().any(|x| x.digest == digest) {
+                return Ok(ReportResult::Duplicate);
+            }
+            let v = s.delivery(r);
+            let step = m.said.step;
+            match &step {
+                Step::Begun { .. } if r.began.is_some() => return Err(No::Conflict),
+                Step::Begun { .. } => {
+                    if let Some(stop) = s.stop(r, &v) {
+                        return Err(No::Stopped { stop });
+                    }
+                }
+                Step::Accepted { part, .. } | Step::Refused { part, .. } | Step::Uncertain { part, .. } => {
+                    let parts = v.parts.as_ref().ok_or(No::NotBegun)?;
+                    if *part as usize >= parts.len() {
+                        return Err(malformed("undeclared part"));
+                    }
+                    if let Some(part) = v.next.filter(|p| p < part) {
+                        return Err(No::PartBefore { part });
+                    }
+                }
+                Step::Done => {
+                    if r.began.is_none() {
+                        return Err(No::NotBegun);
+                    }
+                    let doubt = || v.results.iter().find(|(_, x)| matches!(x, PartResult::Uncertain { .. })).map(|(p, _)| *p);
+                    if let Some(part) = v.next.or_else(doubt) {
+                        return Err(No::PartBefore { part });
+                    }
+                }
+                Step::Expired if r.began.is_some() => return Err(No::Conflict),
+                Step::Expired | Step::Cancelled | Step::CustomerLeft => {}
+            }
+            let (rank, part) = position(&step);
+            let contradicts = r.reports.iter().any(|x| {
+                let (old, p) = position(&x.step);
+                if rank > 4 { old > 4 } else { matches!(old, 2 | 3) && part == p }
+            });
+            if r.reports.iter().filter(|x| position(&x.step) == (rank, part)).count() >= 4 {
+                return Err(No::Conflict);
+            }
+            let r = &mut s.replies[i];
+            if rank == 1 {
+                r.began = Some(m.pk);
+            }
+            let at = m.said.at;
+            let index = r.reports.partition_point(|x| (position(&x.step), x.at, &x.digest) < ((rank, part), at, &digest));
+            r.reports.insert(index, Receipt { step, at, digest });
+            Ok(if contradicts { ReportResult::Contradicts } else { ReportResult::Stored })
+        })
+    }
+}
+
+impl State {
+    fn event(&mut self, e: &Event) -> E {
+        let Some(c) = self.customers.get_mut(&e.customer) else { return E::UnknownCustomer };
+        let id = e.id();
+        let digest = e.digest(&self.rid).expect("checked event");
+        let held = c.events.get_mut(&id);
+        if held.as_ref().is_some_and(|x| x.contents.contains(&digest)) {
+            return E::Duplicate;
+        }
+        if self.gate < c.out || c.bot != e.bot || e.gen > c.gen || c.state == C::Ended {
+            return E::UnknownCustomer;
+        }
+        if e.gen < c.gen || c.state != C::Active {
+            return E::StaleGeneration;
+        }
+        if self.resting || self.bots[&e.bot].paused {
+            return E::Paused;
+        }
+        if let Some(until) = c.hold.filter(|t| *t > self.now) {
+            return E::Held { until };
+        }
+        let limits = c.limits;
+        if e.text.as_ref().is_some_and(|t| t.expose().len() > limits.bytes) {
+            return E::TooLarge;
+        }
+        if !e.files.is_empty() {
+            return E::FileMissing;
+        }
+        if let Some(x) = held {
+            if !x.open {
+                return E::Conflict;
+            }
+            x.contents.insert(digest);
+            if x.contents.len() > 4 {
+                x.contents.pop_last();
+            }
+            return E::Conflict;
+        }
+        if c.events.values().filter(|x| x.open).count() >= limits.open {
+            return E::Limit { retry_after: 60 };
+        }
+        let wait = |span, max| {
+            let mut times: Vec<_> = c.events.values().map(|x| x.at + span).filter(|t| *t > self.now).collect();
+            times.sort_unstable();
+            times.len().checked_sub(max).map(|i| times.get(i).map_or(1, |t| t - self.now))
+        };
+        if let Some(retry_after) = wait(60, limits.per_min).max(wait(3600, limits.per_hour)) {
+            return E::Limit { retry_after };
+        }
+        c.events.insert(id, Intake { at: self.now, open: true, contents: BTreeSet::from([digest]) });
+        E::Stored
+    }
+}
+
+struct Receipt {
+    step: Step,
+    at: u64,
+    digest: String,
+}
+
+fn position(step: &Step) -> (u8, u32) {
+    match step {
+        Step::Begun { .. } => (1, 0),
+        Step::Accepted { part, .. } => (2, *part),
+        Step::Refused { part, .. } => (3, *part),
+        Step::Uncertain { part, .. } => (4, *part),
+        Step::Done => (5, 0),
+        Step::Cancelled => (6, 0),
+        Step::Expired => (7, 0),
+        Step::CustomerLeft => (8, 0),
+    }
+}
+
+impl Reply {
+    fn visible(&self, gate: u64) -> bool {
+        self.began.is_some() || (self.until.is_some() && self.out <= gate)
+    }
+}
+
+impl State {
+    fn delivery(&self, r: &Reply) -> ActionView {
+        let mut parts = None;
+        let mut results = BTreeMap::new();
+        let mut contradicted = false;
+        let mut end = None;
+        // Reports are in DAO order, firm results first and accepted before refused.
+        for x in &r.reports {
+            let mut firm = |part, result| {
+                contradicted |= results.contains_key(&part);
+                results.entry(part).or_insert(result);
+            };
+            match &x.step {
+                Step::Begun { parts: p } => parts = Some(p.clone()),
+                Step::Accepted { part, reference } => firm(*part, PartResult::Accepted { reference: reference.clone() }),
+                Step::Refused { part, reason } => firm(*part, PartResult::Refused { reason: reason.clone() }),
+                Step::Uncertain { part, reason } => {
+                    results.entry(*part).or_insert_with(|| PartResult::Uncertain { reason: reason.clone() });
+                }
+                step => {
+                    contradicted |= end.is_some();
+                    end = Some(match step {
+                        Step::CustomerLeft => D::CustomerLeft,
+                        Step::Cancelled => D::Cancelled,
+                        Step::Expired if end != Some(D::Cancelled) => D::Expired,
+                        _ => end.unwrap_or(D::Done),
+                    });
+                }
+            }
+        }
+        let next = parts.as_ref().and_then(|p| (0..p.len() as u32).find(|i| !results.contains_key(i)));
+        let doubt = results.values().any(|v| matches!(v, PartResult::Uncertain { .. }));
+        let state = if parts.is_some() && next.is_none() && !doubt {
+            D::Done
+        } else if let Some(end) = end {
+            end
+        } else if doubt {
+            D::Uncertain
+        } else if parts.is_some() {
+            D::Begun
+        } else if r.until.is_some_and(|t| self.now >= t) {
+            D::Expired
+        } else {
+            D::Waiting
+        };
+        ActionView {
+            action: r.id.clone(), customer: r.customer.clone(), bot: self.customers[&r.customer].bot.clone(),
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![],
+        }
+    }
+
+    fn closed(&self, v: &ActionView) -> bool {
+        let c = &self.customers[&v.customer];
+        matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft)
+            || (v.parts.is_none() && (c.gen != v.gen || c.state != C::Active))
+    }
+
+    fn stop(&self, r: &Reply, v: &ActionView) -> Option<Stop> {
+        let c = &self.customers[&r.customer];
+        if self.closed(v) {
+            return Some(Stop::Ended);
+        }
+        if r.until.is_none() {
+            return Some(Stop::Displaced);
+        }
+        if c.state != C::Active || c.gen != r.gen {
+            return Some(Stop::GenerationOver);
+        }
+        if v.state == D::Uncertain {
+            return Some(Stop::Uncertain);
+        }
+        if self.resting || self.bots[&c.bot].paused {
+            return Some(Stop::Paused);
+        }
+        if let Some(until) = c.hold.filter(|t| *t > self.now) {
+            return Some(Stop::Held { until });
+        }
+        if r.out > self.gate {
+            return Some(Stop::Waits);
+        }
+        let earlier = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_some())
+            .take_while(|x| x.id != r.id);
+        let displaced = self.replies.iter().filter(|x| x.customer == r.customer && x.until.is_none() && x.began.is_some());
+        earlier.chain(displaced).any(|x| !self.closed(&self.delivery(x))).then_some(Stop::Earlier)
+    }
+}

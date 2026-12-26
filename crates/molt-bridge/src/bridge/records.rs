@@ -215,8 +215,19 @@ impl Signed for Report {
         if !header(rid, &self.bot) || !valid_hex(&self.action, 64) {
             return Err("invalid report");
         }
+        self.bytes(rid, self.at)
+    }
+}
+
+impl Report {
+    #[cfg(feature = "testing")]
+    pub(crate) fn content(&self) -> String {
+        hex(&Sha256::digest(self.bytes("", 0).expect("checked report")))
+    }
+
+    fn bytes(&self, rid: &str, at: u64) -> Bytes {
         let mut out = fields(&["molt-bridge-report-v1", rid, &self.bot, &self.action]);
-        put(&mut out, self.at.to_le_bytes());
+        put(&mut out, at.to_le_bytes());
         match &self.step {
             Step::Begun { parts } if (1..=1024).contains(&parts.len()) => {
                 put(&mut out, [1]);

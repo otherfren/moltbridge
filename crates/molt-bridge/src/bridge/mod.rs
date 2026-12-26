@@ -1,5 +1,6 @@
 //! Version 1 of the machine signatures and identifiers shared with the DAO.
 
+mod dao;
 pub(crate) mod export;
 mod ids;
 mod records;
@@ -10,6 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
 use crate::store::hex;
+pub use dao::*;
 pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id};
 pub use records::{Contact, Event, File, Redemption, Report, Step, Target};
 
