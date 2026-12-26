@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 use crate::bridge::{
     self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Incoming, Mark, Redemption, Report,
 };
-use crate::store::{Bot, Cursor, Private};
+use crate::store::operator::{FIRST_LINEAGE, LINEAGE};
+use crate::store::{Bot, Cursor, Lineage, Private};
 use super::{
     backup::each, definition, index::get, schema_value, Error, Result, Store, Table, Tx, BOT, CURSOR, SCHEMA, SCHEMA_KEY,
     SEEN, SEEN_MAX,
@@ -138,6 +139,10 @@ impl Store {
             if !b.valid() || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
                 return Err(Error::Illegal("invalid bridge"));
             }
+            let has = |id| tx.get::<Lineage>(Table::Meta, id).map(|l| l.is_some());
+            if !has(LINEAGE)? && !has(FIRST_LINEAGE)? {
+                tx.put(Table::Meta, FIRST_LINEAGE, &Lineage::new()?)?;
+            }
             enter(tx, &b)
         })?;
         self.bridge = true;
@@ -173,6 +178,10 @@ impl Store {
         })?;
         self.bridge = true;
         Ok(())
+    }
+
+    pub fn is_bridge(&self) -> bool {
+        self.bridge
     }
 
     fn bridge_mode(&self) -> Result<()> {

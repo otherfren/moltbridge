@@ -8,6 +8,7 @@ mod doctor;
 mod lock;
 mod log;
 mod marker;
+mod mode;
 mod run;
 mod secret;
 mod setup;

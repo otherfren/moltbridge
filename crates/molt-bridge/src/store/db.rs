@@ -1321,7 +1321,7 @@ pub(super) fn version_id(chat: TelegramId, message: i64) -> [u8; 16] {
 }
 
 /// The door's format: `mrk_`, 16 hex digits, `_`, secret.
-fn door_key_id(key: &str) -> Option<&str> {
+pub(crate) fn door_key_id(key: &str) -> Option<&str> {
     let (id, secret) = key.strip_prefix("mrk_")?.split_once('_')?;
     let ok = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !secret.is_empty();
     ok.then_some(id)

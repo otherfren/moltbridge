@@ -92,8 +92,10 @@ pub(super) fn run(config: Config, accept_restored: bool) -> Done<()> {
 fn run_once(config: Config, accept_restored: bool) -> Done<()> {
     let store = open(&config)?.ok_or_else(|| Fail::operator("No bridge here yet: run setup first."))?;
     let marker = Marker::new(&config.marker_file)?;
-    let (Some(bot), Some(_)) = (store.bot()?, store.current_door_key()?) else {
-        return Err(unfinished());
+    let bot = match (store.bot()?, store.current_door_key()?) {
+        _ if store.is_bridge() => None,
+        (Some(bot), Some(_)) => Some(bot),
+        _ => return Err(unfinished()),
     };
     match marker.standing(&store)? {
         Standing::Current => marker.update(&store)?,
@@ -105,6 +107,10 @@ fn run_once(config: Config, accept_restored: bool) -> Done<()> {
         Standing::Old => return Err(restored()),
     }
 
+    let Some(bot) = bot else {
+        let machine = Arc::new(super::mode::machine(config, store)?);
+        return block_on(super::mode::serve(machine, marker))?;
+    };
     let bridge = Arc::new(bridge(config, store, bot)?);
     block_on(serve(bridge, marker))?
 }

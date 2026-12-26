@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::bridge::{ActionView, DeliveryState as S, Step, Stop};
+use crate::bridge::{ActionView, DeliveryState as S, Step};
 use crate::store::mode::Standing;
 use crate::store::Private;
 
@@ -31,29 +31,32 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut went = false;
         let local = self.store.deliveries()?;
         let known: HashSet<_> = local.iter().map(|d| d.action.clone()).collect();
-        self.seats.retain(|action, _| known.contains(action));
+        self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
 
         for d in local {
             // what is owed is told first; a stopped reply waits for the DAO to call it ended
-            if (d.owes && !d.stopped) || self.seats.get(&d.action).is_some_and(|(until, _)| *until > now) { continue; }
-            if !calls.check() { return Ok(went); }
+            if (d.owes && !d.stopped) || self.rests(&d.action, now) || (d.next.is_some() && self.messenger_until > now) {
+                continue;
+            }
+            if !self.check(calls) { return Ok(went); }
             let v = match self.dao.action(&d.action).await {
                 Ok(v) => v,
                 Err(b::Error::Refused(No::NotFound)) => continue,
                 Err(e) => return Err(Halt::Dao(e)),
             };
-            if soft(self.store.delivery_results(&v, now), "action", report)?.is_none() { continue; }
-            self.waits(&v, now);
-            let Some(d) = self.store.deliveries()?.into_iter().find(|s| s.action == v.action) else {
-                went = true;
-                continue;
+            let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
+            let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
+                Some(d) if taken => self.step(&d, &v, now, report).await?,
+                Some(_) => false,
+                None => true,
             };
-            went |= self.step(&d, &v, now, report).await?;
+            self.looked(&v.action, moved, now);
+            went |= moved;
         }
 
         let mut after = None;
         let mut fresh = Vec::new();
-        while calls.poll() {
+        while self.poll(calls) {
             let page = self.dao.actions(&bot, after.as_deref()).await.map_err(Halt::Dao)?;
             fresh.extend(page.rows.into_iter().filter(|r| !known.contains(&r.action)
                 && matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))));
@@ -67,23 +70,31 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
         }
         for row in fresh {
-            if !calls.check() { return Ok(went); }
+            if self.rests(&row.action, now) { continue; }
+            if !self.check(calls) { return Ok(went); }
             let v = match self.dao.action(&row.action).await {
                 Ok(v) => v,
                 Err(b::Error::Refused(No::NotFound)) => continue,
                 Err(e) => return Err(Halt::Dao(e)),
             };
-            went |= soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
+            let begun = soft(self.store.begin_delivery(&v, now), "action", report)?.is_some();
+            self.looked(&v.action, begun, now);
+            went |= begun;
         }
         Ok(went)
     }
 
-    fn waits(&mut self, v: &ActionView, now: u64) {
-        if let Some(Stop::Seats { .. }) = v.stop {
-            let pause = self.seats.get(&v.action).map_or(SEATS_FIRST, |(_, pause)| (pause * 2).min(SEATS_MAX));
-            self.seats.insert(v.action.clone(), (now + pause, pause));
+    fn rests(&self, action: &str, now: u64) -> bool {
+        self.looks.get(action).is_some_and(|(until, _)| *until > now)
+    }
+
+    /// A reply that did not move is looked at again after a pause that doubles.
+    fn looked(&mut self, action: &str, moved: bool, now: u64) {
+        if moved {
+            self.looks.remove(action);
         } else {
-            self.seats.remove(&v.action);
+            let pause = self.looks.get(action).map_or(LOOK_FIRST, |(_, pause)| (pause * 2).min(LOOK_MAX));
+            self.looks.insert(action.into(), (now + pause, pause));
         }
     }
 
@@ -93,7 +104,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         if d.complete {
             return Ok(soft(self.store.end_delivery(&d.action, Step::Done, now), "end", report)?.is_some());
         }
-        let Some(part) = d.next.filter(|n| v.stop.is_none() && v.next == Some(*n) && self.messenger_until <= now) else {
+        let Some(part) = d.next.filter(|n| v.stop.is_none() && v.next == Some(*n) && self.messenger_until <= now
+            && !self.stopping.get()) else {
             return Ok(false);
         };
         let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };

@@ -34,6 +34,9 @@ enum Command {
         /// Read the API key from this file, not from a prompt or stdin
         #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
+        /// A new bridge for the machine the DAO's bot names: run identity first
+        #[arg(long)]
+        bridge: bool,
     },
     /// Print the public machine key
     Identity,
@@ -45,10 +48,14 @@ enum Command {
         #[arg(long)]
         undo: bool,
     },
-    /// Check whether this bot can switch to bridge mode
+    /// Switch the stopped bridge to the bridge mode
     Switch {
-        #[arg(long, required = true)]
+        /// Only check whether this bot can switch
+        #[arg(long)]
         check: bool,
+        /// Read the bot's new API key from this file, not from a prompt or stdin
+        #[arg(long, value_name = "FILE", conflicts_with = "check")]
+        api_key_file: Option<PathBuf>,
     },
     /// Check this installation without sending messages or reading updates
     Doctor {
@@ -167,7 +174,7 @@ pub fn main() -> ExitCode {
     };
     let report = match cli.command {
         Command::Doctor { offline } => Some(Request::Doctor { offline }),
-        Command::Switch { .. } => Some(Request::SwitchCheck {}),
+        Command::Switch { check: true, .. } => Some(Request::SwitchCheck {}),
         _ => None,
     };
     if let Some(request) = report {
@@ -220,11 +227,17 @@ fn backup_failed(e: Error) -> Fail {
 fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
     let store = match Store::open(&config.data_dir, &config.key_file) {
         Err(Error::Locked) => return run::unless_ended(socket::call(config, request))?,
+        Err(Error::Missing) if matches!(request, Request::Identity {}) => return super::mode::first_identity(config),
         Err(Error::Missing) => return Err(Fail::operator("No bridge here yet: run setup first.")),
         Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
         other => other?,
     };
-    if store.bot()?.is_none() || store.current_door_key()?.is_none() || store.lineage()?.is_none() {
+    let api = store.bot()?.is_some() && store.current_door_key()?.is_some();
+    if (!api && !store.is_bridge()) || store.lineage()?.is_none() {
+        // before the setup the machine has its key already, so the DAO can name it
+        if let (Request::Identity {}, false, None) = (request, api, store.lineage()?) {
+            return Ok(serde_json::json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}));
+        }
         return Err(run::unfinished());
     }
     if let Request::Identity {} = request {
@@ -275,10 +288,22 @@ fn act(cli: Cli) -> Done<String> {
     }
     let mut target = None;
     let request = match cli.command {
-        Command::Doctor { .. } | Command::Switch { .. } => unreachable!(),
-        Command::Setup { token_file, api_key_file } => {
-            let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
-            return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });
+        Command::Doctor { .. } | Command::Switch { check: true, .. } => unreachable!(),
+        Command::Switch { check: false, api_key_file } => {
+            let done = super::mode::switch(&config, api_key_file.as_deref())?;
+            return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck {}, &done) });
+        }
+        Command::Setup { token_file, api_key_file, bridge } => {
+            let done = if bridge {
+                super::mode::setup(&config, token_file.as_deref(), api_key_file.as_deref())?
+            } else {
+                setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?
+            };
+            return Ok(match (cli.json, bridge) {
+                (true, _) => show::json(&done),
+                (false, true) => show::text(&Request::SwitchCheck {}, &done),
+                (false, false) => show::setup(&done),
+            });
         }
         Command::Export { file, undo } => {
             if file.as_ref().is_some_and(|f| f.symlink_metadata().is_ok()) {

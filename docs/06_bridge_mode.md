@@ -12,9 +12,12 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, a simulated DAO for tests, and the client over HTTP | built; the client is checked against `bridge_calls_v1.json` of MoltRepublic `68f4eae7` |
 | M4 | Store for the bridge mode | built, compared with MoltRepublic `01115394` |
-| M5 | `switch --check` | built; asks the DAO once the real calls are here |
+| M5 | `switch --check` | built; does not ask the DAO yet |
+| M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |
+| M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; not run against a real node yet |
 
-Later, with the real calls: `switch`, intake, delivery, admission.
+Open: setup straight into the bridge mode, `switch --check` with the new key, what the API key mode leaves in its
+tables, a second bot, the test with real nodes.
 
 ## Rules
 
@@ -43,6 +46,31 @@ Later, with the real calls: `switch`, intake, delivery, admission.
 - **Before Telegram is called** the attempt is on the disk. An attempt without a result after a restart is `uncertain`.
 - **`export` stops admission.** From then on the bridge makes no invitation and admits nobody, else the DAO's list would lack
   them. `export --undo` ends that, as long as the bridge was not switched. Blocking goes on; the switch compares.
+
+## Rounds
+
+- **One round** looks at the bot's row and the customers (every 30 seconds), tells what the store owes (redemptions,
+  contacts, events in one call of at most 32, reports), then carries every reply one step on: it begins it, sends its
+  next part, or ends it. A round that moved something is followed at once by the next.
+- **The look before a part** is the DAO's word of that moment: `GET /v1/bridge/actions/{id}` and the part are one step,
+  and no part leaves on an older answer.
+- **Budgets.** The DAO names calls a minute for lists and tells, and for looks and reports. The bridge saves up at most
+  half a minute's worth and makes no call beyond; a round that runs out goes on in the next.
+- **A reply that does not move** (held, waiting for seats, in doubt, stopped) is looked at again after 2 seconds, then
+  4, up to every 30. Other customers go on meanwhile.
+- **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
+  stays and is named in the log.
+- **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
+  for 30 seconds.
+- **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
+  reply ends `customer_left`; else the next part goes), surely not sent (nothing more goes out before the wait it
+  names is over), or in doubt. Only the first part is shown as a reply to the customer's message.
+- **A stop** lets the call under way end, a part included, and makes no further one.
+- **The DAO out of reach or refusing the bridge as a whole** ends the round; the next comes after 1 second, doubling
+  to 60. Nothing is dropped.
+- **`switch`** runs with the bridge stopped and asks for the bot's new API key. The key of the API key mode is
+  refused: the bot's key is one of its own. With it the DAO has to name this machine and this account for the bot,
+  and the customers have to be the same on both sides.
 
 ## Store
 

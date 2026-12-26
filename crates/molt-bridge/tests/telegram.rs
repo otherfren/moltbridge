@@ -918,3 +918,42 @@ async fn pressure_during_a_long_poll_repeats_the_batch() {
     assert_eq!(t.polls()[2].offset, offset);
     assert_eq!(texts(&s), ["waiting"]);
 }
+
+// --- the bridge mode's way out ---
+
+#[tokio::test]
+async fn a_part_of_the_bridge_mode_is_tied_to_the_message_it_answers() {
+    use molt_bridge::flow::bridge::{Messenger, Sent};
+    let t = FakeTelegram::start().await;
+    met(&t);
+    let api = api(&t);
+    for (answers, message) in [(Some("m:7"), Some(7)), (Some("e:8:9:10"), Some(8)), (None, None), (Some("x:1"), None)] {
+        let sent = api.send("5", "hello", answers).await;
+        let last = t.sent().pop().expect("sent");
+        assert_eq!(sent, Sent::Accepted { reference: last.message_id.to_string() });
+        let want = message.map_or(Value::Null, |id| json!({"message_id": id, "allow_sending_without_reply": true}));
+        assert_eq!(last.params["reply_parameters"], want, "{answers:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_telegram_says_of_a_part_is_one_of_four_ends() {
+    use molt_bridge::flow::bridge::{Messenger, Sent};
+    let cases = [
+        (Fault::blocked(), Sent::Refused { reason: "blocked", left: true }),
+        (Fault::error(400, "Bad Request: message is too long"), Sent::Refused { reason: "message is too long", left: false }),
+        (Fault::retry_after(7), Sent::NotSent { wait: 7 }),
+        (Fault::Before(Break::Cut), Sent::Uncertain { reason: "no answer" }),
+        (after(500, ""), Sent::Uncertain { reason: "no answer" }),
+        (Fault::conflict(), Sent::NotSent { wait: 5 }),
+    ];
+    for (fault, want) in cases {
+        let t = FakeTelegram::start().await;
+        met(&t);
+        t.fault("sendMessage", fault);
+        assert_eq!(api(&t).send("5", "hello", None).await, want);
+    }
+    let t = FakeTelegram::start().await;
+    assert_eq!(api(&t).send("five", "hello", None).await, Sent::Refused { reason: "no chat", left: false });
+    assert_eq!(t.send_calls(), 0);
+}

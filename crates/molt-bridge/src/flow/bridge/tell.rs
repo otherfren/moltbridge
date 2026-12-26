@@ -9,7 +9,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut went = false;
 
         for r in due.redemptions {
-            if !calls.poll() { return Ok(went); }
+            if !self.poll(calls) { return Ok(went); }
             let (context, op) = (r.context.clone(), r.op.clone());
             let done = match self.dao.redeem(self.signed(&rid, r)?).await {
                 Ok(state) => {
@@ -27,7 +27,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         }
 
         for c in due.contacts {
-            if !calls.poll() { return Ok(went); }
+            if !self.poll(calls) { return Ok(went); }
             let (customer, at_ms) = (c.customer.clone(), c.at_ms);
             match self.dao.contact(self.signed(&rid, c)?).await {
                 Ok(result) => went |= soft(self.store.contact_answer(&customer, at_ms, result), "contact", report)?.is_some(),
@@ -38,7 +38,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         self.resting.retain(|_, until| *until > now);
         let mut events: Vec<_> = due.events.into_iter().filter(|e| !self.resting.contains_key(&e.customer)).collect();
         while !events.is_empty() {
-            if !calls.poll() { return Ok(went); }
+            if !self.poll(calls) { return Ok(went); }
             let batch: Vec<_> = events.drain(..if self.single { 1 } else { events.len() }).collect();
             let ids: Vec<_> = batch.iter().map(|e| (e.customer.clone(), e.id())).collect();
             let mut signed = Vec::new();
@@ -76,7 +76,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         }
 
         for r in due.reports {
-            if !calls.check() { return Ok(went); }
+            if !self.check(calls) { return Ok(went); }
             match self.dao.report(self.signed(&rid, r.clone())?).await {
                 Ok(told) => {
                     went |= told.result != ReportResult::Unknown;

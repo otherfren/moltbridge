@@ -78,7 +78,7 @@ fn finish(store: &Store, marker: &Marker, bot: &Bot, name: &str, key: &Private, 
     }
 }
 
-fn make_parent(file: &Path) -> Done<()> {
+pub(super) fn make_parent(file: &Path) -> Done<()> {
     let parent = file.parent().unwrap_or(Path::new("/"));
     let made = DirBuilder::new().recursive(true).mode(0o700).create(parent);
     made.map_err(|e| Fail::io(parent.display(), e))

@@ -127,11 +127,19 @@ impl Api {
 
     /// Plain text. Returns the message id.
     pub async fn send_message(&self, chat: TelegramId, text: &str) -> Result<i64, Error> {
-        let body = json!({
+        self.send_reply(chat, text, None).await
+    }
+
+    /// The same, shown as a reply to `to` while that message exists.
+    pub async fn send_reply(&self, chat: TelegramId, text: &str, to: Option<i64>) -> Result<i64, Error> {
+        let mut body = json!({
             "chat_id": chat.0,
             "text": text,
             "link_preview_options": {"is_disabled": true},
         });
+        if let Some(id) = to {
+            body["reply_parameters"] = json!({"message_id": id, "allow_sending_without_reply": true});
+        }
         let read = |raw: &RawValue| object::<SentMessage>(raw.get()).map(|m| m.message_id);
         let sent = self.call("sendMessage", Some(body), limits(Duration::ZERO, SMALL_REPLY), read).await;
         sent.map_err(|e| match e {

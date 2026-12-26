@@ -2,6 +2,7 @@
 //! what the DAO released is delivered. A round makes no call beyond what it is allowed.
 
 mod deliver;
+mod run;
 mod tell;
 #[cfg(test)]
 mod tests;
@@ -12,10 +13,11 @@ use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, 
 use crate::store::{self, Store};
 
 pub use deliver::{Messenger, Sent};
+pub use run::Pace;
 
-/// Seconds before a reply that waits for seats is looked at again; doubles up to `SEATS_MAX`.
-const SEATS_FIRST: u64 = 2;
-const SEATS_MAX: u64 = 30;
+/// Seconds before a reply that did not move is looked at again; doubles up to `LOOK_MAX`.
+const LOOK_FIRST: u64 = 2;
+const LOOK_MAX: u64 = 30;
 
 /// Seconds an event rests after a word that names no time.
 const REST: u64 = 30;
@@ -65,6 +67,10 @@ pub enum Event {
     /// The store does not take what the DAO said.
     Odd { what: &'static str, why: &'static str },
     Part { action: String, part: u32, result: &'static str },
+    /// A round ended early; the next one comes after the pause.
+    Halted { why: String, pause: std::time::Duration },
+    /// The DAO answers again.
+    Resumed,
 }
 
 /// What the DAO said of its budgets.
@@ -85,10 +91,12 @@ pub struct Rounds<'a, D, M> {
     single: bool,
     /// Customers whose events rest, and until when.
     resting: HashMap<String, u64>,
-    /// Replies that wait for seats: when to look again, and the pause before that.
-    seats: HashMap<String, (u64, u64)>,
+    /// Replies that did not move: when to look again, and the pause before that.
+    looks: HashMap<String, (u64, u64)>,
     /// The messenger takes nothing before then.
     messenger_until: u64,
+    /// No further call and no further part: the bridge is to stop.
+    stopping: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
@@ -96,13 +104,13 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
-            seats: HashMap::new(), messenger_until: 0,
+            looks: HashMap::new(), messenger_until: 0, stopping: Default::default(),
         })
     }
 
     /// The bot's row and the customers as the DAO has them.
     pub async fn sync(&mut self, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<Option<Budgets>, Halt> {
-        if !calls.poll() { return Ok(None); }
+        if !self.poll(calls) { return Ok(None); }
         let here = self.store.bridge()?;
         let bots = self.dao.bots().await.map_err(Halt::Dao)?;
         if bots.rid != here.rid { return Err(Halt::OtherDao); }
@@ -110,7 +118,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let row = bots.bots.into_iter().find(|r| r.bot == here.row.bot).ok_or(Halt::Dao(b::Error::Refused(No::NotYourBot)))?;
         soft(self.store.set_bridge(&here.rid, row), "bot", report)?;
         let mut after = String::new();
-        while calls.poll() {
+        while self.poll(calls) {
             let page = self.dao.customers(&here.row.bot, &after).await.map_err(Halt::Dao)?;
             soft(self.store.take_customers(&page.rows), "customers", report)?;
             match page.next {
@@ -123,6 +131,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             }
         }
         Ok(Some(budgets))
+    }
+
+    fn poll(&self, calls: &mut Calls) -> bool {
+        !self.stopping.get() && calls.poll()
+    }
+
+    fn check(&self, calls: &mut Calls) -> bool {
+        !self.stopping.get() && calls.check()
     }
 
     fn signed<T: Signed>(&self, rid: &str, said: T) -> Result<ByMachine<T>, Halt> {

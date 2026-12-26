@@ -201,8 +201,6 @@ impl Report {
         Ok(())
     }
 
-    // The bridge client will supply the Dao when its wire format is available.
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn dao(&mut self, dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer]) {
         use crate::bridge::{self, BotState, BridgeRefusal as No, CustomerState as C, Error as CallError};
 
@@ -265,6 +263,21 @@ impl Report {
             self.add("compare", "ok", &detail);
         } else {
             self.failed("compare", Fail::operator(detail));
+        }
+    }
+}
+
+/// For the switch: the DAO's bot names this machine and account, and the customers are the same.
+pub(super) async fn named(
+    dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer],
+) -> Done<()> {
+    let mut r = Report { names: &["dao", "compare"], code: 0, checks: Vec::new() };
+    r.dao(dao, account, pk, rows).await;
+    match r.checks.iter().find(|c| c["result"] != "ok") {
+        None => Ok(()),
+        Some(c) => {
+            let field = |name: &str| c[name].as_str().unwrap_or_default();
+            Err(Fail { code: if r.code == 0 { OPERATOR } else { r.code }, text: format!("{}: {}", field("check"), field("detail")) })
         }
     }
 }

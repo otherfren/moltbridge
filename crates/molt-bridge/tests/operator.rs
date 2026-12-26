@@ -2289,9 +2289,11 @@ async fn the_service_outlasts_an_outage_and_stays_down_on_damage() {
 #[tokio::test]
 async fn identity_survives_restart_and_restore() {
     let mut b = Bench::new().await;
-    b.bad(&["identity"], 2, "run setup first").await;
+    // before the setup: the DAO names the machine first
+    let first = b.good(&["identity"]).await;
     b.setup().await;
     let key = b.good(&["identity"]).await;
+    assert_eq!(first, key);
     b.setup().await;
     assert_eq!(key.len(), 65);
     let public = key.strip_suffix('\n').expect("one line");
@@ -2464,7 +2466,7 @@ impl Bench {
 #[tokio::test]
 async fn switch_check_stopped() {
     let mut b = Bench::new().await;
-    b.bad(&["switch"], 2, "--check").await;
+    b.bad(&["switch"], 2, "run setup first").await;
     assert_eq!(b.switch_check().await[0]["result"], "failed");
     b.setup().await;
     let files = ["data/bridge.redb", "keys/store.key", "keys/store.key.state"].map(|p| b.path(p));

@@ -5,6 +5,9 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::api::{Api, Doubt, Error};
+use super::inbound::inbound;
+use super::types::{Content, Update};
+use crate::bridge::Mark;
 use crate::flow::intake::{decide, WAITING_CAP};
 use crate::net::Kind;
 use crate::store::{self, Cursor, IntakeResult, Store};
@@ -82,7 +85,12 @@ impl Poller {
                 continue;
             }
             // read back every time: only what is committed can be confirmed
-            let cursor = self.store.cursor()?;
+            let bridge = self.store.is_bridge();
+            let cursor = if bridge {
+                self.store.mark()?.map(|Mark::Telegram { offset, received_at }| Cursor { offset, received_at })
+            } else {
+                self.store.cursor()?
+            };
             let fresh = |c: &Cursor| (self.clock)().abs_diff(c.received_at) <= QUIET.as_secs();
             let offset = cursor.filter(fresh).map(|c| c.offset);
             let start = Instant::now();
@@ -103,7 +111,11 @@ impl Poller {
                         Some(next) => {
                             failures = 0;
                             let cursor = Cursor { offset: next, received_at: (self.clock)() };
-                            let result = self.store.commit_intake(cursor, &decide(batch.updates), WAITING_CAP)?;
+                            let result = if bridge {
+                                self.bridge_intake(cursor, batch.updates)?
+                            } else {
+                                self.store.commit_intake(cursor, &decide(batch.updates), WAITING_CAP)?
+                            };
                             report(Event::Batch { received, unreadable, result });
                             if offset == Some(next) { self.pace.first } else { Duration::ZERO }
                         }
@@ -125,6 +137,15 @@ impl Poller {
                 return Ok(());
             }
         }
+    }
+
+    fn bridge_intake(&self, cursor: Cursor, updates: Vec<Update>) -> Result<IntakeResult, store::Error> {
+        let reply = |u: &Update| matches!(&u.content, Content::Message(m) | Content::Edited(m) if m.reply_to_bot);
+        let to_bot: Vec<_> = updates.iter().filter(|u| reply(u)).map(|u| u.id).collect();
+        let steps = inbound(&decide(updates), &to_bot, cursor.received_at).ok_or(store::Error::Illegal("step of two chats"))?;
+        let mark = Mark::Telegram { offset: cursor.offset, received_at: cursor.received_at };
+        self.store.bridge_intake(mark, &steps)?;
+        Ok(IntakeResult::default())
     }
 
     fn after(&self, error: &Error, failures: u32, limit: &mut u8) -> Duration {

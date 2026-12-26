@@ -42,6 +42,8 @@ pub struct Message {
     pub date: i64,
     pub edit_date: Option<i64>,
     pub reply_to: Option<i64>,
+    /// That message is the bot's.
+    pub reply_to_bot: bool,
     /// Text or caption.
     pub text: Option<Private>,
     /// Kind of content besides text.
@@ -123,6 +125,13 @@ struct RawMessage {
 #[derive(Deserialize)]
 struct RawReply {
     message_id: i64,
+    from: Option<RawSender>,
+}
+
+#[derive(Deserialize)]
+struct RawSender {
+    #[serde(default)]
+    is_bot: bool,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +213,7 @@ impl From<RawMessage> for Message {
             message_id: m.message_id,
             date: m.date,
             edit_date: m.edit_date,
+            reply_to_bot: m.reply_to_message.as_ref().and_then(|r| r.from.as_ref()).is_some_and(|f| f.is_bot),
             reply_to: m.reply_to_message.map(|r| r.message_id),
             text: m.text.or(m.caption),
         }

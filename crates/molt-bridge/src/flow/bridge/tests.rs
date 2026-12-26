@@ -117,7 +117,7 @@ impl World {
     async fn admitted(&self, r: &mut R<'_>, n: usize) {
         self.intake(n, InboundOp::Redeem { code: Private::new(code(n)), name: Private::new("Aurelia"), username: None });
         self.turn(r).await;
-        let op = self.store.due(self.now.get(), "").expect("due").redemptions.remove(n.min(0)).op;
+        let op = self.store.due(self.now.get(), "").expect("due").redemptions.remove(0).op;
         self.dao.admit(BOT, &op);
         self.pass(600);
         self.turn(r).await;
@@ -230,6 +230,23 @@ async fn a_part_in_doubt_is_never_sent_again() {
     assert_eq!(w.state(&id).await, D::Uncertain);
     assert_eq!(w.store.due(w.now.get(), "").expect("due").uncertain, [(id, 0)]);
     assert!(!w.dao.broken());
+}
+
+#[tokio::test]
+async fn a_reply_that_cannot_move_is_looked_at_ever_more_rarely() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.reply(&mut r, 0, "On its way.").await;
+    w.out.then(Sent::Uncertain { reason: "no answer" });
+    w.turn(&mut r).await;
+    let before = w.calls(Call::Action);
+    for _ in 0..60 {
+        w.pass(1);
+        w.turn(&mut r).await;
+    }
+    // after 2, 4, 8, 16 and then every 30 seconds
+    assert!((4..=6).contains(&(w.calls(Call::Action) - before)));
 }
 
 #[tokio::test]
@@ -348,4 +365,34 @@ async fn another_dao_is_not_talked_to() {
     let mut r = Rounds::new(&other, &w.out, &w.store).expect("rounds");
     let mut calls = Calls { polls: 100, checks: 100 };
     assert!(matches!(r.sync(&mut calls, &mut |_| {}).await, Err(Halt::OtherDao)));
+}
+
+#[tokio::test]
+async fn the_loop_waits_for_the_dao_carries_a_reply_out_and_ends_when_told() {
+    use std::time::Duration;
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let id = w.reply(&mut r, 0, "On its way.").await;
+    w.dao.fault(b::Error::NotSent);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let ms = Duration::from_millis;
+    let pace = Pace { idle: ms(5), sync: ms(1000), first: ms(5), longest: ms(20) };
+    let events = Mutex::new(Vec::new());
+    let run = r.run(stopped, pace, || w.now.get(), |e| events.lock().expect("events").push(e));
+    let watch = async {
+        for _ in 0..500 {
+            if w.out.count() == 1 && w.store.deliveries().expect("rows").is_empty() { break; }
+            tokio::time::sleep(ms(10)).await;
+        }
+        stop.send_replace(true);
+    };
+    let (ended, ()) = tokio::join!(run, watch);
+    ended.expect("run");
+    assert_eq!(w.state(&id).await, D::Done);
+    let events = events.into_inner().expect("events");
+    let halted = events.iter().position(|e| matches!(e, Event::Halted { .. })).expect("halted");
+    let resumed = events.iter().position(|e| *e == Event::Resumed).expect("resumed");
+    assert!(halted < resumed);
+    assert!(!w.dao.broken());
 }

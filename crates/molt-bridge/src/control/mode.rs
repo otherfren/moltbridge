@@ -1,0 +1,295 @@
+//! The service in the bridge mode, what it does for its operator, and the switch to it.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
+
+use super::commands::Request;
+use super::config::Config;
+use super::marker::{Marker, Standing};
+use super::{log, run, socket, Done, Fail};
+use crate::bridge::{self, BotState, Dao, Step};
+use crate::flow::bridge::{Event, Pace, Rounds};
+use crate::flow::unless;
+use crate::store::{self, unix_now, Private, Store};
+use crate::telegram;
+
+/// All that runs in the bridge mode, over one store.
+pub(super) struct Machine {
+    config: Config,
+    store: Arc<Store>,
+    telegram: Arc<telegram::Api>,
+    dao: bridge::Api,
+    started: Instant,
+    /// Why the last round ended early, while that still holds.
+    halted: std::sync::Mutex<Option<String>>,
+}
+
+fn now() -> u64 {
+    unix_now().max(0) as u64
+}
+
+pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
+    let access = store.bridge_access()?;
+    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
+    Ok(Machine {
+        telegram: Arc::new(telegram.map_err(|e| Fail::new(e.to_string()))?),
+        dao: bridge::Api::new(config.door_client().map_err(Fail::operator)?, access.key),
+        store: Arc::new(store),
+        started: Instant::now(),
+        halted: Default::default(),
+        config,
+    })
+}
+
+pub(super) async fn serve(m: Arc<Machine>, marker: Marker) -> Done<()> {
+    let signals = [SignalKind::terminate(), SignalKind::interrupt()].map(signal);
+    let [Ok(mut term), Ok(mut int)] = signals else { return Err(Fail::new("no signal handler")) };
+    let socket = socket::Socket::bind(&m.config.socket).await?;
+    log::info("ready").with("version", env!("CARGO_PKG_VERSION")).with("mode", "bridge").write();
+
+    let (stop, stopped) = watch::channel(false);
+    let handler = m.clone();
+    let owner = rustix::process::geteuid().as_raw();
+    let mut all = std::pin::pin!(async {
+        tokio::try_join!(
+            m.updates(stopped.clone()),
+            m.rounds(stopped.clone()),
+            marker.follow(&m.store, stopped.clone()),
+            socket.serve(owner, stopped.clone(), move |r| handler.clone().answer(r)),
+        )
+        .map(|_| ())
+    });
+    let ended = tokio::select! {
+        ended = &mut all => ended.map_err(Fail::from),
+        _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+            log::info("stopping").write();
+            stop.send_replace(true);
+            match tokio::time::timeout(Duration::from_secs(40), &mut all).await {
+                Ok(ended) => ended.map_err(Fail::from),
+                Err(_) => Err(Fail::new("not stopped in time")),
+            }
+        }
+    };
+    ended?;
+    marker.update(&m.store)?;
+    log::info("stopped").write();
+    Ok(())
+}
+
+impl Machine {
+    /// Nothing is read before the messenger has said that the credential is this bot's.
+    async fn updates(&self, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+        let account = self.store.bridge()?.row.account;
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let Some(me) = unless(&mut stop, self.telegram.get_me()).await else { return Ok(()) };
+            match me {
+                Ok(me) if me.id.0.to_string() == account => break,
+                Ok(_) => return Err(store::Error::OtherBot),
+                Err(error) => {
+                    if let telegram::Error::RetryAfter(told) = error {
+                        pause = told.min(Duration::from_secs(3600));
+                    }
+                    log::warn("bot_not_checked").with("error", &error).with("retry_s", pause.as_secs()).write();
+                }
+            }
+            if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() { return Ok(()); }
+            pause = (pause * 2).min(Duration::from_secs(60));
+        }
+        log::info("bot_checked").write();
+        let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
+        poller.run(stop, || true, |e| log::updates(&e).write()).await
+    }
+
+    async fn rounds(&self, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+        let mut rounds = match Rounds::new(&self.dao, &*self.telegram, &self.store) {
+            Ok(rounds) => rounds,
+            Err(crate::flow::bridge::Halt::Store(e)) => return Err(e),
+            Err(_) => return Err(store::Error::Illegal("no machine key")),
+        };
+        let report = |e: Event| {
+            let mut halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match e {
+                Event::Stuck { what, refusal } => log::warn("refused").with("what", what).with("word", refusal).write(),
+                Event::Odd { what, why } => log::warn("not_taken").with("what", what).with("why", why).write(),
+                Event::Part { action, part, result } => {
+                    log::info("part").with("reply", action).with("part", part + 1).with("result", result).write();
+                }
+                Event::Halted { why, pause } => {
+                    log::warn("dao_wait").with("error", &why).with("retry_s", pause.as_secs()).write();
+                    *halted = Some(why);
+                }
+                Event::Resumed => {
+                    log::info("dao_back").write();
+                    *halted = None;
+                }
+            }
+        };
+        rounds.run(stop, Pace::default(), now, report).await
+    }
+
+    pub async fn answer(self: Arc<Self>, request: Request) -> Value {
+        let done = match request {
+            Request::Identity {} => self.store.ensure_machine_key().map(|k| json!({"machine_key": k.public()})),
+            Request::Status {} => self.status(),
+            // parts count from 1 for the operator
+            Request::Resolve { answer, part, arrived } => {
+                let part = part.saturating_sub(1);
+                let step = if arrived {
+                    Step::Accepted { part, reference: "operator".into() }
+                } else {
+                    Step::Refused { part, reason: Private::new("operator") }
+                };
+                self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
+            }
+            Request::Settle { answer } => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+            _ => return json!({"ok": false, "operator": true, "error": "not in the bridge mode"}),
+        };
+        match done {
+            Ok(mut reply) => {
+                reply["ok"] = json!(true);
+                reply
+            }
+            Err(store::Error::Illegal(why)) => json!({"ok": false, "operator": true, "error": format!("not possible: {why}")}),
+            Err(e) => json!({"ok": false, "error": e.to_string(), "operator": e.is_lasting()}),
+        }
+    }
+
+    fn status(&self) -> store::Result<Value> {
+        let b = self.store.bridge()?;
+        let due = self.store.due(now(), "")?;
+        let halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Ok(json!({
+            "mode": "bridge",
+            "up": self.started.elapsed().as_secs(),
+            "bot": b.row.bot,
+            "state": log::word(b.row.state),
+            "dao": halted,
+            "waiting": {
+                "redemptions": due.redemptions.len(), "contacts": due.contacts.len(), "customers": due.events.len(),
+                "reports": due.reports.len(),
+            },
+            "stopped": due.stopped.iter().map(|(reply, why)| json!({"reply": reply, "why": why})).collect::<Vec<_>>(),
+            "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
+            "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
+            "conflicts": due.conflicts,
+            "dropped": due.dropped,
+        }))
+    }
+}
+
+/// `identity` before anything else: the DAO has to name the machine before a bridge can be set up for it.
+pub(super) fn first_identity(config: &Config) -> Done<Value> {
+    Marker::new(&config.marker_file)?.check_unclaimed(None)?;
+    super::setup::make_parent(&config.key_file)?;
+    super::setup::make_parent(&config.marker_file)?;
+    config.check_places()?;
+    if !config.key_file.exists() {
+        crate::store::create_key_file(&config.key_file)?;
+    }
+    let store = Store::create(&config.data_dir, &config.key_file)?;
+    Ok(json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}))
+}
+
+fn named(bots: Vec<bridge::BotRow>, account: &str, machine: &str) -> Done<bridge::BotRow> {
+    let row = bots.into_iter().find(|b| b.provider == "telegram" && b.account == account && b.pk == machine);
+    let row = row.ok_or_else(|| Fail::operator("The DAO does not name this machine for the bot."))?;
+    if row.state != BotState::On { return Err(Fail::operator("The bot is not on at the DAO.")); }
+    Ok(row)
+}
+
+fn refused(e: bridge::Error) -> Fail {
+    use bridge::BridgeRefusal as No;
+    match e {
+        bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NoBridge | No::NotSynced | No::RateLimited) => {
+            Fail::operator(format!("DAO: {no}"))
+        }
+        e => Fail::new(e.to_string()),
+    }
+}
+
+/// A new bridge, straight in the bridge mode, for the machine `identity` made.
+pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_file: Option<&std::path::Path>) -> Done<Value> {
+    let mut store = run::open(config)?.ok_or_else(|| Fail::operator("Run identity first."))?;
+    if store.is_bridge() || store.bot()?.is_some() { return Err(Fail::operator("Already set up.")); }
+    let marker = Marker::new(&config.marker_file)?;
+    marker.check_unclaimed(Some(&store))?;
+    let machine = store.machine_key()?.ok_or_else(|| Fail::operator("Run identity first."))?.public();
+    let token = super::secret::read("Bot token", token_file)?;
+    let key = super::secret::read("API key", key_file)?;
+    if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
+    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
+    let telegram = telegram.map_err(|e| Fail::new(e.to_string()))?;
+    let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
+    let (name, bots) = run::unless_ended(async {
+        let (id, name) = super::check::bot(&telegram).await?;
+        if !dao.speaks().await.map_err(refused)? {
+            return Err(Fail::operator("This node does not know the bridge mode."));
+        }
+        let bots = dao.bots().await.map_err(refused)?;
+        let row = named(bots.bots, &id.to_string(), &machine)?;
+        Ok((name, (bots.rid, row)))
+    })??;
+    let claim = marker.lock()?;
+    Marker::new(&config.marker_file)?.check_unclaimed(Some(&store))?;
+    store.found_bridge(&bots.0, bots.1, crate::store::mode::Access { key, credential: token })?;
+    marker.start(&store)?;
+    drop(claim);
+    Ok(json!({"ok": true, "done": format!("Bot @{name} and API key checked and stored. Bridge mode.")}))
+}
+
+/// The bot's key at the DAO is a key of its own: the one of the API key mode cannot be it.
+fn own_key(old: &Private, new: &Private) -> Done<()> {
+    if crate::store::door_key_id(new.expose()).is_none() {
+        return Err(Fail::operator("This is not an API key."));
+    }
+    if old == new {
+        return Err(Fail::operator("This is the key of the API key mode. The bot needs a new key of its own."));
+    }
+    Ok(())
+}
+
+/// From the API key mode, with the bridge stopped. `key` is the new key the DAO's bot names.
+pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Done<Value> {
+    let mut store = run::open(config)?.ok_or_else(|| Fail::operator("run setup first"))?;
+    if store.is_bridge() { return Err(Fail::operator("already switched")); }
+    let (Some(bot), Some(old)) = (store.bot()?, store.current_door_key()?) else { return Err(run::unfinished()) };
+    let marker = Marker::new(&config.marker_file)?;
+    if marker.standing(&store)? != Standing::Current { return Err(run::restored()); }
+    let machine = store.machine_key()?.ok_or_else(|| Fail::operator("run identity first"))?.public();
+    let key = super::secret::read("New API key", key_file)?;
+    own_key(&old.secret, &key)?;
+    let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
+    let account = bot.id.to_string();
+    let customers = store.customers()?;
+    let bots = run::unless_ended(async {
+        if !dao.speaks().await.map_err(refused)? {
+            return Err(Fail::operator("This node does not know the bridge mode."));
+        }
+        super::doctor::named(&dao, &account, &machine, &customers).await?;
+        dao.bots().await.map_err(refused)
+    })??;
+    let row = named(bots.bots, &account, &machine)?;
+    store.begin_bridge(&bots.rid, row, &key)?;
+    marker.update(&store)?;
+    log::info("switched").write();
+    Ok(json!({"ok": true, "done": "Switched to the bridge mode."}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_key_is_refused_by_name() {
+        let old = Private::new("mrk_0123456789abcdef_first");
+        let e = own_key(&old, &old).expect_err("old key");
+        assert!(e.code == super::super::OPERATOR && e.text.contains("new key of its own"));
+        assert!(own_key(&old, &Private::new("not a key")).is_err());
+        own_key(&old, &Private::new("mrk_fedcba9876543210_second")).expect("another key");
+    }
+}

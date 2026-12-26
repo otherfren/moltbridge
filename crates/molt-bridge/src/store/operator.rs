@@ -19,7 +19,7 @@ use super::{Error, Result, Unfinished};
 
 pub(super) const LINEAGE: &[u8] = b"lineage";
 /// Of a setup that has not got to its end.
-const FIRST_LINEAGE: &[u8] = b"first_lineage";
+pub(super) const FIRST_LINEAGE: &[u8] = b"first_lineage";
 pub(super) const BOT_NAME: &[u8] = b"bot_name";
 pub(super) const MACHINE: &[u8] = b"machine";
 pub(super) const EXPORTED: &[u8] = b"exported";

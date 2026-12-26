@@ -117,7 +117,29 @@ pub(super) fn backup(
     text
 }
 
+fn bridge_status(s: &Value) -> String {
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
+    rows.push(("mode", "bridge".into()));
+    rows.push(("bot", format!("{} - {}", plain(&s["bot"]), plain(&s["state"]))));
+    rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
+    rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
+    rows.push(("dropped", s["dropped"].to_string()));
+    rows.push(("conflicts", s["conflicts"].to_string()));
+    for r in list(&s["seats"]) {
+        rows.push(("waiting", format!("{} for seats, {} of {}", plain(&r["reply"]), r["have"], r["need"])));
+    }
+    for r in list(&s["uncertain"]) {
+        rows.push(("uncertain", format!("{} part {}", plain(&r["reply"]), r["part"])));
+    }
+    for r in list(&s["stopped"]) {
+        rows.push(("stopped", format!("{} {}", plain(&r["reply"]), plain(&r["why"]).replace('_', " "))));
+    }
+    rows.iter().map(|(name, value)| format!("{name:<10} {value}")).collect::<Vec<_>>().join("\n")
+}
+
 fn status(s: &Value) -> String {
+    if s["mode"] == "bridge" { return bridge_status(s); }
     let mut rows: Vec<(&str, String)> = Vec::new();
     let contact = |side: &str| match (s[side]["last_contact"].as_i64(), s["now"].as_i64()) {
         (Some(at), Some(now)) => format!("last contact {} ago", age(now - at)),
