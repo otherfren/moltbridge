@@ -35,15 +35,15 @@ async fn switch_is_one_commit_and_nine_stays_nine_until_then() {
     assert!(matches!(s.bridge(), Err(Error::Illegal(_))));
     let row = bot(&d).await;
     s.kill_at(1, false);
-    assert!(catch_unwind(AssertUnwindSafe(|| s.begin_bridge(RID, row))).is_err_and(|e| e.is::<Killed>()));
+    assert!(catch_unwind(AssertUnwindSafe(|| s.begin_bridge(RID, row, &Private::new(KEY)))).is_err_and(|e| e.is::<Killed>()));
     drop(s);
     let mut s = p.open();
     assert_eq!(before, Table::ALL.map(|t| raw_get(&s, t)));
     assert_eq!(s.db.begin_read().expect("read").list_tables().expect("tables").count(), Table::ALL.len()+4);
     s.customers().expect("still old");
-    s.begin_bridge(RID, bot(&d).await).expect("switch");
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)).expect("switch");
     counted(&s);
-    assert!(matches!(s.begin_bridge(RID, bot(&d).await), Err(Error::Illegal(_))));
+    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)), Err(Error::Illegal(_))));
     drop(s);
     let s = p.open();
     let tx = s.db.begin_read().expect("read");
@@ -64,7 +64,7 @@ async fn setup(p: &Place) -> (Store, FakeDao) {
     s.set_bot_name("fiction_bot").expect("name");
     s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
     let d = dao(&s);
-    s.begin_bridge(RID, bot(&d).await).expect("switch");
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)).expect("switch");
     (s, d)
 }
 
@@ -657,7 +657,7 @@ async fn switch_does_not_strand_unfinished_api_work() {
     let mut s = p.create();
     let d = dao(&s);
     s.commit_batch(2, &[msg(1, TEXT)]).expect("queued");
-    assert!(matches!(s.begin_bridge(RID, bot(&d).await), Err(Error::Illegal(_))));
+    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)), Err(Error::Illegal(_))));
     assert_eq!(s.inbox().expect("still queued").len(), 1);
     counted(&s);
 }
@@ -925,7 +925,7 @@ async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result()
         s.set_bot_name("fiction_bot").expect("name");
         s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
         d.machine(BOT, KEY, &s.ensure_machine_key().expect("key").public());
-        s.begin_bridge(RID, bot(&d).await).expect("new machine");
+        s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)).expect("new machine");
         s.take_customers(&d.customers(BOT, "").await.expect("page")).expect("customers");
         let v = d.action(&id).await.expect("interrupted");
         s.kill_at(1, after);
@@ -2068,4 +2068,42 @@ async fn a_refusal_ends_a_closing_row_at_once_or_after_an_hour() {
         assert!(s.report_refused(&head(&s), &no, 8500).expect("an hour"));
         assert!(raw_get(&s, Table::Deliveries).is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_new_store_begins_in_the_bridge_mode() {
+    let p = Place::new();
+    let mut s = Store::create(&p.data, &p.key).expect("create");
+    s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    let d = dao(&s);
+    let access = || crate::store::mode::Access { key: Private::new(KEY), credential: Private::new(TOKEN) };
+    let empty = crate::store::mode::Access { credential: Private::new(""), ..access() };
+    assert!(s.found_bridge(RID, bot(&d).await, empty).is_err());
+    s.found_bridge(RID, bot(&d).await, access()).expect("found");
+    assert!(s.found_bridge(RID, bot(&d).await, access()).is_err());
+    // nothing of the API key mode is there, and its commands are refused
+    assert!(s.bot().expect("read").is_none() && s.mark().expect("mark").is_none());
+    assert!(matches!(s.customers(), Err(Error::Illegal(_))));
+    assert!(matches!(s.add_door_key(&Private::new(KEY)), Err(Error::Illegal(_))));
+    let a = s.bridge_access().expect("access");
+    assert!(a.key.expose() == KEY && a.credential.expose() == TOKEN);
+    intake(&s, &[start(CODE)]);
+    assert_eq!(due(&s).redemptions.len(), 1);
+    drop(s);
+    let s = p.open();
+    assert_eq!(due(&s).redemptions.len(), 1);
+    s.check_records().expect("valid");
+    drop(s);
+    let path = p.data.with_extension("archive");
+    backup::make(&p.data, &p.key, &path).expect("backup");
+    backup::restore(&p.data.with_extension("restore"), &p.key, &path, false).expect("restore");
+
+    // a store of the API key mode goes by the switch, which keeps its token
+    let p = Place::new();
+    let mut s = p.create();
+    s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    let d = dao(&s);
+    assert!(s.found_bridge(RID, bot(&d).await, access()).is_err());
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY)).expect("switch");
+    assert!(s.bridge_access().expect("access").credential.expose() == TOKEN);
 }

@@ -185,7 +185,8 @@ pub(super) fn each<T: DeserializeOwned>(
 }
 
 fn records(tx: &ReadTransaction, sealer: &Sealer, marked: bool) -> Result<(Lineage, Value)> {
-    if check_schema(tx, sealer, SCHEMA)? { mode::check(tx, sealer)?; }
+    let bridge = check_schema(tx, sealer, SCHEMA)?;
+    if bridge { mode::check(tx, sealer)?; }
     let meta = tx.open_table(definition(Table::Meta))?;
     let mut known = 1 + u64::from(marked);
     macro_rules! field {
@@ -197,9 +198,11 @@ fn records(tx: &ReadTransaction, sealer: &Sealer, marked: bool) -> Result<(Linea
         }};
     }
     let lineage = field!(LINEAGE, Lineage).ok_or(Error::Inconsistent)?;
-    let bot = field!(BOT, Bot).ok_or(Error::Inconsistent)?;
-    let name = field!(BOT_NAME, String).ok_or(Error::Inconsistent)?;
-    let keys = field!(DOOR_KEYS, Vec<DoorKey>).ok_or(Error::Inconsistent)?;
+    let bot = field!(BOT, Bot);
+    let name = field!(BOT_NAME, String);
+    let keys = field!(DOOR_KEYS, Vec<DoorKey>).unwrap_or_default();
+    // a store founded in the bridge mode never had the API key mode's bot
+    let founded = bridge && bot.is_none() && name.is_none() && keys.is_empty();
     let seq = field!(SEQ, u64).unwrap_or_default();
     let seen = field!(SEEN, Vec<Seen>);
     let cursor = field!(CURSOR, Cursor);
@@ -210,7 +213,9 @@ fn records(tx: &ReadTransaction, sealer: &Sealer, marked: bool) -> Result<(Linea
     let outgoing = field!(OUTGOING, Vec<String>).unwrap_or_default();
     let mut pending: HashSet<_> = outgoing.iter().map(String::as_str).collect();
     if known != meta.len()? || seen.is_some() != cursor.is_some() || pending.len() != outgoing.len()
-        || name.is_empty() || bot.token.expose().is_empty() || keys.is_empty()
+        || (!founded && (name.is_none_or(|n| n.is_empty()) || keys.is_empty()
+            || bot.is_none_or(|b| b.token.expose().is_empty())))
+        || (founded && (cursor.is_some() || !outgoing.is_empty()))
         || lineage.id.len() != 32 || !lineage.id.bytes().all(|b| b.is_ascii_hexdigit())
         || keys.iter().any(|k| door_key_id(k.secret.expose()) != Some(&k.id) || k.id != keys[0].id)
         || keys.windows(2).any(|p| p[0].generation >= p[1].generation)

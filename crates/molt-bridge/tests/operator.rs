@@ -2550,7 +2550,7 @@ async fn switch_check_export_limits_and_already_switched() {
     store.begin_bridge(&"a".repeat(64), molt_bridge::bridge::BotRow {
         bot: "b".repeat(16), provider: "telegram".into(), account: BOT_ID.to_string(), pk: pk.trim().into(),
         state: molt_bridge::bridge::BotState::On, secret: Some(Private::new("c".repeat(64))), invites: vec![],
-    }).expect("switch");
+    }, &Private::new("mrk_0123456789abcdef_bridge")).expect("switch");
     drop(store);
     assert_eq!(b.switch_check().await[0]["detail"], "already switched");
 }

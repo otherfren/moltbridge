@@ -27,6 +27,16 @@ pub struct Bridge {
     mark: Option<Mark>,
     /// Id and time of the last steps taken.
     seen: Vec<(String, u64)>,
+    access: Access,
+}
+
+/// What the bridge shows the DAO and the messenger.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Access {
+    /// The API key a bot names.
+    pub key: Private,
+    /// The messenger's, such as a bot token.
+    pub credential: Private,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,7 +78,8 @@ impl Bridge {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
             _ => false,
         };
-        account && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
+        account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
+            && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
             })
@@ -84,6 +95,16 @@ impl Bridge {
     }
 }
 
+/// One commit: the tables of the bridge mode, its schema and the bridge.
+fn enter(tx: &Tx, b: &Bridge) -> Result<()> {
+    for t in Table::BRIDGE {
+        tx.tx.open_table(definition(t))?;
+    }
+    let schema = schema_value(tx.sealer, SCHEMA)?;
+    tx.tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema.as_slice())?;
+    tx.put(Table::Bridge, ID, b)
+}
+
 impl Person {
     fn active(&self, now: u64) -> bool {
         self.row.state == CustomerState::Active && self.row.held_until.is_none_or(|t| t <= now)
@@ -95,11 +116,33 @@ impl Person {
 }
 
 impl Store {
-    pub fn begin_bridge(&mut self, rid: &str, row: BotRow) -> Result<()> {
+    /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
+    pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new() };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access };
+        self.write(|tx| {
+            if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
+                || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
+            {
+                return Err(Error::Illegal("a store of the API key mode - use switch"));
+            }
+            if !b.valid() || self.machine_key()?.is_none_or(|k| k.public() != b.row.pk) {
+                return Err(Error::Illegal("invalid bridge"));
+            }
+            enter(tx, &b)
+        })?;
+        self.bridge = true;
+        Ok(())
+    }
+
+    /// The switch from the API key mode. `key` is the API key the bot names.
+    pub fn begin_bridge(&mut self, rid: &str, row: BotRow, key: &Private) -> Result<()> {
+        self.api_mode()?;
+        let access = Access { key: key.clone(), credential: Private::new("") };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
+            b.access.credential = bot.token.clone();
             // read on from where the API key mode stopped
             let cursor: Option<Cursor> = tx.get(Table::Meta, CURSOR)?;
             b.mark = cursor.map(|c| Mark::Telegram { offset: c.offset, received_at: c.received_at });
@@ -117,12 +160,7 @@ impl Store {
             if !tx.outgoing()?.is_empty() {
                 return Err(Error::Illegal("finish outgoing answers first"));
             }
-            for t in Table::BRIDGE {
-                tx.tx.open_table(definition(t))?;
-            }
-            let schema = schema_value(tx.sealer, SCHEMA)?;
-            tx.tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema.as_slice())?;
-            tx.put(Table::Bridge, ID, &b)
+            enter(tx, &b)
         })?;
         self.bridge = true;
         Ok(())
@@ -144,7 +182,9 @@ impl Store {
 
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
         self.change_bridge(|tx, old| {
-            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone() };
+            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
+                access: old.access.clone(),
+            };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
                 || (old.row.state == BotState::Ended && b.row.state != BotState::Ended)
@@ -153,6 +193,10 @@ impl Store {
             }
             tx.put(Table::Bridge, ID, &b)
         })
+    }
+
+    pub fn bridge_access(&self) -> Result<Access> {
+        Ok(self.bridge()?.access)
     }
 
     /// How far the messenger was read.
