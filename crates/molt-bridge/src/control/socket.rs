@@ -273,7 +273,7 @@ mod tests {
             let mut s = UnixStream::connect(&path).await.expect("connect");
             s.write_all(b"{\"command\":\"switch_check\"}\n").await.expect("write");
             drop(s);
-            given_up.await.expect("given up");
+            tokio::time::timeout(std::time::Duration::from_secs(10), given_up).await.expect("in time").expect("given up");
         };
         tokio::select! { () = client => {}, _ = server => panic!("ended") };
     }
