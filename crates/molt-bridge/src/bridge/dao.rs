@@ -194,6 +194,8 @@ pub struct ActionRow {
     pub stop: Option<Stop>,
     /// Messenger ids of the messages this reply closes; empty when the seat no longer has them.
     pub answers: Vec<String>,
+    /// The bot's machine key of now, `None` if the bot has none.
+    pub machine: Option<String>,
 }
 
 /// `next` is the `after` of the page that follows; `None` on the last.

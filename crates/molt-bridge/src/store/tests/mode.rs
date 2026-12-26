@@ -1793,6 +1793,33 @@ async fn a_lasting_stop_seen_before_the_answer_to_begun_ends_the_reply() {
 }
 
 #[tokio::test]
+async fn a_view_whose_begun_is_still_on_its_way_changes_nothing() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("begun"), 0, 1201).expect("send");
+    s.part_result(&id, accepted(0), 1202).expect("result");
+    tell(&s, &a).await;
+    let stands = || {
+        let d = s.deliveries().expect("rows").remove(0);
+        (d.owes, d.stopped, d.idle, d.next, d.complete)
+    };
+    let before = stands();
+    assert_eq!(before, (false, false, false, Some(1), false));
+    // the node has the result and not yet the beginning
+    let mut v = a.action(&id).await.expect("view");
+    (v.parts, v.begun, v.next, v.stop) = (None, None, None, Some(Stop::Seats { have: 0, need: 2 }));
+    s.delivery_results(&v, 1203).expect("nothing odd");
+    assert_eq!(due(&s).seats, [(id.clone(), 0, 2)]);
+    v.results.clear();
+    v.stop = Some(Stop::Seats { have: 1, need: 2 });
+    s.delivery_results(&v, 1204).expect("nothing odd");
+    s.delivery_results(&a.action(&id).await.expect("view"), 1205).expect("whole again");
+    assert!(before == stands() && due(&s).seats.is_empty());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
 async fn a_lasting_stop_beside_a_word_not_known_is_kept() {
     let p = Place::new();
     let (s, a, _, id) = reply(&p, 8193).await;

@@ -335,6 +335,10 @@ impl Store {
             }
             d.known |= v.parts.is_some();
             d.heard(v.stop);
+            // the node waits for the beginning itself: it is asked again
+            if v.state == D::Begun && v.parts.is_none() && matches!(v.stop, Some(Stop::Seats { .. })) {
+                return d.save(tx);
+            }
             // neither sent nor ended by this copy
             let foreign = d.foreign(b, v);
             if foreign && d.ended && d.settled && d.stopped.is_none() && d.stored < d.reports.len() {

@@ -142,6 +142,8 @@ struct RowTold {
     state: String,
     stop: MaybeStop,
     answers: Vec<String>,
+    #[serde(deserialize_with = "told")]
+    machine: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +163,7 @@ struct ViewTold {
     files: Vec<File>,
     answers: Vec<String>,
     begun: MaybeBegun,
-    #[serde(default, deserialize_with = "told")]
+    #[serde(deserialize_with = "told")]
     machine: Option<Option<String>>,
 }
 
@@ -406,8 +408,10 @@ impl Dao for Api {
         // one that is gone, or no id at all, starts anew at the door
         let after = after.filter(|a| is_hex(a, 64)).map(|a| format!("&after={a}")).unwrap_or_default();
         let a: ActionsTold = self.get(format!("/v1/bridge/actions?bot={bot}{after}")).await?;
+        if a.actions.iter().any(|r| r.machine.iter().flatten().any(|pk| !is_hex(pk, 64))) { return Err(Error::MaybeSent); }
         let rows = a.actions.into_iter().map(|r| ActionRow {
             action: r.action, customer: r.customer, state: delivery(&r.state), stop: stop(r.stop), answers: r.answers,
+            machine: r.machine.flatten(),
         }).collect();
         Ok(Page { rows, next: a.next })
     }

@@ -556,7 +556,7 @@ impl Dao for FakeDao {
             let mut rows = rows.into_iter().skip(from).filter_map(|r| {
                 let v = s.delivery(r, s.now);
                 let stop = s.stop(r, &v);
-                (!s.closed(&v)).then_some(ActionRow { action: v.action, customer: v.customer, state: v.state, stop, answers: v.answers })
+                (!s.closed(&v)).then_some(ActionRow { action: v.action, customer: v.customer, state: v.state, stop, answers: v.answers, machine: v.machine.flatten() })
             });
             let page: Vec<_> = rows.by_ref().take(PAGE_MAX).collect();
             let next = rows.next().and(page.last()).map(|a| a.action.clone());

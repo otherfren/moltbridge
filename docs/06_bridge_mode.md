@@ -77,6 +77,8 @@ tables, a second bot, the test with real nodes.
   minute are assumed.
 - **A reply that does not move** (held, waiting for seats, in doubt, stopped, unknown at this node) is looked at again
   after 2 seconds, then 4, up to every 30. Other customers go on meanwhile.
+- **A view without its beginning** (`begun` and `parts` null under the stop `seats`, with or without results) says the
+  node has not heard the beginning yet: nothing is taken from it and it is asked again.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id, and the next customer has the turn.

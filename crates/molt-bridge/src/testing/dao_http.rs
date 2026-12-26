@@ -100,18 +100,19 @@ fn refuse(no: &No) -> Reply {
     reply(status, example["retry_after"].as_u64(), &body)
 }
 
-fn malformed(why: &str) -> Error {
-    Error::Refused(No::Malformed { why: Private::new(why) })
+/// What the node answers to a request it cannot read.
+fn bad() -> Error {
+    Error::Refused(No::BadRequest)
 }
 
 /// The values of `names` in the query, which may hold no other.
 fn query<const N: usize>(head: &Parts, names: [&str; N]) -> Result<[Option<String>; N], Error> {
     let mut out = [const { None }; N];
     for pair in head.uri.query().unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
-        let (name, value) = pair.split_once('=').ok_or_else(|| malformed("query"))?;
-        let i = names.iter().position(|n| *n == name).ok_or_else(|| malformed("query"))?;
+        let (name, value) = pair.split_once('=').ok_or_else(bad)?;
+        let i = names.iter().position(|n| *n == name).ok_or_else(bad)?;
         if out[i].replace(value.to_owned()).is_some() {
-            return Err(malformed("query"));
+            return Err(bad());
         }
     }
     Ok(out)
@@ -126,7 +127,7 @@ async fn read<T: DeserializeOwned>(head: &Parts, body: Incoming, max: usize) -> 
         Err(e) if e.is::<LengthLimitError>() => return Err(Error::Refused(No::TooLarge)),
         Err(_) => return Err(Error::MaybeSent),
     };
-    serde_json::from_slice(&all).map_err(|_| malformed("body"))
+    serde_json::from_slice(&all).map_err(|_| bad())
 }
 
 #[derive(Deserialize)]
@@ -159,7 +160,7 @@ async fn call(dao: &FakeDao, head: &Parts, body: Incoming) -> Result<Value, Erro
     if !get && head.method != Method::POST {
         return Err(Error::Refused(No::BadRequest));
     }
-    let bot = |b: Option<String>| b.ok_or_else(|| malformed("bot"));
+    let bot = |b: Option<String>| b.ok_or_else(bad);
     Ok(match (get, path) {
         (true, "/v1/capabilities") => json!({
             "schema_version": 1, "scope": "local_node", "consulate": "active", "bridge_protocols": [PROTOCOL],
@@ -173,7 +174,7 @@ async fn call(dao: &FakeDao, head: &Parts, body: Incoming) -> Result<Value, Erro
             let [b, after] = query(head, ["bot", "after"])?;
             let after = after.unwrap_or_default();
             if !after.is_empty() && decode::<8>(&after).is_none() {
-                return Err(malformed("after"));
+                return Err(bad());
             }
             customers(&dao.customers(&bot(b)?, &after).await?)
         }
@@ -264,6 +265,7 @@ fn customers(page: &Page<CustomerRow>) -> Value {
 fn actions(page: &Page<ActionRow>) -> Value {
     let rows = page.iter().map(|a| json!({
         "action": a.action, "customer": a.customer, "state": word(&a.state), "stop": stop(a.stop), "answers": a.answers,
+        "machine": a.machine,
     }));
     json!({"actions": rows.collect::<Vec<_>>(), "next": page.next})
 }

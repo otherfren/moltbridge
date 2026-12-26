@@ -148,7 +148,7 @@ async fn run(api: &Api, call: &Value, request: Option<&Value>) -> Result<Value, 
             let page = api.actions(&query(call, "bot"), Some(after.as_str()).filter(|a| !a.is_empty())).await?;
             let rows: Vec<_> = page.iter().map(|a| {
                 json!({"action": a.action, "customer": a.customer, "state": word(&a.state), "stop": stop(a.stop),
-                    "answers": a.answers})
+                    "answers": a.answers, "machine": a.machine})
             }).collect();
             json!({"actions": rows, "next": page.next})
         }
@@ -167,6 +167,7 @@ async fn run(api: &Api, call: &Value, request: Option<&Value>) -> Result<Value, 
                 "until": v.until, "stop": stop(v.stop), "next": v.next, "parts": v.parts, "results": results,
                 "contradicted": v.contradicted, "text": secret(&v.text), "files": files, "answers": v.answers,
                 "begun": v.begun.as_ref().map(|b| json!({"machine": b.machine, "at": b.at})),
+                "machine": v.machine.expect("told"),
             })
         }
         ("POST", "/v1/bridge/receipts") => {
