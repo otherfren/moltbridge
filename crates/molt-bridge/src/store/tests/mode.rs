@@ -1997,3 +1997,64 @@ async fn an_end_of_its_own_making_is_taken_back_when_another_begun_counts() {
     s.delivery_results(&copy, 9003).expect("view");
     assert!(matches!(head(&s).step, Step::Cancelled));
 }
+
+/// A reply stopped by another begun, with part 0 accepted and not told, that the DAO calls ended.
+async fn closing(p: &Place) -> (Store, FakeDao, String) {
+    let (s, a, _, id) = reply(p, 8193).await;
+    tell(&s, &a).await;
+    let own = a.action(&id).await.expect("begun");
+    s.send_part(&own, 0, 1201).expect("send");
+    let by = own.begun.clone().expect("named");
+    let other = Some(b::BegunBy { at: by.at + 1, ..by });
+    s.delivery_results(&ActionView { begun: other.clone(), ..own }, 1202).expect("another begun");
+    s.part_result(&id, accepted(0), 1203).expect("sent");
+    assert!(due(&s).reports.is_empty());
+    let ended = ActionView { begun: other, state: D::Cancelled, stop: Some(Stop::Ended), ..a.action(&id).await.expect("begun") };
+    s.delivery_results(&ended, 1204).expect("ended");
+    (s, a, id)
+}
+
+#[tokio::test]
+async fn what_a_part_came_to_is_told_after_the_dao_calls_the_reply_ended() {
+    let p = Place::new();
+    let (s, a, id) = closing(&p).await;
+    assert!(due(&s).stopped.is_empty() && due(&s).uncertain.is_empty());
+    assert!(matches!(head(&s).step, Step::Accepted { part: 0, .. }));
+    s.check_records().expect("valid");
+    // nothing more of it is sent or ended, and a later reply is not held back
+    assert!(s.send_part(&a.action(&id).await.expect("begun"), 1, 1205).is_err());
+    assert!(s.end_delivery(&id, Step::Cancelled, 1205).is_err());
+    let later = ActionView { action: CODE.into(), ..view() };
+    s.begin_delivery(&later, 1206).expect("later reply");
+    drop(s);
+    let s = p.open();
+    let owed = || due(&s).reports.into_iter().find(|r| r.action == id).expect("still owed");
+    let answer = a.report(signed(&s, owed())).await.expect("stored late");
+    let r = owed();
+    assert!(s.report_answer(&r, answer, 1300).expect("told"));
+    assert!(raw_get(&s, Table::Deliveries).len() == 1 && !a.broken());
+    assert!(matches!(a.action(&id).await.expect("kept").results.get(&0), Some(b::PartResult::Accepted { .. })));
+}
+
+#[tokio::test]
+async fn a_refusal_ends_a_closing_row_at_once_or_after_an_hour() {
+    for no in [No::Malformed { why: Private::new("") }, No::Conflict, No::Stopped { stop: Stop::Ended }] {
+        let p = Place::new();
+        let (s, ..) = closing(&p).await;
+        assert!(s.report_refused(&head(&s), &no, 1300).expect("never"));
+        assert!(raw_get(&s, Table::Deliveries).is_empty());
+    }
+    for no in [No::NotFound, No::NotBegun, No::PartBefore { part: 0 }] {
+        let p = Place::new();
+        let (s, ..) = closing(&p).await;
+        assert!(!s.report_refused(&head(&s), &no, 1300).expect("behind"));
+        assert!(!s.report_refused(&head(&s), &no, 4899).expect("behind"));
+        // a node that is away starts the hour anew, as for every report
+        assert!(!s.report_refused(&head(&s), &No::NotSynced, 4899).expect("away"));
+        assert!(!s.report_refused(&head(&s), &no, 4900).expect("behind"));
+        assert!(matches!(head(&s).step, Step::Accepted { part: 0, .. }));
+        assert!(!s.report_refused(&head(&s), &no, 8499).expect("behind"));
+        assert!(s.report_refused(&head(&s), &no, 8500).expect("an hour"));
+        assert!(raw_get(&s, Table::Deliveries).is_empty());
+    }
+}

@@ -29,6 +29,9 @@ pub(super) struct Delivery {
     /// The end is of this bridge's own making, not the operator's.
     #[serde(default)]
     settled: bool,
+    /// Ended at the DAO: only results still to be told are left, then the row goes.
+    #[serde(default)]
+    closing: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,7 +184,7 @@ impl Delivery {
 
     /// The end follows what is still to be told, once no part is under way.
     fn settle(&mut self, tx: &Tx, b: &Bridge, at: u64) -> Result<()> {
-        if !self.over || self.ended || self.stopped.is_some() || !self.known() || self.sending() { return Ok(()); }
+        if !self.over || self.closing || self.ended || self.stopped.is_some() || !self.known() || self.sending() { return Ok(()); }
         let p: Option<Person> = tx.get(Table::People, self.customer.as_bytes())?;
         let left = p.and_then(|p| p.contact).is_some_and(|c| !c.reachable);
         self.ended = true;
@@ -190,7 +193,7 @@ impl Delivery {
     }
 
     fn uncertain(&self) -> Option<u32> {
-        if self.ended { return None; }
+        if self.ended || self.closing { return None; }
         self.parts.iter().position(|p| p.mark == Mark::Uncertain).map(|i| i as u32)
     }
 
@@ -258,7 +261,7 @@ impl Store {
             let mut d = Delivery {
                 action: v.action.clone(), customer: v.customer.clone(), gen: v.gen, ended: false,
                 parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None,
-                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false,
+                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false, closing: false,
             };
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
@@ -287,12 +290,24 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &v.action)?;
             if v.bot != b.row.bot || v.customer != d.customer || v.gen != d.gen { return Err(ORDER); }
+            if d.closing { return Ok(()); }
             let cancelling = d.head().is_some_and(|r| matches!(r.step, Step::Cancelled));
             let ended = matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft);
             if (d.stopped.is_some() || cancelling) && (ended || v.stop == Some(Stop::Ended)) {
                 // a part under way gets its result first; a node that has not heard of `begun` cannot call it ended
                 if d.sending() || (v.parts.is_none() && d.known()) { return Ok(()); }
-                return tx.remove(Table::Deliveries, d.action.as_bytes());
+                // what a part came to is still told; the report the DAO refused is not
+                let refused = usize::from(d.stopped.as_deref().is_some_and(|word| word != "contradicts"));
+                let mut owed = d.reports.split_off(d.next);
+                owed.drain(..refused.min(owed.len()));
+                owed.retain(|r| part_of(r).is_some());
+                if owed.is_empty() {
+                    return tx.remove(Table::Deliveries, d.action.as_bytes());
+                }
+                d.reports.extend(owed);
+                (d.stored, d.since, d.stopped, d.seats) = (d.next, None, None, None);
+                (d.ended, d.settled, d.over, d.closing) = (false, false, true, true);
+                return d.save(tx);
             }
             d.known |= v.parts.is_some();
             d.heard(v.stop);
@@ -409,7 +424,7 @@ impl Store {
     pub fn end_delivery(&self, action: &str, step: Step, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
-            if d.stopped.is_some() || d.ended || d.parts.iter().any(|p| p.mark == Mark::Sending) {
+            if d.stopped.is_some() || d.ended || d.closing || d.parts.iter().any(|p| p.mark == Mark::Sending) {
                 return Err(ORDER);
             }
             match step {
@@ -439,6 +454,18 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
+            if d.closing {
+                // a node that is behind may still come to know it: an hour as for every report
+                let behind = matches!(refusal, No::NotFound | No::NotBegun | No::PartBefore { .. });
+                let never = matches!(refusal, No::Conflict | No::Malformed { .. } | No::Stopped { .. } | No::BadRequest
+                    | No::TooLarge) || (behind && now.saturating_sub(*d.since.get_or_insert(now)) >= 3600);
+                if never {
+                    tx.remove(Table::Deliveries, d.action.as_bytes())?;
+                } else if behind || (matches!(refusal, No::NoBridge | No::NotSynced) && d.since.take().is_some()) {
+                    d.save(tx)?;
+                }
+                return Ok(never);
+            }
             let initial = !d.known() && matches!(report.step, Step::Begun { .. });
             if let (No::Stopped { stop }, false) = (refusal, initial) {
                 if lasting(Some(*stop)) && matches!(report.step, Step::Begun { .. }) {
@@ -517,6 +544,10 @@ impl Store {
             if d.next > d.stored {
                 d.stored = d.next;
                 d.since = None;
+            }
+            if d.closing {
+                if d.head().is_some() { d.save(tx)?; } else { tx.remove(Table::Deliveries, d.action.as_bytes())?; }
+                return Ok(d.head().is_none());
             }
             d.known = true;
             d.heard(told.stop);

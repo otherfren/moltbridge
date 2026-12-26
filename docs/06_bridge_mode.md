@@ -99,6 +99,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
   reporting `cancelled`: else the DAO would hold every later reply. `contradicts`, two different `begun`, stops it as well.
   Other customers go on; later replies to this one wait until then, or until the DAO itself says the action has ended. An action
   the DAO calls ended is done with: the row goes at once, with a log line.
+  What a part came to and is not told yet is told first: the row keeps only those reports, sends and ends nothing, holds no
+  later reply back, and goes once they are told or refused. `not_found`, `not_begun` and `part_before` are asked again for an hour.
 - **A `begun` that was stored once** and now meets `stopped` never deletes the row, as something may have been sent; it follows the
   hour below.
 - **A node that is behind.** The operator may point the bridge at another member's node, which can miss the last minutes. So a
