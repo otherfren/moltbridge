@@ -90,6 +90,8 @@ pub struct Store {
     counting: AtomicBool,
     /// The DAO's customers were read to their end by this process, and it is still the bot's machine.
     listed: AtomicBool,
+    /// The most bytes of a customer's file the bridge brings, as last heard in this run; `u64::MAX` before.
+    files_max: std::sync::atomic::AtomicU64,
     /// Replies with no delivery here that an earlier machine called ended, by the DAO's list of this run.
     said: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     #[cfg(feature = "testing")]
@@ -196,6 +198,7 @@ impl Store {
             payload: AtomicU64::new(0),
             counting: AtomicBool::new(false),
             listed: AtomicBool::new(false),
+            files_max: std::sync::atomic::AtomicU64::new(u64::MAX),
             said: Default::default(),
             #[cfg(feature = "testing")]
             crash: Default::default(),

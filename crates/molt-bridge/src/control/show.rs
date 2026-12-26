@@ -37,6 +37,19 @@ fn age(secs: i64) -> String {
     }
 }
 
+/// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
+pub(super) fn files(from: Option<u64>) -> String {
+    use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
+    let size = |n: u64| if n < 1_000_000 { format!("{} KB", n / 1024) } else { format!("{} MB", n / 1_000_000) };
+    let from = match from {
+        None => "from customers not asked yet".into(),
+        Some(0) => "none from customers - the DAO takes none".into(),
+        Some(n) if n < FILE_IN_MAX => format!("from customers up to {} - the DAO can raise it by vote", size(n)),
+        Some(n) => format!("from customers up to {}", size(n)),
+    };
+    format!("{from}, to customers up to {}", size(FILE_OUT_MAX))
+}
+
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
@@ -124,6 +137,7 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("bot", format!("{} - {}", plain(&s["bot"]), plain(&s["state"]))));
     rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
+    rows.push(("files", plain(&s["files"])));
     rows.push(("dropped", s["dropped"].to_string()));
     rows.push(("conflicts", s["conflicts"].to_string()));
     for r in list(&s["seats"]) {

@@ -28,6 +28,8 @@ struct Work {
     events: Vec<b::Event>,
     redemptions: VecDeque<b::Redemption>,
     contacts: VecDeque<b::Contact>,
+    /// Customers' files to bring before their events.
+    bring: VecDeque<crate::store::mode::Bring>,
     /// Replies under way this round looked at.
     seen: HashSet<String>,
     /// The list of replies is not at its end.
@@ -49,11 +51,12 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut w = Work {
             rid: here.rid, bot: here.row.bot, events: Vec::new(),
             reports: self.in_turn(due.reports, |r| r.action.as_str(), Kind::Reports),
-            redemptions: VecDeque::new(), contacts: VecDeque::new(), seen: HashSet::new(), list: true,
+            redemptions: VecDeque::new(), contacts: VecDeque::new(), bring: VecDeque::new(), seen: HashSet::new(), list: true,
             started: std::time::Instant::now(),
         };
         if !self.former {
             w.events = due.events;
+            w.bring = due.bring.into();
             let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
             w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
             let waiting = due.contacts.into_iter().filter(|c| !self.rests(&contact_key(&c.customer), now)).collect();
@@ -78,8 +81,91 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 called = true;
                 went |= self.one(ring[i], &mut w, now, calls, report).await?;
             }
+            // files come in beside the two rings, on their own budget
+            if !w.bring.is_empty() && !self.stopping.get() {
+                let (polls, files) = (calls.polls, calls.files);
+                went |= self.bring(&mut w, now, calls, report).await?;
+                called |= (polls, files) != (calls.polls, calls.files);
+            }
             if !called { return Ok(went); }
         }
+    }
+
+    /// The most bytes of a customer's file to bring. `None` when the DAO could not be asked now.
+    async fn files_max(&mut self, calls: &mut Calls) -> Result<Option<u64>, Halt> {
+        if let Some((max, _)) = self.files_max.filter(|(_, at)| at.elapsed().as_secs() < FILES_MAX_AGE) {
+            return Ok(Some(max));
+        }
+        if !self.poll(calls) { return Ok(None); }
+        let max = self.dao.files_max().await.map_err(Halt::Dao)?;
+        Ok(Some(self.heard_files_max(max)))
+    }
+
+    pub(super) fn heard_files_max(&mut self, max: u64) -> u64 {
+        let max = max.min(b::FILE_IN_MAX);
+        self.files_max = Some((max, std::time::Instant::now()));
+        self.store.set_files_max(max);
+        max
+    }
+
+    /// One customer's file from the messenger to the DAO, so that its event can name it.
+    async fn bring(&mut self, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        let Some(max) = self.files_max(calls).await? else { return Ok(false) };
+        let Some(x) = w.bring.front() else { return Ok(false) };
+        // the best the messenger has within the size, by what it said of each
+        let source = x.file.sources.iter().rev().find(|(_, size)| size.is_none_or(|n| n <= max));
+        let never = match source {
+            None => Some("too large"),
+            Some((reference, _)) => {
+                if !self.file(calls) { return Ok(false); }
+                match self.messenger.fetch(reference.expose(), max).await {
+                    Got::Bytes(bytes) if bytes.is_empty() => Some("refused"),
+                    Got::Bytes(bytes) if bytes.len() as u64 > max => Some("too large"),
+                    Got::Bytes(bytes) => {
+                        use sha2::Digest;
+                        let file = b::File {
+                            name: x.file.name.clone(), mime: x.file.mime.clone(), size: bytes.len() as u64,
+                            sha256: crate::store::hex(&sha2::Sha256::digest(&bytes)),
+                        };
+                        match self.dao.upload(bytes).await {
+                            Ok(()) => {
+                                soft(self.store.event_file(&x.customer, &x.event, file), "file", report)?;
+                                w.bring.pop_front();
+                                return Ok(true);
+                            }
+                            Err(b::Error::Refused(No::TooLarge)) => {
+                                // the DAO takes less than it said: asked anew before the next file
+                                self.files_max = None;
+                                Some("too large")
+                            }
+                            Err(b::Error::Refused(No::Malformed { .. })) => Some("refused"),
+                            Err(e) => {
+                                let (customer, event) = (x.customer.clone(), x.event.clone());
+                                w.bring.pop_front();
+                                self.resting.insert(customer, (now + REST, false));
+                                item("file", &event, e, report)?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Got::Never(why) => Some(why),
+                    Got::NotNow { wait } => {
+                        if soft(self.store.event_file_failed(&x.customer, &x.event), "file", report)? == Some(true) {
+                            Some("gone")
+                        } else {
+                            self.resting.insert(x.customer.clone(), (now.saturating_add(wait.max(1)), false));
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        let Some(x) = w.bring.pop_front() else { return Ok(false) };
+        let Some(why) = never else { return Ok(false) };
+        // the event goes with the word for what it was, and the members read that something is missing
+        soft(self.store.event_file_left(&x.customer, &x.event, &why.replace(' ', "_")), "file", report)?;
+        report(Event::Odd { what: "file", why });
+        Ok(true)
     }
 
     /// In the order of their ids, beginning behind the one served last.

@@ -6,6 +6,9 @@ use crate::flow::intake::WAITING_CAP;
 use crate::store::hex;
 use super::super::text_len;
 
+/// Times the messenger is asked for a file before the event goes without it.
+const FILE_TRIES: u8 = 5;
+
 impl Store {
     /// Counts the messages taken in, and those of chats that are no customer's.
     pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<(usize, usize)> {
@@ -117,6 +120,43 @@ impl Store {
         })
     }
 
+    /// The DAO has the file of a waiting event: the event names it from now on, in place of the word for its kind.
+    pub fn event_file(&self, customer: &str, event: &str, file: b::File) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            held.brought = true;
+            let mut e: Event = tx.get(Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?;
+            (e.omitted, e.files) = (None, vec![file]);
+            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            tx.put(Table::Events, event.as_bytes(), &e)?;
+            p.save(tx)
+        })
+    }
+
+    /// The file of a waiting event is not brought: the event goes with the word for its kind and the why, for good.
+    pub fn event_file_left(&self, customer: &str, event: &str, why: &str) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.remove(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            let e = without_file(tx, event, &held.kind, Some(why))?;
+            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            p.save(tx)
+        })
+    }
+
+    /// The messenger did not give the file this time. True once it was asked often enough.
+    pub fn event_file_failed(&self, customer: &str, event: &str) -> Result<bool> {
+        self.change_bridge(|tx, _| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            held.tries += 1;
+            let enough = held.tries >= FILE_TRIES;
+            p.save(tx)?;
+            Ok(enough)
+        })
+    }
+
     pub fn event_answers(&self, answers: &[(String, String, E)]) -> Result<()> {
         self.change_bridge(|tx, _| {
             if !(1..=b::EVENTS_MAX).contains(&answers.len()) { return Err(ORDER); }
@@ -127,18 +167,44 @@ impl Store {
                     Some(0) => {}
                     Some(_) => return Err(ORDER),
                 }
+                let brought = p.files.get(id).is_some_and(|h| h.brought);
                 match result {
                     E::Stored | E::Duplicate | E::Conflict => {}
+                    // the DAO kept the file an hour and no longer has it: it is brought again
+                    E::FileMissing if brought => {
+                        let held = p.files.get_mut(id).ok_or(Error::Inconsistent)?;
+                        held.brought = false;
+                        without_file(tx, id, &held.kind, None)?;
+                        p.save(tx)?;
+                        continue;
+                    }
+                    // text and file are too much for this customer: the event goes without the file
+                    E::TooLarge if brought => {
+                        let held = p.files.remove(id).ok_or(Error::Inconsistent)?;
+                        without_file(tx, id, &held.kind, Some("too_large"))?;
+                        p.save(tx)?;
+                        continue;
+                    }
                     E::StaleGeneration | E::TooLarge => p.dropped += 1,
                     _ => continue,
                 }
                 p.waiting.remove(0);
+                p.files.remove(id);
                 tx.remove(Table::Events, id.as_bytes())?;
                 p.save(tx)?;
             }
             Ok(())
         })
     }
+}
+
+/// The event as it goes when its file does not: the word for the kind beside its text.
+fn without_file(tx: &Tx, id: &str, kind: &str, why: Option<&str>) -> Result<Event> {
+    let mut e: Event = tx.get(Table::Events, id.as_bytes())?.ok_or(Error::Inconsistent)?;
+    (e.omitted, e.omitted_why) = (Some(kind.into()), why.map(Into::into));
+    e.files.clear();
+    tx.put(Table::Events, id.as_bytes(), &e)?;
+    Ok(e)
 }
 
 /// `None`: the step id is not one of the bot's messenger.
@@ -247,7 +313,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = settle(b, old.as_ref(), row)?;
     let Some(mut p) = old else {
-        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0 });
+        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default() });
     };
     if row.generation < p.row.generation || (row.generation == p.row.generation && row.state == CustomerState::Active
         && matches!(p.row.state, CustomerState::Blocked | CustomerState::Ended))
@@ -256,6 +322,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     }
     if row.generation != p.row.generation || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
         p.dropped += p.waiting.len() as u64;
+        p.files.clear();
         for (id, _) in p.waiting.drain(..) {
             tx.remove(Table::Events, id.as_bytes())?;
         }
@@ -272,7 +339,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
 pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     Contact {
         bot: b.row.bot.clone(), customer: id.into(), context: Private::new(chat), at_ms,
-        reachable: true, name: Private::new(""), username: None,
+        reachable: true, name: Private::new(""), username: None, home: None,
     }
 }
 
@@ -307,7 +374,7 @@ impl Person {
                 ReplyTo::Ours(reference) => Target::Message { reference: reference.clone() },
                 ReplyTo::Theirs(event) => Target::Event { event: target(event) },
             }),
-            text: m.text.clone(), files: Vec::new(), omitted: m.omitted.clone(),
+            text: m.text.clone(), files: Vec::new(), omitted: m.omitted.clone(), omitted_why: None,
         };
         let id = e.id();
         if self.waiting.iter().any(|(old, _)| old == &id) { return Ok(()); }
@@ -320,6 +387,9 @@ impl Person {
             return Ok(());
         }
         tx.put(Table::Events, id.as_bytes(), &e)?;
+        if let (Some(file), Some(kind)) = (m.file.clone().filter(b::Carried::valid), m.omitted.clone()) {
+            self.files.insert(id.clone(), Held { file, kind, brought: false, tries: 0 });
+        }
         self.waiting.push((id, bytes));
         Ok(())
     }

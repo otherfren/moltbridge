@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::json::object;
+use crate::bridge::Carried;
 use crate::store::{Private, TelegramId};
 
 /// One `getUpdates` reply, in the order received.
@@ -48,6 +49,8 @@ pub struct Message {
     pub text: Option<Private>,
     /// Kind of content besides text.
     pub omitted: Option<&'static str>,
+    /// The file of that kind, if it is one the bridge brings.
+    pub file: Option<Carried>,
     /// Written by Telegram's app, not by the customer.
     pub service: bool,
 }
@@ -122,6 +125,40 @@ struct RawMessage {
     rest: BTreeMap<String, IgnoredAny>,
 }
 
+/// A file as Telegram describes it; of a photo's sizes the largest is last.
+#[derive(Deserialize)]
+struct RawFile {
+    file_id: Private,
+    file_name: Option<Private>,
+    mime_type: Option<Private>,
+    file_size: Option<u64>,
+}
+
+/// The kinds that are a file, with the type of one that names none.
+const FILES: &[(&str, &str)] = &[
+    ("animation", "video/mp4"), ("audio", "application/octet-stream"), ("document", "application/octet-stream"),
+    ("photo", "image/jpeg"), ("video", "video/mp4"), ("video_note", "video/mp4"), ("voice", "audio/ogg"),
+];
+
+/// The file of a message of `kind`. Without a name it gets one from the message id.
+fn carried(body: &RawValue, kind: &str, message_id: i64) -> Option<Carried> {
+    let (_, mime) = FILES.iter().find(|(k, _)| *k == kind)?;
+    let all: BTreeMap<String, &RawValue> = parse(body)?;
+    let raw = *all.get(kind)?;
+    // a photo comes in several sizes
+    let files: Vec<RawFile> = match serde_json::from_str::<Vec<&RawValue>>(raw.get()) {
+        Ok(sizes) => sizes.into_iter().map(parse).collect::<Option<_>>()?,
+        Err(_) => vec![parse(raw)?],
+    };
+    let last = files.last()?;
+    let fits = |s: &&Private| (1..=256).contains(&s.expose().len());
+    Some(Carried {
+        name: last.file_name.as_ref().filter(fits).cloned().unwrap_or_else(|| Private::new(format!("{kind}-{message_id}"))),
+        mime: last.mime_type.as_ref().filter(fits).cloned().unwrap_or_else(|| Private::new(*mime)),
+        sources: files.into_iter().map(|f| (f.file_id, f.file_size)).collect(),
+    })
+}
+
 #[derive(Deserialize)]
 struct RawReply {
     message_id: i64,
@@ -181,7 +218,9 @@ fn content(raw: &RawValue) -> Option<Content> {
     if m.from.id != chat.id || m.from.is_bot {
         return Some(Content::Other);
     }
-    Some(wrap(m.into()))
+    let mut m: Message = m.into();
+    m.file = m.omitted.and_then(|kind| carried(&body, kind, m.message_id));
+    Some(wrap(m))
 }
 
 fn standing(raw: &RawValue) -> Option<Content> {
@@ -208,6 +247,7 @@ impl From<RawMessage> for Message {
         let service = m.text.is_none() && kind.is_none() && find(SERVICE).is_some();
         Message {
             omitted: if m.text.is_some() || service { None } else { Some(kind.unwrap_or("other")) },
+            file: None,
             service,
             from: m.from,
             message_id: m.message_id,

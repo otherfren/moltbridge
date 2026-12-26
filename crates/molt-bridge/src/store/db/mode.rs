@@ -74,6 +74,28 @@ struct Person {
     told: bool,
     waiting: Vec<(String, usize)>,
     dropped: u64,
+    /// The files of waiting events that the messenger holds, by event.
+    #[serde(default)]
+    files: std::collections::BTreeMap<String, Held>,
+}
+
+/// A customer's file on its way to the DAO.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    file: b::Carried,
+    /// The DAO's word for what it is, which the event carries while it does not name the file.
+    kind: String,
+    /// The DAO has it, and the event names it.
+    brought: bool,
+    /// Times the messenger did not give it.
+    tries: u8,
+}
+
+/// A file to bring before its event goes.
+pub struct Bring {
+    pub customer: String,
+    pub event: String,
+    pub file: b::Carried,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +113,8 @@ pub struct Due {
     pub redemptions: Vec<Redemption>,
     pub contacts: Vec<Contact>,
     pub events: Vec<Event>,
+    /// Files to bring first; their events, and what the same customers wrote later, wait for them.
+    pub bring: Vec<Bring>,
     pub reports: Vec<Report>,
     /// All reports the DAO has not stored, of which `reports` holds the next of each reply.
     pub owed: usize,
@@ -302,6 +326,15 @@ impl Store {
         self.listed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The most bytes of a customer's file this run brings; `None` until the DAO was asked.
+    pub fn files_max(&self) -> Option<u64> {
+        Some(self.files_max.load(std::sync::atomic::Ordering::Relaxed)).filter(|max| *max != u64::MAX)
+    }
+
+    pub fn set_files_max(&self, bytes: u64) {
+        self.files_max.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The DAO names another machine, or does not take this key: its replies are not this machine's to end either.
     pub fn unlisted(&self) {
         self.listed.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -438,12 +471,13 @@ impl Store {
             })?;
         }
         let mut heads = Vec::new();
-        each(&tx, s, Table::People, |p: Person, _| {
+        each(&tx, s, Table::People, |mut p: Person, _| {
             due.dropped += p.dropped;
             if b.row.state == BotState::On {
                 if p.active(now) && !rests(&p.row.customer) {
                     if let Some((id, _)) = p.waiting.into_iter().next() {
-                        heads.push((p.row.customer, id));
+                        let held = p.files.remove(&id).filter(|h| !h.brought);
+                        heads.push((p.row.customer, id, held.map(|h| h.file)));
                     }
                 }
                 if !p.told && matches!(p.row.state, CustomerState::Active | CustomerState::Blocked) {
@@ -453,10 +487,16 @@ impl Store {
             Ok(())
         })?;
         heads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let turn = heads.partition_point(|(c, _)| c.as_str() <= after);
+        let turn = heads.partition_point(|(c, ..)| c.as_str() <= after);
         heads.rotate_left(turn);
-        for (_, id) in heads.into_iter().take(b::EVENTS_MAX) {
-            due.events.push(get(&tx, s, Table::Events, id.as_bytes())?.ok_or(Error::Inconsistent)?);
+        for (customer, event, file) in heads {
+            match file {
+                Some(file) => due.bring.push(Bring { customer, event, file }),
+                None if due.events.len() < b::EVENTS_MAX => {
+                    due.events.push(get(&tx, s, Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?);
+                }
+                None => {}
+            }
         }
         Ok(due)
     }
@@ -486,6 +526,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         Ok(())
     };
     let mut waiting = HashMap::new();
+    let mut files = HashMap::new();
     each(tx, s, Table::People, |p: Person, key| {
         let r = p.row;
         let placed = match &r.context_id {
@@ -506,6 +547,10 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
             if c.customer != r.customer || Some(c.context) != r.context { return Err(Error::Inconsistent); }
         }
         let mut room = WAITING_CAP.bytes;
+        for (id, held) in p.files {
+            if !p.waiting.iter().any(|(event, _)| *event == id) || !held.file.valid() { return Err(Error::Inconsistent); }
+            files.insert(id, held.brought);
+        }
         for (id, bytes) in p.waiting {
             room = room.checked_sub(bytes).ok_or(Error::Inconsistent)?;
             if waiting.insert(id, (r.customer.clone(), r.generation, bytes)).is_some() { return Err(Error::Inconsistent); }
@@ -516,6 +561,8 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let id = e.id();
         if key != s.record_key(Table::Events, id.as_bytes()) || e.bot != b.row.bot
             || e.signed_bytes(&b.rid).is_err() || waiting.remove(&id) != Some((e.customer, e.gen, text_len(&e.text)))
+            // an event names a file only once the DAO has it
+            || e.files.len() != usize::from(files.get(&id).copied().unwrap_or(false))
         {
             return Err(Error::Inconsistent);
         }

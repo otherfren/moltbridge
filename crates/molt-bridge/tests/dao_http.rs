@@ -172,14 +172,15 @@ async fn admitted(count: u32) -> FakeDao {
 fn event(n: u32, id: u32) -> Event {
     Event {
         bot: BOT.into(), customer: person(n), context_id: context(n), gen: 1, provider_event: format!("m:{id}"),
-        at: 1, edits: None, reply_to: None, text: Some(Private::new("Grüße \"one\"\n")), omitted: None, files: vec![],
+        at: 1, edits: None, reply_to: None, text: Some(Private::new("Grüße \"one\"\n")), omitted: None, omitted_why: None,
+        files: vec![],
     }
 }
 
 fn contact(n: u32, at_ms: u64) -> Contact {
     Contact {
         bot: BOT.into(), customer: person(n), context: Private::new(n.to_string()), at_ms, reachable: true,
-        name: Private::new("Zoë"), username: Some(Private::new("zoe")),
+        name: Private::new("Zoë"), username: Some(Private::new("zoe")), home: None,
     }
 }
 

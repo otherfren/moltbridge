@@ -11,7 +11,7 @@ use crate::telegram;
 const SWITCH: &[&str] = &["store", "machine", "customers", "answers", "requests", "dao", "compare"];
 const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "index", "telegram", "door", "protection"];
 
-const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao"];
+const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao", "files"];
 
 struct Report {
     names: &'static [&'static str],
@@ -237,6 +237,14 @@ impl Report {
                     BotState::Ended => self.failed("dao", no("bot ended")),
                 },
             },
+        }
+        if self.checks.last().is_some_and(|c| c["result"] != "ok") {
+            self.skip("check dao");
+            return Ok(());
+        }
+        match dao.files_max().await {
+            Ok(max) => self.add("files", "ok", &super::show::files(Some(max.min(bridge::FILE_IN_MAX)))),
+            Err(e) => self.failed("files", Fail::new(e.to_string())),
         }
         Ok(())
     }

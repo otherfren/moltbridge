@@ -14,6 +14,7 @@ use molt_bridge::testing::dao::{Call, FakeDao};
 use molt_bridge::testing::dao_http::FakeDaoServer;
 use molt_bridge::testing::telegram::{FakeTelegram, Person, BOT_ID, TOKEN};
 use rustix::process::{kill_process, Pid, Signal};
+use serde_json::json;
 
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "mrk_0123456789abcdef_InventedSecretOfTheBotsOwnKey";
@@ -167,6 +168,49 @@ impl Bench {
 
     async fn state(&self, reply: &str) -> DeliveryState {
         self.dao.action(reply).await.expect("action").state
+    }
+}
+
+#[tokio::test]
+async fn files_go_both_ways_through_a_running_bridge() {
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let doctor = b.good(&["doctor"]).await;
+    assert!(doctor.contains("ok files from customers up to 64 KB - the DAO can raise it by vote, to customers up to 20 MB"), "{doctor}");
+
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.hold_file("InventedFileId", Some(b"turquoise bytes"));
+    let document = json!({"file_id": "InventedFileId", "file_name": "parcel.pdf", "mime_type": "application/pdf", "file_size": 15});
+    b.telegram.post(&b.anna(), json!({"caption": QUESTION, "document": document}));
+    until("file", || !b.dao.files_of(&customer()).is_empty()).await;
+    assert_eq!(b.dao.files_of(&customer()), [("parcel.pdf".to_owned(), b"turquoise bytes".to_vec())]);
+    assert_eq!(b.dao.told(&customer()), [(Some(QUESTION.to_owned()), None, 1)]);
+
+    let id = b.dao.reply_files(&customer(), ANSWER, &[("hall.txt", "text/plain", b"vermilion bytes")], b.now.get() + 5000);
+    b.pass(600);
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Done {
+        assert!(start.elapsed() < Duration::from_secs(60), "not done:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent: Vec<_> = b.telegram.sent().into_iter().filter(|s| s.chat_id == ANNA).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0].text.as_str(), &sent[0].file), (ANSWER, &None));
+    assert_eq!(sent[1].file, Some(("hall.txt".to_owned(), "text/plain".to_owned(), b"vermilion bytes".to_vec())));
+    let status = b.good(&["status"]).await;
+    assert!(status.contains("files      from customers up to 64 KB - the DAO can raise it by vote, to customers up to 20 MB"), "{status}");
+
+    let log = run.stop().await;
+    assert!(!b.dao.broken(), "{log}");
+    for secret in [QUESTION, ANSWER, "InventedSecret", "InventedFileId", "parcel", "hall.txt", &ANNA.to_string(), &TOKEN[10..]] {
+        assert!(!log.contains(secret), "{secret} in the log:\n{log}");
     }
 }
 

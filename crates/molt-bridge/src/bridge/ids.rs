@@ -30,3 +30,13 @@ pub fn event_id(bot: &str, context_id: &str, gen: u32, provider_event: &str) -> 
 pub fn code_hash(code: &[u8; 32]) -> String {
     hex(&Sha256::digest(code))
 }
+
+/// The one part of a reply that a messenger sends as one message, files included.
+pub fn whole_part(text: Option<&str>, files: &[&str]) -> String {
+    let mut bytes = fields(&["molt-bridge-whole-part-v1", text.unwrap_or_default()]);
+    put(&mut bytes, (files.len() as u32).to_le_bytes());
+    for sha256 in files {
+        put(&mut bytes, sha256);
+    }
+    hex(&Sha256::digest(&bytes))
+}

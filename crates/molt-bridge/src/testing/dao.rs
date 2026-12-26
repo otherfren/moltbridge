@@ -57,6 +57,8 @@ struct State {
     uploads: BTreeMap<String, (Vec<u8>, u64)>,
     /// Files of events taken: customer, name, bytes.
     taken: Vec<(String, String, Vec<u8>)>,
+    /// Events taken: customer, text, the word for what was left out, and the count of files.
+    told: Vec<(String, Option<String>, Option<String>, usize)>,
     looked: Vec<String>,
     calls: Vec<Call>,
     broken: bool,
@@ -396,6 +398,11 @@ impl FakeDao {
     /// The most bytes of a file the key may bring.
     pub fn set_files_max(&self, bytes: u64) {
         self.state().files_max = Some(bytes);
+    }
+
+    /// The events taken from `customer`: text, the word for what was left out with its why, and the count of files.
+    pub fn told(&self, customer: &str) -> Vec<(Option<String>, Option<String>, usize)> {
+        self.state().told.iter().filter(|t| t.0 == customer).map(|t| (t.1.clone(), t.2.clone(), t.3)).collect()
     }
 
     /// The files of events taken from `customer`: name and bytes.
@@ -847,6 +854,8 @@ impl State {
         c.context.get_or_insert_with(|| e.context_id.clone());
         c.events.insert(id, Intake { at: self.now, open: true, contents: BTreeSet::from([digest]) });
         self.taken.extend(files);
+        let omitted = e.omitted.iter().chain(&e.omitted_why).cloned().reduce(|kind, why| format!("{kind}: {why}"));
+        self.told.push((e.customer.clone(), e.text.as_ref().map(|t| t.expose().to_owned()), omitted, e.files.len()));
         E::Stored
     }
 }

@@ -244,7 +244,7 @@ fn offset(mark: b::Mark) -> i64 {
 
 /// Telegram's steps as its connector hands them over.
 fn take(s: &Store, c: Cursor, steps: &[IntakeStep], to_bot: &[i64]) -> crate::store::Result<()> {
-    let steps = crate::telegram::inbound(steps, to_bot, c.received_at).expect("one chat a step");
+    let steps = crate::telegram::inbound(steps, to_bot, &[], c.received_at).expect("one chat a step");
     s.bridge_intake(b::Mark::Telegram { offset: c.offset, received_at: c.received_at }, &steps).map(drop)
 }
 

@@ -155,6 +155,12 @@ struct State {
     /// Number of the long poll that may still answer.
     poller: u64,
     sent: Vec<Sent>,
+    /// Files of customers by their id; `None` is one over the size a bot may fetch.
+    files: HashMap<String, Option<Vec<u8>>>,
+    /// Paths asked for below the file root.
+    downloads: Vec<String>,
+    /// Where the next download is sent to instead.
+    redirect: Option<String>,
     /// Chats whose messages wait before they have any effect.
     stalled: HashSet<i64>,
     unanswered: HashSet<i64>,
@@ -205,6 +211,9 @@ impl FakeTelegram {
             polls: Vec::new(),
             poller: 0,
             sent: Vec::new(),
+            files: HashMap::new(),
+            downloads: Vec::new(),
+            redirect: None,
             stalled: HashSet::new(),
             unanswered: HashSet::new(),
             check_stalled: None,
@@ -268,6 +277,25 @@ impl FakeTelegram {
 
     pub fn polls(&self) -> Vec<Poll> {
         self.shared.lock().polls.clone()
+    }
+
+    /// A file a customer's message can name by `id`; `None` is one over the size a bot may fetch.
+    pub fn hold_file(&self, id: &str, bytes: Option<&[u8]>) {
+        self.shared.lock().files.insert(id.into(), bytes.map(<[u8]>::to_vec));
+    }
+
+    pub fn drop_file(&self, id: &str) {
+        self.shared.lock().files.remove(id);
+    }
+
+    /// The next download is answered with a redirect to `to`.
+    pub fn redirect(&self, to: &str) {
+        self.shared.lock().redirect = Some(to.into());
+    }
+
+    /// The paths asked for below the file root, without the token.
+    pub fn downloads(&self) -> Vec<String> {
+        self.shared.lock().downloads.clone()
     }
 
     pub fn send_calls(&self) -> usize {
@@ -483,6 +511,20 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let form = request.headers().get("content-type").and_then(|v| v.to_str().ok()?.strip_prefix("multipart/form-data; boundary="))
         .map(str::to_owned);
     let body = request.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    if let Some((token, file)) = path.strip_prefix("/file/bot").and_then(|p| p.split_once('/')) {
+        let mut s = shared.lock();
+        if token != s.token {
+            return error(401, "Unauthorized");
+        }
+        s.downloads.push(file.to_owned());
+        if let Some(to) = s.redirect.take() {
+            return Ok(Response::builder().status(302).header("location", to).body(Full::default()).expect("reply"));
+        }
+        return match file.strip_prefix("documents/").and_then(|id| s.files.get(id)) {
+            Some(Some(bytes)) => Ok(Response::builder().status(200).body(Full::from(bytes.clone())).expect("reply")),
+            _ => error(404, "Not Found"),
+        };
+    }
     let Some((token, method)) = path.strip_prefix("/bot").and_then(|p| p.split_once('/')) else {
         return error(404, "Not Found");
     };
@@ -527,6 +569,14 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
             let done = send_message(&mut shared.lock(), params);
             shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
             done
+        }
+        "getfile" => {
+            let id = params["file_id"].as_str().unwrap_or_default();
+            match shared.lock().files.get(id) {
+                Some(Some(bytes)) => reply(200, ok(json!({"file_id": id, "file_size": bytes.len(), "file_path": format!("documents/{id}")}))),
+                Some(None) => error(400, "Bad Request: file is too big"),
+                None => error(400, "Bad Request: wrong file_id or the file is temporarily unavailable"),
+            }
         }
         "senddocument" => {
             let chat_id = params["chat_id"].as_i64();

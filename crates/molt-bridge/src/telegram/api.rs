@@ -25,7 +25,7 @@ const RETRY_DEFAULT: Duration = Duration::from_secs(5);
 
 /// What is told of Telegram's words: the rest could quote a message.
 const DESCRIPTIONS: &[&str] = &[
-    "chat not found", "message is too long", "message text is empty", "text must be encoded in UTF-8",
+    "file is too big", "chat not found", "message is too long", "message text is empty", "text must be encoded in UTF-8",
     "PEER_ID_INVALID",
 ];
 
@@ -83,6 +83,29 @@ struct Envelope<'a> {
 #[derive(Deserialize)]
 struct Parameters {
     retry_after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FileTold {
+    file_path: Option<Private>,
+}
+
+/// What came of asking for a customer's file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Download {
+    Bytes(Vec<u8>),
+    TooLarge,
+    /// Telegram has it no more, or names a place the bridge does not go to.
+    Gone,
+    /// Worth another try, after this long if Telegram said so.
+    Failed(Option<Duration>),
+}
+
+/// A place below Telegram's file root: plain names between single slashes, nothing that leads elsewhere.
+fn below(path: &str) -> bool {
+    let name = |s: &str| !s.is_empty() && s != "." && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    path.len() <= 512 && path.split('/').all(name)
 }
 
 #[derive(Deserialize)]
@@ -172,6 +195,33 @@ impl Api {
             Error::Rejected { status: 403, .. } => Error::Blocked,
             e => e,
         })
+    }
+
+    /// A customer's file by Telegram's id of it, cut off at `max` bytes whatever Telegram said of its size.
+    pub async fn download(&self, file_id: &str, max: u64) -> Download {
+        let read = |raw: &RawValue| object::<FileTold>(raw.get());
+        let told = self.call("getFile", Some(json!({"file_id": file_id})), limits(Duration::ZERO, SMALL_REPLY), read).await;
+        let path = match told {
+            Ok(FileTold { file_path: Some(path) }) if below(path.expose()) => path,
+            Ok(_) => return Download::Gone,
+            Err(Error::Rejected { description: "file is too big", .. }) => return Download::TooLarge,
+            Err(Error::Rejected { .. } | Error::Blocked) => return Download::Gone,
+            Err(Error::RetryAfter(wait)) => return Download::Failed(Some(wait)),
+            Err(_) => return Download::Failed(None),
+        };
+        // the address holds the token: it is built here and shown nowhere
+        let path = format!("/file/bot{}/{}", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose(), path.expose());
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        // an error's body is longer than a small file
+        match self.http.exchange(&Request::get(path), limits(FILE, max.max(SMALL_REPLY))).await {
+            Outcome::Reply(reply) if reply.status == 200 && reply.body.len() > max => Download::TooLarge,
+            Outcome::Reply(reply) if reply.status == 200 => Download::Bytes(reply.body),
+            // a redirect is not followed
+            Outcome::Reply(reply) if matches!(reply.status, 300..=399 | 400 | 404 | 410) => Download::Gone,
+            Outcome::Reply(reply) => Download::Failed(reply.retry_after),
+            Outcome::MaybeSent(e) if e.kind == net::Kind::TooLarge => Download::TooLarge,
+            Outcome::NotSent(_) | Outcome::MaybeSent(_) => Download::Failed(None),
+        }
     }
 
     async fn call<T>(

@@ -12,13 +12,16 @@ use std::collections::{HashMap, HashSet};
 use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, Signed};
 use crate::store::{self, Store};
 
-pub use deliver::{Messenger, Sent};
+pub use deliver::{Got, Messenger, Sent};
 pub use run::Pace;
 use run::Saved;
 
 /// Seconds before a reply that did not move is looked at again; doubles up to `LOOK_MAX`.
 const LOOK_FIRST: u64 = 2;
 const LOOK_MAX: u64 = 30;
+
+/// Seconds before the DAO is asked again how large a customer's file may be.
+const FILES_MAX_AGE: u64 = 600;
 
 /// Seconds an event rests after a word that names no time.
 const REST: u64 = 30;
@@ -146,6 +149,8 @@ pub struct Rounds<'a, D, M> {
     served: HashMap<round::Kind, String>,
     /// The messenger takes nothing before then.
     messenger_until: u64,
+    /// The most bytes of a customer's file the DAO takes, and when it said so.
+    files_max: Option<(u64, std::time::Instant)>,
     /// The files' budget ran out under the last step: it is tried again soon, not ever more rarely.
     starved: bool,
     /// Files of a reply not begun that the DAO gave whole, by action: how many from the first.
@@ -163,7 +168,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
-            starved: false, had: HashMap::new(), stopping: Default::default(),
+            files_max: None, starved: false, had: HashMap::new(), stopping: Default::default(),
         })
     }
 
@@ -226,6 +231,10 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             } else if last {
                 self.store.customers_whole()?;
             }
+        }
+        // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old
+        if !self.former && self.files_max.is_none() && self.poll(calls) {
+            if let Ok(max) = self.dao.files_max().await { self.heard_files_max(max); }
         }
         Ok(self.told)
     }

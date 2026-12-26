@@ -1,18 +1,16 @@
 # Files in the bridge mode
 
-Status: PLAN. F1 to F3 built, F4 open. A customer's file reaches the DAO with their message, and a reply's files reach the customer.
-The contract is MoltRepublic `docs/17_bots_and_customers.md` at `5d467170` ("Members' files", "Files") and
+Status: F1 to F4 built; open: the second run with real nodes. A customer's file reaches the DAO with their message,
+and a reply's files reach the customer.
+The contract is MoltRepublic `docs/17_bots_and_customers.md` at `ea4549c3` ("Members' files", "Files") and
 `crates/molt-bridge/tests/bridge_calls_v1.json`. The API key mode stays as it is: it takes no files.
 
-## What is there
+## What was there before
 
-- An event's signed bytes already carry `files` (name, mime, size, sha256), at most 8; the bridge always sends none.
-- A Telegram message without text becomes an event with a word for what was left out (`document`, `photo`, ...). With a
-  caption the caption is the text and nothing says that a file was there.
-- An action with `files` is not taken: nothing begins, nothing is told, it hangs until `until`.
-- The DAO's calls: `POST /v1/files` (bytes as the body, answered `{"sha256", "size"}`, kept an hour for its event, else
-  the event reads `file_missing`) and `GET /v1/bridge/actions/{id}/files/{sha256}` (while the action has no `stop`).
-  Both count under a budget of their own, as many a minute as `polls_per_min`; the connection ends after a file.
+- An event's signed bytes carried `files` (name, mime, size, sha256), at most 8; the bridge always sent none.
+- A message without text became an event with a word for what was left out; with a caption nothing said that a file
+  was there.
+- An action with `files` was not taken and hung until `until`.
 
 ## Libraries
 
@@ -67,10 +65,15 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 - **A file without a name** gets one from the message id, as the contract says; a missing mime is
   `application/octet-stream`.
 - **What cannot be brought** (over the limit, gone at Telegram, refused by the DAO for good): the event goes without
-  it, with the word for its kind and a short why (`too_large`, `gone`, `refused`). A caption never goes alone: text and
-  word go together, also for a sticker or another kind with a caption. This addition to the event is settled with
-  MoltRepublic, with a shared example in both repositories. The bridge writes nothing to the customer about it.
-- **The limit per customer counts files.** (How: to be written here with F4.)
+  it, with the word for its kind in `omitted` and the why in `omitted_why` (`too_large`, `gone`, `refused`). The why
+  is decided once and stays with the event, so a repeat carries the same bytes. A caption never goes alone: text and
+  word go together, also for a sticker or another kind with a caption. The bridge writes nothing to the customer
+  about it. A messenger that does not give the file now is asked five times, then it is `gone`.
+- **The limit per customer counts files.** A file is one message and one event, so the DAO's limits per customer
+  (open events, per minute, per hour, bytes) count it as they count a text. A file is brought only when its event
+  has its turn: the customer's next message, and its file, is not tried before the DAO took the one before, and a
+  customer resting under `limit` brings nothing. So a customer costs at most one upload beyond what those limits
+  let in. File calls go round the customers in turn.
 - **Order.** A message whose file is not brought yet holds that customer's later messages, as a message the DAO has not
   taken does.
 
@@ -97,7 +100,5 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 
 ## Open
 
-1. The why beside the word for a file left out: its field in the event, to be settled with MoltRepublic. Text and word
-   together are taken by the node today.
-2. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
-3. Second bot, the second run with real nodes: `06_bridge_mode.md`.
+1. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
+2. Second bot, the second run with real nodes: `06_bridge_mode.md`.

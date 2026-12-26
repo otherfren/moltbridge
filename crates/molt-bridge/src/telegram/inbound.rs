@@ -1,10 +1,13 @@
 //! Telegram's updates as the bridge mode takes them.
 
-use crate::bridge::{Inbound, InboundOp, Incoming, ReplyTo, KINDS};
+use crate::bridge::{Carried, Inbound, InboundOp, Incoming, ReplyTo, KINDS};
 use crate::store::{IntakeOp, IntakeStep, NewMessage, Private, TelegramId};
 
+/// The file of an update's message.
+pub type Under = (i64, Carried);
+
 /// `to_bot` holds the update ids of replies to the bot. `None`: a step is not of one private chat.
-pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], received_at: i64) -> Option<Vec<Inbound>> {
+pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], under: &[Under], received_at: i64) -> Option<Vec<Inbound>> {
     let mut out = Vec::new();
     for step in steps {
         let chat_of = |op: &IntakeOp| match op {
@@ -34,7 +37,10 @@ pub fn inbound(steps: &[IntakeStep], to_bot: &[i64], received_at: i64) -> Option
                     let (name, username) = profile.named();
                     InboundOp::Redeem { code: code.clone(), name, username }
                 }
-                IntakeOp::Message(m) => InboundOp::Message(incoming(m, ours)),
+                IntakeOp::Message(m) => {
+                    let under = under.iter().find(|(update, ..)| *update == step.update_id);
+                    InboundOp::Message(incoming(m, ours, under))
+                }
             }).collect(),
         });
     }
@@ -45,7 +51,7 @@ pub fn context(chat: TelegramId) -> Private {
     Private::new(chat.0.to_string())
 }
 
-fn incoming(m: &NewMessage, ours: bool) -> Incoming {
+fn incoming(m: &NewMessage, ours: bool, under: Option<&Under>) -> Incoming {
     Incoming {
         event: match m.edit_date {
             Some(at) => format!("e:{}:{at}:{}", m.message_id, m.update_id),
@@ -56,5 +62,7 @@ fn incoming(m: &NewMessage, ours: bool) -> Incoming {
         at: m.edit_date.unwrap_or(m.date).max(0) as u64,
         text: m.text.clone(),
         omitted: m.omitted.as_deref().map(|kind| if KINDS.contains(&kind) { kind.into() } else { "other".into() }),
+        // an edit changes the caption: the file came with the first version
+        file: under.map(|(_, file)| file.clone()).filter(|_| m.edit_date.is_none()),
     }
 }

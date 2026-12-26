@@ -54,7 +54,7 @@ async fn admitted(count: u32) -> FakeDao {
 
 fn event(n: u32, id: u32) -> Event {
     Event { bot: BOT.into(), customer: person(n), context_id: context(n), gen: 1, provider_event: format!("m:{id}"),
-        at: 1, edits: None, reply_to: None, text: Some(Private::new("one")), omitted: None, files: vec![] }
+        at: 1, edits: None, reply_to: None, text: Some(Private::new("one")), omitted: None, omitted_why: None, files: vec![] }
 }
 
 async fn send(d: &impl Dao, events: Vec<Event>) -> Vec<E> {
@@ -63,7 +63,7 @@ async fn send(d: &impl Dao, events: Vec<Event>) -> Vec<E> {
 
 fn contact(at_ms: u64) -> Contact {
     Contact { bot: BOT.into(), customer: person(1), context: Private::new("1"), at_ms, reachable: true,
-        name: Private::new("River"), username: None }
+        name: Private::new("River"), username: None, home: None }
 }
 
 fn begun(n: usize) -> Step {

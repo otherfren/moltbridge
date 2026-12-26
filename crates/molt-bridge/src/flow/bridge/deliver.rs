@@ -15,13 +15,25 @@ pub enum Sent {
     Uncertain { reason: &'static str },
 }
 
-/// The one way out to customers.
+/// What came of asking the messenger for a customer's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Got {
+    Bytes(Vec<u8>),
+    /// It will not be had: the event goes without it, for this reason.
+    Never(&'static str),
+    /// No try before `wait` seconds are over.
+    NotNow { wait: u64 },
+}
+
+/// The one way out to customers, and the way their files come in.
 #[allow(async_fn_in_trait)]
 pub trait Messenger {
     /// `answers`: the messenger's id of the customer's message this text replies to.
     async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent;
     /// A file under its name, without a caption.
     async fn send_file(&self, context: &str, file: &File, bytes: Vec<u8>, answers: Option<&str>) -> Sent;
+    /// The bytes of a customer's file by the messenger's reference, cut off at `max`.
+    async fn fetch(&self, reference: &str, max: u64) -> Got;
 }
 
 impl<D: Dao, M: Messenger> Rounds<'_, D, M> {

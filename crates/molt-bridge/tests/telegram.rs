@@ -11,7 +11,8 @@ use molt_bridge::store::{
     create_key_file, Bot, Cursor, Customer, CustomerState, Dropped, InboxRecord, IntakeResult, OutboxRecord, Private,
     Store, TelegramId, WaitingCap,
 };
-use molt_bridge::telegram::{Api, Batch, Doubt, Error, Event, Pace, Poller};
+use molt_bridge::bridge::Carried;
+use molt_bridge::telegram::{Api, Batch, Content, Doubt, Download, Error, Event, Pace, Poller};
 use molt_bridge::testing::telegram::{Break, FakeTelegram, Fault, Person, BOT_ID, TOKEN};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -583,6 +584,78 @@ async fn every_kind_of_message_from_a_customer() {
         row(Some("new"), Some("other"), None),
     ];
     assert_eq!(inbox(&s), want);
+}
+
+#[tokio::test]
+async fn a_file_is_known_by_telegrams_id_with_its_name_type_and_sizes() {
+    let t = FakeTelegram::start().await;
+    let a = aurelia();
+    let doc = json!({"file_id": "d1", "file_name": "Bericht.pdf", "mime_type": "application/pdf", "file_size": 70});
+    let first = t.post(&a, json!({"document": doc, "caption": "look"}));
+    let sizes = json!([{"file_id": "s", "file_size": 10}, {"file_id": "m", "file_size": 20}, {"file_id": "l"}]);
+    let photo = t.post(&a, json!({"photo": sizes}));
+    let voice = t.post(&a, json!({"voice": {"file_id": "v1", "mime_type": "audio/ogg"}}));
+    // an animation comes with a document beside it, and is one file
+    t.post(&a, json!({"animation": {"file_id": "a1"}, "document": {"file_id": "a2"}}));
+    // no file: a kind the bridge does not bring, one without an id, and a name too long for an event
+    t.post(&a, json!({"sticker": {"file_id": "x"}}));
+    t.post(&a, json!({"video": {}}));
+    t.post(&a, json!({"audio": {"file_id": "long", "file_name": "n".repeat(257)}}));
+    let batch = api(&t).get_updates(None, 100, Duration::ZERO).await.expect("updates");
+    let files: Vec<_> = batch.updates.iter().map(|u| match &u.content {
+        Content::Message(m) => m.file.clone(),
+        _ => None,
+    }).collect();
+    let carried = |sources: &[(&str, Option<u64>)], name: String, mime: &str| Some(Carried {
+        sources: sources.iter().map(|(id, size)| (Private::new(*id), *size)).collect(),
+        name: Private::new(name), mime: Private::new(mime),
+    });
+    assert_eq!(files, [
+        carried(&[("d1", Some(70))], "Bericht.pdf".into(), "application/pdf"),
+        carried(&[("s", Some(10)), ("m", Some(20)), ("l", None)], format!("photo-{photo}"), "image/jpeg"),
+        carried(&[("v1", None)], format!("voice-{voice}"), "audio/ogg"),
+        carried(&[("a1", None)], format!("animation-{}", voice + 1), "video/mp4"),
+        None,
+        None,
+        carried(&[("long", None)], format!("audio-{}", voice + 4), "application/octet-stream"),
+    ]);
+    assert!(first < photo);
+}
+
+#[tokio::test]
+async fn a_customers_file_comes_whole_or_not_at_all() {
+    let t = FakeTelegram::start().await;
+    let api = api(&t);
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    t.hold_file("d1", Some(&bytes));
+    t.hold_file("big", None);
+    assert!(api.download("d1", 70_000).await == Download::Bytes(bytes.clone()));
+    // cut off while reading, whatever was said before
+    assert_eq!(api.download("d1", 69_999).await, Download::TooLarge);
+    assert_eq!(api.download("big", 70_000).await, Download::TooLarge);
+    assert_eq!(api.download("none", 70_000).await, Download::Gone);
+    assert_eq!(t.downloads(), ["documents/d1", "documents/d1"]);
+    t.fault("getFile", Fault::retry_after(7));
+    assert_eq!(api.download("d1", 70_000).await, Download::Failed(Some(Duration::from_secs(7))));
+    t.fault("getFile", Fault::Before(Break::Cut));
+    assert_eq!(api.download("d1", 70_000).await, Download::Failed(None));
+}
+
+#[tokio::test]
+async fn a_download_goes_nowhere_but_below_the_file_root() {
+    let t = FakeTelegram::start().await;
+    let api = api(&t);
+    // a path that leads elsewhere is not asked for at all
+    for id in ["../x", "a/../b", "/abs", "x?y=1", "http://example.org/x", "a b", "%2e%2e", "a//b", ""] {
+        t.hold_file(id, Some(b"x"));
+        assert_eq!(api.download(id, 9).await, Download::Gone, "{id}");
+    }
+    assert!(t.downloads().is_empty());
+    // and a redirect is not followed
+    t.hold_file("d1", Some(b"x"));
+    t.redirect("http://127.0.0.1:9/elsewhere");
+    assert_eq!(api.download("d1", 9).await, Download::Gone);
+    assert_eq!(t.downloads(), ["documents/d1"]);
 }
 
 #[tokio::test]

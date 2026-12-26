@@ -264,6 +264,7 @@ impl Machine {
             "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
+            "files": super::show::files(self.store.files_max()),
             "dropped": due.dropped,
             "old_key": b.old_key,
             "api_mode": b.leftovers.map(|l| if l.kept { "kept" } else { "there" }),
