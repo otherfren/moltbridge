@@ -137,14 +137,19 @@ async fn storage_load() {
     println!("peak MB filling={filling} running={running} rebuilding={rebuilding}");
 }
 
-/// Closed messages `from..to` as they lie after their request ended, every second one answered. Leaves no index.
+const HISTORY: i64 = 60_000;
+
+/// Closed messages `from..to` as they lie after their request ended, every second one answered. Every
+/// `HISTORY * 2 / 3` the ids repeat as edits. Leaves no index.
 fn closed_history(s: &Store, from: i64, to: i64) {
     let tx = begin_write(&s.db).expect("write");
     for t in Table::INDEX {
         tx.delete_table(definition(t)).expect("drop");
     }
     for n in from..to {
-        let m = NewMessage { chat_id: TelegramId(n / 50 + 1), ..msg(n, "") };
+        let edits = HISTORY * 2 / 3;
+        let id = n % edits;
+        let m = NewMessage { chat_id: TelegramId(id / 50 + 1), update_id: n, edit_date: (n >= edits).then_some(n), ..msg(id, "") };
         let (key, id) = (s.sealer.idempotency_key(42, &m), format!("{n:032x}"));
         let row = |t: Table, id: &[u8], value: serde_json::Value| {
             let k = s.sealer.record_key(t, id);
@@ -153,13 +158,13 @@ fn closed_history(s: &Store, from: i64, to: i64) {
         };
         let answered = n % 2 == 0;
         row(Table::Inbox, key.as_str().as_bytes(), serde_json::json!({
-            "seq": 2 * n, "key": key.as_str(), "chat_id": m.chat_id, "message_id": n, "date": m.date,
-            "edit_date": null, "reply_to": null, "text": null, "omitted": null, "body": null,
+            "seq": 2 * n, "key": key.as_str(), "chat_id": m.chat_id, "message_id": m.message_id, "date": m.date,
+            "edit_date": m.edit_date, "reply_to": null, "text": null, "omitted": null, "body": null,
             "request_id": id, "received_at": m.date, "missing": false, "answered": false, "state": InboxState::Closed,
             "closing": null, "ended": if answered { None } else { Some(Ended::Discarded) }, "closed_at": m.date, "report": null,
         }));
         row(Table::Requests, id.as_bytes(), serde_json::json!({
-            "request_id": id, "key": key.as_str(), "chat_id": m.chat_id, "message_id": n,
+            "request_id": id, "key": key.as_str(), "chat_id": m.chat_id, "message_id": m.message_id,
             "answers": if answered { vec![&id] } else { vec![] },
         }));
         if answered {
@@ -172,8 +177,6 @@ fn closed_history(s: &Store, from: i64, to: i64) {
     }
     tx.commit().expect("commit");
 }
-
-const HISTORY: i64 = 150_000;
 
 fn child(p: &Place) -> Command {
     let mut c = Command::new(std::env::current_exe().expect("exe"));
@@ -195,10 +198,11 @@ fn rebuild_child() {
     }).expect("open");
     println!("peak={}", peak());
     s.assert_index();
+    println!("peak={}", peak());
 }
 
 #[test]
-fn a_rebuild_does_not_hold_the_closed_history() {
+fn neither_rebuild_nor_comparison_holds_the_closed_history() {
     let p = Place::new();
     closed_history(&p.create(), 1, HISTORY);
     // far enough for pages of the index to lie in the file already
@@ -210,8 +214,8 @@ fn a_rebuild_does_not_hold_the_closed_history() {
     let out = child(&p).output().expect("child");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{text}");
-    let peak: u64 = text.split("peak=").nth(1).and_then(|t| t.split_whitespace().next()).expect("peak").parse().expect("MB");
-    assert!(peak < 50, "{peak} MB");
+    let peaks: Vec<u64> = text.lines().filter_map(|l| l.split("peak=").nth(1)).map(|mb| mb.parse().expect("MB")).collect();
+    assert!(peaks.len() == 2 && peaks.iter().all(|&mb| mb < 50), "{peaks:?} MB");
 }
 
 /// SHA-256 over the opened rows of the index.
@@ -230,7 +234,7 @@ fn index_digest(s: &Store) -> String {
 }
 
 #[test]
-#[ignore = "fills MOLT_LOAD_DIR once to MOLT_LOAD_MB (default 1024) of closed history, then makes its index anew"]
+#[ignore = "fills MOLT_LOAD_DIR up to MOLT_LOAD_MB (default 1024) of closed history, then makes its index anew"]
 fn storage_rebuild() {
     let dir = PathBuf::from(std::env::var_os("MOLT_LOAD_DIR").expect("MOLT_LOAD_DIR"));
     let mb = std::env::var("MOLT_LOAD_MB").map_or(1024, |v| v.parse::<u64>().expect("MB"));
@@ -238,16 +242,16 @@ fn storage_rebuild() {
     if !key.exists() {
         fs::create_dir_all(&dir).expect("directory");
         create_key_file(&key).expect("key");
-        let s = Store::create(&data, &key).expect("create");
-        let mut n = 1;
-        while s.sum_rows().expect("bytes") < mb << 20 {
-            closed_history(&s, n, n + 50_000);
-            n += 50_000;
-        }
+        Store::create(&data, &key).expect("create");
     }
     let s = Store::open(&data, &key).expect("open");
+    let rows = || s.db.begin_read().expect("read").open_table(definition(Table::Inbox)).expect("inbox").len().expect("rows");
+    while s.sum_rows().expect("bytes") < mb << 20 {
+        let n = rows() as i64;
+        closed_history(&s, n, n + 50_000);
+    }
     closed_history(&s, 0, 0);
-    let (rows, payload) = (s.db.begin_read().expect("read").open_table(definition(Table::Inbox)).expect("inbox").len().expect("rows"), s.payload());
+    let (rows, payload) = (rows(), s.sum_rows().expect("bytes"));
     drop(s);
     peak();
     let start = Instant::now();

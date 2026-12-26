@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use redb::{ReadTransaction, ReadableTableMetadata};
 use serde::Deserialize;
@@ -51,6 +51,9 @@ fn unfinished_id(key: &IdempotencyKey) -> String {
 }
 
 const INDEX_VERSION: u32 = 1;
+
+/// Messages and answers whose references are held at once. A message edited often costs one write per portion.
+const PORTION: usize = 10_000;
 
 /// Rows done, rows in all.
 pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64);
@@ -160,8 +163,13 @@ struct Refs {
 }
 
 impl Refs {
-    fn versions(&mut self, answer: bool) -> &mut BTreeMap<u64, String> {
-        if answer { &mut self.answers } else { &mut self.messages }
+    fn len(&self) -> usize {
+        self.messages.len() + self.answers.len()
+    }
+
+    fn contains(&self, part: &Refs) -> bool {
+        let within = |all: &BTreeMap<u64, String>, part: &BTreeMap<u64, String>| part.iter().all(|(seq, r)| all.get(seq) == Some(r));
+        within(&self.messages, &part.messages) && within(&self.answers, &part.answers)
     }
 }
 
@@ -253,7 +261,7 @@ impl Tx<'_> {
 
     fn reference(&self, id: [u8; 16], answer: bool, seq: u64, request: Option<&String>) -> Result<()> {
         let mut refs: Refs = self.get(Table::Refs, &id)?.unwrap_or_default();
-        let versions = refs.versions(answer);
+        let versions = if answer { &mut refs.answers } else { &mut refs.messages };
         match request {
             Some(r) => versions.insert(seq, r.clone()),
             None => versions.remove(&seq),
@@ -263,6 +271,13 @@ impl Tx<'_> {
         } else {
             self.put(Table::Refs, &id, &refs)
         }
+    }
+
+    fn add_references(&self, id: &[u8], mut part: Refs) -> Result<()> {
+        let mut refs: Refs = self.get(Table::Refs, id)?.unwrap_or_default();
+        refs.messages.append(&mut part.messages);
+        refs.answers.append(&mut part.answers);
+        self.put(Table::Refs, id, &refs)
     }
 
     pub(super) fn finish_index(&self) -> Result<()> {
@@ -413,11 +428,12 @@ impl Store {
             progress(done, total);
         };
         let payload = Self::bytes(&read, &mut step)?;
-        let mut totals = build(&read, &self.sealer, payload, &mut step,
+        let now = unix_now();
+        let mut totals = build(&read, &self.sealer, now, &mut step,
             |id, m| tx.put(Table::Unfinished, id, m),
             |id, row| tx.put(Table::Waiting, id, row),
-            |id, answer, seq, request| tx.reference(id, answer, seq, Some(request)))?;
-        totals.prune(unix_now());
+            |id, refs| tx.add_references(id, refs))?;
+        totals.payload = payload;
         tx.put(Table::Totals, b"totals", &totals)?;
         self.persist(tx)?;
         self.payload.store(totals.payload, Ordering::Relaxed);
@@ -431,19 +447,30 @@ impl Store {
     }
 }
 
-/// Reads every message and answer, and holds only what is still open.
+/// Reads every message and answer, and holds only what is still open. Hands on the references in portions.
 fn build(
-    tx: &ReadTransaction, s: &Sealer, payload: u64, step: &mut dyn FnMut(),
+    tx: &ReadTransaction, s: &Sealer, now: i64, step: &mut dyn FnMut(),
     mut message: impl FnMut(&[u8], &Unfinished) -> Result<()>,
     mut waiting: impl FnMut(&[u8], &Waiting) -> Result<()>,
-    mut reference: impl FnMut([u8; 16], bool, u64, &String) -> Result<()>,
+    mut references: impl FnMut(&[u8], Refs) -> Result<()>,
 ) -> Result<Totals> {
-    let mut totals = Totals { payload, ..Totals::default() };
+    let mut totals = Totals::default();
     totals.stamp.version = INDEX_VERSION;
     totals.stamp.lineage = get(tx, s, Table::Meta, LINEAGE)?;
     totals.stamp.seq = get(tx, s, Table::Meta, SEQ)?.unwrap_or_default();
     let mut queues: HashMap<TelegramId, Waiting> = HashMap::new();
-    let now = unix_now();
+    let mut refs: HashMap<[u8; 16], Refs> = HashMap::new();
+    let mut held = 0;
+    let mut hand_on = |refs: &mut HashMap<[u8; 16], Refs>, last: bool| {
+        held += 1;
+        if held == PORTION || last {
+            held = 0;
+            for (id, part) in refs.drain() {
+                references(&id, part)?;
+            }
+        }
+        Ok::<_, Error>(())
+    };
     backup::each(tx, s, Table::Inbox, |m: InboxRecord, _| {
         step();
         totals.message(&m, true);
@@ -455,10 +482,10 @@ fn build(
         } else if m.state != InboxState::Closed {
             message(unfinished_id(&m.key).as_bytes(), &Unfinished::from(&m))?;
         }
-        if let (None, Some(r)) = (&m.report, &m.request_id) {
-            reference(version_id(m.chat_id, m.message_id), false, m.seq, r)?;
+        if let (None, Some(r)) = (m.report, m.request_id) {
+            refs.entry(version_id(m.chat_id, m.message_id)).or_default().messages.insert(m.seq, r);
         }
-        Ok(())
+        hand_on(&mut refs, false)
     })?;
     for (chat, row) in queues {
         waiting(&chat.0.to_le_bytes(), &row)?;
@@ -466,11 +493,12 @@ fn build(
     backup::each(tx, s, Table::Outbox, |o: OutboxRecord, _| {
         step();
         totals.answer(&o, true);
-        for id in sent(&o).collect::<HashSet<_>>() {
-            reference(id, true, o.seq, &o.request_id)?;
+        for id in sent(&o) {
+            refs.entry(id).or_default().answers.insert(o.seq, o.request_id.clone());
         }
-        Ok(())
+        hand_on(&mut refs, false)
     })?;
+    hand_on(&mut refs, true)?;
     Ok(totals)
 }
 
@@ -481,20 +509,19 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<
     let mut messages = len(Table::Unfinished);
     let mut waiting = len(Table::Waiting);
     let mut refs = Some(0);
-    let mut want = build(tx, s, payload, &mut || {},
+    let now = unix_now();
+    let mut want = build(tx, s, now, &mut || {},
         |id, m| check_row(tx, s, Table::Unfinished, id, m, &mut messages),
         |id, w| check_row(tx, s, Table::Waiting, id, w, &mut waiting),
-        |id, answer, seq, request| {
-            let row: Option<Refs> = get(tx, s, Table::Refs, &id).ok().flatten();
-            let same = row.is_some_and(|mut r| r.versions(answer).get(&seq) == Some(request));
-            refs = refs.filter(|_| same).map(|n| n + 1);
+        |id, part| {
+            let row: Option<Refs> = get(tx, s, Table::Refs, id).ok().flatten();
+            refs = refs.filter(|_| row.is_some_and(|r| r.contains(&part))).map(|n| n + part.len());
             Ok(())
         })?;
+    want.payload = payload;
     if messages != Some(0) { diff.push("unfinished"); }
     if waiting != Some(0) { diff.push("waiting"); }
     if refs.is_none() || refs != count_refs(tx, s) { diff.push("refs"); }
-    let now = unix_now();
-    want.prune(now);
     got.prune(now);
     if len(Table::Totals) != Some(1) || got != want { diff.push("totals"); }
     Ok(if diff.is_empty() { IndexCheck::Ok } else { IndexCheck::Mismatch(diff) })
@@ -504,9 +531,8 @@ pub(super) fn compare(tx: &ReadTransaction, s: &Sealer, payload: u64) -> Result<
 fn count_refs(tx: &ReadTransaction, s: &Sealer) -> Option<usize> {
     let mut n = 0;
     backup::each(tx, s, Table::Refs, |r: Refs, _| {
-        let row = r.messages.len() + r.answers.len();
-        n += row;
-        if row == 0 { Err(Error::Inconsistent) } else { Ok(()) }
+        n += r.len();
+        if r.len() == 0 { Err(Error::Inconsistent) } else { Ok(()) }
     }).ok()?;
     Some(n)
 }
