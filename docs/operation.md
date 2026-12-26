@@ -14,8 +14,8 @@ then restart the service. An older running bridge rejects the new
 client's `invite` with `malformed request`, even without the option. The upgraded service
 checks requests from older clients as usual, with no override.
 
-The first start after the upgrade reads the whole store once and makes an index; at 1 GB that takes
-minutes. To go back, stop the service, install the older binary and start it: it opens the same
+The first start after the upgrade reads the whole store once and makes an index; at 1 GB that took
+10 to 24 seconds. To go back, stop the service, install the older binary and start it: it opens the same
 store. The next upgrade makes the index anew.
 
 ## Commands
