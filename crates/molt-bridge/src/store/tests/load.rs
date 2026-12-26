@@ -4,6 +4,14 @@ use redb::{ReadableDatabase, ReadableTableMetadata};
 
 use super::*;
 
+/// Peak memory in MB since the last call.
+fn peak() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").expect("status");
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).expect("peak");
+    fs::write("/proc/self/clear_refs", "5").expect("reset");
+    line.trim_end_matches("kB").trim().parse::<u64>().expect("kB") / 1024
+}
+
 #[tokio::test]
 #[ignore = "fills a disk store to MOLT_LOAD_MB (default 1024)"]
 async fn storage_load() {
@@ -71,6 +79,7 @@ async fn storage_load() {
         }
     }
     let bytes = s.payload();
+    let filling = peak();
     // what a kill leaves
     let (file, copy) = (p.data.join(DB_FILE), p.data.with_extension("copy"));
     fs::copy(&file, &copy).expect("copy");
@@ -96,6 +105,8 @@ async fn storage_load() {
     let answers = start.elapsed();
     let status = crate::control::time_status(std::sync::Arc::try_unwrap(s).expect("store"), &p.data).await;
 
+    let running = peak();
+
     let count = |s: &Store| {
         let tx = s.db.begin_read().expect("read");
         let mut n = tx.open_table(definition(Table::Unfinished)).expect("unfinished").len().expect("count");
@@ -114,13 +125,16 @@ async fn storage_load() {
     }
     tx.commit().expect("drop index");
     drop(s);
+    peak();
     let start = Instant::now();
     let s = p.open();
     let rebuild = start.elapsed();
+    let rebuilding = peak();
     assert_eq!(s.payload(), bytes);
     assert_eq!(count(&s), unfinished);
     println!("open={open:?} killed={killed:?} commit={commit:?} status={status:?} submit={submit:?} answers={answers:?} \
         unfinished={unfinished} rebuild={rebuild:?}");
+    println!("peak MB filling={filling} running={running} rebuilding={rebuilding}");
 }
 
 #[tokio::test]

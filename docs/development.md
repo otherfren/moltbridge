@@ -59,6 +59,15 @@ used by the regular suite.
 | Bridge revision | MoltRepublic revision | Tests | Duration | Result |
 |---|---|---|---|---|
 | `ff176a7` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 4 min 33 s | passed |
+| `f776f3c` | `90555961`, debug build | `the_bridge_says_how_a_real_node_checks` | 9 min 23 s | passed |
+| `f776f3c` | v0.2.1 release build | `the_real_door_says_what_was_recorded` | 5 min 20 s | passed |
+| `f776f3c` | v0.2.1 release build | `the_real_door_alone_and_after_the_retention` | 74 min 38 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 45 min 5 s | passed |
+| `f776f3c` | v0.2.1 release build | `no_agent_reads_a_customer_before_the_check` | 12 min 16 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_model_that_is_down_lets_nothing_through` | 79 min 18 s | passed |
+| `f776f3c` | v0.2.1 release build | `a_verdict_outlives_a_killed_node` | 29 min 18 s | passed |
+| `f776f3c` | v0.2.1 release build | `many_texts_of_another_client_do_not_crowd_out_customers` | 10 min 11 s | passed |
+| `bbf582f` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 44 min 3 s | passed |
 
 ## An older program
 
@@ -77,9 +86,15 @@ then a damaged store until systemd gives up.
 store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
 to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
 
-Shared machine:
+Runs of `bbf582f` on a shared machine, load 16 to 20. File / payload is after the refill; the largest is of the first fill.
 
-| Stored | File / payload, largest | Open | `status` | Peak memory |
-|---|---|---|---|---|
-| 100 MB | 2.01 | 3.7 s | 1.6 s | 122 MB |
-| 1024 MB | 1.96 | 33 s | 9.4 s | 999 MB |
+| Stored | Unfinished | File / payload, largest | Open | after a kill | with a new index | `status` | Peak memory |
+|---|---|---|---|---|---|---|---|
+| 10 MB, closed | 50 | 3.01, 4.32 | 0.7 ms | 16 ms | 0.2 s | 3 ms | 29 MB |
+| 100 MB, closed | 50 | 2.76, 4.34 | 42 ms | 11 ms | 3.8 s | 90 ms | 67 MB |
+| 100 MB | 23,945 | 1.75, 2.29 | 0.5 ms | 7 ms | 0.6 s | 30 ms | 41 MB |
+| 1024 MB | 252,233 | 1.72, 2.33 | 4 ms | 6 ms | 10 s | 1.2 s | 167 MB |
+
+The 167 MB come from making the index anew: a second run, with a load up to 35, peaked at 25 MB filling, 32 MB running and
+166 MB making the index, which took 26 s. `status` reads an entry for each unfinished message, so it grows with them: 0.7 to 1.2 s
+in three runs at 1 GB. Neither 1 GB of closed messages nor 10 GB has been measured.

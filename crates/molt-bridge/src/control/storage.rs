@@ -3,6 +3,8 @@ use serde::Serialize;
 pub(super) const MB: u64 = 1024 * 1024;
 const RESERVE: u64 = 64 * MB;
 const RESUME: u64 = 80 * MB;
+/// File bytes per payload byte, the most the load runs settled at.
+const PER_PAYLOAD: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum State {
@@ -61,7 +63,7 @@ pub(super) fn current(config: &super::config::Config, payload: u64, disk: Option
 pub(super) fn measure(
     payload: u64, file: Option<u64>, budget: u64, disk_min_free: Option<u64>, disk_free: Option<u64>, before: State,
 ) -> Storage {
-    let used = payload.saturating_mul(2).min(file.unwrap_or(u64::MAX));
+    let used = payload.saturating_mul(PER_PAYLOAD).min(file.unwrap_or(u64::MAX));
     let at = |percent: u128| u128::from(used) * 100 >= u128::from(budget) * percent;
     let paused = matches!(before, State::Paused(_));
     let warned = before != State::Ok;
@@ -124,9 +126,9 @@ mod tests {
             let s = measure(used, Some(used), 1000, Some(100 * MB), Some(free * MB), previous);
             assert_eq!(s.state, next, "{previous:?} {used} {free}");
         }
-        let s = measure(401, None, 1000, None, None, disk);
-        assert_eq!((s.used, s.remaining, s.state), (802, 98, Warning));
+        let s = measure(301, None, 1000, None, None, disk);
+        assert_eq!((s.used, s.remaining, s.state), (903, 0, budget));
         let s = measure(20, Some(80), 1000, None, Some(64 * MB + 3), Ok);
-        assert_eq!((s.used, s.remaining), (40, 3));
+        assert_eq!((s.used, s.remaining), (60, 3));
     }
 }
