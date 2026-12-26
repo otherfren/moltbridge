@@ -176,10 +176,11 @@ pub(super) async fn call(config: &Config, request: &Request) -> Done<Value> {
         stream.take(REPLY_MAX).read_until(b'\n', &mut reply).await?;
         Ok::<Value, io::Error>(serde_json::from_slice(&reply)?)
     };
-    let limit = if matches!(request, Request::Doctor { .. }) { REPLY_DOCTOR } else { REPLY };
+    let report = matches!(request, Request::Doctor { .. } | Request::SwitchCheck {});
+    let limit = if report { REPLY_DOCTOR } else { REPLY };
     let reply = tokio::time::timeout(limit, talk).await.map_err(|_| io::ErrorKind::TimedOut.into()).and_then(|r| r);
     let reply = reply.map_err(lost)?;
-    if reply["ok"] == true || matches!(request, Request::Doctor { .. }) && reply["checks"].is_array() {
+    if reply["ok"] == true || report && reply["checks"].is_array() {
         return Ok(reply);
     }
     let why = reply["error"].as_str().unwrap_or("refused");

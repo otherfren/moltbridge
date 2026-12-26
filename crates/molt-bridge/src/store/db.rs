@@ -53,7 +53,17 @@ pub(super) fn definition(t: Table) -> TableDefinition<'static, &'static [u8], &'
     TableDefinition::new(t.name())
 }
 
+pub(crate) struct Switch {
+    pub machine: Option<String>,
+    pub customers: Vec<Customer>,
+    pub exported: Option<i64>,
+    pub uncertain: usize,
+    pub undecided: usize,
+    pub unfinished: usize,
+}
+
 pub(crate) struct Snapshot {
+    pub switch: Option<Switch>,
     pub bot: Option<Bot>,
     pub key: Option<DoorKey>,
     pub lineage: Option<super::Lineage>,
@@ -199,7 +209,7 @@ impl Store {
     }
 
     /// Check the key on disk even when the running bridge has its own copy.
-    pub(crate) fn inspect(dir: &Path, key: &Path, live: Option<&Store>) -> Result<Snapshot> {
+    pub(crate) fn inspect(dir: &Path, key: &Path, live: Option<&Store>, switch: bool) -> Result<Snapshot> {
         let path = dir.join(DB_FILE);
         if !path.try_exists()? {
             let me = rustix::process::geteuid().as_raw();
@@ -229,7 +239,21 @@ impl Store {
             mode::check(&tx, &sealer)?;
         }
         let payload = Self::bytes(&tx, bridge)?;
+        let switch = if switch && !bridge {
+            let seed: Option<Zeroizing<[u8; 32]>> = index::get(&tx, &sealer, Table::Meta, super::operator::MACHINE)?;
+            let note: Option<ExportNote> = index::get(&tx, &sealer, Table::Meta, EXPORTED)?;
+            let rows: Vec<CustomerRecord> = read_all(&sealer, Table::Customers, &tx.open_table(definition(Table::Customers))?)?;
+            let (uncertain, undecided, unfinished) = index::switch_counts(&tx, &sealer)?;
+            Some(Switch {
+                machine: seed.map(|s| crate::bridge::MachineKey::from_seed(&s).public()),
+                customers: rows.into_iter().map(|r| r.customer).collect(),
+                exported: note.map(|n| n.made_at), uncertain, undecided, unfinished,
+            })
+        } else {
+            None
+        };
         Ok(Snapshot {
+            switch,
             bot: read_one(&sealer, Table::Meta, &meta, &key(BOT))?,
             key: keys.and_then(|mut keys| keys.pop()),
             lineage: read_one(&sealer, Table::Meta, &meta, &key(super::operator::LINEAGE))?,

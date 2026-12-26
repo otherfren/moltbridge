@@ -26,7 +26,7 @@ pub(super) const EXPORTED: &[u8] = b"exported";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ExportNote {
-    made_at: i64,
+    pub(super) made_at: i64,
     digest: String,
     count: usize,
 }

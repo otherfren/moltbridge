@@ -45,6 +45,11 @@ enum Command {
         #[arg(long)]
         undo: bool,
     },
+    /// Check whether this bot can switch to bridge mode
+    Switch {
+        #[arg(long, required = true)]
+        check: bool,
+    },
     /// Check this installation without sending messages or reading updates
     Doctor {
         /// Skip Telegram and the door
@@ -160,8 +165,13 @@ pub fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => return usage(&e),
     };
-    if let Command::Doctor { offline } = cli.command {
-        let (code, text) = super::doctor::report(Config::load(&cli.config), offline, cli.json);
+    let report = match cli.command {
+        Command::Doctor { offline } => Some(Request::Doctor { offline }),
+        Command::Switch { .. } => Some(Request::SwitchCheck {}),
+        _ => None,
+    };
+    if let Some(request) = report {
+        let (code, text) = super::doctor::report(Config::load(&cli.config), request, cli.json);
         let _ = writeln!(std::io::stdout(), "{text}");
         return ExitCode::from(code);
     }
@@ -265,7 +275,7 @@ fn act(cli: Cli) -> Done<String> {
     }
     let mut target = None;
     let request = match cli.command {
-        Command::Doctor { .. } => unreachable!(),
+        Command::Doctor { .. } | Command::Switch { .. } => unreachable!(),
         Command::Setup { token_file, api_key_file } => {
             let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });

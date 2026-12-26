@@ -44,6 +44,7 @@ pub struct Due {
     pub contacts: Vec<Contact>,
     pub events: Vec<Event>,
     pub reports: Vec<Report>,
+    pub stopped: Vec<(String, String)>,
     pub uncertain: Vec<(String, u32)>,
     pub conflicts: u64,
     pub dropped: u64,
@@ -140,9 +141,8 @@ impl Store {
         let s = &self.sealer;
         let b: Bridge = get(&tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
         let mut due = Due { conflicts: b.conflicts, ..Due::default() };
-        each(&tx, s, Table::Deliveries, |mut d: Delivery, _| {
-            if let Some(part) = d.uncertain() { due.uncertain.push((d.action, part)); }
-            due.reports.extend(d.reports.pop_front());
+        each(&tx, s, Table::Deliveries, |d: Delivery, _| {
+            d.due(&mut due);
             Ok(())
         })?;
         if b.row.state == BotState::On {

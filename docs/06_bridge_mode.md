@@ -11,8 +11,8 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M1 | Machine key, `identity`, ids and signed bytes | built |
 | M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | built; the JSON of the calls comes with MoltRepublic B4 |
-| M4 | Store for the bridge mode | built, but for reports the DAO refuses for good and a node that is behind |
-| M5 | `switch --check` | |
+| M4 | Store for the bridge mode | built; to be fitted to the DAO's code of 2026-12-26 |
+| M5 | `switch --check` | built; asks the DAO once the real calls are here |
 
 Later, with the real calls: `switch`, intake, delivery, admission.
 

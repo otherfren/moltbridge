@@ -6,6 +6,7 @@ use super::{customer_id, event_id, fields, hex, put, Signed};
 use crate::store::Private;
 use crate::telegram::KINDS;
 
+#[cfg_attr(feature = "testing", derive(Clone))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Redemption {
@@ -17,6 +18,7 @@ pub struct Redemption {
     pub gen: u32,
 }
 
+#[cfg_attr(feature = "testing", derive(Clone))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contact {
@@ -70,6 +72,7 @@ pub struct Report {
     pub step: Step,
 }
 
+#[cfg_attr(feature = "testing", derive(Clone))]
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {

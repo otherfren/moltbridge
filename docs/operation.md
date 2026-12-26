@@ -25,6 +25,7 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
+| `switch --check` | checks migration readiness without changes, stopped or running. This version cannot ask the DAO yet |
 | `export FILE` | writes the customer list and stops admission, stopped or running |
 | `export --undo` | resumes admission, stopped or running |
 | `run` | until SIGTERM or Ctrl-C |

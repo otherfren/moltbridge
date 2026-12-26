@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -12,7 +11,11 @@ pub(super) struct Delivery {
     customer: String,
     gen: u32,
     parts: Vec<Part>,
-    pub(super) reports: VecDeque<Report>,
+    reports: Vec<Report>,
+    next: usize,
+    stored: usize, // furthest acknowledgement, even while replaying
+    since: Option<u64>,
+    stopped: Option<String>,
     ended: bool,
 }
 
@@ -51,7 +54,27 @@ fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<TelegramId> {
     Ok(TelegramId(chat))
 }
 
+fn part_of(r: &Report) -> Option<u32> {
+    match r.step {
+        Step::Accepted { part, .. } | Step::Refused { part, .. } | Step::Uncertain { part, .. } => Some(part),
+        _ => None,
+    }
+}
+
 impl Delivery {
+    pub(super) fn due(mut self, due: &mut Due) {
+        if let Some(word) = self.stopped {
+            due.stopped.push((self.action, word));
+            return;
+        }
+        if let Some(part) = self.uncertain() { due.uncertain.push((self.action, part)); }
+        if self.next < self.reports.len() { due.reports.push(self.reports.swap_remove(self.next)); }
+    }
+
+    fn head(&self) -> Option<&Report> {
+        self.reports.get(self.next)
+    }
+
     fn load(tx: &Tx, action: &str) -> Result<Self> {
         tx.get(Table::Deliveries, action.as_bytes())?.ok_or(ORDER)
     }
@@ -61,7 +84,8 @@ impl Delivery {
     }
 
     fn check_head(&self, b: &Bridge, report: &Report) -> Result<()> {
-        let head = self.reports.front().ok_or(ORDER)?;
+        if self.stopped.is_some() { return Err(ORDER); }
+        let head = self.head().ok_or(ORDER)?;
         if head.signed_bytes(&b.rid).map_err(|_| ORDER)? != report.signed_bytes(&b.rid).map_err(|_| ORDER)? {
             return Err(ORDER);
         }
@@ -71,7 +95,7 @@ impl Delivery {
     fn report(&mut self, b: &Bridge, step: Step, at: u64) -> Result<()> {
         let r = Report { bot: b.row.bot.clone(), action: self.action.clone(), step, at };
         r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
-        self.reports.push_back(r);
+        self.reports.push(r);
         Ok(())
     }
 
@@ -83,18 +107,20 @@ impl Delivery {
             _ => return Err(ORDER),
         };
         let p = self.parts.get_mut(part as usize).ok_or(ORDER)?;
-        if p.mark != from || self.ended { return Err(ORDER); }
+        if p.mark != from || self.ended || self.stopped.is_some() { return Err(ORDER); }
         p.mark = mark;
         self.report(b, step, at)
     }
 
-    pub(super) fn uncertain(&self) -> Option<u32> {
+    fn uncertain(&self) -> Option<u32> {
         if self.ended { return None; }
         self.parts.iter().position(|p| p.mark == Mark::Uncertain).map(|i| i as u32)
     }
 
     fn take_results(&mut self, v: &ActionView) -> Result<()> {
-        if self.ended || !self.reports.is_empty() || !self.matches(v) || v.results.len() > self.parts.len() {
+        if self.ended || self.stopped.is_some() || self.head().is_some() || !self.matches(v)
+            || v.results.len() > self.parts.len() || self.parts[v.results.len()..].iter().any(|p| p.mark != Mark::Waiting)
+        {
             return Err(ORDER);
         }
         for (i, p) in self.parts.iter_mut().take(v.results.len()).enumerate() {
@@ -150,7 +176,7 @@ impl Store {
             }
             let mut d = Delivery {
                 action: v.action.clone(), customer: v.customer.clone(), gen: v.gen, ended: false,
-                parts: Vec::new(), reports: VecDeque::new(),
+                parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None, stopped: None,
             };
             for (i, digest) in digests.iter().enumerate() {
                 let mark = match v.results.get(&(i as u32)) {
@@ -162,12 +188,13 @@ impl Store {
                 };
                 d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark });
             }
+            if tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
+                && (other.stopped.is_some() || (v.parts.is_none()
+                    && other.head().is_some_and(|r| matches!(r.step, Step::Begun { .. })))))
+            {
+                return Err(ORDER);
+            }
             if v.parts.is_none() {
-                if tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
-                    && other.reports.front().is_some_and(|r| matches!(r.step, Step::Begun { .. })))
-                {
-                    return Err(ORDER);
-                }
                 d.report(b, Step::Begun { parts: digests }, at)?;
             }
             if !d.valid(b) { return Err(ORDER); }
@@ -177,8 +204,12 @@ impl Store {
 
     pub fn delivery_results(&self, v: &ActionView) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if v.bot != b.row.bot || !matches!(v.state, D::Begun | D::Done) { return Err(ORDER); }
             let mut d = Delivery::load(tx, &v.action)?;
+            if v.bot != b.row.bot || v.customer != d.customer || v.gen != d.gen { return Err(ORDER); }
+            if d.stopped.is_some() && matches!(v.state, D::Done | D::Cancelled | D::Expired | D::CustomerLeft) {
+                return tx.remove(Table::Deliveries, d.action.as_bytes());
+            }
+            if !matches!(v.state, D::Begun | D::Done) { return Err(ORDER); }
             d.take_results(v)?;
             if v.state == D::Done {
                 if v.next.is_some() || v.results.len() != d.parts.len() { return Err(ORDER); }
@@ -197,7 +228,11 @@ impl Store {
                 return Err(ORDER);
             }
             d.take_results(v)?;
-            if d.uncertain().is_some() { return Err(ORDER); }
+            if d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
+                .any(|other| other.customer == d.customer && other.stopped.is_some())
+            {
+                return Err(ORDER);
+            }
             if d.parts.iter().any(|p| p.text.is_none()) {
                 let texts = split(v.text.as_ref().ok_or(ORDER)?.expose());
                 if texts.len() != d.parts.len() || texts.iter().zip(&d.parts).any(|(t, p)| digest(t) != p.digest) {
@@ -244,7 +279,7 @@ impl Store {
     pub fn end_delivery(&self, action: &str, step: Step, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
-            if d.ended || d.parts.iter().any(|p| p.mark == Mark::Sending) {
+            if d.stopped.is_some() || d.ended || d.parts.iter().any(|p| p.mark == Mark::Sending) {
                 return Err(ORDER);
             }
             match step {
@@ -258,22 +293,65 @@ impl Store {
         })
     }
 
-    pub fn begun_refused(&self, report: &Report, refusal: &No) -> Result<()> {
+    pub fn drop_delivery(&self, action: &str) -> Result<()> {
+        self.change_bridge(|tx, _| {
+            if Delivery::load(tx, action)?.stopped.is_none() { return Err(ORDER); }
+            tx.remove(Table::Deliveries, action.as_bytes())
+        })
+    }
+
+    pub fn report_refused(&self, report: &Report, refusal: &No, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
-            if !matches!(report.step, Step::Begun { .. }) { return Err(ORDER); }
-            let d = Delivery::load(tx, &report.action)?;
+            let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
-            match refusal {
-                No::Conflict => {
+            let initial = d.stored == 0 && matches!(report.step, Step::Begun { .. });
+            let stop = match refusal {
+                No::Stopped { stop: Stop::Ended } => None,
+                No::Conflict if initial => {
                     b.conflicts += 1;
                     tx.put(Table::Bridge, ID, b)?;
+                    None
                 }
-                // a row that waits out of turn would block the reply before it
-                No::NotFound | No::Stopped { stop: Stop::Earlier } => {}
-                No::Stopped { stop: Stop::Ended | Stop::Displaced | Stop::GenerationOver } => {}
-                _ => return Ok(()),
+                No::Stopped { stop: Stop::Earlier | Stop::Displaced | Stop::GenerationOver } if initial => None,
+                No::Conflict => Some("conflict"),
+                No::Malformed { .. } if !initial => Some("malformed"),
+                No::Stopped { stop: Stop::Displaced } => Some("displaced"),
+                No::Stopped { stop: Stop::GenerationOver } => Some("generation_over"),
+                No::NotBegun | No::PartBefore { .. } if initial => return Ok(false),
+                No::NotFound | No::NotBegun | No::PartBefore { .. } => {
+                    let before = (d.since, d.next);
+                    if now.saturating_sub(*d.since.get_or_insert(now)) < 3600 {
+                        if let Some(i) = d.reports[..d.next].iter().position(|r| match refusal {
+                            No::NotBegun => matches!(r.step, Step::Begun { .. }),
+                            No::PartBefore { part } => part_of(r) == Some(*part),
+                            _ => false,
+                        }) {
+                            d.next = i;
+                        }
+                        if before != (d.since, d.next) { d.save(tx)?; }
+                        return Ok(false);
+                    }
+                    match refusal {
+                        No::NotFound => None,
+                        No::NotBegun => Some("not_begun"),
+                        _ => Some("part_before"),
+                    }
+                }
+                No::NoBridge | No::NotSynced if d.since.take().is_some() => {
+                    d.save(tx)?;
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            };
+            if let Some(word) = stop {
+                d.stopped = Some(word.into());
+                d.since = None;
+                d.save(tx)?;
+                Ok(false)
+            } else {
+                tx.remove(Table::Deliveries, d.action.as_bytes())?;
+                Ok(true)
             }
-            tx.remove(Table::Deliveries, d.action.as_bytes())
         })
     }
 
@@ -281,9 +359,13 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
-            d.reports.pop_front();
+            d.next += 1;
+            if d.next > d.stored {
+                d.stored = d.next;
+                d.since = None;
+            }
             // Even a contradiction is stored by the DAO.
-            if d.ended && d.reports.is_empty() {
+            if d.ended && d.head().is_none() {
                 tx.remove(Table::Deliveries, d.action.as_bytes())
             } else {
                 d.save(tx)
@@ -294,9 +376,12 @@ impl Store {
     pub(in crate::store::db) fn interrupted_deliveries(&self) -> Result<()> {
         self.change_bridge(|tx, b| {
             for mut d in tx.all::<Delivery>(Table::Deliveries)? {
+                let reset = d.since.take().is_some();
                 if let Some(i) = d.parts.iter().position(|p| p.mark == Mark::Sending) {
                     let step = Step::Uncertain { part: i as u32, reason: Private::new("interrupted") };
                     d.result(b, step, crate::store::unix_now().max(0) as u64, Mark::Sending)?;
+                    d.save(tx)?;
+                } else if reset {
                     d.save(tx)?;
                 }
             }
@@ -312,15 +397,25 @@ impl Delivery {
             && self.parts.iter().all(|p| decode::<32>(&p.digest).is_some()
                 && p.text.as_ref().is_none_or(|t| digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
-            && self.reports.iter().all(|r| r.bot == b.row.bot && r.action == self.action
+            && self.next <= self.stored && self.stored <= self.reports.len()
+            && (!self.ended || self.stored < self.reports.len())
+            && self.stopped.as_deref().is_none_or(|word| self.head().is_some() && self.since.is_none()
+                && matches!(word, "conflict" | "malformed" | "displaced" | "generation_over"
+                    | "not_begun" | "part_before"))
+            && self.reports.windows(2).all(|pair| match (part_of(&pair[0]), part_of(&pair[1])) {
+                (Some(a), Some(b)) => a < b || (a == b && matches!(pair[0].step, Step::Uncertain { .. })
+                    && !matches!(pair[1].step, Step::Uncertain { .. })),
+                _ => true,
+            })
+            && self.reports.iter().enumerate().all(|(i, r)| r.bot == b.row.bot && r.action == self.action
                 && r.signed_bytes(&b.rid).is_ok() && match &r.step {
-                    Step::Begun { parts } => parts.iter().eq(self.parts.iter().map(|p| &p.digest)),
+                    Step::Begun { parts } => i == 0 && parts.iter().eq(self.parts.iter().map(|p| &p.digest)),
                     Step::Accepted { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark == Mark::Accepted),
-                    Step::Refused { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark == Mark::Refused),
+                    Step::Refused { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark.firm()),
                     Step::Uncertain { part, .. } => (*part as usize) < self.parts.len(),
-                    _ => self.ended,
+                    _ => self.ended && i+1 == self.reports.len(),
                 })
-            && self.ended == self.reports.back().is_some_and(|r| matches!(r.step,
+            && self.ended == self.reports.last().is_some_and(|r| matches!(r.step,
                 Step::Done | Step::Expired | Step::Cancelled | Step::CustomerLeft))
     }
 }

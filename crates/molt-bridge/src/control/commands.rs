@@ -37,6 +37,7 @@ pub(super) enum Request {
     Identity {},
     Export { undo: bool },
     Doctor { offline: bool },
+    SwitchCheck {},
     Invite {
         seconds: u32,
         #[serde(default)]
@@ -115,7 +116,7 @@ impl Bridge {
                 Ok(reply) => reply,
                 Err(e) => json!({"ok": false, "error": e.to_string(), "operator": e.is_lasting()}),
             },
-            Request::Doctor { offline } => return super::doctor::running(&self, offline).await,
+            Request::Doctor { .. } | Request::SwitchCheck {} => return super::doctor::running(&self, request).await,
             Request::Status {} => {
                 let (asked, node) = self.node().await;
                 self.status(asked, node).map_err(told)

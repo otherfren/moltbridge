@@ -8,6 +8,7 @@ use crate::consulate::{self, Protection};
 use crate::store::{Bot, Error, IndexCheck, Store};
 use crate::telegram;
 
+const SWITCH: &[&str] = &["store", "machine", "customers", "answers", "requests", "dao", "compare"];
 const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "index", "telegram", "door", "protection"];
 
 struct Report {
@@ -17,6 +18,15 @@ struct Report {
 }
 
 impl Report {
+    fn new(request: &Request, live: bool) -> Self {
+        let names = match request {
+            Request::SwitchCheck {} => SWITCH,
+            _ if live => &CHECKS[3..],
+            _ => CHECKS,
+        };
+        Self { names, code: 0, checks: Vec::new() }
+    }
+
     fn add(&mut self, check: &str, result: &str, detail: &str) {
         let detail = detail.replace(['\n', '\r'], " ");
         self.checks.push(json!({"check": check, "result": result, "detail": detail}));
@@ -39,34 +49,37 @@ impl Report {
         self.skip(&format!("check {check}"));
     }
 
-    async fn local(&mut self, config: Done<Config>, offline: bool) -> Done<()> {
+    async fn local(&mut self, config: Done<Config>, request: Request) -> Done<()> {
+        let switch = matches!(request, Request::SwitchCheck {});
         let config = config?;
-        self.add("config", "ok", "valid");
+        if !switch { self.add("config", "ok", "valid"); }
         let marker = Marker::new(&config.marker_file)?;
-        self.add("paths", "ok", "separate files");
-        let inspected = Store::inspect(&config.data_dir, &config.key_file, None);
+        if !switch { self.add("paths", "ok", "separate files"); }
+        let inspected = Store::inspect(&config.data_dir, &config.key_file, None, switch);
         if let Err(e @ (Error::KeyFile(_) | Error::DataDir(_))) = inspected {
             return Err(e.into());
         }
-        self.add("permissions", "ok", "checked");
+        if !switch { self.add("permissions", "ok", "checked"); }
         match inspected {
-            Err(Error::Locked) => self.socket(&config, offline).await?,
+            Err(Error::Locked) => self.socket(&config, &request).await?,
             Err(Error::Missing) => {
                 marker.check_unclaimed(None)?;
+                if switch { return Err(Fail::operator("run setup first")); }
                 self.skip("not set up yet");
             }
-            Err(Error::Db(e)) if matches!(*e, redb::Error::RepairAborted) => {
+            Err(Error::Db(e)) if !switch && matches!(*e, redb::Error::RepairAborted) => {
                 self.skip("store not closed cleanly - start the bridge once, or make a backup, which checks it");
             }
             Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
-            other => self.inspect(&config, None, marker, other?, offline).await?,
+            other => self.inspect(&config, None, marker, other?, request).await?,
         }
         Ok(())
     }
 
-    async fn socket(&mut self, config: &Config, offline: bool) -> Done<()> {
-        let reply = match socket::call(config, &Request::Doctor { offline }).await {
+    async fn socket(&mut self, config: &Config, request: &Request) -> Done<()> {
+        let reply = match socket::call(config, request).await {
             Err(e) if e.text == socket::MALFORMED => {
+                if matches!(request, Request::SwitchCheck {}) { return Err(Fail::operator("restart after upgrade")); }
                 self.skip("older bridge - restart after upgrade");
                 return Ok(());
             }
@@ -82,7 +95,7 @@ impl Report {
     }
 
     async fn inspect(
-        &mut self, config: &Config, live: Option<&Bridge>, marker: Marker, state: crate::store::Snapshot, offline: bool,
+        &mut self, config: &Config, live: Option<&Bridge>, marker: Marker, state: crate::store::Snapshot, request: Request,
     ) -> Done<()> {
         let (Some(bot), Some(key)) = (state.bot, state.key) else { return Err(run::unfinished()) };
         match marker.compare(state.lineage)? {
@@ -90,11 +103,49 @@ impl Report {
             Standing::New => return Err(run::unfinished()),
             Standing::Old => return Err(run::restored()),
         }
-        self.add("store", "ok", "setup complete, marker current");
+        let switch = matches!(request, Request::SwitchCheck {});
         let space = match live {
+            Some(b) if switch => storage::current(config, state.payload, (b.disk)(&config.data_dir),
+                *b.storage_state.lock().expect("storage state")),
             Some(b) => b.storage(),
             None => storage::current(config, state.payload, storage::disk(&config.data_dir), storage::State::Ok),
         };
+        if switch {
+            let data = state.switch.ok_or_else(|| Fail::operator("already switched"))?;
+            if let storage::State::Paused(reason) = space.state {
+                return Err(Fail::operator(format!("paused - {}", super::log::word(reason))));
+            }
+            if let IndexCheck::Mismatch(_) = state.index? {
+                return Err(Fail::operator("index mismatch - make a backup and restore it"));
+            }
+            self.add("store", "ok", "setup complete, marker current");
+            if data.machine.is_some() {
+                self.add("machine", "ok", "present");
+            } else {
+                self.failed("machine", Fail::operator("run identity first"));
+            }
+            let n = data.customers.len();
+            let mut detail = if n == 1 { "1 customer".into() } else { format!("{n} customers") };
+            if let Some(at) = data.exported {
+                detail.push_str(&format!(" - admission stopped since {at}"));
+            }
+            match crate::bridge::export::Export::rows(data.customers) {
+                Ok(_) => self.add("customers", "ok", &detail),
+                Err(why) => self.failed("customers", Fail::operator(format!("{detail} - {why}"))),
+            }
+            let mut problems = Vec::new();
+            if data.uncertain > 0 { problems.push(format!("{} uncertain - resolve", data.uncertain)); }
+            if data.undecided > 0 { problems.push(format!("{} undecided - decide", data.undecided)); }
+            if problems.is_empty() {
+                self.add("answers", "ok", "no decisions pending");
+            } else {
+                self.failed("answers", Fail::operator(problems.join(", ")));
+            }
+            self.add("requests", "ok", &format!("{} unfinished", data.unfinished));
+            self.stop(Fail::operator("this version cannot ask the DAO"));
+            return Ok(());
+        }
+        self.add("store", "ok", "setup complete, marker current");
         match space.state {
             storage::State::Ok => self.add("storage", "ok", "within limits"),
             storage::State::Warning => self.add("storage", "ok", "warning - space is low"),
@@ -111,7 +162,7 @@ impl Report {
             }
             Err(e) => self.failed("index", e.into()),
         }
-        if offline {
+        if matches!(request, Request::Doctor { offline: true }) {
             self.skip("offline");
             return Ok(());
         }
@@ -145,6 +196,72 @@ impl Report {
         }
         Ok(())
     }
+
+    // The bridge client will supply the Dao when its wire format is available.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn dao(&mut self, dao: &impl crate::bridge::Dao, account: &str, pk: &str, rows: &[crate::store::Customer]) {
+        use crate::bridge::{self, BotState, BridgeRefusal as No, CustomerState as C, Error as CallError};
+
+        let failed = |e| match e {
+            CallError::NotSent | CallError::MaybeSent | CallError::Refused(No::Busy | No::NoBridge | No::NotSynced) => {
+                Fail::new(e.to_string())
+            }
+            _ => Fail::operator(e.to_string()),
+        };
+        let bots = match dao.bots().await {
+            Ok(bots) => bots.bots,
+            Err(e) => return self.stop(failed(e)),
+        };
+        let mut named = bots.iter().filter(|b| b.provider == "telegram" && b.account == account);
+        let Some(bot) = named.clone().find(|b| b.pk == pk) else {
+            if named.next().is_some() { return self.stop(Fail::operator("another machine is named")); }
+            self.add("dao", "ok", "bot not named yet");
+            return self.skip("bot not named yet");
+        };
+        match bot.state {
+            BotState::Paused => return self.stop(Fail::operator("bot paused")),
+            BotState::Ended => return self.stop(Fail::operator("bot ended")),
+            BotState::On => self.add("dao", "ok", "bot on"),
+        }
+        let secret = bot.secret.as_ref().and_then(|s| bridge::decode::<32>(s.expose())).map(zeroize::Zeroizing::new);
+        let Some(secret) = secret else {
+            return self.stop(Fail::operator("cannot compare customers"));
+        };
+        let mut local = std::collections::HashMap::new();
+        for row in rows {
+            let context = bridge::context_id(&secret, "telegram", account, &row.user_id.0.to_string());
+            local.insert(bridge::customer_id(&bot.bot, &context), row.state == crate::store::CustomerState::Blocked);
+        }
+        let mut after = String::new();
+        let (mut absent, mut blocked, mut kept) = (0, 0, 0);
+        loop {
+            let page = match dao.customers(&bot.bot, &after).await {
+                Ok(page) => page,
+                Err(e) => return self.stop(failed(e)),
+            };
+            if page.is_empty() { break; }
+            for row in page {
+                if row.customer <= after { return self.stop(Fail::new("customer page did not advance")); }
+                after = row.customer;
+                if matches!(row.state, C::Ended | C::Unknown) { continue; }
+                match local.remove(&after) {
+                    None => absent += 1,
+                    Some(false) if row.state == C::Blocked => blocked += 1,
+                    Some(true) if row.state == C::Active => kept += 1,
+                    _ => {}
+                }
+            }
+        }
+        let missing = local.len();
+        let detail = format!(
+            "{missing} missing at DAO, {absent} missing here, {blocked} blocked at DAO, {kept} blocked here"
+        );
+        if missing == 0 && absent == 0 && blocked == 0 {
+            self.add("compare", "ok", &detail);
+        } else {
+            self.failed("compare", Fail::operator(detail));
+        }
+    }
 }
 
 async fn telegram(config: &Config, bot: Bot) -> Done<String> {
@@ -157,15 +274,16 @@ async fn telegram(config: &Config, bot: Bot) -> Done<String> {
     Ok(name)
 }
 
-pub(super) async fn running(b: &Bridge, offline: bool) -> Value {
-    let mut report = Report { names: &CHECKS[3..], code: 0, checks: Vec::new() };
+pub(super) async fn running(b: &Bridge, request: Request) -> Value {
+    let mut report = Report::new(&request, true);
+    let switch = matches!(request, Request::SwitchCheck {});
     let config = &b.config;
     let result = async {
         let marker = Marker::new(&config.marker_file)?;
         let (dir, key, store) = (config.data_dir.clone(), config.key_file.clone(), b.store.clone());
-        let state = tokio::task::spawn_blocking(move || Store::inspect(&dir, &key, Some(&store)))
+        let state = tokio::task::spawn_blocking(move || Store::inspect(&dir, &key, Some(&store), switch))
             .await.map_err(|_| Fail::new("store check interrupted"))??;
-        report.inspect(config, Some(b), marker, state, offline).await
+        report.inspect(config, Some(b), marker, state, request).await
     }.await;
     if let Err(e) = result {
         report.stop(e);
@@ -173,9 +291,9 @@ pub(super) async fn running(b: &Bridge, offline: bool) -> Value {
     json!({"ok": report.code == 0, "operator": report.code == OPERATOR, "checks": report.checks})
 }
 
-pub(super) fn report(config: Done<Config>, offline: bool, json: bool) -> (u8, String) {
-    let mut r = Report { names: CHECKS, code: 0, checks: Vec::new() };
-    if let Err(e) = run::unless_ended(r.local(config, offline)).and_then(|r| r) {
+pub(super) fn report(config: Done<Config>, request: Request, json: bool) -> (u8, String) {
+    let mut r = Report::new(&request, false);
+    if let Err(e) = run::unless_ended(r.local(config, request)).and_then(|r| r) {
         r.stop(e);
     }
     let text = if json {
@@ -187,4 +305,89 @@ pub(super) fn report(config: Done<Config>, offline: bool, json: bool) -> (u8, St
         }).collect::<Vec<_>>().join("\n")
     };
     (r.code, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{BridgeRefusal as No, CustomerState as C, Error as CallError};
+    use crate::store::{Customer, CustomerState, Private, Profile, TelegramId};
+    use crate::testing::dao::{Call, FakeDao};
+
+    const BOT: &str = "0123456789abcdef";
+
+    fn node() -> FakeDao {
+        let d = FakeDao::new(&"a".repeat(64), "seat");
+        d.bot(BOT, "42", [3; 32], "seat", "machine");
+        d
+    }
+
+    async fn check(d: &FakeDao, pk: &str, rows: &[Customer]) -> Report {
+        let mut r = Report { names: &["dao", "compare"], code: 0, checks: vec![] };
+        r.dao(d, "42", pk, rows).await;
+        assert_eq!(r.checks.len(), 2);
+        r
+    }
+
+    #[tokio::test]
+    async fn switch_dao_failures() {
+        use CallError::*;
+        let d = node();
+        for e in [NotSent, MaybeSent, Refused(No::Busy), Refused(No::NoBridge), Refused(No::NotSynced)] {
+            d.fault(e);
+            assert_eq!(check(&d, "machine", &[]).await.code, FAILED);
+        }
+        for e in [No::Machine, No::Malformed { why: Private::new("fictional") }] {
+            d.fault(Refused(e));
+            let r = check(&d, "machine", &[]).await;
+            assert_eq!(r.code, OPERATOR);
+            assert!(!json!(r.checks).to_string().contains("fictional"));
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_named_machine() {
+        let d = node();
+        let other = check(&d, "other", &[]).await;
+        assert_eq!(other.code, OPERATOR);
+        assert_eq!(other.checks[0]["detail"], "another machine is named");
+        d.pause(BOT, true);
+        assert_eq!(check(&d, "machine", &[]).await.code, OPERATOR);
+        d.end_bot(BOT);
+        assert_eq!(check(&d, "machine", &[]).await.code, OPERATOR);
+        d.bot(BOT, "43", [3; 32], "seat", "machine");
+        let r = check(&d, "machine", &[]).await;
+        assert_eq!(r.code, 0);
+        assert_eq!(r.checks[0]["detail"], "bot not named yet");
+        assert_eq!(r.checks[1]["result"], "skipped");
+        assert_eq!(d.calls(), [Call::Bots; 4]);
+    }
+
+    #[tokio::test]
+    async fn switch_compare_pages() {
+        let d = node();
+        let rows: Vec<_> = (1..=103).map(|id| {
+            d.import(BOT, id, C::Active);
+            Customer {
+                user_id: TelegramId(id), state: if id == 1 { CustomerState::Blocked } else { CustomerState::Active },
+                profile: Profile { first_name: Private::new("fictional"), last_name: None, username: None },
+            }
+        }).collect();
+        use crate::bridge::Dao;
+        assert!(d.customers(BOT, "").await.expect("imported").iter().all(|c| c.context_id.is_none()));
+        let r = check(&d, "machine", &rows).await;
+        assert_eq!(r.code, 0);
+        assert!(r.checks[1]["detail"].as_str().expect("counts").contains("1 blocked here"));
+        assert!(d.calls().iter().filter(|c| **c == Call::Customers).count() >= 2);
+        d.import(BOT, 2, C::Blocked);
+        d.import(BOT, 3, C::Ended);
+        d.import(BOT, 4, C::Unknown);
+        d.import(BOT, 104, C::Active);
+        let r = check(&d, "machine", &rows).await;
+        assert_eq!(r.code, OPERATOR);
+        assert_eq!(r.checks[1]["detail"], "2 missing at DAO, 1 missing here, 1 blocked at DAO, 1 blocked here");
+        d.repeat_page();
+        let r = check(&d, "machine", &rows).await;
+        assert_eq!(r.checks[1]["result"], "failed");
+    }
 }

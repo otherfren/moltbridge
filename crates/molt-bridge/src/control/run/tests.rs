@@ -108,3 +108,16 @@ async fn budget_pause_allows_answers_and_resumes_at_the_same_offset() {
     let work = async { tokio::join!(telegram_updates(&b, stopped.clone(), pace), test).0.expect("updates") };
     tokio::time::timeout(Duration::from_secs(10), work).await.expect("recovery");
 }
+
+#[tokio::test]
+async fn switch_check_observes_disk_pause_without_changing_it() {
+    let dir = tempfile::tempdir().expect("directory");
+    let (t, d) = (FakeTelegram::start().await, FakeDoor::start().await);
+    let mut b = setup(dir.path(), &t, &d);
+    Marker::new(&b.config.marker_file).expect("marker").start(&b.store).expect("lineage");
+    b.disk = |_| Some((63 * MB, 1000 * MB));
+    let b = Arc::new(b);
+    let report = b.clone().answer(Request::SwitchCheck {}).await;
+    assert_eq!(report["checks"][0]["detail"], "paused - disk");
+    assert_eq!(*b.storage_state.lock().expect("storage"), crate::control::storage::State::Ok);
+}

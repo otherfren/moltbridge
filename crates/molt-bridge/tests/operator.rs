@@ -303,6 +303,7 @@ async fn a_whole_life_leaks_no_secret_no_name_and_no_text() {
     let id = b.question().await;
     let answer = b.door.answer_with(&id, Some(ANSWER), None);
     let s = b.until_status("uncertain", |s| s["answers"]["uncertain"] == 1).await;
+    assert!(b.switch_check().await[3]["detail"].as_str().expect("answers").contains("1 uncertain"));
     assert_eq!(s["uncertain"], json!([{"answer": answer, "part": 1, "parts": 1}]));
     let shown = b.good(&["status"]).await;
     assert!(shown.contains(&answer) && !shown.contains(&ANNA.to_string()), "{shown}");
@@ -403,6 +404,7 @@ async fn a_message_in_doubt_is_the_operators_decision() {
     b.renew(1).await;
     drop(held);
     let m = b.undecided("1-2").await;
+    assert!(b.switch_check().await[3]["detail"].as_str().expect("answers").contains("1 undecided"));
     assert!(b.good(&["status"]).await.contains(&format!("{m} 1-2")));
     b.bad(&["decide", &m, "1-1", "again"], 1, "1-2").await;
     assert_eq!(b.tries(&m), [key(0)]);
@@ -1033,6 +1035,7 @@ async fn damage_at_open_is_an_operator_error() {
     let mut b = Bench::new().await;
     b.setup().await;
     damage_leaf(&b.path("data/bridge.redb"), "totals");
+    assert_eq!(b.switch_check().await[0]["result"], "failed");
     let out = b.run(&["run"]).await;
     assert_eq!(out.status.code(), Some(2));
     assert!(find(&out.stderr, "store: database: DB corrupted"));
@@ -2018,8 +2021,10 @@ async fn doctor_index_mismatch_stopped_and_running() {
         assert!(detail.contains("refs") && detail.contains("make a backup and restore it"));
     };
     check(b.doctor(true, 2).await);
+    assert_eq!(b.switch_check().await[0]["result"], "failed");
     let run = b.start("doctor.log").await;
     check(b.doctor(true, 2).await);
+    assert_eq!(b.switch_check().await[0]["result"], "failed");
     run.stop().await;
 }
 
@@ -2437,4 +2442,115 @@ async fn export_undo_without_a_list_leaves_the_marker_alone() {
     let before = fs::metadata(&marker).expect("before");
     b.good(&["export", "--undo"]).await;
     assert_eq!(before.ino(), fs::metadata(marker).expect("after").ino());
+}
+
+impl Bench {
+    async fn switch_check(&mut self) -> Value {
+        let out = self.run(&["switch", "--check", "--json"]).await;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stderr.is_empty());
+        for private in [TOKEN, &key(0), &ANNA.to_string(), FIRST, LAST, USERNAME, QUESTION, ANSWER, "https://t.me/"] {
+            assert!(!find(&out.stdout, private));
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).expect("switch report");
+        assert_eq!(report["ok"], false);
+        let rows = report["checks"].as_array().expect("checks");
+        let names = rows.iter().map(|r| r["check"].as_str().expect("name")).collect::<Vec<_>>();
+        assert_eq!(names, ["store", "machine", "customers", "answers", "requests", "dao", "compare"]);
+        report["checks"].clone()
+    }
+}
+
+#[tokio::test]
+async fn switch_check_stopped() {
+    let mut b = Bench::new().await;
+    b.bad(&["switch"], 2, "--check").await;
+    assert_eq!(b.switch_check().await[0]["result"], "failed");
+    b.setup().await;
+    let files = ["data/bridge.redb", "keys/store.key", "keys/store.key.state"].map(|p| b.path(p));
+    let read = || files.each_ref().map(|p| fs::read(p).expect("state"));
+    let before = read();
+    let checks = b.switch_check().await;
+    assert_eq!(checks[0]["result"], "ok");
+    assert_eq!(checks[1]["detail"], "run identity first");
+    assert_eq!(checks[2]["detail"], "0 customers");
+    assert_eq!(checks[3]["result"], "ok");
+    assert_eq!(checks[4]["result"], "ok");
+    assert_eq!(checks[5]["detail"], "this version cannot ask the DAO");
+    assert_eq!(checks[6]["result"], "skipped");
+    assert!(read() == before);
+    let pk = b.good(&["identity"]).await;
+    let before = read();
+    let out = b.run(&["switch", "--check"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty() && !find(&out.stdout, pk.trim()));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 7);
+    assert_eq!(b.switch_check().await[1]["result"], "ok");
+    assert!(read() == before);
+    fs::remove_file(&files[2]).expect("remove marker");
+    assert_eq!(b.switch_check().await[0]["result"], "failed");
+}
+
+#[tokio::test]
+async fn switch_check_running() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let pk = b.good(&["identity"]).await;
+    let run = b.start("check.log").await;
+    assert_eq!(b.switch_check().await[0]["result"], "ok");
+    b.admit().await;
+    b.question().await;
+    b.until_status("open", |s| s["messages"]["open"] == 1).await;
+    let checks = b.switch_check().await;
+    assert_eq!(checks[2]["detail"], "1 customer");
+    assert_eq!(checks[4]["detail"], "1 unfinished");
+    assert!(!checks.to_string().contains(pk.trim()));
+    let file = b.path("list");
+    b.good(&["export", file.to_str().expect("path")]).await;
+    let at = b.status().await["exported_at"].to_string();
+    let out = b.run(&["switch", "--check"]).await;
+    for private in [TOKEN, &key(0), &ANNA.to_string(), FIRST, LAST, USERNAME, QUESTION, pk.trim()] {
+        assert!(!find(&out.stdout, private));
+    }
+    assert!(find(&out.stdout, &format!("admission stopped since {at}")));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn switch_check_doctor_unchanged() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let expected = "ok config valid\nok paths separate files\nok permissions checked\n\
+        ok store setup complete, marker current\nok storage within limits\nok index matches the messages\n\
+        skipped telegram offline\nskipped door offline\nskipped protection offline\n";
+    assert_eq!(b.good(&["doctor", "--offline"]).await, expected);
+}
+
+#[tokio::test]
+async fn switch_check_export_limits_and_already_switched() {
+    use molt_bridge::store::{Customer, CustomerState, Private, Profile, Store, TelegramId};
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let pk = b.good(&["identity"]).await;
+    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
+    let mut c = Customer {
+        user_id: TelegramId(ANNA), state: CustomerState::Active,
+        profile: Profile { first_name: Private::new("x".repeat(1024)), last_name: Some(Private::new("y")), username: None },
+    };
+    store.add_customer(&c).expect("add");
+    drop(store);
+    assert!(b.switch_check().await[2]["detail"].as_str().expect("limit").contains("1024 bytes per name"));
+    c.profile.last_name = None;
+    c.profile.username = Some(Private::new("u".repeat(65)));
+    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
+    store.update_profile(c.user_id, &c.profile).expect("profile");
+    drop(store);
+    assert!(b.switch_check().await[2]["detail"].as_str().expect("limit").contains("64 bytes per username"));
+    let mut store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
+    store.begin_bridge(&"a".repeat(64), molt_bridge::bridge::BotRow {
+        bot: "b".repeat(16), provider: "telegram".into(), account: BOT_ID.to_string(), pk: pk.trim().into(),
+        state: molt_bridge::bridge::BotState::On, secret: Some(Private::new("c".repeat(64))), invites: vec![],
+    }).expect("switch");
+    drop(store);
+    assert_eq!(b.switch_check().await[0]["detail"], "already switched");
 }

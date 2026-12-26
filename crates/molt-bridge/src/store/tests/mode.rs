@@ -360,7 +360,7 @@ async fn backup_restore_and_doctor_check_both_directions_of_the_queue() {
             else { tx.remove(Table::Events, e.id().as_bytes()) }
         }).expect("damage");
         counted(&s);
-        assert!(Store::inspect(&p.data, &p.key, Some(&s)).is_err());
+        assert!(Store::inspect(&p.data, &p.key, Some(&s), false).is_err());
         drop(s);
         assert!(backup::make(&p.data, &p.key, &path.with_extension("bad")).is_err());
     }
@@ -854,7 +854,7 @@ async fn wrong_gen_replaces_the_operation_and_keeps_messages_in_one_commit() {
 async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() {
     use b::{BridgeRefusal as No, Stop::*};
     for permanent in [No::Conflict, No::Stopped { stop: Ended }, No::Stopped { stop: Displaced },
-        No::Stopped { stop: GenerationOver }, No::Stopped { stop: Earlier }, No::NotFound]
+        No::Stopped { stop: GenerationOver }, No::Stopped { stop: Earlier }]
     {
         let p = Place::new();
         let (s, _) = setup(&p).await;
@@ -863,10 +863,10 @@ async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() 
         s.begin_delivery(&view(), 2).expect("begin");
         let r = due(&s).reports.remove(0);
         for stop in [Held { until: 30 }, Paused, Waits, Unknown, Uncertain] {
-            s.begun_refused(&r, &No::Stopped { stop }).expect("wait");
+            s.report_refused(&r, &No::Stopped { stop }, 3).expect("wait");
             assert!(due(&s).reports[0].signed_bytes(RID) == r.signed_bytes(RID));
         }
-        s.begun_refused(&r, &permanent).expect("end");
+        s.report_refused(&r, &permanent, 4).expect("end");
         drop(s);
         let s = p.open();
         assert!(raw_get(&s, Table::Deliveries).is_empty() && due(&s).reports.is_empty());
@@ -954,4 +954,356 @@ async fn late_result_settles_the_last_part_without_another_send() {
     s.delivery_results(&v).expect("late result");
     assert!(due(&s).uncertain.is_empty() && due(&s).reports.is_empty());
     assert!(raw_get(&s, Table::Deliveries).is_empty());
+}
+
+#[tokio::test]
+async fn missing_begun_waits() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[row(CHAT)]).expect("page");
+    intake(&s, &[message(CHAT, 1, TEXT)]);
+    s.begin_delivery(&view(), 2).expect("begin");
+    let r = due(&s).reports.remove(0);
+    s.report_refused(&r, &No::NotFound, 3).expect("wait");
+    assert_eq!(due(&s).reports.len(), 1);
+}
+
+use b::{BridgeRefusal as No, Stop};
+
+async fn reply(p: &Place, size: usize) -> (Store, FakeDao, FakeDao, String) {
+    let (s, a) = setup(p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(TelegramId(CHAT), &op, A::Admitted).expect("customer");
+    let other = a.node();
+    let id = a.reply(&row(CHAT).customer, &"x".repeat(size), 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    (s, a, other, id)
+}
+
+fn head(s: &Store) -> b::Report {
+    due(s).reports.remove(0)
+}
+
+async fn tell(s: &Store, d: &FakeDao) {
+    let result = d.report(signed(s, head(s))).await.expect("report");
+    s.report_answer(&head(s), result).expect("answer");
+}
+
+#[tokio::test]
+async fn behind_replays_only_reports() {
+    for count in [1, 3] {
+        let p = Place::new();
+        let (s, a, _, id) = reply(&p, if count == 1 { 1 } else { 8193 }).await;
+        let mut other = a.node();
+        let stale = a.action(&id).await.expect("waiting");
+        let mut bytes = vec![head(&s).signed_bytes(RID).expect("begun")];
+        tell(&s, &a).await;
+        if count == 3 {
+            other = a.node();
+            bytes.clear();
+        }
+        for part in 0..count {
+            let v = a.action(&id).await.expect("action");
+            s.send_part(&v, part, 1210).expect("send once");
+            if part == 1 {
+                s.part_result(&id, Step::Uncertain { part, reason: Private::new("lost") }, 1220).expect("doubt");
+                bytes.push(head(&s).signed_bytes(RID).expect("doubt"));
+                tell(&s, &a).await;
+                s.resolve_delivery(&id, accepted(part), 1230).expect("resolve");
+            } else {
+                s.part_result(&id, accepted(part), 1240).expect("part");
+            }
+            bytes.push(head(&s).signed_bytes(RID).expect("result"));
+            if part+1 < count {
+                tell(&s, &a).await;
+            } else if count == 3 {
+                a.fault(b::Error::MaybeSent);
+                assert_eq!(a.report(signed(&s, head(&s))).await, Err(b::Error::MaybeSent));
+            }
+            assert!(s.send_part(&v, part, 1250).is_err());
+        }
+        let no = if count == 1 { No::NotBegun } else { No::PartBefore { part: 0 } };
+        assert_eq!(other.report(signed(&s, head(&s))).await, Err(b::Error::Refused(no.clone())));
+        assert!(!s.report_refused(&head(&s), &no, 1260).expect("rewind"));
+        for original in bytes {
+            assert!(head(&s).signed_bytes(RID).expect("repeat") == original);
+            tell(&s, &other).await;
+        }
+        assert!(s.delivery_results(&stale).is_err());
+        assert!(s.send_part(&stale, 0, 1300).is_err());
+        s.check_records().expect("history");
+        a.catch_up(&other);
+        other.catch_up(&a);
+        for d in [&a, &other] {
+            let v = d.action(&id).await.expect("caught up");
+            assert!(v.state == D::Done && !v.contradicted && !d.broken());
+            assert_eq!(v.results.len(), count as usize);
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_at_second_node() {
+    for elapsed in [3540, 3601] {
+        let p = Place::new();
+        let (s, a, other, _) = reply(&p, 1).await;
+        for t in [0, elapsed] {
+            assert_eq!(other.report(signed(&s, head(&s))).await, Err(b::Error::Refused(No::NotFound)));
+            assert_eq!(s.report_refused(&head(&s), &No::NotFound, t).expect("missing"), t >= 3600);
+        }
+        if elapsed < 3600 {
+            other.catch_up(&a);
+            tell(&s, &other).await;
+        }
+        assert_eq!(raw_get(&s, Table::Deliveries).is_empty(), elapsed >= 3600);
+        assert!(!a.broken() && !other.broken());
+    }
+}
+
+async fn result(p: &Place) -> (Store, ActionView) {
+    let (s, a, _, id) = reply(p, 8193).await;
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_part(&v, 0, 1201).expect("first");
+    s.part_result(&id, accepted(0), 1202).expect("result");
+    (s, v)
+}
+
+#[tokio::test]
+async fn hour_resets_on_restart_or_unavailable_node() {
+    for reset in [Some(No::NotSynced), Some(No::NoBridge), None] {
+        let p = Place::new();
+        let (mut s, _) = result(&p).await;
+        let r = head(&s);
+        assert!(!s.report_refused(&r, &No::NotFound, 100).expect("missing"));
+        if let Some(no) = reset {
+            s.report_refused(&r, &no, 300).expect("offline");
+        } else {
+            drop(s);
+            s = p.open();
+        }
+        for t in [4000, 1, 7599, 7600] {
+            assert_eq!(s.report_refused(&r, &No::NotFound, t).expect("wait"), t == 7600);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_new_progress_ends_the_hour() {
+    for progress in [false, true] {
+        let p = Place::new();
+        let (s, v) = result(&p).await;
+        let r = head(&s);
+        s.report_refused(&r, &No::NotBegun, 100).expect("behind");
+        assert!(s.report_refused(&r, &No::Conflict, 200).is_err());
+        ack(&s);
+        if progress {
+            ack(&s);
+            assert!(s.delivery_results(&v).is_err());
+            assert!(s.send_part(&v, 0, 300).is_err());
+            s.end_delivery(&v.action, Step::Cancelled, 400).expect("end");
+        }
+        s.report_refused(&head(&s), &No::NotBegun, 3700).expect("behind");
+        assert_eq!(due(&s).stopped.is_empty(), progress);
+    }
+}
+
+#[tokio::test]
+async fn refusal_table() {
+    use No::*;
+    use Stop::*;
+    let mut cases = vec![NoBridge, NotSynced, Busy, NotYourBot, Machine, Malformed { why: Private::new("fiction") },
+        NotFound, Conflict, WrongGen { gen: 2 }, Ahead, UnknownCustomer, NotBegun, PartBefore { part: 2 }];
+    cases.extend([Waits, Displaced, Held { until: 1 }, Paused, GenerationOver, Earlier, Uncertain, Ended, Unknown]
+        .map(|stop| Stopped { stop }));
+    for no in cases {
+        let p = Place::new();
+        let (s, v) = result(&p).await;
+        let r = head(&s);
+        assert!(s.drop_delivery(&v.action).is_err());
+        let gone = s.report_refused(&r, &no, 10).expect("refusal");
+        assert_eq!(gone, no == Stopped { stop: Ended });
+        match no {
+            Stopped { stop: Ended } => assert!(raw_get(&s, Table::Deliveries).is_empty()),
+            Conflict | Malformed { .. } | Stopped { stop: Displaced | GenerationOver } => {
+                let word = match no {
+                    Stopped { stop: Displaced } => "displaced".into(),
+                    Stopped { .. } => "generation_over".into(),
+                    _ => no.to_string(),
+                };
+                assert_eq!(due(&s).stopped, [(v.action.clone(), word)]);
+                assert!(due(&s).reports.is_empty() && s.report_answer(&r, R::Stored).is_err());
+                assert!(s.end_delivery(&v.action, Step::Cancelled, 20).is_err());
+                assert!(s.part_result(&v.action, accepted(1), 20).is_err());
+                assert!(s.send_part(&v, 0, 20).is_err());
+            }
+            NotBegun => assert!(matches!(head(&s).step, Step::Begun { .. })),
+            PartBefore { .. } | NotFound | NoBridge | NotSynced | Busy | Machine | NotYourBot | WrongGen { .. }
+            | Ahead | UnknownCustomer | Stopped { stop: Waits | Held { .. } | Paused | Earlier | Uncertain | Unknown } => {
+                assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+            }
+        }
+        s.check_records().expect("valid");
+    }
+}
+
+#[tokio::test]
+async fn stopped_until_drop_or_dao_end_even_across_crash() {
+    for end in [None, Some(D::Done), Some(D::Expired), Some(D::Cancelled), Some(D::CustomerLeft)] {
+        for after in [false, true] {
+            let p = Place::new();
+            let (mut s, mut v) = result(&p).await;
+            let r = head(&s);
+            macro_rules! cut {
+                ($call:expr) => {{
+                    s.kill_at(1, after);
+                    assert!(catch_unwind(AssertUnwindSafe(|| $call)).is_err_and(|e| e.is::<Killed>()));
+                    drop(s);
+                    s = p.open();
+                    if !after { $call.expect("retry"); }
+                    s.check_records().expect("after crash");
+                }};
+            }
+            cut!(s.report_refused(&r, &No::NotBegun, 1));
+            let begun = head(&s);
+            cut!(s.report_answer(&begun, R::Duplicate));
+            cut!(s.report_refused(&r, &No::Conflict, 2));
+            assert!(s.begin_delivery(&view(), 3).is_err());
+            s.take_customers(&[b::CustomerRow { context: Some(Private::new("71")), ..row(71) }]).expect("page");
+            s.begin_delivery(&ActionView { action: CODE.into(), customer: row(71).customer, ..view() }, 3).expect("other");
+            ack(&s);
+            if let Some(end) = end {
+                v.state = end;
+                cut!(s.delivery_results(&v));
+            } else {
+                cut!(s.drop_delivery(&v.action));
+            }
+            s.begin_delivery(&view(), 4).expect("next");
+        }
+    }
+}
+
+#[tokio::test]
+async fn four_contradictions_block_the_next_reply() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 1).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("action"), 0, 1201).expect("part");
+    s.part_result(&id, accepted(0), 1202).expect("accepted");
+    for i in 1..=4 {
+        let r = b::Report { step: Step::Accepted { part: 0, reference: i.to_string() }, ..head(&s) };
+        a.report(signed(&s, r)).await.expect("contradiction");
+    }
+    assert_eq!(a.report(signed(&s, head(&s))).await, Err(b::Error::Refused(No::Conflict)));
+    s.report_refused(&head(&s), &No::Conflict, 1203).expect("stop");
+    let next = a.reply(&row(CHAT).customer, "next", 9000);
+    a.advance(600);
+    let v = a.action(&next).await.expect("next");
+    assert!(s.begin_delivery(&v, 1800).is_err());
+    s.drop_delivery(&id).expect("drop");
+    s.begin_delivery(&v, 1801).expect("begin");
+    tell(&s, &a).await;
+    s.send_part(&a.action(&next).await.expect("allowed"), 0, 1802).expect("send");
+    assert!(!a.broken());
+}
+
+#[tokio::test]
+async fn takeover_cannot_replay_an_absent_report() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let v = ActionView {
+        state: D::Uncertain, stop: Some(Stop::Uncertain), text: None,
+        parts: Some(vec![RID.into()]), next: Some(0), ..view()
+    };
+    s.begin_delivery(&v, 1).expect("take over");
+    s.resolve_delivery(RID, accepted(0), 2).expect("resolve");
+    let r = head(&s);
+    for no in [No::NotBegun, No::PartBefore { part: 0 }] {
+        assert!(!s.report_refused(&r, &no, 3).expect("nothing earlier"));
+        assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+    }
+    s.report_refused(&r, &No::PartBefore { part: 0 }, 3603).expect("stop");
+    assert_eq!(due(&s).stopped, [(RID.into(), "part_before".into())]);
+}
+
+#[tokio::test]
+async fn stopped_doubt_cannot_be_resolved() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 1).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("action"), 0, 1201).expect("send");
+    drop(s);
+    let s = p.open();
+    s.report_refused(&head(&s), &No::Conflict, 1202).expect("stop");
+    assert!(s.resolve_delivery(&id, accepted(0), 1203).is_err());
+    assert!(due(&s).uncertain.is_empty());
+}
+
+#[tokio::test]
+async fn check_report_order_and_mark() {
+    for damage in 0..3 {
+        let p = Place::new();
+        let (s, v) = result(&p).await;
+        s.transaction(true, |tx| {
+            let id = v.action.as_bytes();
+            let mut d: serde_json::Value = tx.need(Table::Deliveries, id, "delivery")?;
+            match damage {
+                0 => d["next"] = 2.into(),
+                1 => d["stored"] = 3.into(),
+                _ => d["reports"].as_array_mut().expect("reports").reverse(),
+            }
+            tx.put(Table::Deliveries, id, &d)
+        }).expect("damage");
+        assert!(s.check_records().is_err());
+    }
+}
+
+#[tokio::test]
+async fn stale_view_cannot_change_results_before_a_reported_doubt() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("first"), 0, 1201).expect("send");
+    s.part_result(&id, Step::Refused { part: 0, reason: Private::new("gone") }, 1202).expect("refused");
+    tell(&s, &a).await;
+    let mut stale = a.action(&id).await.expect("second");
+    s.send_part(&stale, 1, 1203).expect("send");
+    s.part_result(&id, Step::Uncertain { part: 1, reason: Private::new("lost") }, 1204).expect("lost");
+    tell(&s, &a).await;
+    stale.results.insert(0, b::PartResult::Accepted { reference: "77".into() });
+    let before = raw_get(&s, Table::Deliveries);
+    assert!(s.delivery_results(&stale).is_err());
+    assert!(before == raw_get(&s, Table::Deliveries));
+}
+
+#[tokio::test]
+async fn initial_begun_keeps_other_refusals() {
+    let p = Place::new();
+    let (s, _, _, _) = reply(&p, 1).await;
+    let r = head(&s);
+    for no in [No::Malformed { why: Private::new("fictional") }, No::NotBegun, No::PartBefore { part: 0 }] {
+        for now in [1, 3602] {
+            assert!(!s.report_refused(&r, &no, now).expect("wait"));
+            assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stopped_customer_cannot_send_another_begun_delivery() {
+    let p = Place::new();
+    let (s, v) = result(&p).await;
+    let r = head(&s);
+    let next = ActionView { action: CODE.into(), ..v };
+    s.begin_delivery(&next, 1300).expect("already begun");
+    s.report_refused(&r, &No::Conflict, 1301).expect("stop");
+    assert!(s.send_part(&next, 0, 1302).is_err());
+    s.drop_delivery(&r.action).expect("drop");
+    s.send_part(&next, 0, 1303).expect("allowed");
 }

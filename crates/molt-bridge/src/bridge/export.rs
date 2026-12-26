@@ -27,6 +27,16 @@ pub(crate) struct Exported {
 
 impl Export {
     pub fn build(bot: i64, made_at: i64, salt: [u8; 32], rows: Vec<Customer>) -> Result<Self, &'static str> {
+        let customers = Self::rows(rows)?;
+        let mut list = Export {
+            format: "molt-customer-export-v1", salt: hex(&salt), provider: "telegram", account: bot.to_string(),
+            made_at, customers, digest: String::new(),
+        };
+        list.digest = hex(&Sha256::digest(list.bytes(&salt).as_slice()));
+        Ok(list)
+    }
+
+    pub(crate) fn rows(rows: Vec<Customer>) -> Result<Vec<Exported>, &'static str> {
         if rows.len() > 1024 {
             return Err("export limit: 1024 customers");
         }
@@ -56,12 +66,7 @@ impl Export {
             customers.push(Exported { context: c.user_id.0.to_string(), state, reachable, name, username });
         }
         customers.sort_unstable_by(|a, b| a.context.cmp(&b.context));
-        let mut list = Export {
-            format: "molt-customer-export-v1", salt: hex(&salt), provider: "telegram", account: bot.to_string(),
-            made_at, customers, digest: String::new(),
-        };
-        list.digest = hex(&Sha256::digest(list.bytes(&salt).as_slice()));
-        Ok(list)
+        Ok(customers)
     }
 
     fn bytes(&self, salt: &[u8; 32]) -> Zeroizing<Vec<u8>> {

@@ -1,7 +1,7 @@
 //! One DAO seat with a hand-driven clock.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use zeroize::Zeroizing;
@@ -27,9 +27,11 @@ pub struct Limits {
     pub per_hour: usize,
 }
 
+type Known = BTreeSet<(String, Option<u32>)>;
+
 pub struct FakeDao(Mutex<State>);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct State {
     rid: String,
     key: String,
@@ -44,14 +46,19 @@ struct State {
     faults: VecDeque<Error>,
     calls: Vec<Call>,
     broken: bool,
+    repeat_page: bool,
+    // A missing prerequisite is a bridge error only if neither node has it.
+    known: Arc<Mutex<Known>>,
 }
 
+#[derive(Clone)]
 struct Bot {
     account: String,
     secret: Zeroizing<[u8; 32]>,
     key: String,
     pk: String,
     paused: bool,
+    ended: bool,
 }
 
 impl Bot {
@@ -60,6 +67,7 @@ impl Bot {
     }
 }
 
+#[derive(Clone)]
 struct Invite {
     bot: String,
     code: Private,
@@ -67,9 +75,10 @@ struct Invite {
     closed: Option<(u64, A)>,
 }
 
+#[derive(Clone)]
 struct Customer {
     bot: String,
-    context: String,
+    context: Option<String>,
     gen: u32,
     state: C,
     out: u64,
@@ -79,12 +88,23 @@ struct Customer {
     events: BTreeMap<String, Intake>,
 }
 
+impl Customer {
+    fn new(bot: &str, context: Option<String>, state: C, out: u64) -> Self {
+        Self {
+            bot: bot.into(), context, gen: 1, state, out, hold: None, contact: None, events: BTreeMap::new(),
+            limits: Limits { open: 3, bytes: 65_536, per_min: 5, per_hour: 20 },
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Intake {
     at: u64,
     open: bool,
     contents: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 struct Reply {
     id: String,
     customer: String,
@@ -116,9 +136,36 @@ impl FakeDao {
         self.0.lock().expect("DAO state")
     }
 
+    pub fn node(&self) -> Self {
+        Self(Mutex::new(self.state().clone()))
+    }
+
+    pub fn catch_up(&self, source: &Self) {
+        let mut newer = source.state().clone();
+        let mut local = self.state();
+        for r in &local.replies {
+            let Some(target) = newer.replies.iter_mut().find(|x| x.id == r.id) else {
+                newer.replies.push(r.clone());
+                continue;
+            };
+            target.conflict |= r.conflict;
+            if target.began.is_none() { target.began.clone_from(&r.began); }
+            for x in &r.reports {
+                if !target.reports.iter().any(|y| y.digest == x.digest) {
+                    target.insert(x.clone());
+                }
+            }
+        }
+        newer.broken |= local.broken;
+        newer.calls = std::mem::take(&mut local.calls);
+        newer.faults = std::mem::take(&mut local.faults);
+        *local = newer;
+    }
+
     pub fn bot(&self, bot: &str, account: &str, secret: [u8; 32], key: &str, pk: &str) {
         self.state().bots.insert(bot.into(), Bot {
-            account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(), paused: false,
+            account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(),
+            paused: false, ended: false,
         });
     }
 
@@ -152,6 +199,20 @@ impl FakeDao {
 
     pub fn pause(&self, bot: &str, on: bool) {
         self.state().bots.get_mut(bot).expect("known bot").paused = on;
+    }
+
+    pub fn end_bot(&self, bot: &str) {
+        self.state().bots.get_mut(bot).expect("known bot").ended = true;
+    }
+
+    pub fn repeat_page(&self) {
+        self.state().repeat_page = true;
+    }
+
+    pub fn import(&self, bot: &str, chat: i64, state: C) {
+        let mut s = self.state();
+        let context = s.bots[bot].context(&Private::new(chat.to_string()));
+        s.customers.insert(customer_id(bot, &context), Customer::new(bot, None, state, 0));
     }
 
     pub fn invite(&self, bot: &str, invite: &str, raw: &Private, until: u64) {
@@ -189,10 +250,7 @@ impl FakeDao {
         let invite = r.invite.clone();
         let out = s.gate + 600;
         s.invites.get_mut(&invite).expect("open invitation").closed = Some((out, A::Used));
-        let c = s.customers.entry(id).or_insert_with(|| Customer {
-            bot: bot.into(), context, gen, state: C::Active, out, hold: None, contact: None, events: BTreeMap::new(),
-            limits: Limits { open: 3, bytes: 65_536, per_min: 5, per_hour: 20 },
-        });
+        let c = s.customers.entry(id).or_insert_with(|| Customer::new(bot, Some(context), C::Active, out));
         c.gen = gen;
         c.state = C::Active;
         c.out = out;
@@ -290,8 +348,8 @@ impl FakeDao {
         } else {
             run(&mut s)
         };
-        s.broken |= matches!(result, Err(No::NotBegun | No::PartBefore { .. }
-            | No::Malformed { .. } | No::Conflict | No::Machine));
+        s.broken |= matches!(result, Err(No::Malformed { .. } | No::Machine))
+            || (call != Call::Report && matches!(result, Err(No::Conflict)));
         if lost { Err(Error::MaybeSent) } else { result.map_err(Error::Refused) }
     }
 }
@@ -343,7 +401,8 @@ impl Dao for FakeDao {
                 let open = s.invites.iter().filter(|(_, i)| i.bot == *id && i.closed.is_none() && i.until > s.now);
                 BotRow {
                     bot: id.clone(), provider: "telegram".into(), account: b.account.clone(), pk: b.pk.clone(),
-                    state: if b.paused || s.resting { BotState::Paused } else { BotState::On },
+                    state: if b.ended { BotState::Ended } else if b.paused || s.resting { BotState::Paused }
+                        else { BotState::On },
                     secret: Some(Private::new(hex(&*b.secret))),
                     invites: open.map(|(id, i)| InviteRow {
                         invite: id.clone(), code: i.code.clone(), until: i.until,
@@ -357,9 +416,10 @@ impl Dao for FakeDao {
     async fn customers(&self, bot: &str, after: &str) -> Result<Vec<CustomerRow>, Error> {
         self.call(Call::Customers, |s| {
             s.own(bot)?;
+            let after = if s.repeat_page { "" } else { after };
             let rows = s.customers.iter().filter(|(id, c)| c.bot == bot && id.as_str() > after && c.out <= s.gate);
             Ok(rows.take(PAGE_MAX).map(|(id, c)| CustomerRow {
-                customer: id.clone(), context_id: Some(c.context.clone()),
+                customer: id.clone(), context_id: c.context.clone(),
                 context: c.contact.as_ref().map(|c| c.context.clone()), generation: c.gen, state: c.state,
                 held_until: c.hold.filter(|t| *t > s.now),
             }).collect())
@@ -407,9 +467,10 @@ impl Dao for FakeDao {
                     return Ok(ContactResult::Outdated { at_ms: old.at_ms });
                 }
             }
-            if c.bot != r.bot || c.context != context {
+            if c.bot != r.bot || customer_id(&r.bot, &context) != r.customer {
                 return Err(malformed("wrong context"));
             }
+            c.context = Some(context);
             c.contact = Some(r);
             Ok(ContactResult::Stored)
         })
@@ -484,8 +545,11 @@ impl Dao for FakeDao {
             }
             let v = s.delivery(r);
             let step = m.said.step;
+            let mut known = s.known.lock().expect("reports");
+            let missing = |part| !known.contains(&(m.said.action.clone(), part));
             match &step {
                 Step::Begun { .. } if r.began.is_some() => {
+                    s.broken = true;
                     s.replies[i].conflict = true;
                     return Err(No::Conflict);
                 }
@@ -496,24 +560,33 @@ impl Dao for FakeDao {
                     }
                 }
                 Step::Accepted { part, .. } | Step::Refused { part, .. } | Step::Uncertain { part, .. } => {
-                    let parts = v.parts.as_ref().ok_or(No::NotBegun)?;
+                    let Some(parts) = &v.parts else {
+                        s.broken |= missing(None);
+                        return Err(No::NotBegun);
+                    };
                     if *part as usize >= parts.len() {
                         return Err(malformed("undeclared part"));
                     }
                     if let Some(part) = v.next.filter(|p| p < part) {
+                        s.broken |= missing(Some(part));
                         return Err(No::PartBefore { part });
                     }
                 }
                 Step::Done => {
                     if r.began.is_none() {
+                        s.broken |= missing(None);
                         return Err(No::NotBegun);
                     }
                     let doubt = || v.results.iter().find(|(_, x)| matches!(x, PartResult::Uncertain { .. })).map(|(p, _)| *p);
                     if let Some(part) = v.next.or_else(doubt) {
+                        s.broken |= missing(Some(part));
                         return Err(No::PartBefore { part });
                     }
                 }
-                Step::Expired if r.began.is_some() => return Err(No::Conflict),
+                Step::Expired if r.began.is_some() => {
+                    s.broken = true;
+                    return Err(No::Conflict);
+                }
                 Step::Expired | Step::Cancelled | Step::CustomerLeft => {}
             }
             let (rank, part) = position(&step);
@@ -524,6 +597,9 @@ impl Dao for FakeDao {
             if r.reports.iter().filter(|x| position(&x.step) == (rank, part)).count() >= 4 {
                 return Err(No::Conflict);
             }
+            if rank <= 4 {
+                known.insert((m.said.action, (rank != 1).then_some(part)));
+            }
             if rank == 1 {
                 let (earlier, rest) = s.replies.split_at_mut(i);
                 rest[0].began = Some(m.pk);
@@ -533,8 +609,7 @@ impl Dao for FakeDao {
             }
             let r = &mut s.replies[i];
             let at = m.said.at;
-            let index = r.reports.partition_point(|x| (position(&x.step), x.at, &x.digest) < ((rank, part), at, &digest));
-            r.reports.insert(index, Receipt { step, at, digest });
+            r.insert(Receipt { step, at, digest });
             Ok(if contradicts { ReportResult::Contradicts } else { ReportResult::Stored })
         })
     }
@@ -594,6 +669,7 @@ impl State {
     }
 }
 
+#[derive(Clone)]
 struct Receipt {
     step: Step,
     at: u64,
@@ -614,6 +690,12 @@ fn position(step: &Step) -> (u8, u32) {
 }
 
 impl Reply {
+    fn insert(&mut self, receipt: Receipt) {
+        let key = (position(&receipt.step), receipt.at, &receipt.digest);
+        let index = self.reports.partition_point(|x| (position(&x.step), x.at, &x.digest) < key);
+        self.reports.insert(index, receipt);
+    }
+
     fn visible(&self, gate: u64) -> bool {
         self.began.is_some() || (self.until.is_some() && self.out <= gate)
     }

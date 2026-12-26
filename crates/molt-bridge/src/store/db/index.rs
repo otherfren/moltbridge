@@ -307,6 +307,16 @@ pub(in crate::store) fn totals(tx: &ReadTransaction, s: &Sealer) -> Result<Total
     get(tx, s, Table::Totals, b"totals")?.ok_or(Error::Inconsistent)
 }
 
+pub(super) fn switch_counts(tx: &ReadTransaction, s: &Sealer) -> Result<(usize, usize, usize)> {
+    let t = match current(tx, s)? {
+        Some(t) => t,
+        None => build(tx, s, 0, |_, _| Ok(()), |_, _| Ok(()), |_, _| Ok(()))?,
+    };
+    let undecided = t.count(InboxState::Undecided);
+    let unfinished = t.count(InboxState::New) + t.count(InboxState::Submitting) + undecided + t.count(InboxState::Open);
+    Ok((t.stamp.uncertain, undecided, unfinished))
+}
+
 fn current(tx: &ReadTransaction, s: &Sealer) -> Result<Option<Totals>> {
     if !Table::INDEX.iter().all(|&t| tx.open_table(definition(t)).is_ok()) {
         return Ok(None);
