@@ -55,7 +55,7 @@ fn released() -> Vec<String> {
 }
 
 #[test]
-fn every_release_target_links_without_a_c_compiler() {
+fn every_release_target_is_static_named_for_rust_lld_built_and_packed() {
     let config = include_str!("../../../.cargo/config.toml").parse::<toml::Table>().expect("toml");
     let targets = released();
     assert!(targets.iter().any(|t| t.starts_with("x86_64")) && targets.iter().any(|t| t.starts_with("aarch64")));
@@ -64,7 +64,12 @@ fn every_release_target_links_without_a_c_compiler() {
         assert_eq!(config["target"][t]["linker"].as_str(), Some("rust-lld"), "{t}");
     }
     let script = include_str!("../../../scripts/build-release.sh");
-    assert!(targets.iter().all(|t| script.contains(t.split('-').next().expect("architecture"))));
+    let after = |mark: &str| script.split(mark).skip(1).filter_map(|s| s.split_whitespace().next()).map(str::to_owned).collect();
+    let built: BTreeSet<String> = after("--target ");
+    assert_eq!(built, targets.iter().cloned().collect());
+    let packed = script.lines().find_map(|l| l.strip_prefix("for arch in ")).expect("the loop that packs");
+    let packed: BTreeSet<&str> = packed.trim_end_matches("; do").split(' ').filter_map(|a| a.split(':').next()).collect();
+    assert_eq!(packed, targets.iter().filter_map(|t| t.split('-').next()).collect());
 }
 
 #[test]

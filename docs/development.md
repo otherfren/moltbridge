@@ -91,6 +91,11 @@ then a damaged store until systemd gives up.
 ## Platforms
 
 `scripts/build-release.sh` builds for `x86_64-` and `aarch64-unknown-linux-musl`: static, linked by the toolchain's `rust-lld`.
+The programs need no C compiler, but building does: cargo links build scripts and macros for this machine with `cc`.
+
+The script takes the compiler of `rust-toolchain.toml` and drops the caller's settings for cargo, rustc, tar and gzip. It refuses to build when a
+cargo config above the checkout or in cargo's home sets profiles, patches, paths or variables. Still the builder's duty: a clean checkout of the commit,
+and an unchanged toolchain and `~/.cargo/registry/src`. Another version of tar or gzip can pack other archives; the programs stay the same.
 
 | | Tried | Not tried |
 |---|---|---|

@@ -54,5 +54,5 @@ scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed
 ```
 
 The same commit gives the same bytes wherever the checkout and cargo's home lie. The programs are static and linked by the
-toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc. A plain `cargo build` writes the path of
+toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc; more in [Platforms](development.md#platforms). A plain `cargo build` writes the path of
 cargo's home into the program. Tried on one machine only.
