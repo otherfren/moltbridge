@@ -228,6 +228,10 @@ The door proves nothing about itself: the API key and the customers'
 messages go to whatever listens on its port. While the DAO is not running, any account on the
 machine could listen there. So run the bridge only where you trust every account and process.
 
+## In a container
+
+[Setting up a container](archive/setup_container.md) with Podman or Docker. Not tried with an engine yet.
+
 ## Key file as a systemd credential
 
 Add `LoadCredential=store.key:/etc/molt-bridge/store.key` (or `LoadCredentialEncrypted=`) to the

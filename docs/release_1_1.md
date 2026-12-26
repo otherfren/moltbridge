@@ -49,10 +49,10 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 4. Version number, build, checksums, signature and publication.
 
 ```sh
-scripts/build-release.sh          # writes target/release/molt-bridge and molt-bridge.sha256
-sha256sum -c molt-bridge.sha256   # beside a copy of the program
+scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed, and SHA256SUMS
+(cd dist && sha256sum -c SHA256SUMS)
 ```
 
-The same commit gives the same bytes wherever the checkout and cargo's home lie, on one Linux with one version of
-`cc` and libc. Another distribution may link other start files and get another checksum. A plain `cargo build`
-writes the path of cargo's home into the program.
+The same commit gives the same bytes wherever the checkout and cargo's home lie. The programs are static and linked by the
+toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc. A plain `cargo build` writes the path of
+cargo's home into the program. Tried on one machine only.

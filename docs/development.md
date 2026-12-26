@@ -82,6 +82,33 @@ With `BRIDGE=/path/to/molt-bridge` all tests of `operator` run that program inst
 `systemctl --user`, without what only root's systemd can do: two minutes without Telegram and DAO,
 then a damaged store until systemd gives up.
 
+## Platforms
+
+`scripts/build-release.sh` builds for `x86_64-` and `aarch64-unknown-linux-musl`: static, linked by the toolchain's `rust-lld`.
+
+| | Tried | Not tried |
+|---|---|---|
+| x86_64, musl | the whole suite: `cargo test --locked --target x86_64-unknown-linux-musl`. The packed program: all 75 tests of `operator`, `an_older_program` and the service file among them | a long run |
+| ARM64, musl | it builds; `file` says static, `readelf` 64 KB alignment, so 16 KB pages fit | never started: no ARM64 machine and no emulator here |
+| [Container](archive/setup_container.md) | its places with `bwrap`: read-only root, two volumes, uid 65532, the bridge as first process. Setup, a message, stop, kill, backup, restore, lost key, lost marker | image, engine, network, the unit for Podman, the Compose file: no engine here |
+| Two instances on one host | `two_instances_in_the_same_directories_stay_apart` | |
+
+```sh
+BRIDGE="$PWD/dist/amd64/molt-bridge" cargo test --locked -p molt-bridge --test operator -- --ignored the_layout
+ENGINE=podman scripts/test-container.sh   # or docker
+```
+
+musl against glibc, `storage_load` with 100 MB, two runs each on a shared machine with load 14 to 17:
+
+| | glibc | musl |
+|---|---|---|
+| CPU time of the whole run | 13.0, 13.4 s | 19.9, 19.2 s |
+| `status` | 47, 35 ms | 138, 103 ms |
+| Peak memory: filling, making the index | 26, 41 MB | 31, 50 MB |
+
+musl's allocator costs about half as much CPU again and a fifth more memory. One bot does not come near either, so one static file
+serves the service and the container.
+
 ## Load runs
 
 `cargo test --locked --release -p molt-bridge --lib -- --ignored --nocapture storage_load` fills a

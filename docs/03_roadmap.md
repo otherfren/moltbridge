@@ -127,9 +127,10 @@ Release Telegram files, buttons, groups and reactions separately. Before the fir
 
 ## 6. Stage 5 · Distribution and load tests
 
-- [ ] Test Linux on x86_64 and ARM64 including Raspberry Pi with systemd. Then test Docker and Podman with persistent volumes and separate key storage.
+- [ ] Run the ARM64 program, which so far only builds: the suite, then a Raspberry Pi with systemd.
+- [ ] Run the [container](archive/setup_container.md) with Podman and Docker: `scripts/test-container.sh`, then the guide. So far only its [places](development.md#platforms) were tried.
 - [ ] Review portability of Unix sockets, permissions, file locks and signal handling for Windows x86_64 and macOS on Intel and Apple Silicon. Verify Windows service operation and launchd separately.
-- [ ] Test clean installation, upgrade, interrupted upgrade, backup and restart on each platform. Two instances on one host must keep paths, markers, sockets and credentials separate.
+- [ ] Test clean installation, upgrade, interrupted upgrade, backup and restart on each platform.
 - [ ] Define workloads for ordinary use, one flooding customer, many simultaneous customers and draining an outage backlog. Measure Tor and direct connections separately.
 - [ ] Record hardware, limits, throughput, latency, memory, database growth, dropped events and uncertain deliveries per run. Set limits from measurements and compare subsequent releases.
 

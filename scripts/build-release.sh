@@ -36,4 +36,4 @@ for arch in x86_64:amd64 aarch64:arm64; do
 done
 cp COPYING dist/
 cd dist
-sha256sum ./*.tar.gz */molt-bridge | sed 's# \./# #' | tee SHA256SUMS
+sha256sum -- *.tar.gz amd64/molt-bridge arm64/molt-bridge | tee SHA256SUMS
