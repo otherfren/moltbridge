@@ -114,6 +114,7 @@ impl Machine {
         let ended = |halt| match halt {
             Halt::Store(e) => Fail::from(e),
             Halt::OtherDao => Fail::operator("Another DAO answers at the door."),
+            Halt::Former => Fail::operator("Another machine runs the bot, and this one's API key is no longer valid."),
             halt => Fail::operator(halt.to_string()),
         };
         let mut checked = self.checked.subscribe();

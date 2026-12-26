@@ -105,7 +105,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             // one poll every round: at most half of what comes in goes to rounds that find nothing
             let least = pace.minute.mul_f64(8.0 / 3.0 / f64::from(budgets.polls_per_min.max(1)));
             let pause = match ended {
-                Err(halt @ (Halt::Store(_) | Halt::OtherDao | Halt::NoKey)) => return Err(halt),
+                Err(halt @ (Halt::Store(_) | Halt::OtherDao | Halt::NoKey | Halt::Former)) => return Err(halt),
                 _ if stopping.get() => return Ok(()),
                 Ok(Some(went)) => {
                     if failures > 0 { report(Event::Resumed); }

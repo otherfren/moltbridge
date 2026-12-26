@@ -724,6 +724,36 @@ async fn a_former_machine_whose_key_changed_too_still_reports() {
 }
 
 #[tokio::test]
+async fn a_former_machine_stops_what_the_dao_hears_no_more() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.reply(&mut r, 0, &"x".repeat(8193)).await;
+    w.until_sent(&mut r).await;
+    let mut none = |_| {};
+    // while it is the bot's machine such a word is waited out
+    w.dao.fault(b::Error::Refused(No::NotYourBot));
+    let mut calls = Calls { polls: 0, checks: 1 };
+    assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Dao(_))));
+    w.dao.machine(BOT, "mrk_0123456789abcdef_second", &"c".repeat(64));
+    let mut calls = Calls { polls: 100, checks: 0 };
+    r.sync(&mut calls, &mut none).await.expect("sync");
+    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    // its key was revoked: no call is heard
+    w.dao.fault(b::Error::Refused(No::InvalidKey));
+    calls.checks = 1;
+    assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Former)));
+    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    // this reply is not its own any more: it waits for the operator, and the rest goes on
+    w.dao.fault(b::Error::Refused(No::NotYourBot));
+    calls.checks = 1;
+    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.reports.is_empty() && due.stopped.len() == 1 && due.stopped[0].1 == "not_heard");
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
 async fn a_reply_waiting_for_its_first_look_outlasts_a_look_that_fails() {
     let w = World::new().await;
     let mut r = w.rounds();

@@ -145,6 +145,13 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
             Err(b::Error::Refused(no)) => {
                 let went = soft(self.store.report_refused(&r, &no, now), "report", report)?.unwrap_or(false);
+                // what this machine did is told as long as the DAO hears it, and no longer
+                if self.former && no == No::InvalidKey { return Err(Halt::Former); }
+                if self.former && matches!(no, No::NotYourBot | No::Machine) {
+                    soft(self.store.report_unheard(&r), "report", report)?;
+                    report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
+                    return Ok(true);
+                }
                 if whole(&no) { return Err(Halt::Dao(b::Error::Refused(no))); }
                 report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
                 Ok(went)

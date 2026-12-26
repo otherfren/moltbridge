@@ -58,6 +58,9 @@ pub enum Halt {
     OtherDao,
     #[error("no machine key")]
     NoKey,
+    /// Another machine runs the bot, and this one's key is valid no more.
+    #[error("another machine runs the bot")]
+    Former,
 }
 
 /// For the operator. Safe to log.

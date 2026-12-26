@@ -496,6 +496,18 @@ impl Store {
         })
     }
 
+    /// The DAO takes this reply's reports from the bot's present machine only: it stops for the operator.
+    pub fn report_unheard(&self, report: &Report) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut d = Delivery::load(tx, &report.action)?;
+            d.check_head(b, report)?;
+            if d.closing { return tx.remove(Table::Deliveries, d.action.as_bytes()); }
+            d.stopped = Some("not_heard".into());
+            d.since = None;
+            d.save(tx)
+        })
+    }
+
     pub fn report_refused(&self, report: &Report, refusal: &No, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, &report.action)?;
@@ -666,7 +678,7 @@ impl Delivery {
             && (!self.ended || self.stored < self.reports.len())
             && self.stopped.as_deref().is_none_or(|word| self.since.is_none() && (word == "contradicts"
                 || (self.head().is_some() && matches!(word, "conflict" | "malformed" | "displaced" | "generation_over"
-                    | "not_begun" | "part_before" | "not_found"))))
+                    | "not_begun" | "part_before" | "not_found" | "not_heard"))))
             && self.reports.windows(2).all(|pair| match (part_of(&pair[0]), part_of(&pair[1])) {
                 (Some(a), Some(b)) => a < b || (a == b && matches!(pair[0].step, Step::Uncertain { .. })
                     && !matches!(pair[1].step, Step::Uncertain { .. })),

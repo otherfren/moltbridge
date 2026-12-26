@@ -118,6 +118,10 @@ Open: the end of the API key mode (below), a second bot, the second test with re
   of what it did, whatever its own store says of a reply. It learns it with the look before each part, where the
   action names the bot's machine of that moment (another key, or none: no part), and with the look at the bot's row.
   A key that is shown no bot any more (`no_bridge`, or the bot is not in its list) is the same case.
+- **A new machine brings a new API key.** The DAO refuses a new machine key under the old API key, and the old key is
+  to be revoked. A bridge moved with its own backup keeps its machine key and needs neither. A former machine is
+  heard only on a reply it began or went on with. A report the DAO refuses with `not_your_bot` or `machine` stops that
+  reply as `not_heard` for the operator; with `invalid_key` the bridge ends with one line, its key was revoked.
 - **`switch`** runs with the bridge stopped and asks for the bot's new API key. A key with the id of the one of the
   API key mode is refused: the bot's key is one of its own. With it the DAO has to name this machine and this account
   for the bot, and the customers have to be the same on both sides, blocked ones too: nobody the store does not
