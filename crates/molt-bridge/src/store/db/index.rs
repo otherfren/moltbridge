@@ -435,6 +435,9 @@ impl Store {
             |id, refs| tx.add_references(id, refs))?;
         totals.payload = payload;
         tx.put(Table::Totals, b"totals", &totals)?;
+        if !progress(total, total) {
+            return Err(Error::Stopped);
+        }
         self.persist(tx)?;
         self.payload.store(totals.payload, Ordering::Relaxed);
         Ok(totals.stamp.sending > 0)

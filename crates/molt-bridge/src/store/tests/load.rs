@@ -192,7 +192,7 @@ fn rebuild_child() {
     let stop = std::env::var_os("MB_ABORT").is_some();
     let mut last = (0, 0);
     let s = Store::open_with(&dir("MB_DATA"), &dir("MB_KEY"), &mut |done, total| {
-        assert!(done == last.0 + 1 && (total == last.1 || done == 1));
+        assert!((done == last.0 + 1 || last == (total, total)) && (total == last.1 || done == 1));
         last = (done, total);
         if stop && done * 10 > total * 9 {
             std::process::abort();

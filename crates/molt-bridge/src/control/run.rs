@@ -150,26 +150,32 @@ impl Signals {
         tokio::select! { _ = self.term.recv() => {}, _ = self.int.recv() => {} }
         self.asked = true;
     }
+
+    /// The runtime sees a signal only once it waits.
+    async fn asked_by_now(&mut self) -> bool {
+        self.asked || tokio::time::timeout(Duration::from_millis(1), self.ended()).await.is_ok()
+    }
 }
 
-/// On another thread, as the runtime hears no signal while this one works.
-async fn open_heard(config: &Config, signals: &mut Signals) -> Done<Option<Store>> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (config, asked) = (config.clone(), stop.clone());
-    let mut opening = tokio::task::spawn_blocking(move || open_unless(&config, &asked));
-    let opened = tokio::select! {
+/// `work` on another thread, as the runtime hears no signal while its own is busy. It is told of a stop and ends itself.
+async fn heard<T: Send + 'static>(signals: &mut Signals, work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> T {
+    let stop = Arc::new(AtomicBool::new(signals.asked_by_now().await));
+    let told = stop.clone();
+    let mut working = tokio::task::spawn_blocking(move || work(&told));
+    let done = tokio::select! {
         biased;
         () = signals.ended() => {
             stop.store(true, Ordering::Relaxed);
-            opening.await
+            working.await
         }
-        opened = &mut opening => opened,
+        done = &mut working => done,
     };
-    opened.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Signals) -> Done<()> {
-    let store = match open_heard(&config, signals).await? {
+    let places = config.clone();
+    let store = match heard(signals, move |stop| open_unless(&places, stop)).await? {
         Some(store) => store,
         None if signals.asked => return Ok(()),
         None => return Err(Fail::operator("No bridge here yet: run setup first.")),
@@ -189,8 +195,7 @@ async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Sig
     }
 
     let bridge = Arc::new(bridge(config, store, bot)?);
-    // the runtime sees a signal only once it waits
-    if signals.asked || tokio::time::timeout(Duration::from_millis(1), signals.ended()).await.is_ok() {
+    if signals.asked_by_now().await {
         log::info("stopped").write();
         return Ok(());
     }
