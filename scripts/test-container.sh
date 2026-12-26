@@ -8,7 +8,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 engine="${ENGINE:-podman}"
-name="molt-bridge-test-$$"
+name="molt-bridge-test-$$-$RANDOM$RANDOM"
 work="$(mktemp -d)"
 finish() {
   "$engine" rm -f "$name" >/dev/null 2>&1 || true
@@ -32,8 +32,8 @@ for layer in $layers; do
   tar --numeric-owner -tvf "$work/image/$layer" >> "$work/entries" || fail "layer $layer cannot be read"
 done
 # mode, owner, name
-awk '{ sub(/^\.?\//, "", $6); sub(/\/$/, "", $6); if ($6 != "" && $6 != ".") print $1, $2, $6 }' "$work/entries" \
-  | grep -vE '^drwxr-xr-x (0/0|65532/65532) (usr|usr/local|usr/local/bin|var|var/lib)$' | sort -k3 -u > "$work/files"
+sed -E 's#^([^ ]+) +([^ ]+) +[0-9]+ +[^ ]+ +[^ ]+ (\./|/)?(.*[^/])/?$#\1 \2 \4#' "$work/entries" | grep -vE ' \.?/?$' \
+  | grep -vE '^drwxr-xr-x (0/0|65532/65532) (usr|usr/local|usr/local/bin|var|var/lib)$' | sort -k3 | uniq > "$work/files"
 diff - "$work/files" <<'F' || fail "the image holds something else"
 -rw-r--r-- 0/0 COPYING
 -rwxr-xr-x 0/0 usr/local/bin/molt-bridge
@@ -72,13 +72,13 @@ passed "setup reaches the network step"
 
 code=0
 "$engine" run --name "$name" "${hard[@]}" "${volumes[@]}" "$name" 2> "$work/run" || code=$?
-[ "$code" = 2 ] || [ "$code" = 1 ] || fail "run before setup: $code: $(cat "$work/run")"
+[ "$code" = 2 ] || fail "run before setup: $code: $(cat "$work/run")"
 grep -q "run setup first" "$work/run" || fail "run before setup: $(cat "$work/run")"
 passed "run before setup says so"
 
 for v in molt-bridge molt-bridge-key; do
   "$engine" cp "$name:/var/lib/$v" - | tar --numeric-owner -tvf - > "$work/volume" || fail "volume $v cannot be read"
   grep -qE "^drwx------ 65532/65532 .* $v/?$" "$work/volume" || fail "volume $v is not the bridge's: $(cat "$work/volume")"
-  if grep -qE 'store\.key|marker$|bridge\.redb' "$work/volume"; then fail "setup left something: $(cat "$work/volume")"; fi
+  [ "$(wc -l < "$work/volume")" = 1 ] || fail "setup left something: $(cat "$work/volume")"
 done
 passed "a failed setup stored nothing, and both volumes are the bridge's alone"

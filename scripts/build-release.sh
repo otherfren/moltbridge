@@ -9,8 +9,9 @@ unset CDPATH
 from="$PWD"
 cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 # first of all: whatever fails below, no old release is left to be taken for the new one
-out=target/dist
-rm -rf dist "$out" target/*-unknown-linux-musl/release/molt-bridge
+rm -rf dist
+out=target/molt-bridge-dist
+rm -rf "$out" target/{x86_64,aarch64}-unknown-linux-musl/release/molt-bridge
 fail() { echo "build-release: $*" >&2; exit 2; }
 [ $# -eq 0 ] || fail "takes no arguments"
 
@@ -36,7 +37,7 @@ while [ "$dir" != / ]; do
   configs+=("${dir%/}/.cargo/config.toml" "${dir%/}/.cargo/config")
 done
 for f in "${configs[@]}" "$CARGO_HOME/config.toml" "$CARGO_HOME/config"; do
-  if [ -e "$f" ] && grep -qE '^[[:space:]]*\[*[[:space:]]*"?(profile|env|patch|paths|include|unstable)\b' "$f"; then
+  if [ -e "$f" ] && grep -qE '^[[:space:]]*\[*[[:space:]]*["'"'"']?(profile|env|patch|paths|include|unstable)\b' "$f"; then
     fail "$f can change the programs: move it away or build elsewhere"
   fi
 done

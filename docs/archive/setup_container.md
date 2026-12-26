@@ -3,16 +3,18 @@
 For Linux on x86_64 and ARM64, with Podman or Docker. Steps 1 and 2 of [the setup guide](../setup_telegram.md),
 the bot and the DAO, are the same.
 
-**Not tried with an engine yet.** What was tried: [Platforms](../development.md#platforms). Run
-`ENGINE=podman scripts/test-container.sh` first (or `ENGINE=docker`); it needs neither Telegram nor a DAO.
+**Not tried with an engine yet.** What was tried: [Platforms](../development.md#platforms).
 
 ## 1. Build the image
 
 ```sh
-scripts/build-release.sh && podman build -t molt-bridge -f Containerfile dist
+scripts/build-release.sh &&
+ENGINE=podman scripts/test-container.sh &&
+podman build -t molt-bridge -f Containerfile dist
 ```
 
-With Docker `docker build` in place of `podman build`: the two do not see each other's images.
+The test needs neither Telegram nor a DAO and removes what it made. With Docker `ENGINE=docker` and `docker build`: the two do
+not see each other's images.
 
 It holds the static program, its licence and two empty directories: no shell, no secret. Never put token, key or
 config into the image or into `-e`.
@@ -69,8 +71,13 @@ podman exec molt-bridge molt-bridge status
 ```
 
 All commands of [Operation](../operation.md) work like this while it runs. `backup` needs it stopped, and a place for the file:
-the `run` line of step 3 with `-v DIR:/backup` and `backup /backup/FILE` in place of `setup`. `DIR` must be writable for the
-container's user: `podman unshare chown 65532:65532 DIR`, with Docker `sudo chown 65532:65532 DIR`.
+the `run` line of step 3 with `-v /absolute/DIR:/backup` before `molt-bridge` and `backup /backup/FILE` in place of `setup`. With Docker:
+
+```sh
+docker compose run --rm -v /absolute/DIR:/backup molt-bridge backup /backup/FILE
+```
+
+`DIR` must be writable for the container's user: `podman unshare chown 65532:65532 DIR`, with Docker `sudo chown 65532:65532 DIR`.
 
 ## What differs from the service
 
