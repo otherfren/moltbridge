@@ -17,7 +17,8 @@ scripts/check-advisories.sh     # before a release; known advisories: deny.toml
 
 `crates/molt-bridge/tests/capabilities.json` holds the agreed replies of `GET /v1/capabilities` and
 how the bridge reads them. MoltRepublic keeps the same file, byte for byte, as
-`crates/molt-core/tests/capabilities.json`: change both.
+`crates/molt-core/tests/capabilities.json`: change both. The same holds for `bridge_vectors_v1.json`,
+the hashed and signed bytes, and `bridge_calls_v1.json`, the calls of a bridge.
 
 ## Real nodes
 
