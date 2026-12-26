@@ -1,0 +1,32 @@
+# MoltBridge under Podman and systemd. Install as ~/.config/containers/systemd/molt-bridge.container
+# (or /etc/containers/systemd/). Run setup first: docs/archive/setup_container.md
+[Unit]
+Description=MoltBridge, a Telegram bot for a MoltRepublic DAO
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Container]
+Image=localhost/molt-bridge:latest
+ContainerName=molt-bridge
+# only the ports of door and Tor reach this machine's loopback
+Network=pasta:-T,4050,-T,9050
+Volume=%h/.config/molt-bridge/config.toml:/etc/molt-bridge/config.toml:ro
+# Only the first belongs in a backup: the second holds the key and notices an old state.
+Volume=molt-bridge:/var/lib/molt-bridge
+Volume=molt-bridge-key:/var/lib/molt-bridge-key
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+Ulimit=core=0
+# above the 25 s a stop may take
+StopTimeout=40
+
+[Service]
+Restart=on-failure
+RestartSec=10
+# 2: the operator has to act first
+RestartPreventExitStatus=2
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
