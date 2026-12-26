@@ -325,13 +325,27 @@ fn what_a_header_cannot_carry_is_refused() {
         assert_eq!(refused(&Letter { from: bad, ..letter(Some("x"), &[]) }), Some(Broken::Address), "{bad:?}");
     }
     for mime in ["", "text", "text/", "/plain", "text/plain\r\nX: y", "text/plain; name=\"b.exe\"", "text/plain; charset=utf-8; name=b",
-        "multipart/mixed; boundary=x", "Multipart/Mixed", "message/rfc822", "text/pl ain", "tüxt/plain"] {
+        "multipart/mixed; boundary=x", "Multipart/Mixed", "message/partial", "message/rfc822; name=b", "text/pl ain", "tüxt/plain"] {
         let files = [Attachment { name: "a", mime, bytes: b"x" }];
         assert_eq!(refused(&letter(Some("x"), &files)), Some(Broken::File), "{mime:?}");
     }
     assert_eq!(refused(&letter(None, &[])), Some(Broken::Empty));
     assert_eq!(refused(&letter(Some(""), &[])), Some(Broken::Empty));
     assert_eq!(refused(&letter(Some("Subject: a\n\n"), &[])), Some(Broken::Empty));
+}
+
+/// It may not be base64 as what it is, and a voted reply must be able to leave.
+#[test]
+fn a_mail_as_a_file_leaves_as_plain_bytes() {
+    for mime in ["message/rfc822", "Message/RFC822"] {
+        let files = [Attachment { name: "letter.eml", mime, bytes: b"From: a@example.org\n\n.\nFrom b\n" }];
+        let mail = built(&letter(Some("x"), &files));
+        let read = parsed(&mail);
+        let file = read.attachment(0).expect("a file");
+        let kind = file.content_type().expect("a type");
+        assert_eq!((kind.ctype(), kind.subtype()), ("application", Some("octet-stream")));
+        assert_eq!((file.attachment_name(), file.contents()), (Some("letter.eml"), files[0].bytes));
+    }
 }
 
 /// Long words, runs of blanks and marks of the encoding, at each length around a fold.

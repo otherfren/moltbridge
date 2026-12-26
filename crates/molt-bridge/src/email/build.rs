@@ -229,7 +229,7 @@ fn encoded(text: &str) -> Result<Body, Broken> {
 }
 
 /// The voted type. `multipart` and `message` may not be base64 (RFC 2045, section 6.4), and of the
-/// parameters only the charset cannot contradict the voted name.
+/// parameters only the charset cannot contradict the voted name. A whole mail leaves as plain bytes.
 fn file_type(mime: &str) -> Result<ContentType, Broken> {
     let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
     let (kind, rest) = mime.split_once(';').unwrap_or((mime, ""));
@@ -237,11 +237,12 @@ fn file_type(mime: &str) -> Result<ContentType, Broken> {
     let rest = rest.trim();
     let charset = rest.is_empty()
         || rest.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("charset") && token(v.trim_matches('"')));
-    let composed = ["multipart", "message"].iter().any(|t| top.eq_ignore_ascii_case(t));
+    let letter = kind.trim().eq_ignore_ascii_case("message/rfc822");
+    let composed = !letter && ["multipart", "message"].iter().any(|t| top.eq_ignore_ascii_case(t));
     if mime.len() > 256 || !token(top) || !token(sub) || !charset || composed {
         return Err(Broken::File);
     }
-    ContentType::parse(mime).map_err(|_| Broken::File)
+    ContentType::parse(if letter { "application/octet-stream" } else { mime }).map_err(|_| Broken::File)
 }
 
 /// RFC 3156, section 5, and the longest line of RFC 5322: else the signature breaks on the way.
