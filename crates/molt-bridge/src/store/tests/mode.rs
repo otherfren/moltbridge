@@ -41,6 +41,11 @@ async fn switch_is_one_commit_and_nine_stays_nine_until_then() {
     assert_eq!(before, Table::ALL.map(|t| raw_get(&s, t)));
     assert_eq!(s.db.begin_read().expect("read").list_tables().expect("tables").count(), Table::ALL.len()+4);
     s.customers().expect("still old");
+    // the commit takes only the customers of the store, all of them
+    for rows in [vec![], vec![row(CHAT), row(CHAT + 1)], vec![b::CustomerRow { state: C::Blocked, ..row(CHAT) }]] {
+        assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &rows, 0), Err(Error::Illegal(_))));
+    }
+    assert_eq!(before, Table::ALL.map(|t| raw_get(&s, t)));
     s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0).expect("switch");
     counted(&s);
     assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0), Err(Error::Illegal(_))));

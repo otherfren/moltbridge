@@ -837,6 +837,8 @@ async fn a_message_the_dao_refuses_alone_gives_way_to_the_next_customer() {
         e => panic!("{e:?}"),
     }).collect();
     assert!(ids[0].is_empty() && !ids[1].is_empty() && !ids[2].is_empty() && ids[1] != ids[2], "{ids:?}");
+    // and the one refused last rests
+    assert_eq!(r.resting.len(), 1);
 }
 
 #[tokio::test]
