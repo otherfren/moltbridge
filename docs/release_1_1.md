@@ -49,7 +49,10 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 4. Version number, build, checksums, signature and publication.
 
 ```sh
-cargo build --release --locked -p molt-bridge
-(cd target/release && sha256sum molt-bridge > molt-bridge.sha256)
-sha256sum -c molt-bridge.sha256   # where it is installed
+scripts/build-release.sh          # writes target/release/molt-bridge and molt-bridge.sha256
+sha256sum -c molt-bridge.sha256   # beside a copy of the program
 ```
+
+The same commit gives the same bytes wherever the checkout and cargo's home lie, on one Linux with one version of
+`cc` and libc. Another distribution may link other start files and get another checksum. A plain `cargo build`
+writes the path of cargo's home into the program.

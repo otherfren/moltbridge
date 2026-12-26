@@ -74,6 +74,7 @@ used by the regular suite.
 
 Before a release, `OLD_BRIDGE=/path/to/molt-bridge cargo test --locked -p molt-bridge --test operator
 -- --ignored an_older_program` upgrades a store of the version before, goes back and upgrades again.
+With `BRIDGE=/path/to/molt-bridge` all tests of `operator` run that program instead of the one cargo built for them.
 
 ## The service file
 

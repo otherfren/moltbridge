@@ -85,7 +85,8 @@ fn text(o: &Output) -> String {
 impl Bench {
     async fn new() -> Bench {
         let (door, telegram) = (open_door("127.0.0.1:0").await, FakeTelegram::start().await);
-        let program = env!("CARGO_BIN_EXE_molt-bridge").into();
+        // a finished program, such as the one to release
+        let program = std::env::var_os("BRIDGE").unwrap_or_else(|| env!("CARGO_BIN_EXE_molt-bridge").into()).into();
         let b = Bench { program, tmp: tempfile::tempdir().expect("tempdir"), door, telegram, printed: Vec::new() };
         b.configure(&b.door.origin(), &b.telegram.origin(), "off");
         b.write("token", TOKEN);
