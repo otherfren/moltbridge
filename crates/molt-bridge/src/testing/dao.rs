@@ -829,7 +829,7 @@ impl State {
         };
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
-            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, text: None, files: vec![], answers: r.answers.clone(),
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, machine: Some(Some(self.bots[bot].pk.clone())), text: None, files: vec![], answers: r.answers.clone(),
             begun: r.reports.iter().find(|x| matches!(x.step, Step::Begun { .. }))
                 .map(|x| BegunBy { machine: x.pk.clone(), at: x.at }),
         }

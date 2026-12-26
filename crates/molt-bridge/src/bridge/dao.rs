@@ -226,6 +226,8 @@ pub struct ActionView {
     pub files: Vec<File>,
     pub answers: Vec<String>,
     pub begun: Option<BegunBy>,
+    /// The bot's machine key of now, if the node tells it; within, `None` if the bot has none.
+    pub machine: Option<Option<String>>,
 }
 
 /// One bridge's authenticated connection to the DAO.

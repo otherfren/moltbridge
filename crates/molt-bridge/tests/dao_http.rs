@@ -91,7 +91,7 @@ impl Told for ActionView {
         });
         json!([self.action, self.bot, self.customer, self.gen, debug(&self.state), self.until, debug(&self.stop), self.next,
             self.parts, results.collect::<Vec<_>>(), self.contradicted, open(&self.text), self.files.len(), self.answers,
-            debug(&self.begun)])
+            debug(&self.begun), self.machine])
     }
 }
 
@@ -538,7 +538,11 @@ async fn the_bytes_have_the_fields_of_the_examples() {
     ] {
         let plain = path.split('?').next().expect("path").replace(&id, &"5".repeat(64));
         let example = &calls.iter().find(|c| c["path"] == plain && c["method"] == "GET").expect("call")["answers"];
-        let (status, body) = ask(Request::get(path)).await;
+        let (status, mut body) = ask(Request::get(path)).await;
+        // the examples name the bot's machine from their next version on
+        if let (true, Some(fields)) = (row.is_empty(), body.as_object_mut()) {
+            fields.remove("machine");
+        }
         assert_eq!((status, names(&body)), (200, names(&example[0]["body"])), "{plain}");
         let (told, shown) = if row.is_empty() { (&body, &example[1]["body"]) } else { (&body[row][0], &example[0]["body"][row][0]) };
         assert_eq!(names(told), names(shown), "{plain}");

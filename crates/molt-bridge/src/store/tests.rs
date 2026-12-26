@@ -31,10 +31,15 @@ impl Place {
     }
     /// A store with the bot, one door key and the active customer `CHAT`.
     fn create(&self) -> Store {
+        let s = self.bare();
+        assert!(s.add_customer(&customer(CHAT)).expect("customer"));
+        s
+    }
+    /// A store nobody wrote to yet.
+    fn bare(&self) -> Store {
         let s = Store::create(&self.data, &self.key).expect("create");
         s.set_bot(&Bot { id: 42, token: Private::new(TOKEN) }).expect("bot");
         assert_eq!(s.add_door_key(&Private::new(KEY)).expect("door key"), 1);
-        assert!(s.add_customer(&customer(CHAT)).expect("customer"));
         s
     }
     fn open(&self) -> Store {

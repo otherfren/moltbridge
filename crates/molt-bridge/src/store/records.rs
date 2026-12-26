@@ -33,14 +33,25 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The full name, and the username if there is one.
+    /// The full name cut to what a contact may carry, and the username if it can be one.
     pub fn named(&self) -> (Private, Option<Private>) {
-        let first = self.first_name.expose();
-        let name = match self.last_name.as_ref().map(Private::expose) {
-            Some(last) if !last.is_empty() => Private::new(format!("{first} {last}")),
-            _ => self.first_name.clone(),
-        };
-        (name, self.username.clone().filter(|u| !u.expose().is_empty()))
+        let mut name = self.first_name.expose().to_owned();
+        if let Some(last) = self.last_name.as_ref().map(Private::expose).filter(|s| !s.is_empty()) {
+            if !name.is_empty() {
+                name.push(' ');
+            }
+            name.push_str(last);
+        }
+        let mut end = name.len().min(1024);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+        let username = self.username.clone().filter(|u| {
+            let u = u.expose();
+            (1..=64).contains(&u.len()) && !u.starts_with('@')
+        });
+        (Private::new(name), username)
     }
 }
 

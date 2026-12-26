@@ -27,34 +27,41 @@ impl Default for Pace {
     }
 }
 
-/// Calls allowed until the DAO names its budgets.
-const UNTOLD: Budgets = Budgets { polls_per_min: 8, checks_per_min: 8 };
+/// Calls a minute assumed until the DAO names its budgets.
+const UNTOLD: Budgets = Budgets { polls_per_min: 30, checks_per_min: 30 };
 
-/// Calls saved up. A quarter of a minute's count may wait and three quarters come in a minute, so no
-/// minute, wherever it begins, sees more than the DAO's count.
-struct Saved {
-    calls: Calls,
+/// How calls come in. A quarter of a minute's count may wait and three quarters come in a minute, so no
+/// minute, wherever it begins, sees more than the DAO's count. Nothing is there at the start: a bridge
+/// that starts again and again makes no more calls than one that runs.
+pub(super) struct Saved {
     at: Instant,
     parts: (f64, f64),
+    minute: Duration,
 }
 
 impl Saved {
-    /// A bridge that starts may have used its count a moment ago: it begins with the two calls of a sync.
-    fn new(at: Instant) -> Saved {
-        Saved { calls: Calls { polls: 2, checks: 0 }, at, parts: (0.0, 0.0) }
+    pub(super) fn new(at: Instant, minute: Duration) -> Saved {
+        Saved { at, parts: (0.0, 0.0), minute }
     }
 
-    fn fill(&mut self, b: Budgets, now: Instant, minute: Duration) {
-        let minutes = now.saturating_duration_since(self.at).as_secs_f64() / minute.as_secs_f64();
+    /// Counted at each call, so that time in which the calls waited unused brings no more than may wait.
+    pub(super) fn fill(&mut self, calls: &mut Calls, told: Option<Budgets>, now: Instant) {
+        let b = told.unwrap_or(UNTOLD);
+        let minutes = now.saturating_duration_since(self.at).as_secs_f64() / self.minute.as_secs_f64();
         self.at = now;
         let add = |have: &mut u32, part: &mut f64, per_min: u32| {
+            let most = (per_min / 4).max(1);
             *part += minutes * f64::from(per_min) * 0.75;
             let whole = part.floor();
             *part -= whole;
-            *have = have.saturating_add(whole as u32).min((per_min / 4).max(1));
+            *have = have.saturating_add(whole as u32);
+            if *have >= most {
+                // what cannot wait is gone
+                (*have, *part) = (most, 0.0);
+            }
         };
-        add(&mut self.calls.polls, &mut self.parts.0, b.polls_per_min);
-        add(&mut self.calls.checks, &mut self.parts.1, b.checks_per_min);
+        add(&mut calls.polls, &mut self.parts.0, b.polls_per_min);
+        add(&mut calls.checks, &mut self.parts.1, b.checks_per_min);
     }
 }
 
@@ -63,23 +70,26 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     pub async fn run(
         &mut self, mut stop: watch::Receiver<bool>, pace: Pace, clock: impl Fn() -> u64, mut report: impl FnMut(Event),
     ) -> Result<(), Halt> {
-        let mut saved = Saved::new(Instant::now());
+        self.saved = Some(Saved::new(Instant::now(), pace.minute));
+        let mut calls = Calls { polls: 0, checks: 0 };
         let mut synced: Option<Instant> = None;
         let mut failures = 0u32;
         loop {
-            saved.fill(self.told.unwrap_or(UNTOLD), Instant::now(), pace.minute);
             let stopping = self.stopping.clone();
             let ended = {
                 let round = async {
+                    // the look at bot and customers takes at most a quarter of the calls that come in
+                    let polls = f64::from(self.told.unwrap_or(UNTOLD).polls_per_min.max(1));
+                    let every = pace.sync.max(pace.minute.mul_f64(f64::from(self.sync_cost) * 16.0 / (3.0 * polls)));
                     // after a round that ended early the DAO is asked first whether it is there
-                    if failures > 0 || synced.is_none_or(|at| at.elapsed() >= pace.sync) {
-                        match self.sync(&mut saved.calls, &mut report).await? {
+                    if failures > 0 || self.customers.is_some() || synced.is_none_or(|at| at.elapsed() >= every) {
+                        match self.sync(&mut calls, &mut report).await? {
                             Some(_) => synced = Some(Instant::now()),
                             None => return Ok(None),
                         }
                     }
-                    let told = self.tell(clock(), &mut saved.calls, &mut report).await?;
-                    let went = self.deliver(clock(), &mut saved.calls, &mut report).await?;
+                    let told = self.tell(clock(), &mut calls, &mut report).await?;
+                    let went = self.deliver(clock(), &mut calls, &mut report).await?;
                     Ok::<_, Halt>(Some(told || went))
                 };
                 // a part on its way is not cut off: the round is told to stop and ends by itself
@@ -101,7 +111,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 Ok(Some(went)) => {
                     if failures > 0 { report(Event::Resumed); }
                     failures = 0;
-                    if went && saved.calls.polls > 0 && saved.calls.checks > 0 { Duration::ZERO } else { pace.idle.max(least) }
+                    if went && calls.polls > 0 && calls.checks > 0 { Duration::ZERO } else { pace.idle.max(least) }
                 }
                 // the customers are not read to their end yet, and the calls ran out
                 Ok(None) => pace.idle.max(least),
@@ -124,16 +134,17 @@ mod tests {
 
     #[test]
     fn no_minute_sees_more_calls_than_the_dao_counts() {
-        for n in [4u32, 60, 61, 600] {
-            let b = Budgets { polls_per_min: n, checks_per_min: n };
+        for n in [4u32, 8, 60, 61, 600] {
+            let told = Some(Budgets { polls_per_min: n, checks_per_min: n });
             let start = Instant::now();
-            let mut saved = Saved::new(start);
+            let mut saved = Saved::new(start, Duration::from_secs(60));
+            let mut calls = Calls { polls: 0, checks: 0 };
             let mut at = Vec::new();
             // every call is made as soon as it may be, but for two minutes of rest
             for tick in 0..6000u64 {
-                saved.fill(b, start + Duration::from_millis(tick * 100), Duration::from_secs(60));
                 if (2400..3600).contains(&tick) { continue; }
-                while saved.calls.poll() {
+                saved.fill(&mut calls, told, start + Duration::from_millis(tick * 100));
+                while calls.poll() {
                     at.push(tick);
                 }
             }

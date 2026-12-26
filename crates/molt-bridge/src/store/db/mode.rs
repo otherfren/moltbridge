@@ -71,6 +71,8 @@ pub struct Due {
     pub contacts: Vec<Contact>,
     pub events: Vec<Event>,
     pub reports: Vec<Report>,
+    /// All reports the DAO has not stored, of which `reports` holds the next of each reply.
+    pub owed: usize,
     pub stopped: Vec<(String, String)>,
     pub uncertain: Vec<(String, u32)>,
     /// Begun replies that wait for seats: action, have, need.
@@ -163,8 +165,11 @@ impl Store {
     }
 
     /// The switch from the API key mode. `key` is the API key the bot names, `rows` all its customers
-    /// as the DAO has them: the chats this store knows go with them.
-    pub fn begin_bridge(&mut self, rid: &str, row: BotRow, key: &Private, rows: &[CustomerRow], at_ms: u64) -> Result<()> {
+    /// as the DAO has them: they must be this store's, and the chats this store knows go with them.
+    /// Without `rows` nobody is taken over, and the DAO's list is read before any message.
+    pub fn begin_bridge(
+        &mut self, rid: &str, row: BotRow, key: &Private, rows: &[CustomerRow], at_ms: u64,
+    ) -> Result<()> {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true };
@@ -194,15 +199,30 @@ impl Store {
                 let chat = c.customer.user_id.0.to_string();
                 chats.insert(b::customer_id(&b.row.bot, &b.context(&chat)?), (chat, c.customer));
             }
+            // the customers are compared in the commit that takes them over
+            let named = |c: &crate::store::Customer| rows.iter().find(|r| {
+                chats.get(&r.customer).is_some_and(|(_, known)| known.user_id == c.user_id)
+            });
+            for (_, c) in chats.values() {
+                let blocked = c.state == crate::store::CustomerState::Blocked;
+                let same = named(c).is_some_and(|r| match r.state {
+                    CustomerState::Active => !blocked,
+                    CustomerState::Blocked => blocked,
+                    _ => false,
+                });
+                if !same { return Err(Error::Illegal("the DAO's customers are not the store's")); }
+            }
             for row in rows {
                 let known = chats.get(&row.customer).filter(|_| row.state != CustomerState::Ended);
                 let mut p = person(tx, &b, &CustomerRow { context: known.map(|(chat, _)| Private::new(chat)), ..row.clone() })?;
                 if let Some((chat, c)) = known {
                     let (name, username) = c.profile.named();
-                    p.contact = Some(Contact {
+                    let told = Contact {
                         reachable: c.state != crate::store::CustomerState::Left, name, username,
                         ..contact(&b, &row.customer, chat, at_ms)
-                    });
+                    };
+                    b::Signed::signed_bytes(&told, &b.rid).map_err(|_| Error::Inconsistent)?;
+                    p.contact = Some(told);
                 }
                 p.save(tx)?;
             }

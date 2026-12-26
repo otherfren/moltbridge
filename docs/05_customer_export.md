@@ -26,7 +26,8 @@ DAO binds by its digest (MoltRepublic `docs/17_bots_and_customers.md`, "Migratio
 | username | without `@`; empty if there is none |
 
 - **Order:** by the bytes of the context, so `1000000007` comes before `99`. A context stands there once.
-- **At most** 1,024 customers, 1,024 bytes of a name, 64 of a username.
+- **At most** 1,024 customers, 1,024 bytes of a name, 64 of a username. A longer name is cut at a character, a
+  username that does not fit is left out.
 - **Why a salt:** the digest stays on the chain for good. Without a salt somebody could try out ids and
   names of a short list against it.
 

@@ -42,25 +42,8 @@ impl Export {
         }
         let mut customers = Vec::with_capacity(rows.len());
         for c in rows {
-            let mut name = c.profile.first_name.expose().to_owned();
-            if let Some(last) = c.profile.last_name.filter(|s| !s.expose().is_empty()) {
-                if !name.is_empty() {
-                    name.push(' ');
-                }
-                name.push_str(last.expose());
-            }
-            if name.len() > 1024 {
-                return Err("export limit: 1024 bytes per name");
-            }
-            let username = c.profile.username.filter(|s| !s.expose().is_empty());
-            if let Some(user) = &username {
-                if user.expose().len() > 64 {
-                    return Err("export limit: 64 bytes per username");
-                }
-                if user.expose().starts_with('@') {
-                    return Err("invalid export username");
-                }
-            }
+            let (name, username) = c.profile.named();
+            let name = name.expose().to_owned();
             let reachable = c.state != CustomerState::Left;
             let state = if reachable { c.state } else { CustomerState::Active };
             customers.push(Exported { context: c.user_id.0.to_string(), state, reachable, name, username });
@@ -129,9 +112,15 @@ mod tests {
         assert_eq!(build(rows.clone()).err(), Some("export limit: 1024 customers"));
         rows.pop();
         assert_eq!(build(rows).expect("at limit").customers.len(), 1024);
-        let long = customer(99, CustomerState::Active, &"é".repeat(512), Some("X"), None);
-        assert_eq!(build(vec![long]).err(), Some("export limit: 1024 bytes per name"));
-        let long = customer(99, CustomerState::Active, "Private", None, Some(&"x".repeat(65)));
-        assert_eq!(build(vec![long]).err(), Some("export limit: 64 bytes per username"));
+    }
+
+    #[test]
+    fn a_name_is_cut_and_a_username_that_cannot_be_one_is_left_out() {
+        let build = |c| Export::build(42, 123, [0; 32], vec![c]).expect("export").customers.remove(0);
+        let long = build(customer(99, CustomerState::Active, &format!("x{}", "é".repeat(512)), Some("X"), Some(&"u".repeat(65))));
+        assert_eq!((long.name, long.username.is_none(), long.context), (format!("x{}", "é".repeat(511)), true, "99".into()));
+        assert_eq!(build(customer(99, CustomerState::Active, "", Some("X"), Some("@x"))).name, "X");
+        let fits = build(customer(99, CustomerState::Active, &"é".repeat(512), None, Some(&"u".repeat(64))));
+        assert_eq!((fits.name.len(), fits.username.map(|u| u.expose().len())), (1024, Some(64)));
     }
 }

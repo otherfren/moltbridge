@@ -211,10 +211,14 @@ async fn a_new_bridge_takes_a_customer_in_and_carries_a_reply_out() {
     for secret in [QUESTION, ANSWER, "InventedSecret", &ANNA.to_string(), "Aurelia", &TOKEN[10..]] {
         assert!(!log.contains(secret), "{secret} in the log:\n{log}");
     }
-    // and after a restart nothing is asked or sent twice
+    // after a restart the bridge goes on, and nothing is asked or sent twice
+    let redeemed = b.dao.calls().iter().filter(|c| **c == Call::Redeem).count();
     let run = b.start("log").await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    b.telegram.message(&b.anna(), "Thank you.");
+    until("second event", || b.dao.heard(&customer()) == 2).await;
     let log = run.stop().await;
     assert_eq!(b.telegram.sent().iter().filter(|s| s.chat_id == ANNA).count(), 1, "{log}");
+    assert_eq!(b.dao.calls().iter().filter(|c| **c == Call::Redeem).count(), redeemed, "{log}");
+    assert_eq!(b.dao.pending(BOT).len(), 1);
     assert!(!b.dao.broken(), "{log}");
 }

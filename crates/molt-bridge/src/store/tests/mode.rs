@@ -33,17 +33,17 @@ async fn switch_is_one_commit_and_nine_stays_nine_until_then() {
     let mut s = p.open();
     assert_eq!(before, Table::ALL.map(|t| raw_get(&s, t)));
     assert!(matches!(s.bridge(), Err(Error::Illegal(_))));
-    let row = bot(&d).await;
+    let named = bot(&d).await;
     s.kill_at(1, false);
-    assert!(catch_unwind(AssertUnwindSafe(|| s.begin_bridge(RID, row, &Private::new(KEY), &[], 0))).is_err_and(|e| e.is::<Killed>()));
+    assert!(catch_unwind(AssertUnwindSafe(|| s.begin_bridge(RID, named, &Private::new(KEY), &[row(CHAT)], 0))).is_err_and(|e| e.is::<Killed>()));
     drop(s);
     let mut s = p.open();
     assert_eq!(before, Table::ALL.map(|t| raw_get(&s, t)));
     assert_eq!(s.db.begin_read().expect("read").list_tables().expect("tables").count(), Table::ALL.len()+4);
     s.customers().expect("still old");
-    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[], 0).expect("switch");
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0).expect("switch");
     counted(&s);
-    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[], 0), Err(Error::Illegal(_))));
+    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0), Err(Error::Illegal(_))));
     drop(s);
     let s = p.open();
     let tx = s.db.begin_read().expect("read");
@@ -60,7 +60,7 @@ async fn switch_is_one_commit_and_nine_stays_nine_until_then() {
 use b::{AdmissionState as A, CustomerState as C, EventResult as E, Signed};
 
 async fn setup(p: &Place) -> (Store, FakeDao) {
-    let mut s = p.create();
+    let mut s = p.bare();
     s.set_bot_name("fiction_bot").expect("name");
     s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
     let d = dao(&s);
@@ -276,7 +276,7 @@ fn told(result: R) -> ReportTold {
 }
 
 fn view() -> ActionView {
-    ActionView {
+    ActionView { machine: None,
         action: RID.into(), bot: BOT.into(), customer: row(CHAT).customer, gen: 1, state: D::Waiting,
         until: Some(9000), stop: None, next: None, parts: None, results: Default::default(),
         contradicted: false, text: Some(Private::new("x".repeat(8193))), files: vec![], answers: vec![], begun: None,
@@ -657,7 +657,7 @@ async fn switch_does_not_strand_unfinished_api_work() {
     let mut s = p.create();
     let d = dao(&s);
     s.commit_batch(2, &[msg(1, TEXT)]).expect("queued");
-    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[], 0), Err(Error::Illegal(_))));
+    assert!(matches!(s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0), Err(Error::Illegal(_))));
     assert_eq!(s.inbox().expect("still queued").len(), 1);
     counted(&s);
 }
@@ -921,7 +921,7 @@ async fn takeover_never_sends_the_missing_part_and_resumes_after_a_firm_result()
         ack(&old);
         old.send_part(&d.action(&id).await.expect("action"), 0, 1201).expect("sending");
         let place = Place::new();
-        let mut s = place.create();
+        let mut s = place.bare();
         s.set_bot_name("fiction_bot").expect("name");
         s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
         d.machine(BOT, KEY, &s.ensure_machine_key().expect("key").public());
@@ -2104,7 +2104,7 @@ async fn a_new_store_begins_in_the_bridge_mode() {
     s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
     let d = dao(&s);
     assert!(s.found_bridge(RID, bot(&d).await, access()).is_err());
-    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[], 0).expect("switch");
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0).expect("switch");
     assert!(s.bridge_access().expect("access").credential.expose() == TOKEN);
 }
 

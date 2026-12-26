@@ -9,6 +9,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut went = false;
 
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
+        self.odd = !self.odd;
+        self.fill(calls);
+        // the look at the replies keeps one poll; a single one goes to each side in turn
+        let keep = u32::from(calls.polls > 1 || self.odd);
 
         // reports first: they are counted apart, and nothing else may keep them back
         for r in due.reports {
@@ -27,10 +31,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
         }
 
+        if self.former { return Ok(went); }
         self.resting.retain(|_, until| *until > now);
         let mut events: Vec<_> = due.events.into_iter().filter(|e| !self.resting.contains_key(&e.customer)).collect();
         while !events.is_empty() {
-            if !self.poll(calls) { break; }
+            if calls.polls <= keep || !self.poll(calls) { break; }
             let batch: Vec<_> = events.drain(..if self.single { 1 } else { events.len() }).collect();
             let ids: Vec<_> = batch.iter().map(|e| (e.customer.clone(), e.id())).collect();
             let mut signed = Vec::new();
@@ -71,7 +76,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 
 
         // admissions and contacts take at most half of the polls left: the look at the replies comes after them
-        let mut share = calls.polls.div_ceil(2);
+        let mut share = calls.polls.saturating_sub(keep).div_ceil(2);
         for r in due.redemptions {
             if self.rests(&r.op, now) { continue; }
             if share == 0 || !self.poll(calls) { break; }

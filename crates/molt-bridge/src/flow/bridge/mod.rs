@@ -14,6 +14,7 @@ use crate::store::{self, Store};
 
 pub use deliver::{Messenger, Sent};
 pub use run::Pace;
+use run::Saved;
 
 /// Seconds before a reply that did not move is looked at again; doubles up to `LOOK_MAX`.
 const LOOK_FIRST: u64 = 2;
@@ -120,6 +121,16 @@ pub struct Rounds<'a, D, M> {
     /// The customers are being read.
     customers: Option<Paging>,
     actions: Paging,
+    /// Replies the list named that were not looked at yet.
+    fresh: std::collections::VecDeque<String>,
+    /// The calls come in by the clock while the loop runs.
+    saved: Option<Saved>,
+    /// Calls the last full look at bot and customers took.
+    sync_cost: u32,
+    /// The DAO names another machine for the bot: this one sends no part and only reports what it did.
+    former: bool,
+    /// Flips every round, so that a single call left goes to each side in turn.
+    odd: bool,
     /// The messenger takes nothing before then.
     messenger_until: u64,
     /// No further call and no further part: the bridge is to stop.
@@ -131,7 +142,8 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
-            looks: HashMap::new(), told: None, customers: None, actions: Paging::default(), messenger_until: 0,
+            looks: HashMap::new(), told: None, customers: None, actions: Paging::default(), fresh: Default::default(), saved: None,
+            sync_cost: 2, former: false, odd: false, messenger_until: 0,
             stopping: Default::default(),
         })
     }
@@ -141,10 +153,16 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         let here = self.store.bridge()?;
         if self.customers.is_none() {
             if !self.poll(calls) { return Ok(None); }
+            self.sync_cost = 1;
             let bots = self.dao.bots().await.map_err(Halt::Dao)?;
             if bots.rid != here.rid { return Err(Halt::OtherDao); }
             self.told = Some(Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min });
             let row = bots.bots.into_iter().find(|r| r.bot == here.row.bot).ok_or(Halt::Dao(b::Error::Refused(No::NotYourBot)))?;
+            self.former = row.pk != self.key.public();
+            if self.former {
+                report(Event::Odd { what: "bot", why: "another machine is named" });
+                return Ok(self.told);
+            }
             soft(self.store.set_bridge(&here.rid, row), "bot", report)?;
             self.customers = Some(Paging::default());
         }
@@ -154,6 +172,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                 self.customers = Some(paging);
                 return Ok(None);
             }
+            self.sync_cost += 1;
             let page = self.dao.customers(&here.row.bot, paging.after.as_deref().unwrap_or_default()).await.map_err(Halt::Dao)?;
             if soft(self.store.take_customers(&page.rows), "customers", report)?.is_some_and(|left| left > 0) {
                 report(Event::Odd { what: "customers", why: "rows not taken" });
@@ -183,11 +202,20 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         }
     }
 
-    fn poll(&self, calls: &mut Calls) -> bool {
+    /// What came in since the last call is counted just before the next one.
+    fn fill(&mut self, calls: &mut Calls) {
+        if let Some(saved) = &mut self.saved {
+            saved.fill(calls, self.told, std::time::Instant::now());
+        }
+    }
+
+    fn poll(&mut self, calls: &mut Calls) -> bool {
+        self.fill(calls);
         !self.stopping.get() && calls.poll()
     }
 
-    fn check(&self, calls: &mut Calls) -> bool {
+    fn check(&mut self, calls: &mut Calls) -> bool {
+        self.fill(calls);
         !self.stopping.get() && calls.check()
     }
 

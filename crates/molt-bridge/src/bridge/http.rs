@@ -161,6 +161,13 @@ struct ViewTold {
     files: Vec<File>,
     answers: Vec<String>,
     begun: MaybeBegun,
+    #[serde(default, deserialize_with = "told")]
+    machine: Option<Option<String>>,
+}
+
+/// A field that is there, `null` included.
+fn told<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -421,7 +428,9 @@ impl Dao for Api {
             });
         }
         let unknown = state == DeliveryState::Unknown;
+        if v.machine.iter().flatten().any(|pk| !is_hex(pk, 64)) { return Err(Error::MaybeSent); }
         Ok(ActionView {
+            machine: v.machine,
             action: v.action, bot: v.bot, customer: v.customer, gen: v.gen, state, until: v.until,
             stop: if unknown { Some(Stop::Unknown) } else { stop(v.stop) },
             next: v.next, parts: v.parts, results, contradicted: v.contradicted,

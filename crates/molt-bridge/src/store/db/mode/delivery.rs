@@ -112,6 +112,7 @@ impl Delivery {
         }
         if let (Some((have, need)), false) = (self.seats, self.ended) { due.seats.push((self.action.clone(), have, need)); }
         if let Some(part) = self.uncertain() { due.uncertain.push((self.action, part)); }
+        due.owed += self.reports.len().saturating_sub(self.next);
         if self.next < self.reports.len() { due.reports.push(self.reports.swap_remove(self.next)); }
     }
 

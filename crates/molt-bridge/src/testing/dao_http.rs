@@ -279,5 +279,6 @@ fn view(v: &ActionView) -> Value {
         "stop": stop(v.stop), "next": v.next, "parts": v.parts, "results": results, "contradicted": v.contradicted,
         "text": open(&v.text), "files": v.files, "answers": v.answers,
         "begun": v.begun.as_ref().map(|b| json!({"machine": b.machine, "at": b.at})),
+        "machine": v.machine.clone().flatten(),
     })
 }

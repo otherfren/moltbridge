@@ -191,7 +191,7 @@ impl Machine {
             "dao": halted,
             "waiting": {
                 "redemptions": redemptions, "contacts": contacts, "customers": customers,
-                "reports": due.reports.len(),
+                "reports": due.owed,
             },
             "stopped": due.stopped.iter().map(|(reply, why)| json!({"reply": reply, "why": why})).collect::<Vec<_>>(),
             "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),

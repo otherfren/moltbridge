@@ -2529,31 +2529,42 @@ async fn switch_check_doctor_unchanged() {
 }
 
 #[tokio::test]
-async fn switch_check_export_limits_and_already_switched() {
+async fn the_switch_takes_a_customer_along_whose_name_is_too_long() {
     use molt_bridge::store::{Customer, CustomerState, Private, Profile, Store, TelegramId};
     let mut b = Bench::new().await;
     b.setup().await;
     let pk = b.good(&["identity"]).await;
-    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
-    let mut c = Customer {
+    let open = |b: &Bench| Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
+    let c = Customer {
         user_id: TelegramId(ANNA), state: CustomerState::Active,
-        profile: Profile { first_name: Private::new("x".repeat(1024)), last_name: Some(Private::new("y")), username: None },
+        profile: Profile {
+            first_name: Private::new(format!("x{}", "é".repeat(512))), last_name: Some(Private::new("y")),
+            username: Some(Private::new("u".repeat(65))),
+        },
     };
+    let store = open(&b);
     store.add_customer(&c).expect("add");
     drop(store);
-    assert!(b.switch_check().await[2]["detail"].as_str().expect("limit").contains("1024 bytes per name"));
-    c.profile.last_name = None;
-    c.profile.username = Some(Private::new("u".repeat(65)));
-    let store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
-    store.update_profile(c.user_id, &c.profile).expect("profile");
-    drop(store);
-    assert!(b.switch_check().await[2]["detail"].as_str().expect("limit").contains("64 bytes per username"));
-    let mut store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("store");
-    store.begin_bridge(&"a".repeat(64), molt_bridge::bridge::BotRow {
+    assert_eq!(b.switch_check().await[2]["result"], "ok");
+    let mut store = open(&b);
+    let bot = || molt_bridge::bridge::BotRow {
         bot: "b".repeat(16), provider: "telegram".into(), account: BOT_ID.to_string(), pk: pk.trim().into(),
         state: molt_bridge::bridge::BotState::On, secret: Some(Private::new("c".repeat(64))), invites: vec![],
-    }, &Private::new("mrk_0123456789abcdef_bridge"), &[], 0).expect("switch");
+    };
+    let key = Private::new("mrk_0123456789abcdef_bridge");
+    // a list of the DAO that lacks a customer of the store is not switched to
+    assert!(store.begin_bridge(&"a".repeat(64), bot(), &key, &[], 0).is_err());
+    let context = molt_bridge::bridge::context_id(&[0xcc; 32], "telegram", &BOT_ID.to_string(), &c.user_id.0.to_string());
+    let row = molt_bridge::bridge::CustomerRow {
+        customer: molt_bridge::bridge::customer_id(&bot().bot, &context), context_id: None, context: None, generation: 1,
+        state: molt_bridge::bridge::CustomerState::Active, held_until: None,
+    };
+    store.begin_bridge(&"a".repeat(64), bot(), &key, std::slice::from_ref(&row), 0).expect("switch");
     drop(store);
+    // the store opens again, with the name cut at a character and no username
+    let told = open(&b).due(0, "").expect("due").contacts.remove(0);
+    assert_eq!((told.customer, told.context.expose().to_owned()), (row.customer, ANNA.to_string()));
+    assert_eq!((told.name.expose().to_owned(), told.username.is_none()), (format!("x{}", "é".repeat(511)), true));
     assert_eq!(b.switch_check().await[0]["detail"], "already switched");
 }
 
