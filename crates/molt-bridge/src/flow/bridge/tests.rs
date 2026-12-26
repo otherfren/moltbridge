@@ -253,7 +253,7 @@ async fn a_reply_an_earlier_machine_called_ended_waits_for_a_person() {
 }
 
 #[tokio::test]
-async fn a_reply_not_begun_that_an_earlier_machine_called_ended_ends_on_the_operators_word() {
+async fn a_reply_not_begun_that_an_earlier_machine_called_ended_is_shown_and_never_ended_from_here() {
     let w = World::new().await;
     let mut r = w.rounds();
     w.admitted(&mut r, 0).await;
@@ -264,7 +264,6 @@ async fn a_reply_not_begun_that_an_earlier_machine_called_ended_ends_on_the_oper
         w.turn(&mut r).await;
         w.pass(600);
     }
-    // never by itself
     assert!(w.out.count() == 0 && w.store.deliveries().expect("rows").is_empty() && w.calls(Call::Report) == reports);
     let due = w.store.due(w.now.get(), "").expect("due");
     assert!(due.reports.is_empty() && due.stopped == [(id.clone(), "said_ended".to_string())]);
@@ -274,29 +273,19 @@ async fn a_reply_not_begun_that_an_earlier_machine_called_ended_ends_on_the_oper
     w.pass(600);
     w.turn(&mut r).await;
     assert_eq!(w.calls(Call::Action), looks);
-
-    w.store.drop_delivery(&id).expect("settled");
-    assert!(w.store.drop_delivery(&id).is_err());
-    let due = w.store.due(w.now.get(), "").expect("due");
-    assert!(due.stopped.is_empty() && due.owed == 1 && matches!(due.reports[0].step, b::Step::Cancelled));
-    // the DAO takes nothing for now: the word stays and is said again
-    w.dao.fault_at(Call::Report, b::Error::Refused(No::NotSynced));
-    let mut calls = Calls { polls: 100, checks: 100 };
-    let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
-    assert!(w.calls(Call::Report) == reports + 1 && w.store.due(w.now.get(), "").expect("due").owed == 1);
-    assert_eq!(w.state(&id).await, D::Uncertain);
-    w.dao.no_fault();
+    // the operator's word, told by hand, ends it; the next whole list forgets it
+    let report = w.store.said_ended_report(&id).expect("report").expect("shown");
+    let key = w.store.ensure_machine_key().expect("key");
+    let sig = b::Signed::sign(&report, &w.store.bridge().expect("bridge").rid, &key).expect("sign");
+    w.dao.report(ByMachine { sig, pk: key.public(), said: report }).await.expect("stored");
+    assert_eq!(w.state(&id).await, D::Cancelled);
     w.pass(600);
     w.turn(&mut r).await;
-    assert_eq!(w.calls(Call::Report), reports + 2);
-    assert_eq!(w.state(&id).await, D::Cancelled);
-    let due = w.store.due(w.now.get(), "").expect("due");
-    assert!(due.owed == 0 && due.stopped.is_empty() && w.out.count() == 0 && !w.dao.broken());
-    w.store.check_records().expect("valid");
+    assert!(w.store.due(w.now.get(), "").expect("due").stopped.is_empty() && !w.dao.broken());
 }
 
 #[tokio::test]
-async fn a_doubt_goes_only_with_a_whole_list_that_does_not_name_it() {
+async fn a_reply_shown_goes_only_with_a_whole_list_that_does_not_name_it() {
     let w = World::new().await;
     let mut r = w.rounds();
     w.admitted(&mut r, 0).await;
@@ -304,46 +293,38 @@ async fn a_doubt_goes_only_with_a_whole_list_that_does_not_name_it() {
     w.says(0, "Where is my parcel?");
     w.says(1, "And mine?");
     w.turn(&mut r).await;
-    // the list goes by customer: the doubt stands on its third page
-    let (many, one) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+    // the list goes by customer: one stands on its first page, one on its third
+    let (first, many) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+    let early = w.dao.reply(&customer(first), "Yours.", w.now.get() + 50_000);
+    w.dao.said_ended(&early);
     for _ in 0..2 * b::PAGE_MAX {
         w.dao.reply(&customer(many), "On its way.", w.now.get() + 50_000);
     }
-    let id = w.dao.reply(&customer(one), "Yours too.", w.now.get() + 50_000);
-    w.dao.said_ended(&id);
     w.pass(600);
-    let kept = || w.store.doubts().expect("doubts").contains(&id);
+    let kept = || w.store.said_ended_known().contains(&early);
     for _ in 0..400 {
         if kept() { break; }
         let mut calls = Calls { polls: 100, checks: 1000 };
         r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
     }
     assert!(kept());
-    // the pages before it, and a list that breaks off, leave it
-    w.pass(600);
-    let pages = w.calls(Call::Actions);
-    for _ in 0..2 {
-        let mut calls = Calls { polls: 1, checks: 0 };
-        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
-        assert!(kept());
+    // every page of a whole list, and a list that breaks off, leave it
+    for broken in [false, true] {
+        w.pass(600);
+        let pages = w.calls(Call::Actions);
+        for page in 0..3 {
+            if broken && page == 2 { w.dao.fault_at(Call::Actions, b::Error::MaybeSent); }
+            let mut calls = Calls { polls: 1, checks: 0 };
+            let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
+            assert!(kept());
+        }
+        w.dao.no_fault();
+        assert_eq!(w.calls(Call::Actions) - pages, 3);
     }
-    assert_eq!(w.calls(Call::Actions) - pages, 2);
-    w.dao.fault_at(Call::Actions, b::Error::MaybeSent);
-    let mut calls = Calls { polls: 1, checks: 0 };
-    let _ = r.round(w.now.get(), &mut calls, &mut |_| {}).await;
-    w.dao.no_fault();
-    // and the whole list names it
-    w.pass(600);
-    let pages = w.calls(Call::Actions);
-    for _ in 0..3 {
-        let mut calls = Calls { polls: 1, checks: 0 };
-        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
-    }
-    assert!(w.calls(Call::Actions) - pages == 3 && kept());
 }
 
 #[tokio::test]
-async fn a_doubt_the_dao_ended_itself_is_forgotten() {
+async fn a_reply_shown_that_the_dao_ended_itself_is_forgotten() {
     let w = World::new().await;
     let mut r = w.rounds();
     w.admitted(&mut r, 0).await;
@@ -357,7 +338,7 @@ async fn a_doubt_the_dao_ended_itself_is_forgotten() {
     w.pass(600);
     w.turn(&mut r).await;
     assert!(w.store.due(w.now.get(), "").expect("due").stopped.is_empty());
-    assert!(w.store.drop_delivery(&id).is_err());
+    assert!(w.store.said_ended_report(&id).expect("unknown").is_none());
 }
 
 #[tokio::test]

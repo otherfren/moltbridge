@@ -253,7 +253,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 return Err(Halt::Dao(e));
             }
         };
-        let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).chain(self.store.doubts()?).collect();
+        let known: HashSet<_> = self.store.deliveries()?.into_iter().map(|d| d.action).chain(self.store.said_ended_known()).collect();
         for r in page.rows {
             if matches!((r.state, r.stop), (S::Waiting, None) | (S::Begun | S::Uncertain, _))
                 && !known.contains(&r.action) && !self.fresh.contains(&r.action)
@@ -268,7 +268,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             // what the whole list no longer names waits for no look
             if whole {
                 self.fresh.retain(|action| self.listed.contains(action));
-                self.store.doubts_listed(&self.listed)?;
+                self.store.said_ended_listed(&self.listed);
             }
             self.listed.clear();
             self.actions = Paging::default();
@@ -318,10 +318,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         };
         if self.other_machine(&v, report) { return Ok(false); }
         if Store::said_ended(&v) {
-            // an earlier machine called it ended: it waits for the operator's word
-            if soft(self.store.doubt(&v), "action", report)?.is_some() {
-                report(Event::Odd { what: "action", why: "an earlier machine said it ended" });
-            }
+            // an earlier machine called it ended: shown to the operator, whose word alone ends it
+            self.store.said_ended_seen(&v);
+            report(Event::Odd { what: "action", why: "an earlier machine said it ended" });
             self.looked(&v.action, false, now);
             return Ok(false);
         }

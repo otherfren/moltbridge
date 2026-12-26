@@ -193,7 +193,11 @@ impl Machine {
                 };
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
-            Request::Settle { answer } => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+            Request::Settle { answer } => match self.store.said_ended_report(&answer) {
+                Ok(Some(report)) => return self.end(report).await,
+                Ok(None) => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+                Err(e) => Err(e),
+            },
             Request::SwitchCheck { .. } => {
                 let checks = json!([{"check": "store", "result": "failed", "detail": "already switched"}]);
                 return json!({"ok": false, "operator": true, "checks": checks});
@@ -208,6 +212,29 @@ impl Machine {
             }
             Err(store::Error::Illegal(why)) => json!({"ok": false, "operator": true, "error": format!("not possible: {why}")}),
             Err(e) => json!({"ok": false, "error": e.to_string(), "operator": e.is_lasting()}),
+        }
+    }
+
+    /// The operator's end of a reply with no delivery here: told once, now. Nothing is kept; a failure is tried again by hand.
+    async fn end(&self, report: bridge::Report) -> Value {
+        use bridge::{Dao, ReportResult, Signed};
+        let failed = |why: String| json!({"ok": false, "operator": true, "error": why});
+        let signed = self.store.bridge().map_err(|e| e.to_string()).and_then(|b| {
+            let key = self.store.ensure_machine_key().map_err(|e| e.to_string())?;
+            let sig = report.sign(&b.rid, &key).map_err(String::from)?;
+            Ok(bridge::ByMachine { sig, pk: key.public(), said: report.clone() })
+        });
+        let signed = match signed {
+            Ok(signed) => signed,
+            Err(why) => return failed(why),
+        };
+        match self.dao.report(signed).await {
+            Ok(told) if told.result != ReportResult::Unknown => {
+                self.store.said_ended_told(&report.action);
+                json!({"ok": true, "done": "Ended."})
+            }
+            Ok(_) => failed("The DAO did not store it - try again.".into()),
+            Err(error) => failed(format!("Not ended - try again. DAO: {error}")),
         }
     }
 

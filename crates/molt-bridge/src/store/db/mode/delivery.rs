@@ -97,8 +97,6 @@ fn lasting(stop: Option<Stop>) -> bool {
     matches!(stop, Some(Stop::Displaced | Stop::GenerationOver))
 }
 
-const DOUBTS_MAX: usize = 4096;
-
 /// An earlier machine said it ended, and the beginning that counts is not that machine's.
 fn said_ended(v: &ActionView) -> bool {
     v.state == D::Uncertain && v.stop == Some(Stop::Uncertain) && v.next.is_none()
@@ -248,22 +246,11 @@ impl Delivery {
     }
 }
 
-impl Bridge {
-    /// The place of the doubt whose end `report` is.
-    fn doubt_told(&self, report: &Report) -> Result<Option<usize>> {
-        let Some(i) = self.doubts.iter().position(|d| d.action == report.action) else { return Ok(None) };
-        let same = self.doubts[i].report.as_ref().map(|r| r.signed_bytes(&self.rid)).transpose().map_err(|_| ORDER)?
-            == Some(report.signed_bytes(&self.rid).map_err(|_| ORDER)?);
-        if same { Ok(Some(i)) } else { Err(ORDER) }
-    }
-}
-
 impl Store {
     pub fn begin_delivery(&self, v: &ActionView, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             if v.bot != b.row.bot || decode::<32>(&v.action).is_none() || !v.files.is_empty()
                 || tx.get::<Delivery>(Table::Deliveries, v.action.as_bytes())?.is_some()
-                || b.doubts.iter().any(|d| d.action == v.action)
             {
                 return Err(ORDER);
             }
@@ -304,11 +291,9 @@ impl Store {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark });
             }
-            // while a reply waits for the operator no other of the customer begins, whatever this node knows
-            if !over && (b.doubts.iter().any(|other| other.customer == v.customer)
-                || tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
-                    && (other.stopped.is_some() || (v.parts.is_none()
-                        && other.head().is_some_and(|r| matches!(r.step, Step::Begun { .. }))))))
+            if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
+                && (other.stopped.is_some() || (v.parts.is_none()
+                    && other.head().is_some_and(|r| matches!(r.step, Step::Begun { .. })))))
             {
                 return Err(ORDER);
             }
@@ -513,50 +498,43 @@ impl Store {
         })
     }
 
-    /// A reply with no delivery here that an earlier machine called ended: kept for the operator, with no text and no part.
-    pub fn doubt(&self, v: &ActionView) -> Result<()> {
-        self.change_bridge(|tx, b| {
-            if v.bot != b.row.bot || decode::<32>(&v.action).is_none() || decode::<8>(&v.customer).is_none()
-                || !said_ended(v) || tx.get::<Delivery>(Table::Deliveries, v.action.as_bytes())?.is_some()
-            {
-                return Err(ORDER);
-            }
-            if b.doubts.iter().any(|d| d.action == v.action) { return Ok(()); }
-            if b.doubts.len() >= DOUBTS_MAX { return Err(ORDER); }
-            b.doubts.push(Doubt { action: v.action.clone(), customer: v.customer.clone(), report: None, since: None });
-            tx.put(Table::Bridge, ID, b)
-        })
-    }
-
-    /// Whether `v` is such a view: `doubt` keeps it where no delivery is here.
+    /// Whether an earlier machine called the reply of `v` ended: no leave to send, begin or end.
     pub fn said_ended(v: &ActionView) -> bool {
         said_ended(v)
     }
 
-    pub fn doubts(&self) -> Result<Vec<String>> {
-        Ok(self.bridge()?.doubts.into_iter().map(|d| d.action).collect())
+    /// Such a reply with no delivery here is shown to the operator while this run's lists name it. Nothing is kept.
+    pub fn said_ended_seen(&self, v: &ActionView) {
+        self.said().insert(v.action.clone(), v.customer.clone());
     }
 
-    /// What the DAO's whole list no longer names has ended there.
-    pub fn doubts_listed(&self, listed: &std::collections::HashSet<String>) -> Result<()> {
-        self.change_bridge(|tx, b| {
-            let before = b.doubts.len();
-            // the operator's word waits for the DAO's answer, whatever this node lists
-            b.doubts.retain(|d| d.report.is_some() || listed.contains(&d.action));
-            if b.doubts.len() == before { return Ok(()); }
-            tx.put(Table::Bridge, ID, b)
-        })
+    pub fn said_ended_known(&self) -> Vec<String> {
+        self.said().keys().cloned().collect()
+    }
+
+    pub fn said_ended_listed(&self, listed: &std::collections::HashSet<String>) {
+        self.said().retain(|action, _| listed.contains(action));
+    }
+
+    /// The operator's end of one of them, for the DAO; `None` where the last list did not name it so.
+    pub fn said_ended_report(&self, action: &str) -> Result<Option<Report>> {
+        if !self.said().contains_key(action) { return Ok(None); }
+        let b = self.bridge()?;
+        let r = Report { bot: b.row.bot.clone(), action: action.into(), step: Step::Cancelled, at: crate::store::unix_now().max(0) as u64 };
+        r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
+        Ok(Some(r))
+    }
+
+    pub fn said_ended_told(&self, action: &str) {
+        self.said().remove(action);
+    }
+
+    fn said(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn drop_delivery(&self, action: &str) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if let Some(i) = b.doubts.iter().position(|d| d.action == action) {
-                if b.doubts[i].report.is_some() { return Err(ORDER); }
-                let r = Report { bot: b.row.bot.clone(), action: action.into(), step: Step::Cancelled, at: crate::store::unix_now().max(0) as u64 };
-                r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
-                b.doubts[i].report = Some(r);
-                return tx.put(Table::Bridge, ID, b);
-            }
             let mut d = Delivery::load(tx, action)?;
             // nothing this machine says of it is heard
             if d.stopped.as_deref() == Some("not_heard") { return tx.remove(Table::Deliveries, d.action.as_bytes()); }
@@ -572,10 +550,6 @@ impl Store {
     /// The DAO takes this reply's reports from the bot's present machine only: it stops for the operator.
     pub fn report_unheard(&self, report: &Report) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if let Some(i) = b.doubt_told(report)? {
-                b.doubts.remove(i);
-                return tx.put(Table::Bridge, ID, b);
-            }
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             if d.closing { return tx.remove(Table::Deliveries, d.action.as_bytes()); }
@@ -587,19 +561,6 @@ impl Store {
 
     pub fn report_refused(&self, report: &Report, refusal: &No, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
-            if let Some(i) = b.doubt_told(report)? {
-                // a word the DAO will never take is not said again; a node that is behind has an hour, as for every report
-                let behind = matches!(refusal, No::NotFound | No::NotBegun | No::PartBefore { .. });
-                let never = matches!(refusal, No::Conflict | No::Malformed { .. } | No::Stopped { .. } | No::BadRequest
-                    | No::TooLarge) || (behind && now.saturating_sub(*b.doubts[i].since.get_or_insert(now)) >= 3600);
-                if never {
-                    b.doubts.remove(i);
-                } else if !behind && b.doubts[i].since.take().is_none() {
-                    return Ok(false);
-                }
-                tx.put(Table::Bridge, ID, b)?;
-                return Ok(never);
-            }
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             if d.closing {
@@ -686,12 +647,6 @@ impl Store {
     /// Whether the row went.
     pub fn report_answer(&self, report: &Report, told: ReportTold, at: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
-            if let Some(i) = b.doubt_told(report)? {
-                if told.result == ReportResult::Unknown { return Ok(false); }
-                b.doubts.remove(i);
-                tx.put(Table::Bridge, ID, b)?;
-                return Ok(true);
-            }
             let mut d = Delivery::load(tx, &report.action)?;
             d.check_head(b, report)?;
             // a word of tomorrow: not stored yet, asked again
@@ -751,10 +706,6 @@ impl Store {
 
     pub(in crate::store::db) fn interrupted_deliveries(&self) -> Result<()> {
         self.change_bridge(|tx, b| {
-            // the hour of a node that is behind counts while the bridge runs
-            if b.doubts.iter_mut().filter_map(|d| d.since.take()).count() > 0 {
-                tx.put(Table::Bridge, ID, b)?;
-            }
             for mut d in tx.all::<Delivery>(Table::Deliveries)? {
                 let reset = d.since.take().is_some();
                 if let Some(i) = d.parts.iter().position(|p| p.mark == Mark::Sending) {

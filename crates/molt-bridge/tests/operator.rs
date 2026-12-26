@@ -2896,6 +2896,32 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
         assert!(start.elapsed() < Duration::from_secs(60), "not done:\n{}", run.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // a reply an earlier machine called ended: shown to the operator, and ended on their word alone
+    use molt_bridge::bridge::{BridgeRefusal, Error};
+    b.telegram.message(&b.anna(), QUESTION);
+    until("second event", || dao.heard(&id(ANNA)) == 2).await;
+    let doubted = dao.reply(&id(ANNA), ANSWER, now + 5000);
+    dao.said_ended(&doubted);
+    dao.advance(600);
+    let line = format!("{doubted} said ended - customer {}", id(ANNA));
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains(&line) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let reports = dao.calls().iter().filter(|c| **c == Call::Report).count();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(dao.calls().iter().filter(|c| **c == Call::Report).count(), reports);
+    assert_eq!(dao.action(&doubted).await.expect("action").state, DeliveryState::Uncertain);
+    // a word the DAO does not take is tried again by hand
+    dao.fault_at(Call::Report, Error::Refused(BridgeRefusal::NotSynced));
+    b.bad(&["settle", &doubted], 2, "Not ended - try again.").await;
+    assert!(b.good(&["status"]).await.contains(&line));
+    dao.no_fault();
+    assert!(b.good(&["settle", &doubted]).await.contains("Ended."));
+    assert_eq!(dao.action(&doubted).await.expect("action").state, DeliveryState::Cancelled);
+    assert!(!b.good(&["status"]).await.contains(&line));
+    assert_eq!(b.telegram.sent().iter().filter(|s| s.chat_id == ANNA && s.text == ANSWER).count(), 1);
     let log = run.log();
     run.stop().await;
     assert_eq!(dao.calls().iter().filter(|c| **c == Call::Contact).count(), 1, "{log}");

@@ -2174,66 +2174,14 @@ async fn a_first_part_that_surely_did_not_leave_is_still_bound_by_the_time() {
 }
 
 #[tokio::test]
-async fn a_doubt_and_the_operators_end_of_it_outlast_a_restart() {
-    let p = Place::new();
-    let (s, _) = setup(&p).await;
-    let doubt = || ActionView { state: D::Uncertain, stop: Some(Stop::Uncertain), text: None, ..view() };
-    // only a reply not begun that the DAO left to a person
-    assert!(s.doubt(&view()).is_err());
-    s.doubt(&doubt()).expect("kept");
-    s.doubt(&doubt()).expect("once");
-    drop(s);
-    let s = p.open();
-    let d = due(&s);
-    assert!(d.reports.is_empty() && d.stopped == [(RID.to_string(), "said_ended".to_string())]);
-    s.drop_delivery(RID).expect("ended");
-    drop(s);
-    let s = p.open();
-    let d = due(&s);
-    assert!(d.stopped.is_empty() && d.owed == 1 && matches!(d.reports[0].step, Step::Cancelled));
-    s.check_records().expect("valid");
-    // a refusal for now keeps the word, as does a list that does not name the reply
-    assert!(!s.report_refused(&d.reports[0], &No::NotSynced, 30).expect("kept"));
-    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 30).expect("behind"));
-    s.doubts_listed(&Default::default()).expect("list of a node behind");
-    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 3629).expect("behind"));
-    assert_eq!(due(&s).owed, 1);
-    s.check_records().expect("valid");
-    // the time the bridge stood still is not the node's
-    drop(s);
-    let s = p.open();
-    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 3630).expect("behind"));
-    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 7229).expect("behind"));
-    assert!(s.report_refused(&d.reports[0], &No::NotFound, 7230).expect("gone"));
-    assert!(s.doubts().expect("doubts").is_empty());
-    s.doubt(&doubt()).expect("again");
-    s.drop_delivery(RID).expect("ended");
-    let d = due(&s);
-    assert!(!s.report_refused(&d.reports[0], &No::NotFound, 30).expect("behind"));
-    // a node that never comes to know it ends the word after an hour, a refusal for good at once
-    assert!(s.report_refused(&d.reports[0], &No::NotFound, 3630).expect("gone"));
-    assert!(due(&s).owed == 0 && s.doubts().expect("doubts").is_empty());
-    s.doubt(&doubt()).expect("again");
-    s.drop_delivery(RID).expect("ended");
-    assert!(s.report_refused(&due(&s).reports[0], &No::Stopped { stop: Stop::Ended }, 30).expect("gone"));
-    assert!(s.doubts().expect("doubts").is_empty());
-    // what a former machine says of it is not heard: the word goes
-    s.doubt(&doubt()).expect("again");
-    s.drop_delivery(RID).expect("ended");
-    s.report_unheard(&due(&s).reports[0]).expect("unheard");
-    assert!(due(&s).owed == 0 && s.doubts().expect("doubts").is_empty());
-    // one begun elsewhere is kept the same way
-    s.doubt(&ActionView { parts: Some(vec!["7".repeat(64)]), ..doubt() }).expect("begun");
-    assert_eq!(due(&s).stopped.len(), 1);
-}
-
-#[tokio::test]
 async fn a_beginning_refused_as_uncertain_leaves_the_reply_to_the_operator() {
     let p = Place::new();
     let (s, _, _, id) = reply(&p, 1).await;
     assert!(s.report_refused(&head(&s), &No::Stopped { stop: Stop::Uncertain }, 1300).expect("refused"));
     let d = due(&s);
     assert!(d.reports.is_empty() && d.stopped == [(id.clone(), "said_ended".to_string())]);
+    // the delivery stays, and is no reply without one
+    assert!(s.deliveries().expect("rows").len() == 1 && d.doubts.is_empty() && s.said_ended_known().is_empty());
     s.check_records().expect("valid");
     s.drop_delivery(&id).expect("ended");
     let d = due(&s);
@@ -2242,25 +2190,61 @@ async fn a_beginning_refused_as_uncertain_leaves_the_reply_to_the_operator() {
 }
 
 #[tokio::test]
-async fn a_reply_that_waits_for_the_operator_holds_the_customers_later_ones() {
+async fn a_second_settle_sends_nothing_and_its_word_is_told_like_any_report() {
     let p = Place::new();
-    let (s, a, _, id) = reply(&p, 1).await;
+    let (s, a, _, id) = reply(&p, 8193).await;
+    assert!(s.report_refused(&head(&s), &No::Stopped { stop: Stop::Uncertain }, 1300).expect("refused"));
+    s.drop_delivery(&id).expect("first word");
+    let first = head(&s);
+    // a node that does not know the reply for an hour: the row waits for the operator again
+    assert!(!s.report_refused(&first, &No::NotFound, 2000).expect("behind"));
+    s.report_refused(&first, &No::NotFound, 5600).expect("stopped");
+    assert_eq!(due(&s).stopped, [(id.clone(), "not_found".to_string())]);
+    s.drop_delivery(&id).expect("second word");
+    // nothing of it can leave for the customer
+    let v = a.action(&id).await.expect("waiting");
+    assert!(s.send_part(&v, 0, 5601).is_err());
+    assert!(s.deliveries().expect("rows").iter().all(|d| d.idle || d.next.is_none()));
+    // and the word is owed to the DAO as every report is
+    let d = due(&s);
+    assert!(d.stopped.is_empty() && d.owed == 1 && matches!(d.reports[0].step, Step::Cancelled));
     tell(&s, &a).await;
-    let v = a.action(&id).await.expect("begun");
-    let other = "e".repeat(64);
-    let doubt = ActionView { action: other.clone(), state: D::Uncertain, stop: Some(Stop::Uncertain), text: None, ..view() };
-    s.doubt(&doubt).expect("kept");
-    // no other begins, whatever the node asked knows; the one under way goes on
-    assert!(s.begin_delivery(&ActionView { action: "f".repeat(64), ..view() }, 1301).is_err());
-    s.send_part(&v, 0, 1301).expect("goes on");
-    // a record and a delivery of one reply never stand together, also where the customer's others do not count
-    let over = || ActionView {
-        action: other.clone(), state: D::Begun, stop: Some(Stop::Displaced), text: None, parts: Some(vec!["7".repeat(64)]),
-        next: Some(0), until: None, ..view()
-    };
-    assert!(s.begin_delivery(&over(), 1301).is_err());
-    s.doubts_listed(&Default::default()).expect("ended at the DAO");
-    s.begin_delivery(&over(), 1301).expect("taken to be ended");
+    assert_eq!(a.action(&id).await.expect("ended").state, D::Cancelled);
+    assert!(due(&s).reports.is_empty() && !a.broken());
+}
+
+#[tokio::test]
+async fn a_reply_shown_to_the_operator_is_kept_nowhere() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let doubt = |parts| ActionView { state: D::Uncertain, stop: Some(Stop::Uncertain), text: None, parts, ..view() };
+    // begun elsewhere or not; not an ordinary view, and not a part in doubt
+    assert!(Store::said_ended(&doubt(None)) && Store::said_ended(&doubt(Some(vec!["7".repeat(64)]))));
+    assert!(!Store::said_ended(&view()));
+    let mut part = doubt(Some(vec!["7".repeat(64)]));
+    part.results.insert(0, b::PartResult::Uncertain { reason: Private::new("") });
+    assert!(!Store::said_ended(&part));
+    assert!(s.said_ended_report(RID).expect("unknown").is_none());
+    s.said_ended_seen(&doubt(None));
+    let d = due(&s);
+    assert!(d.reports.is_empty() && d.owed == 0 && d.stopped == [(RID.to_string(), "said_ended".to_string())]);
+    assert_eq!(d.doubts, [(RID.to_string(), view().customer)]);
+    let r = s.said_ended_report(RID).expect("report").expect("known");
+    assert!(r.action == RID && matches!(r.step, Step::Cancelled));
+    // asking for the report tells nothing and keeps nothing
+    assert!(due(&s).reports.is_empty() && s.drop_delivery(RID).is_err());
+    s.check_records().expect("valid");
+    drop(s);
+    let s = p.open();
+    assert!(due(&s).stopped.is_empty() && s.said_ended_report(RID).expect("unknown").is_none());
+    s.said_ended_seen(&doubt(None));
+    s.said_ended_listed(&[RID.to_string()].into_iter().collect());
+    assert_eq!(s.said_ended_known(), [RID.to_string()]);
+    s.said_ended_listed(&Default::default());
+    assert!(s.said_ended_known().is_empty());
+    s.said_ended_seen(&doubt(None));
+    s.said_ended_told(RID);
+    assert!(due(&s).stopped.is_empty());
 }
 
 #[tokio::test]

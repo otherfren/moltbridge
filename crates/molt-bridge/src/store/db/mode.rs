@@ -44,20 +44,6 @@ pub struct Bridge {
     /// The id of the API key of that mode: the DAO's members revoke it.
     #[serde(default)]
     pub old_key: Option<String>,
-    /// Replies not begun that an earlier machine called ended: a person ends them.
-    #[serde(default)]
-    doubts: Vec<Doubt>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Doubt {
-    action: String,
-    customer: String,
-    /// The operator's end of it, until the DAO has it.
-    report: Option<Report>,
-    /// Since when a node has not known it.
-    #[serde(default)]
-    since: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +95,7 @@ pub struct Due {
     /// All reports the DAO has not stored, of which `reports` holds the next of each reply.
     pub owed: usize,
     pub stopped: Vec<(String, String)>,
-    /// Of `stopped`, those with no delivery here: action and customer.
+    /// Of `stopped`, those with no delivery here, as the DAO's list of this run named them: action and customer.
     pub doubts: Vec<(String, String)>,
     pub uncertain: Vec<(String, u32)>,
     /// Begun replies that wait for seats: action, have, need.
@@ -135,14 +121,6 @@ impl Bridge {
             && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
-            })
-            && self.doubts.iter().enumerate().all(|(i, d)| {
-                decode::<32>(&d.action).is_some() && decode::<8>(&d.customer).is_some()
-                    && self.doubts[..i].iter().all(|other| other.action != d.action)
-                    && (d.report.is_some() || d.since.is_none())
-                    && d.report.as_ref().is_none_or(|r| {
-                        r.bot == self.row.bot && r.action == d.action && matches!(r.step, crate::bridge::Step::Cancelled)
-                    })
             })
     }
 
@@ -180,7 +158,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, doubts: Vec::new() };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -213,7 +191,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, doubts: Vec::new() };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -242,7 +220,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, doubts: Vec::new() };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -386,7 +364,7 @@ impl Store {
         self.change_bridge(|tx, old| {
             let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
-                old_key: old.old_key.clone(), doubts: old.doubts.clone(),
+                old_key: old.old_key.clone(),
             };
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
@@ -444,17 +422,9 @@ impl Store {
         let s = &self.sealer;
         let b: Bridge = get(&tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
         let mut due = Due { conflicts: b.conflicts, ..Due::default() };
-        for d in b.doubts.iter().cloned() {
-            match d.report {
-                Some(r) => {
-                    due.owed += 1;
-                    due.reports.push(r);
-                }
-                None => {
-                    due.stopped.push((d.action.clone(), "said_ended".into()));
-                    due.doubts.push((d.action, d.customer));
-                }
-            }
+        for (action, customer) in self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            due.stopped.push((action.clone(), "said_ended".into()));
+            due.doubts.push((action.clone(), customer.clone()));
         }
         each(&tx, s, Table::Deliveries, |d: Delivery, _| {
             d.due(&mut due);
@@ -566,9 +536,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         Ok(())
     })?;
     each(tx, s, Table::Deliveries, |d: Delivery, key| {
-        if key != s.record_key(Table::Deliveries, d.action.as_bytes()) || !d.valid(&b)
-            || b.doubts.iter().any(|doubt| doubt.action == d.action)
-        {
+        if key != s.record_key(Table::Deliveries, d.action.as_bytes()) || !d.valid(&b) {
             return Err(Error::Inconsistent);
         }
         Ok(())
