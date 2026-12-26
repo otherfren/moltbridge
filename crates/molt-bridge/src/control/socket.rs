@@ -195,6 +195,23 @@ mod tests {
     use crate::control::FAILED;
 
     #[test]
+    fn largest_export_fits_the_socket() {
+        use crate::bridge::export::Export;
+        use crate::store::{Customer, CustomerState, Private, Profile, TelegramId};
+
+        let customers = (0..1024).map(|i| Customer {
+            user_id: TelegramId(i64::MIN + i), state: CustomerState::Blocked,
+            profile: Profile {
+                first_name: Private::new("\0".repeat(1024)), last_name: None,
+                username: Some(Private::new("\0".repeat(64))),
+            },
+        }).collect();
+        let list = Export::build(i64::MAX, i64::MAX, [0; 32], customers).expect("largest list");
+        let reply = json!({"ok": true, "list": list});
+        assert!(format!("{reply}\n").len() as u64 <= REPLY_MAX);
+    }
+
+    #[test]
     fn even_a_plain_invite_sends_the_field_an_old_bridge_refuses() {
         let old = json!({"command": "invite", "seconds": 3600});
         let request: Request = serde_json::from_value(old).expect("old invite");

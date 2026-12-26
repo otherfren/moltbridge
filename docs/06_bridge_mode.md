@@ -9,7 +9,7 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | | | |
 |---|---|---|
 | M1 | Machine key, `identity`, ids and signed bytes | built |
-| M2 | `export` | |
+| M2 | `export` | built |
 | M3 | The DAO's bridge calls behind one trait, and a simulated DAO for tests | the JSON of the calls comes with MoltRepublic B4 |
 | M4 | Store for the bridge mode | |
 | M5 | `switch --check` | |

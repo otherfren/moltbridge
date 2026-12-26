@@ -26,6 +26,7 @@ use super::records::{
     IntakeOp, IntakeResult, IntakeStep, Invite, NewAnswer, NewMessage, Outcome, OutboxRecord, PartMark, Profile,
     Redeemed, RequestRecord, Seen, StoredBody, Version, WaitingCap,
 };
+use super::operator::{ExportNote, EXPORTED};
 use super::seal::{invite_code, invite_id, load_key_file, IdempotencyKey, Private, Sealer, Table, TelegramId};
 use super::{Error, Result};
 use index::Totals;
@@ -325,6 +326,9 @@ impl Store {
         let key = self.sealer.record_key(Table::Invites, code.expose().as_bytes());
         let id = invite_id(&key)?;
         self.write(|tx| {
+            if tx.get::<ExportNote>(Table::Meta, EXPORTED)?.is_some() {
+                return Err(Error::Export(super::ADMISSION_STOPPED));
+            }
             tx.retain::<Invite>(Table::Invites, |i| now < i.expires_at)?;
             tx.put(Table::Invites, code.expose().as_bytes(), &Invite { expires_at })
         })?;
@@ -950,6 +954,9 @@ impl Tx<'_> {
 
     /// See `Store::redeem_invite`.
     fn redeem(&self, code: &str, now: i64, user_id: TelegramId, profile: &Profile) -> Result<Redeemed> {
+        if self.get::<ExportNote>(Table::Meta, EXPORTED)?.is_some() {
+            return Ok(Redeemed::Invalid);
+        }
         let id = user_id.0.to_le_bytes();
         match self.get::<Invite>(Table::Invites, code.as_bytes())? {
             Some(i) if now < i.expires_at => {}

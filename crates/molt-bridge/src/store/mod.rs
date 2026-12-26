@@ -24,6 +24,8 @@ pub use records::{
 pub(crate) use seal::{check_private, hex};
 pub use seal::{create_key_file, IdempotencyKey, Private, TelegramId};
 
+pub(crate) const ADMISSION_STOPPED: &str = "Admission stopped - use export --undo to resume.";
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// No variant carries record content.
@@ -35,6 +37,8 @@ pub enum Error {
     Db(Box<redb::Error>),
     #[error("{0}")]
     Backup(&'static str),
+    #[error("{0}")]
+    Export(&'static str),
     #[error("no randomness from the system")]
     Random,
     #[error("key file refused: {0}")]
@@ -79,7 +83,7 @@ impl Error {
                 redb::Error::Corrupted(_) | redb::Error::UpgradeRequired(_) | redb::Error::RepairAborted => true,
                 _ => false,
             },
-            Error::Inconsistent | Error::Backup(_) | Error::KeyFile(_) | Error::DataDir(_) => true,
+            Error::Inconsistent | Error::Export(_) | Error::Backup(_) | Error::KeyFile(_) | Error::DataDir(_) => true,
             Error::Exists | Error::Missing | Error::Schema { .. } => true,
             Error::Unseal(_) | Error::Malformed(_) | Error::OtherBot | Error::OtherDoorKey => true,
             Error::Random | Error::Locked | Error::Unknown(_) | Error::Illegal(_) | Error::Stale(_) => false,

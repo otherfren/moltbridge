@@ -2329,3 +2329,97 @@ async fn identity_never_creates_a_key_on_an_unaccepted_copy() {
         b.bad(&["identity"], 2, "--accept-restored-state").await;
     }
 }
+
+#[tokio::test]
+async fn export_running_and_stopped() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let key = b.good(&["identity"]).await;
+    let run = b.start("first.log").await;
+    b.admit().await;
+    let link = b.good(&["invite"]).await;
+    let file = b.path("list");
+    let reply = b.good(&["export", file.to_str().expect("path"), "--json"]).await;
+    let list: Value = serde_json::from_slice(&fs::read(&file).expect("file")).expect("list");
+    assert_eq!(fs::metadata(&file).expect("mode").permissions().mode() & 0o777, 0o600);
+    assert_eq!(list["customers"][0]["name"], format!("{FIRST} {LAST}"));
+    let digest = list["digest"].as_str().expect("digest");
+    assert_eq!(serde_json::from_str::<Value>(&reply).expect("summary"), json!({"ok":true,"customers":1,"digest":digest}));
+    let refused = b.run(&["invite", "--unproven"]).await;
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(text(&refused).lines().count(), 1);
+    let status = b.good(&["status"]).await;
+    assert!(status.contains("export --undo"));
+    assert_eq!(b.status().await["exported_at"], list["made_at"]);
+    let code = link.trim().split_once("?start=").expect("link").1;
+    let person = Person::new(78912345, "Neroli");
+    b.telegram.message(&person, &format!("/start {code}"));
+    until("start processed", || b.telegram.pending().is_empty()).await;
+    assert_eq!(b.ask(json!({"command":"customers"})).await["customers"].as_array().expect("list").len(), 1);
+    assert!(run.log().contains("event=exported customers=1"));
+    let seen = format!("{}{}{}{}", run.log(), status, b.status().await, text(&refused));
+    for private in [FIRST, LAST, USERNAME, &ANNA.to_string(), "78912345", "Neroli", digest, code, key.trim()] {
+        assert!(!seen.contains(private));
+    }
+    b.good(&["block", &ANNA.to_string()]).await;
+    run.stop().await;
+    b.good(&["doctor", "--offline"]).await;
+    let archive = b.path("archive");
+    let archive = archive.to_str().expect("path");
+    b.good(&["backup", archive]).await;
+    b.good(&["restore", archive, "--verify"]).await;
+    let second = b.path("second");
+    let summary = b.good(&["export", second.to_str().expect("path")]).await;
+    let next: Value = serde_json::from_slice(&fs::read(second).expect("file")).expect("list");
+    assert_ne!(list["salt"], next["salt"]);
+    assert_eq!(next["customers"][0]["state"], "blocked");
+    assert!(summary.contains(next["digest"].as_str().expect("digest")));
+    let run = b.start("again.log").await;
+    b.bad(&["invite"], 2, "export --undo").await;
+    b.good(&["export", "--undo"]).await;
+    assert!(run.log().contains("event=export_undone customers=1"));
+    assert!(b.status().await["exported_at"].is_null());
+    b.telegram.message(&person, &format!("/start {code}"));
+    until("start processed", || b.telegram.pending().is_empty()).await;
+    assert_eq!(b.ask(json!({"command":"customers"})).await["customers"].as_array().expect("list").len(), 2);
+    run.stop().await;
+    b.good(&["export", "--undo"]).await;
+    b.good(&["doctor", "--offline"]).await;
+}
+
+#[tokio::test]
+async fn export_refused_paths_and_old_state() {
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let path = b.path("list");
+    let file = path.to_str().expect("path");
+    b.bad(&["export", b.path("data/list").to_str().expect("path")], 2, "outside").await;
+    b.write("list", "untouched");
+    b.bad(&["export", file], 2, "exists").await;
+    assert_eq!(fs::read_to_string(&path).expect("read"), "untouched\n");
+    let run = b.start("run.log").await;
+    b.good(&["invite"]).await;
+    let missing = b.path("missing/list");
+    b.bad(&["export", missing.to_str().expect("path")], 1, "file:").await;
+    b.good(&["invite"]).await;
+    run.stop().await;
+    let left = fs::read_dir(b.tmp.path()).expect("list").filter(|f| f.as_ref().expect("file").file_name().to_string_lossy().ends_with(".new"));
+    assert_eq!(left.count(), 0);
+    b.good(&["export", "--undo"]).await;
+    fs::remove_file(b.path("keys/store.key.state")).expect("marker");
+    fs::remove_file(&path).expect("remove");
+    b.bad(&["export", file], 2, "--accept-restored-state").await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn export_undo_without_a_list_leaves_the_marker_alone() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut b = Bench::new().await;
+    b.setup().await;
+    let marker = b.path("keys/store.key.state");
+    let before = fs::metadata(&marker).expect("before");
+    b.good(&["export", "--undo"]).await;
+    assert_eq!(before.ino(), fs::metadata(marker).expect("after").ino());
+}

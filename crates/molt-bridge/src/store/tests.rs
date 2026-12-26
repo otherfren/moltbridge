@@ -1900,3 +1900,37 @@ fn payload_tracks_only_committed_rows() {
 }
 
 mod index;
+
+#[test]
+fn export_and_admission_in_both_orders() {
+    for first in [true, false] {
+        let place = Place::new();
+        let s = place.create();
+        let (code, id) = s.create_invite(1, 100).expect("invite");
+        let user_id = TelegramId(99);
+        let op = IntakeOp::Redeem { user_id, code, at: 2, profile: customer(99).profile };
+        let start = |s: &Store, update_id| {
+            let step = IntakeStep { update_id, at: 2, ops: vec![op.clone()] };
+            let cursor = Cursor { offset: update_id + 1, received_at: 3 };
+            s.commit_intake(cursor, &[step], crate::flow::intake::WAITING_CAP).expect("intake").admitted
+        };
+        if !first {
+            assert_eq!(start(&s, 1), [user_id]);
+        }
+        let list = s.export().expect("export");
+        assert_eq!(list.customers.len(), if first { 1 } else { 2 });
+        drop(s);
+        let s = place.open();
+        assert_eq!(s.exported_at().expect("note"), Some(list.made_at));
+        assert_eq!(s.compare_index().expect("index with note"), IndexCheck::Ok);
+        assert!(s.create_invite(3, 100).is_err());
+        if first {
+            assert!(start(&s, 1).is_empty());
+            assert!(s.customer(user_id).expect("read").is_none());
+            assert_eq!(s.invites(4).expect("open"), [(id, 100)]);
+            s.undo_export().expect("undo");
+            assert_eq!(s.compare_index().expect("index after undo"), IndexCheck::Ok);
+            assert_eq!(start(&s, 2), [user_id]);
+        }
+    }
+}

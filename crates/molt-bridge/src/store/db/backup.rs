@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::store::answers::{NOTES, OUTGOING, PLACES};
-use crate::store::operator::{BOT_NAME, LINEAGE, MACHINE};
+use crate::store::operator::{ExportNote, BOT_NAME, EXPORTED, LINEAGE, MACHINE};
 use crate::store::{Lineage, Note, Shelved, NOBODY};
 
 const COMPLETE: &[u8] = b"backup";
@@ -202,6 +202,7 @@ fn records(tx: &ReadTransaction, sealer: &Sealer, marked: bool) -> Result<(Linea
     let seen = field!(SEEN, Vec<Seen>);
     let cursor = field!(CURSOR, Cursor);
     field!(MACHINE, Zeroizing<[u8; 32]>);
+    field!(EXPORTED, ExportNote);
     field!(NOTES, Vec<Note>);
     field!(PLACES, HashMap<String, u64>);
     let outgoing = field!(OUTGOING, Vec<String>).unwrap_or_default();

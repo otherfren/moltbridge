@@ -25,6 +25,8 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
+| `export FILE` | writes the customer list and stops admission, stopped or running |
+| `export --undo` | resumes admission, stopped or running |
 | `run` | until SIGTERM or Ctrl-C |
 
 | Command, while it runs | |
@@ -34,7 +36,7 @@ store. The next upgrade makes the index anew.
 | `invite --unproven` | allows this invitation even when protection is off or unknown |
 | `invites` | lists open invitation ids and time left, earliest expiry first |
 | `revoke-invite ID` | disables the link. A customer already admitted stays active |
-| `customers` | names, ids and what waits; the only command that names anyone |
+| `customers` | names, ids and what waits; the only command that prints customer names |
 | `block ID`, `unblock ID` | holds a customer's messages and answers |
 | `remove ID` | deletes a customer; refused, and nothing changed, while something is unfinished, so `block` them first |
 | `remove ID --discard` | also gives up their messages and answers not sent yet, and says how many; the DAO is told of the answers, one after the other as it answers, and `remove` works after that. An open request still has to be answered or discarded by the DAO |
@@ -65,6 +67,20 @@ Token and key come from a prompt, from stdin (one line each, the token first) or
 `--token-file` and `--api-key-file`, never from arguments.
 Such a file must be yours with mode 0600; a pipe is taken as it is, a terminal is asked.
 Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
+
+## Moving the bot into the DAO's care
+
+Use `export FILE` only to prepare this move. This version cannot finish it yet.
+Choose a new file outside the data directory. Keep it private (mode 0600). It contains
+customer ids, names, usernames, state and reachability. The command prints the count
+and digest. Each export uses a fresh salt and gives a new digest.
+
+Admission stops when the list is made. If writing the file fails after that, the command says so:
+export again to a new file. Messages, answers and customer management continue.
+`status` shows how long admission has been stopped. `export --undo` allows new invitations
+and makes unexpired, unrevoked links work again.
+
+An older version ignores the export record and admits customers again after a downgrade.
 
 ## Checking the installation
 

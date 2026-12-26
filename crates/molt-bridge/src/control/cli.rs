@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
@@ -37,6 +37,14 @@ enum Command {
     },
     /// Print the public machine key
     Identity,
+    /// Write the customer list and stop admission
+    Export {
+        #[arg(required_unless_present = "undo", conflicts_with = "undo")]
+        file: Option<PathBuf>,
+        /// Resume admission
+        #[arg(long)]
+        undo: bool,
+    },
     /// Check this installation without sending messages or reading updates
     Doctor {
         /// Skip Telegram and the door
@@ -199,9 +207,9 @@ fn backup_failed(e: Error) -> Fail {
     }
 }
 
-fn identity(config: &Config) -> Done<serde_json::Value> {
+fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
     let store = match Store::open(&config.data_dir, &config.key_file) {
-        Err(Error::Locked) => return run::unless_ended(socket::call(config, &Request::Identity {}))?,
+        Err(Error::Locked) => return run::unless_ended(socket::call(config, request))?,
         Err(Error::Missing) => return Err(Fail::operator("No bridge here yet: run setup first.")),
         Err(Error::Io(_)) if !config.key_file.exists() => return Err(run::missing_key()),
         other => other?,
@@ -209,34 +217,67 @@ fn identity(config: &Config) -> Done<serde_json::Value> {
     if store.bot()?.is_none() || store.current_door_key()?.is_none() || store.lineage()?.is_none() {
         return Err(run::unfinished());
     }
-    let key = match store.machine_key()? {
-        Some(key) => key,
-        None => {
-            let marker = Marker::new(&config.marker_file)?;
-            if marker.standing(&store)? != Standing::Current {
-                return Err(run::restored());
-            }
-            let key = store.ensure_machine_key()?;
-            marker.update(&store)?;
-            key
+    if let Request::Identity {} = request {
+        if let Some(key) = store.machine_key()? {
+            return Ok(serde_json::json!({"ok": true, "machine_key": key.public()}));
         }
+    }
+    let marker = Marker::new(&config.marker_file)?;
+    if marker.standing(&store)? != Standing::Current {
+        return Err(run::restored());
+    }
+    let commits = store.commits();
+    let reply = match request {
+        Request::Identity {} => serde_json::json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}),
+        Request::Export { undo } => super::commands::export(&store, *undo)?,
+        _ => unreachable!(),
     };
-    Ok(serde_json::json!({"ok": true, "machine_key": key.public()}))
+    if commits.has_changed().expect("store holds sender") {
+        marker.update(&store)?;
+    }
+    Ok(reply)
+}
+
+/// The file is made first: a place that cannot be written stops no admission.
+fn export(config: &Config, file: &Path) -> Done<serde_json::Value> {
+    let mut stopped = false;
+    crate::file::put_made(file, false, |mut new, _| {
+        let reply = local(config, &Request::Export { undo: false })?;
+        stopped = true;
+        let list = &reply["list"];
+        let count = list["customers"].as_array().ok_or_else(|| Fail::new("Missing customer list."))?.len();
+        new.write_all(list.to_string().as_bytes())?;
+        Ok(serde_json::json!({"ok": true, "customers": count, "digest": list["digest"]}))
+    })
+    .map_err(|e: Fail| match stopped {
+        true => Fail::operator("File write failed after admission stopped - export again to a new file."),
+        false => e,
+    })
 }
 
 fn act(cli: Cli) -> Done<String> {
     let config = Config::load(&cli.config)?;
+    if let Command::Backup { file } | Command::Export { file: Some(file), .. } = &cli.command {
+        let path = real(file);
+        if path.starts_with(real(&config.data_dir)) || path == real(&config.marker_file) {
+            return Err(Fail::operator("Choose a new file outside the data directory, separate from the marker."));
+        }
+    }
+    let mut target = None;
     let request = match cli.command {
         Command::Doctor { .. } => unreachable!(),
         Command::Setup { token_file, api_key_file } => {
             let done = setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::setup(&done) });
         }
-        Command::Backup { file } => {
-            let path = real(&file);
-            if path.starts_with(real(&config.data_dir)) || path == real(&config.marker_file) {
-                return Err(Fail::operator("Choose a new file outside the data directory, separate from the marker."));
+        Command::Export { file, undo } => {
+            if file.as_ref().is_some_and(|f| f.symlink_metadata().is_ok()) {
+                return Err(Fail::operator("Destination already exists."));
             }
+            target = file;
+            Request::Export { undo }
+        }
+        Command::Backup { file } => {
             let marked = Marker::new(&config.marker_file)?.marked()?;
             let report = backup::make(&config.data_dir, &config.key_file, &file)?;
             return Ok(show::backup(report, marked, false, cli.json));
@@ -268,7 +309,8 @@ fn act(cli: Cli) -> Done<String> {
         }
     };
     let reply = match request {
-        Request::Identity {} => identity(&config)?,
+        Request::Export { undo: false } => export(&config, &target.expect("clap requires a file"))?,
+        Request::Identity {} | Request::Export { .. } => local(&config, &request)?,
         _ => run::unless_ended(socket::call(&config, &request))??,
     };
     if let Some(warning) = reply["warning"].as_str() {

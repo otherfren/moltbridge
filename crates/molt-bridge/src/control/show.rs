@@ -44,6 +44,7 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> {
 pub(super) fn text(request: &Request, reply: &Value) -> String {
     match request {
         Request::Identity {} => plain(&reply["machine_key"]),
+        Request::Export { undo: false } => format!("customers {} - digest {}", reply["customers"], plain(&reply["digest"])),
         Request::Status {} => status(reply),
         Request::Customers {} => customers(reply),
         Request::Invites {} => invites(reply),
@@ -124,6 +125,10 @@ fn status(s: &Value) -> String {
     };
     let r = &s["requests"];
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
+    if let Some(at) = s["exported_at"].as_i64() {
+        let since = age(s["now"].as_i64().unwrap_or_default().saturating_sub(at));
+        rows.push(("admission", format!("stopped {since} ago - use export --undo to resume")));
+    }
     rows.push(("telegram", contact("telegram")));
     rows.push(("door", contact("door")));
     if s["node"].is_object() {

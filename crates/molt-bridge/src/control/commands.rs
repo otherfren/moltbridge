@@ -35,6 +35,7 @@ const RENEWING: &str = "another renewal is running";
 pub(super) enum Request {
     Status {},
     Identity {},
+    Export { undo: bool },
     Doctor { offline: bool },
     Invite {
         seconds: u32,
@@ -80,10 +81,23 @@ type Reply = Result<Value, String>;
 
 fn told(e: store::Error) -> String {
     match e {
+        store::Error::Unknown("bot name") => "the bot's name is not known yet".into(),
         store::Error::Unknown("invitation") => "Unknown invitation. It was used, revoked or has expired.".into(),
         store::Error::Illegal(why) => format!("not possible: {why}"),
         e => e.to_string(),
     }
+}
+
+pub(super) fn export(store: &Store, undo: bool) -> store::Result<Value> {
+    if undo {
+        if let Some(count) = store.undo_export()? {
+            log::info("export_undone").with("customers", count).write();
+        }
+        return Ok(json!({"ok": true, "done": "Admission open."}));
+    }
+    let list = store.export()?;
+    log::info("exported").with("customers", list.customers.len()).write();
+    Ok(json!({"ok": true, "list": list}))
 }
 
 impl Bridge {
@@ -97,19 +111,29 @@ impl Bridge {
             Request::Identity {} => {
                 self.store.ensure_machine_key().map(|k| json!({"machine_key": k.public()})).map_err(told)
             }
+            Request::Export { undo } => return match export(&self.store, undo) {
+                Ok(reply) => reply,
+                Err(e) => json!({"ok": false, "error": e.to_string(), "operator": e.is_lasting()}),
+            },
             Request::Doctor { offline } => return super::doctor::running(&self, offline).await,
             Request::Status {} => {
                 let (asked, node) = self.node().await;
                 self.status(asked, node).map_err(told)
             }
             Request::Invite { seconds, unproven } => {
+                if let Ok(Some(_)) = self.store.exported_at() {
+                    return json!({"ok": false, "operator": true, "error": store::ADMISSION_STOPPED});
+                }
                 let (_, node) = self.node().await;
                 if !matches!(node, Protection::On { .. }) && !unproven {
                     let temporary = node.temporary();
                     let error = format!("This node: {}. Use --unproven for one invitation.", node.text());
                     return json!({"ok": false, "error": error, "operator": !temporary});
                 }
-                self.invite(seconds, node)
+                match self.invite(seconds, node) {
+                    Err(store::Error::Export(why)) => return json!({"ok": false, "operator": true, "error": why}),
+                    other => other.map_err(told),
+                }
             }
             Request::Invites {} => self.invites().map_err(told),
             Request::RevokeInvite { id } => self.revoke_invite(id.expose()).map_err(told),
@@ -251,6 +275,7 @@ impl Bridge {
             "version": env!("CARGO_PKG_VERSION"),
             "up": self.started.elapsed().as_secs(),
             "now": time,
+            "exported_at": self.store.exported_at()?,
             "storage": self.storage(),
             "dropped_since_start": self.dropped.load(Ordering::Relaxed),
             "messages": {
@@ -296,10 +321,10 @@ impl Bridge {
         }))
     }
 
-    fn invite(&self, seconds: u32, node: Protection) -> Reply {
-        let name = self.store.bot_name().map_err(told)?.ok_or("the bot's name is not known yet")?;
+    fn invite(&self, seconds: u32, node: Protection) -> store::Result<Value> {
+        let name = self.store.bot_name()?.ok_or(store::Error::Unknown("bot name"))?;
         let (now, expires) = (unix_now(), unix_now() + i64::from(seconds));
-        let (code, id) = self.store.create_invite(now, expires).map_err(told)?;
+        let (code, id) = self.store.create_invite(now, expires)?;
         let mut line = log::info("invited").with("valid_s", seconds);
         let link = format!("https://t.me/{name}?start={}", code.expose());
         let mut reply = json!({"link": link, "expires_at": expires, "id": id});

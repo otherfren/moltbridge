@@ -60,6 +60,12 @@ impl From<store::Error> for Fail {
     }
 }
 
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Fail {
+        Fail::io("file", e)
+    }
+}
+
 type Done<T> = Result<T, Fail>;
 
 #[cfg(test)]

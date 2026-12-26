@@ -1,5 +1,6 @@
 //! Version 1 of the machine signatures and identifiers shared with the DAO.
 
+pub(crate) mod export;
 mod ids;
 mod records;
 

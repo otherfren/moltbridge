@@ -8,9 +8,9 @@ use redb::ReadableDatabase;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::bridge::MachineKey;
+use crate::bridge::{export::Export, MachineKey};
 
-use super::db::{index, definition, read_all, version_id, Store, Tx, BOT};
+use super::db::{index, definition, read_all, unix_now, version_id, Store, Tx, BOT};
 use super::records::{
     Bot, Customer, CustomerRecord, Ended, InboxRecord, InboxState, Outcome, OutboxRecord, PartMark, RequestRecord, Version,
 };
@@ -22,6 +22,42 @@ pub(super) const LINEAGE: &[u8] = b"lineage";
 const FIRST_LINEAGE: &[u8] = b"first_lineage";
 pub(super) const BOT_NAME: &[u8] = b"bot_name";
 pub(super) const MACHINE: &[u8] = b"machine";
+pub(super) const EXPORTED: &[u8] = b"exported";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ExportNote {
+    made_at: i64,
+    digest: String,
+    count: usize,
+}
+
+impl Store {
+    pub(crate) fn export(&self) -> Result<Export> {
+        self.write(|tx| {
+            let bot: Bot = tx.need(Table::Meta, BOT, "bot")?;
+            let rows = tx.all::<CustomerRecord>(Table::Customers)?;
+            let mut salt = [0; 32];
+            getrandom::getrandom(&mut salt).map_err(|_| Error::Random)?;
+            let customers = rows.into_iter().map(|r| r.customer).collect();
+            let list = Export::build(bot.id, unix_now(), salt, customers).map_err(Error::Export)?;
+            let note = ExportNote { made_at: list.made_at, digest: list.digest.clone(), count: list.customers.len() };
+            tx.put(Table::Meta, EXPORTED, &note)?;
+            Ok(list)
+        })
+    }
+
+    pub(crate) fn exported_at(&self) -> Result<Option<i64>> {
+        Ok(self.get::<ExportNote>(Table::Meta, EXPORTED)?.map(|n| n.made_at))
+    }
+
+    pub(crate) fn undo_export(&self) -> Result<Option<usize>> {
+        self.reply(|tx| {
+            let note = tx.get::<ExportNote>(Table::Meta, EXPORTED)?;
+            tx.remove(Table::Meta, EXPORTED)?;
+            Ok(note.map(|n| n.count))
+        })
+    }
+}
 
 /// Tells one state from an older copy of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
