@@ -141,7 +141,7 @@ const HISTORY: i64 = 60_000;
 
 /// Closed messages `from..to` as they lie after their request ended, every second one answered. Every
 /// `HISTORY * 2 / 3` the ids repeat as edits. Leaves no index.
-fn closed_history(s: &Store, from: i64, to: i64) {
+pub(super) fn closed_history(s: &Store, from: i64, to: i64) {
     let tx = begin_write(&s.db).expect("write");
     for t in Table::INDEX {
         tx.delete_table(definition(t)).expect("drop");

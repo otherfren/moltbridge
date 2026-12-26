@@ -2934,9 +2934,22 @@ async fn the_first_run_ends_the_api_key_mode_once_the_dao_names_the_machine() {
     let new = b.path("bridge-key").to_string_lossy().into_owned();
     let said = b.good(&["switch", "--api-key-file", &new]).await;
     assert!(said.contains("Until the first run a backup from before is the way back."), "{said}");
-    // a message that comes before the first run
+    // a message that comes before the first run, and one of somebody the DAO took in meanwhile
+    const LATER: i64 = 7_314_159_299;
     b.telegram.message(&b.anna(), QUESTION);
-    let anna = customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &ANNA.to_string()));
+    dao.import(DAO_BOT, LATER, molt_bridge::bridge::CustomerState::Active);
+    b.telegram.message(&molt_bridge::testing::telegram::Person::new(LATER, "Aurelia"), QUESTION);
+    let id = |chat: i64| customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &chat.to_string()));
+    let anna = id(ANNA);
+    // another DAO at the door ends the run, and nothing is read
+    let other = std::sync::Arc::new(molt_bridge::testing::dao::FakeDao::new(&"b".repeat(64), NEW_KEY));
+    other.bot(DAO_BOT, &BOT_ID.to_string(), [3; 32], NEW_KEY, &pk);
+    let elsewhere = FakeDaoServer::start(other.clone()).await;
+    b.configure(&elsewhere.origin(), &b.telegram.origin(), "off");
+    let polls = b.telegram.polls().len();
+    b.bad(&["run"], 2, "Another DAO answers at the door.").await;
+    assert_eq!(b.telegram.polls().len(), polls);
+    b.configure(&server.origin(), &b.telegram.origin(), "off");
     // while the DAO names another machine nothing is read and nothing told
     dao.machine(DAO_BOT, NEW_KEY, &"c".repeat(64));
     let polls = b.telegram.polls().len();
@@ -2946,6 +2959,7 @@ async fn the_first_run_ends_the_api_key_mode_once_the_dao_names_the_machine() {
     dao.machine(DAO_BOT, NEW_KEY, &pk);
     until("ended", || run.log().contains("event=api_mode_ended")).await;
     until("event", || dao.heard(&anna) == 1).await;
+    until("event of the later one", || dao.heard(&id(LATER)) == 1).await;
     let status = b.good(&["status"]).await;
     assert!(status.contains("old key") && status.contains(" - have it revoked in the DAO"), "{status}");
     assert!(status.contains("none from before the switch may be started"), "{status}");

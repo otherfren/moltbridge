@@ -32,6 +32,9 @@ Open: a second bot, the second test with real nodes.
   API keys, Telegram's cursor and steps seen, export note, notes) and writes the record. If the check fails the
   tables stay, the record says `kept`, `status` shows it, the bridge goes on and tries again at each start.
 - **Telegram's mark and the steps seen** are the bridge's since `switch`; the removal does not touch them.
+- **Telegram is read only under the DAO's list of this run.** After every start the customers are read to their end
+  before the first update is asked for, so whoever the DAO took in while the bridge stood still is known. A machine
+  that finds another one named, or its key refused as `invalid_key`, reads no more; a former machine then ends.
 - **`status`** shows `old key` with its id, to be revoked in the DAO, and once a run has begun that no backup from
   before the switch may be started: it would read updates and send a second time.
 - **The way back.** A backup from before `switch` starts in the old mode as long as the bridge mode has not run.

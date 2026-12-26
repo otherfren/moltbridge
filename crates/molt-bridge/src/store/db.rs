@@ -88,6 +88,8 @@ pub struct Store {
     payload: AtomicU64,
     /// Off while opening: an old copy must not count itself up to date.
     counting: AtomicBool,
+    /// The DAO's customers were read to their end by this process, and it is still the bot's machine.
+    listed: AtomicBool,
     #[cfg(feature = "testing")]
     pub(super) crash: super::answers::Crash,
 }
@@ -191,6 +193,7 @@ impl Store {
             commits: watch::Sender::new(0),
             payload: AtomicU64::new(0),
             counting: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             crash: Default::default(),
         };

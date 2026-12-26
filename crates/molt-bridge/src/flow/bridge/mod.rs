@@ -167,6 +167,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                 Ok(bots) => bots,
                 // the key is shown no bot any more: what this machine did is still to be told
                 Err(b::Error::Refused(No::NoBridge | No::NotYourBot)) => return Ok(Some(self.unnamed(report))),
+                Err(b::Error::Refused(No::InvalidKey)) => {
+                    self.store.unlisted();
+                    // the key of a machine that was replaced is revoked: nothing of it is heard any more
+                    return Err(if self.former { Halt::Former } else { Halt::Dao(b::Error::Refused(No::InvalidKey)) });
+                }
                 Err(e) => return Err(Halt::Dao(e)),
             };
             if bots.rid != here.rid { return Err(Halt::OtherDao); }
@@ -177,6 +182,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             };
             self.former = row.pk != self.key.public();
             if self.former {
+                self.store.unlisted();
                 report(Event::Odd { what: "bot", why: "another machine is named" });
                 return Ok(self.told);
             }
@@ -216,6 +222,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 
     fn unnamed(&mut self, report: &mut impl FnMut(Event)) -> Budgets {
         self.former = true;
+        self.store.unlisted();
         report(Event::Odd { what: "bot", why: "not named to this key" });
         self.told.unwrap_or(run::UNTOLD)
     }

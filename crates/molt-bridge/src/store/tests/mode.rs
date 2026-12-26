@@ -114,16 +114,96 @@ async fn the_first_run_removes_what_the_api_key_mode_left_in_one_commit() {
 #[tokio::test]
 async fn work_found_in_the_old_tables_keeps_them() {
     use crate::store::mode::Leftovers;
+    for case in 0..3 {
+        let p = Place::new();
+        let s = switched(&p).await;
+        match case {
+            // somebody the bridge does not know as a person
+            0 => s.transaction(true, |tx| tx.remove(Table::People, row(CHAT).customer.as_bytes())).expect("gone"),
+            // a message that waits, one not finished
+            1 => raw_put(&s, Table::Waiting, b"k", b"v"),
+            _ => raw_put(&s, Table::Unfinished, b"k", b"v"),
+        }
+        let before = OLD.map(|t| raw_get(&s, t));
+        assert!(!s.end_api_mode().expect("kept"), "{case}");
+        assert!(s.bridge().expect("bridge").leftovers == Some(Leftovers { kept: true }));
+        assert!(!s.end_api_mode().expect("kept"));
+        assert!(before == OLD.map(|t| raw_get(&s, t)));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_on_its_way_out_is_refused_by_the_switch_and_would_keep_the_old_tables() {
+    use crate::store::answers::{OUTGOING, PLACES};
+    use crate::store::mode::Leftovers;
     let p = Place::new();
-    let s = switched(&p).await;
-    // somebody the bridge does not know as a person
-    s.transaction(true, |tx| tx.remove(Table::People, row(CHAT).customer.as_bytes())).expect("gone");
+    let s = p.create();
+    s.set_bot_name("fiction_bot").expect("name");
+    s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    let d = dao(&s);
+    drop(s);
+    let clean = p.raw();
+    let s = p.open();
+    open_request(&s);
+    assert!(s.store_answer(&answer("a1", &["On its way."])).expect("answer"));
+    // its message is closed, so only the answer itself says that something is left
+    assert!(raw_get(&s, Table::Unfinished).is_empty() && raw_get(&s, Table::Waiting).is_empty());
+    assert_eq!(s.outgoing().expect("outgoing").len(), 1);
+    let named = [OUTGOING, PLACES].map(|id| s.sealer.record_key(Table::Meta, id));
+    let mut rows: Vec<_> = [Table::Inbox, Table::Requests, Table::Outbox, Table::Refs, Table::Totals]
+        .into_iter().flat_map(|t| raw_get(&s, t).into_iter().map(move |(k, v)| (t, k, v))).collect();
+    rows.extend(raw_get(&s, Table::Meta).into_iter().filter(|(k, _)| named.iter().any(|n| n.as_slice() == k.as_slice()))
+        .map(|(k, v)| (Table::Meta, k, v)));
+    drop(s);
+    let mut s = p.open();
+    let refused = s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0);
+    assert!(matches!(refused, Err(Error::Illegal("finish outgoing answers first"))));
+    drop(s);
+    // `switch` lets no such store through; were its rows there all the same, the first run deletes nothing
+    fs::write(p.data.join(DB_FILE), clean).expect("clean");
+    let mut s = p.open();
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(CHAT)], 0).expect("switch");
+    for (t, k, v) in &rows {
+        raw_put(&s, *t, k, v);
+    }
     let before = OLD.map(|t| raw_get(&s, t));
+    assert!(!before[3].is_empty());
     assert!(!s.end_api_mode().expect("kept"));
     assert!(s.bridge().expect("bridge").leftovers == Some(Leftovers { kept: true }));
-    assert!(!s.end_api_mode().expect("kept"));
     assert!(before == OLD.map(|t| raw_get(&s, t)));
+}
+
+#[tokio::test]
+async fn closed_messages_and_the_steps_seen_go_and_stay_as_they_should() {
+    let p = Place::new();
+    let s = p.create();
+    s.set_bot_name("fiction_bot").expect("name");
+    s.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+    assert!(s.add_customer(&customer(1)).expect("customer"));
+    // a step of somebody unknown: taken, and nothing kept of it
+    let cap = WaitingCap { messages: 9, bytes: 999 };
+    s.commit_intake(Cursor { offset: 12, received_at: 21 }, &[message(CHAT + 5, 11, TEXT)], cap).expect("step");
+    let d = dao(&s);
+    super::load::closed_history(&s, 0, 4);
+    drop(s);
+    let mut s = p.open();
+    s.begin_bridge(RID, bot(&d).await, &Private::new(KEY), &[row(1), row(CHAT)], 0).expect("switch");
+    assert!(s.end_api_mode().expect("removed"));
+    assert!(raw_get(&s, Table::Inbox).is_empty() && raw_get(&s, Table::Requests).is_empty());
+    assert!(matches!(s.compare_index().expect("index"), IndexCheck::Ok));
+    s.check_records().expect("valid");
     counted(&s);
+    drop(s);
+    let s = p.open();
+    assert!(matches!(s.compare_index().expect("index"), IndexCheck::Ok));
+    // the step seen before the switch is not taken a second time, a new one is
+    let comes = |id| IntakeStep { update_id: id, at: id, ops: vec![IntakeOp::Redeem {
+        user_id: TelegramId(CHAT + 9), code: Private::new(CODE), at: id, profile: profile("Aurelia"),
+    }] };
+    take(&s, Cursor { offset: 12, received_at: 21 }, &[comes(11)], &[]).expect("seen");
+    assert!(due(&s).redemptions.is_empty());
+    take(&s, Cursor { offset: 14, received_at: 21 }, &[comes(13)], &[]).expect("new");
+    assert_eq!(due(&s).redemptions.len(), 1);
 }
 
 use b::{AdmissionState as A, CustomerState as C, EventResult as E, Signed};

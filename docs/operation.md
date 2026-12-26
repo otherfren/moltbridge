@@ -84,7 +84,9 @@ carries messages. The move goes one way. The steps:
 4. `switch --api-key-file KEYFILE`.
 5. Start the bridge. It waits until the DAO names this machine for the bot, then removes what the
    API key mode stored, with its API key. With a very large store this can take some minutes.
-6. `status` shows `old key`: have the members revoke that key in the DAO.
+6. `status` shows `old key`: have the members revoke that key in the DAO. If it also shows
+   `api mode  tables kept`, the bridge found unfinished work in the old data and left it; it runs on
+   and tries again at each start.
 
 To go back before step 5: empty the data directory, `restore` the backup, start once with
 `run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from

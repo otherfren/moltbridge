@@ -290,7 +290,19 @@ impl Store {
             if b.synced { return Ok(()); }
             b.synced = true;
             tx.put(Table::Bridge, ID, b)
-        })
+        })?;
+        self.listed.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether the messenger may be read: who writes is judged by the DAO's list of this run.
+    pub fn listed(&self) -> bool {
+        self.listed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The DAO names another machine, or does not take this key.
+    pub fn unlisted(&self) {
+        self.listed.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn is_bridge(&self) -> bool {

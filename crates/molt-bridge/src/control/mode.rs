@@ -108,12 +108,9 @@ impl Machine {
         let mut cleared = self.cleared.subscribe();
         if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
         self.checked.send_replace(true);
-        // an unknown chat may be a customer until the DAO's list was read once
-        while !self.store.bridge()?.synced {
-            if unless(&mut stop, tokio::time::sleep(Duration::from_secs(1))).await.is_none() { return Ok(()); }
-        }
+        // who writes is judged by the DAO's list as this run read it, and only while this is the bot's machine
         let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
-        poller.run(stop, || true, |e| log::updates(&e).write()).await
+        poller.run(stop, || self.store.listed(), |e| log::updates(&e).write()).await
     }
 
     /// The first run after `switch`: once the DAO names this machine for the bot under the new key, what the
@@ -129,7 +126,8 @@ impl Machine {
         loop {
             let Some(bots) = unless(&mut stop, self.dao.bots()).await else { return Ok(()) };
             match bots {
-                Ok(told) if told.rid == b.rid && told.bots.iter().any(|r| r.bot == b.row.bot && r.pk == b.row.pk) => break,
+                Ok(told) if told.rid != b.rid => return Err(Fail::operator("Another DAO answers at the door.")),
+                Ok(told) if told.bots.iter().any(|r| r.bot == b.row.bot && r.pk == b.row.pk) => break,
                 Ok(_) => log::warn("api_mode_waits").with("why", "the DAO does not name this machine").write(),
                 Err(error) => log::warn("api_mode_waits").with("error", &error).write(),
             }
@@ -275,7 +273,13 @@ pub(super) async fn asked(
             None => break,
         }
     }
+    if !in_order(&rows) { return Err(Fail::new("customer list not in order")); }
     Ok((bots.rid, row, rows))
+}
+
+/// Each customer once: a second row of one would be judged differently by the comparison and the commit.
+fn in_order(rows: &[bridge::CustomerRow]) -> bool {
+    rows.windows(2).all(|pair| pair[0].customer < pair[1].customer)
 }
 
 pub(super) fn refused(e: bridge::Error) -> Fail {
@@ -368,6 +372,17 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_customer_named_twice_is_no_list_to_switch_on() {
+        let row = |customer: &str, state| bridge::CustomerRow {
+            customer: customer.into(), context_id: None, context: None, generation: 1, held_until: None, state,
+        };
+        use bridge::CustomerState::{Active, Ended};
+        assert!(in_order(&[]) && in_order(&[row("0a", Active), row("0b", Ended)]));
+        assert!(!in_order(&[row("0a", Ended), row("0a", Active)]));
+        assert!(!in_order(&[row("0b", Active), row("0a", Active)]));
+    }
 
     #[test]
     fn the_old_key_is_refused_by_name() {

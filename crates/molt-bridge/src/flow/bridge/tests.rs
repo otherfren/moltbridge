@@ -725,35 +725,59 @@ async fn a_former_machine_whose_key_changed_too_still_reports() {
 
 #[tokio::test]
 async fn a_former_machine_stops_what_the_dao_hears_no_more() {
+    for no in [No::NotYourBot, No::Machine] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        w.reply(&mut r, 0, &"x".repeat(8193)).await;
+        w.until_sent(&mut r).await;
+        let mut none = |_| {};
+        // while it is the bot's machine such a word is waited out
+        w.dao.fault(b::Error::Refused(no.clone()));
+        let mut calls = Calls { polls: 0, checks: 1 };
+        assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Dao(_))));
+        assert!(w.store.listed());
+        w.dao.machine(BOT, "mrk_0123456789abcdef_second", &"c".repeat(64));
+        let mut calls = Calls { polls: 100, checks: 0 };
+        r.sync(&mut calls, &mut none).await.expect("sync");
+        // the messenger is the new machine's to read
+        assert!(!w.store.listed());
+        assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+        // its key was revoked: no call is heard
+        w.dao.fault(b::Error::Refused(No::InvalidKey));
+        calls.checks = 1;
+        assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Former)));
+        assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+        // this reply is not its own any more: it waits for the operator, and the rest goes on
+        w.dao.fault(b::Error::Refused(no));
+        calls.checks = 1;
+        r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
+        let due = w.store.due(w.now.get(), "").expect("due");
+        assert!(due.reports.is_empty() && due.stopped.len() == 1 && due.stopped[0].1 == "not_heard");
+        w.store.check_records().expect("valid");
+        // the operator's end of it is told to nobody
+        w.store.drop_delivery(&due.stopped[0].0).expect("settled");
+        assert!(w.store.deliveries().expect("rows").is_empty() && w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_former_machine_whose_key_was_revoked_ends_its_run() {
     let w = World::new().await;
     let mut r = w.rounds();
     w.admitted(&mut r, 0).await;
     w.reply(&mut r, 0, &"x".repeat(8193)).await;
     w.until_sent(&mut r).await;
-    let mut none = |_| {};
-    // while it is the bot's machine such a word is waited out
-    w.dao.fault(b::Error::Refused(No::NotYourBot));
-    let mut calls = Calls { polls: 0, checks: 1 };
-    assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Dao(_))));
     w.dao.machine(BOT, "mrk_0123456789abcdef_second", &"c".repeat(64));
     let mut calls = Calls { polls: 100, checks: 0 };
-    r.sync(&mut calls, &mut none).await.expect("sync");
-    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
-    // its key was revoked: no call is heard
+    r.sync(&mut calls, &mut |_| {}).await.expect("sync");
+    // the look at the bot's row is refused already
     w.dao.fault(b::Error::Refused(No::InvalidKey));
-    calls.checks = 1;
-    assert!(matches!(r.round(w.now.get(), &mut calls, &mut none).await, Err(Halt::Former)));
-    assert!(!w.store.due(w.now.get(), "").expect("due").reports.is_empty());
-    // this reply is not its own any more: it waits for the operator, and the rest goes on
-    w.dao.fault(b::Error::Refused(No::NotYourBot));
-    calls.checks = 1;
-    r.round(w.now.get(), &mut calls, &mut none).await.expect("round");
-    let due = w.store.due(w.now.get(), "").expect("due");
-    assert!(due.reports.is_empty() && due.stopped.len() == 1 && due.stopped[0].1 == "not_heard");
-    w.store.check_records().expect("valid");
-    // the operator's end of it is told to nobody
-    w.store.drop_delivery(&due.stopped[0].0).expect("settled");
-    assert!(w.store.deliveries().expect("rows").is_empty() && w.store.due(w.now.get(), "").expect("due").reports.is_empty());
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let run = r.run(stopped, quick(), || w.now.get(), |_| {});
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), run).await.expect("ended");
+    assert!(matches!(ended, Err(Halt::Former)));
+    assert!(!w.store.listed());
 }
 
 #[tokio::test]

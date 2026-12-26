@@ -115,8 +115,8 @@ impl Report {
         }
         let switch = matches!(request, Request::SwitchCheck { .. });
         let space = match live {
-            Some(b) if switch => storage::current(config, state.payload, (b.disk)(&config.data_dir),
-                *b.storage_state.lock().expect("storage state")),
+            // as `switch` will find it with the bridge stopped
+            Some(b) if switch => storage::current(config, state.payload, (b.disk)(&config.data_dir), storage::State::Ok),
             Some(b) => b.storage(),
             None => storage::current(config, state.payload, storage::disk(&config.data_dir), storage::State::Ok),
         };
@@ -274,7 +274,10 @@ impl Report {
         }
         let messages = if data.unfinished == 1 { "message" } else { "messages" };
         let answers = if data.answers == 1 { "answer" } else { "answers" };
-        let detail = format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers);
+        let mut detail = format!("{} {messages}, {} {answers} unfinished", data.unfinished, data.answers);
+        if data.unfinished == 0 && data.answers == 0 && data.work > 0 {
+            detail = "reports of answers not delivered yet - let the bridge run".into();
+        }
         if data.unfinished > 0 || data.answers > 0 || data.work > 0 {
             self.failed("requests", Fail::operator(detail));
         } else {
