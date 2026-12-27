@@ -33,6 +33,13 @@ pub(super) struct Handed {
     pub unanswered: bool,
 }
 
+impl Handed {
+    /// Whether the last of the two can be there.
+    pub(super) fn maybe_both(&self) -> bool {
+        self.votes.len() + usize::from(self.unanswered) == 2
+    }
+}
+
 /// The DAO the node has open.
 pub(super) struct Dao {
     pub name: String,

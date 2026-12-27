@@ -28,12 +28,14 @@ enum Seals {
     Takes,
     /// Refuses with a text that quotes what it was given.
     Quotes,
+    /// The same, but takes the first.
+    QuotesSecond,
     /// Takes the first and hangs up on the second.
     HangsUp,
     /// Takes both and hangs up in place of the second answer.
     Swallows,
-    /// Takes one and never answers.
-    Stalls,
+    /// Takes them, and never answers the one of this number.
+    Stalls(usize),
 }
 
 const STALL: &str = "stall";
@@ -150,7 +152,8 @@ fn call(s: &mut State, tool: &str, args: &Value) -> Option<Result<Value, String>
         "vault_seal" => {
             let text = arg("text");
             match s.seals {
-                Seals::Quotes => return Some(Err(format!("cannot take {}", &text[text.len() / 2..]))),
+                Seals::QuotesSecond if s.sealed.is_empty() => {}
+                Seals::Quotes | Seals::QuotesSecond => return Some(Err(format!("cannot take {}", &text[text.len() / 2..]))),
                 Seals::HangsUp if !s.sealed.is_empty() => return None,
                 _ => {}
             }
@@ -161,7 +164,7 @@ fn call(s: &mut State, tool: &str, args: &Value) -> Option<Result<Value, String>
                     fs::write(file, "mine").expect("write");
                 }
             }
-            if s.seals == Seals::Stalls {
+            if s.seals == Seals::Stalls(s.sealed.len()) {
                 return Some(Err(STALL.into()));
             }
             if s.seals == Seals::Swallows && s.sealed.len() == 2 {
@@ -505,7 +508,7 @@ fn what_lies_there_stays() {
 
 #[test]
 fn a_deposit_that_fails_leaves_no_public_key_and_quotes_nothing() {
-    for (seals, held) in [(Seals::Quotes, 0), (Seals::HangsUp, 1), (Seals::Swallows, 2)] {
+    for (seals, held) in [(Seals::Quotes, 0), (Seals::QuotesSecond, 1), (Seals::HangsUp, 1), (Seals::Swallows, 2)] {
         let (node, desk) = (Node::new("on"), Desk::new());
         node.set(|s| s.seals = seals);
         let at = node.at();
@@ -518,8 +521,11 @@ fn a_deposit_that_fails_leaves_no_public_key_and_quotes_nothing() {
         let done = run.end();
         assert_eq!((done.code, node.sealed().len()), (Some(1), held), "{}", done.err);
         assert!(done.err.contains("start again"), "{}", done.err);
-        assert_eq!(done.err.contains("The main key is gone"), held == 0, "{}", done.err);
-        assert_eq!(done.err.contains("may be in the Vault") && done.err.contains("mail key end "), held > 0, "{}", done.err);
+        // without its answer nobody knows what the node did
+        let refused = matches!(seals, Seals::Quotes | Seals::QuotesSecond);
+        assert_eq!(done.err.contains("The main key is gone"), refused, "{}", done.err);
+        assert_eq!(done.err.contains("may be in the Vault"), !refused, "{}", done.err);
+        assert_eq!(done.err.contains("mail key end "), held > 0, "{}", done.err);
         assert_eq!(desk.names(), ["main.pub", "request.pub"]);
         // 16 letters in a row of armor are of the secret
         let run_of = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/').any(|w| w.len() > 40);
@@ -530,9 +536,9 @@ fn a_deposit_that_fails_leaves_no_public_key_and_quotes_nothing() {
 /// Whatever stops it once the node has something: the person is not told that the key is gone.
 #[test]
 fn a_key_that_may_be_in_the_vault_is_not_called_gone() {
-    for interrupted in [false, true] {
+    for stalls in [0, 1, 2] {
         let (node, desk) = (Node::new("on"), Desk::new());
-        node.set(|s| (s.watched, s.plants) = (Some(desk.path("key.pub")), true));
+        node.set(|s| (s.watched, s.plants) = (Some(desk.path("key.pub")), stalls == 0));
         let at = node.at();
         let mut run = desk.start(&new_at(&["--node", &at]));
         run.say(TOKEN);
@@ -540,18 +546,21 @@ fn a_key_that_may_be_in_the_vault_is_not_called_gone() {
         desk.request("main.pub", "request.pub", 2);
         run.say("request.pub");
         run.hear("yes/no");
-        if interrupted {
-            node.set(|s| s.seals = Seals::Stalls);
+        if stalls > 0 {
+            node.set(|s| s.seals = Seals::Stalls(stalls));
             run.say("yes");
             let start = Instant::now();
-            while node.sealed().is_empty() {
+            while node.sealed().len() < stalls {
                 assert!(start.elapsed() < LONG, "no deposit");
                 thread::sleep(Duration::from_millis(10));
             }
             let pid = rustix::process::Pid::from_child(&run.child);
             rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("signal");
             let done = run.end();
-            assert!(done.code == Some(1) && done.err.contains("interrupted") && done.err.contains("may be in the Vault"), "{}", done.err);
+            assert!(done.code == Some(1) && done.err.contains("interrupted") && done.err.contains("mail key end "), "{}", done.err);
+            // the main key is the second
+            assert_eq!(done.err.contains("may be in the Vault"), stalls == 2, "{}", done.err);
+            assert_eq!(done.err.contains("is gone"), stalls == 1, "{}", done.err);
             assert_eq!(desk.names(), ["main.pub", "request.pub"]);
             continue;
         }
@@ -560,6 +569,16 @@ fn a_key_that_may_be_in_the_vault_is_not_called_gone() {
         assert!(done.err.contains("may be in the Vault") && done.err.contains(", 41, 42."), "{}", done.err);
         assert_eq!((desk.read("key.pub"), node.sealed().len()), ("mine".to_owned(), 2));
         assert_eq!(desk.names(), ["key.pub", "main.pub", "request.pub"]);
+
+        // the way it names
+        let next = Desk::new();
+        for name in ["main.pub", "request.pub"] {
+            next.write(name, &desk.read(name));
+        }
+        node.set(|s| drop(s.deposits.insert(ID.into(), s.sealed[1].2.clone())));
+        let done = next.run(&["certify", "--node", &at, "--secret", ID, "--current", "main.pub", "request.pub"], &["yes", TOKEN]);
+        assert_eq!(done.code, Some(0), "{}", done.err);
+        assert_eq!(next.cert("key.pub").signing(SystemTime::now()).expect("time").len(), 1);
     }
 }
 
@@ -567,7 +586,7 @@ fn a_key_that_may_be_in_the_vault_is_not_called_gone() {
 fn the_first_request_holds_no_other_key_and_a_backup_no_public_name() {
     let desk = Desk::new();
     for name in ["key.pub", "./main.pub", desk.path("key.pub").to_str().expect("path")] {
-        let done = desk.run(&new_at(&["--backup", name]), &[PHRASE, PHRASE]);
+        let done = desk.run(&new_at(&["--backup", name]), &[]);
         assert!(done.code == Some(2) && done.err.contains("--backup"), "{}", done.err);
         assert_eq!(desk.names().len(), 0);
     }
@@ -647,7 +666,8 @@ fn certify_takes_the_main_key_out_and_shows_every_subkey() {
     node.set(|s| s.pending = 1);
     let second = desk.request("current.pub", "request.pub", 3);
     let at = node.at();
-    let args = ["certify", "--node", &at, "--secret", ID, "--current", "current.pub", "--revoke", &first.to_uppercase(), "request.pub"];
+    let args = ["certify", "--node", &at, "--secret", ID, "--current", "current.pub", "--revoke", &first.to_uppercase(),
+        "--revoke", &first, "request.pub"];
     // what it will do is shown before the main key is asked for
     let mut run = desk.start(&args);
     run.hear(&second);

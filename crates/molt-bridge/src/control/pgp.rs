@@ -142,12 +142,16 @@ fn new(place: Place, address: &str, name: &str, json: bool) -> Done<String> {
     };
     let done = finish();
     let lost = |e: Fail| Fail { text: match &place.backup {
-        None if handed.unanswered || !handed.votes.is_empty() => format!(
+        None if handed.maybe_both() => format!(
             "{}\nThe key may be in the Vault. Look for the votes `{}` and `{}`{}.\n\
-             If both are there and get sealed, its elected reader runs: molt-bridge pgp certify --node .. --secret ID --current {MAIN} REQUEST\n\
+             If both are there and get sealed, its elected reader runs, in another folder with {MAIN} and the request: \
+             molt-bridge pgp certify --node .. --secret ID --current {MAIN} REQUEST\n\
              If not, decline the one there is, delete {MAIN} and start again.",
             e.text, deposit_name(&main), deposit_name_of_end(&main),
             handed.votes.iter().map(|v| format!(", {v}")).collect::<String>(),
+        ),
+        None if handed.unanswered || !handed.votes.is_empty() => format!(
+            "{}\nThe main key is gone. Decline the vote on `{}`, delete {MAIN} and start again.", e.text, deposit_name_of_end(&main),
         ),
         None => format!("{}\nThe main key is gone. Delete {MAIN} and start again.", e.text),
         Some(b) => format!("{}\nGo on with: molt-bridge pgp certify --backup {} --current {MAIN} REQUEST", e.text, b.display()),
@@ -172,12 +176,13 @@ fn hand_over(cert: &Cert, main: &MainKey, end: &Private, vault: Option<&(Node, D
     free(Path::new(KEY))?;
     let (name, name_of_end) = (deposit_name(main), deposit_name_of_end(main));
     let armored = main.armored().map_err(broken("main key"))?;
-    file::put_made(Path::new(KEY), false, |mut new, _| {
+    let made = file::put_made(Path::new(KEY), false, |mut new, _| {
         new.write_all(text.as_bytes())?;
         // if only one arrives, it is the one that gives nothing away
         let deposits = [(name_of_end.as_str(), "revocation", end), (name.as_str(), "key", &armored)];
         run::unless_ended(node.deposit(dao, deposits, handed))?
-    })
+    });
+    made.or_else(|e| in_place(Path::new(KEY), &text, e))
 }
 
 /// Asks until there is a request for this main key, then for the person's word.
@@ -296,12 +301,12 @@ fn to_revoke(given: &[String], before: &Cert, now: SystemTime) -> Done<Vec<Strin
     for text in given {
         let id = text.replace(' ', "").to_ascii_lowercase();
         match known.iter().find(|s| s.fingerprint == id) {
+            Some(_) if all.contains(&id) => {}
             Some(s) if s.state != State::Revoked => all.push(id),
             Some(_) => return Err(Fail::operator(format!("--revoke: {id} is revoked already."))),
             None => return Err(Fail::operator("--revoke: not a signing key of the current public key.")),
         }
     }
-    all.dedup();
     Ok(all)
 }
 
@@ -378,10 +383,20 @@ fn read(path: &Path, most: usize) -> Done<String> {
 }
 
 fn put(path: &Path, text: &str) -> Done<()> {
-    file::put(path, text.as_bytes(), false).map_err(|e| match e.kind() {
+    let made = file::put(path, text.as_bytes(), false).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => taken(path),
         _ => Fail::io(path.display(), e),
-    })
+    });
+    made.or_else(|e| in_place(path, text, e))
+}
+
+/// The last step, to have the folder on the disk too, can fail with the file in its place.
+fn in_place(path: &Path, text: &str, e: Fail) -> Done<()> {
+    if !read(path, text.len()).is_ok_and(|there| there == text) {
+        return Err(e);
+    }
+    say(&format!("{} is written, but a power cut now could take it: {}", path.display(), e.text));
+    Ok(())
 }
 
 fn free(path: &Path) -> Done<()> {

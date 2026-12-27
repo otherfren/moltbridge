@@ -425,6 +425,26 @@ fn what_an_old_request_forgets_is_named() {
     assert_eq!(ended.since(&one), Ok(Changes::default()));
 }
 
+#[test]
+fn a_public_key_that_could_not_be_read_again_is_not_written() {
+    let main = main_key(1);
+    let mut cert = main.cert();
+    let mut n = 0u32;
+    let last = loop {
+        n += 1;
+        assert!(n < 1000, "no end");
+        let seed = Zeroizing::new(<sha2::Sha256 as sha2::Digest>::digest(n.to_le_bytes()).into());
+        let (_, asked) = request(&cert, at(0.1), &seed).expect("request");
+        cert = certify(&main, &asked, at(0.2)).expect("certify");
+        match cert.armored() {
+            Ok(text) => drop(Cert::from_armored(&text).expect("reads its own file")),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(last, Broken::Key);
+    assert!(n > 50, "{n}");
+}
+
 /// Numbers with zeros in front are written shorter: 1 of 256 keys, and 1 of 128 signatures.
 #[test]
 fn every_key_comes_back_out_of_its_file() {

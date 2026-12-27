@@ -209,8 +209,10 @@ impl Cert {
         !self.0.details.revocation_signatures.is_empty()
     }
 
+    /// Only what `from_armored` takes again.
     pub fn armored(&self) -> Result<String, Broken> {
-        self.0.to_armored_string(ArmorOptions::default()).map_err(bad)
+        let text = self.0.to_armored_string(ArmorOptions::default()).map_err(bad)?;
+        if text.len() > FILE_MAX { Err(Broken::Key) } else { Ok(text) }
     }
 
     pub fn from_armored(text: &str) -> Result<Self, Broken> {
