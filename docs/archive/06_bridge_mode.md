@@ -101,9 +101,10 @@ The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md` (`do
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id, and the next customer has the turn.
-- **Events of a customer** rest after `limit` and `held` until the time named, an hour at most, after any other word that leaves them
-  for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers. A customer
-  who rests takes none of the 32 places of a batch.
+- **Events of a customer** rest after `limit` and `held` until the time named, an hour at most, after any other word
+  that leaves them for 30 seconds; what the list of customers calls held waits as long as the list says so. A hold that
+  is lifted or shortened ends that rest with the next look at the customers. A customer who rests takes none of the 32
+  places of a batch.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
@@ -167,7 +168,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
   record and in the same commit as the offset, for a list asked for after it came: code, chat, name and username, no text.
   That list decides: a pending redemption, or nothing. At most 256 wait, one per sender (the newest); with more the oldest
   goes and `status` counts it. Waiting starts bring one look at the bot's row forward, out of the
-  polls: at most a quarter of them, and one in 10 seconds. The person hears nothing either way. What they write before the code proved valid is not kept.
+  polls: at most a quarter of them, and one in 10 seconds. The person hears nothing either way. What they write before
+  the code proved valid is not kept.
 - **A blocked customer's message** may come after the block was lifted and before the bridge knows, so it waits the same
   way for one list of customers begun after it: at most 10 messages or 64 KiB of one customer, 64 messages of all, the
   oldest goes. A list that names the customer active lets all of them in, in their order, as events of the new

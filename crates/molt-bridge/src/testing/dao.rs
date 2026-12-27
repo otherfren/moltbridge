@@ -59,6 +59,7 @@ struct State {
     replies: Vec<Reply>,
     faults: VecDeque<Error>,
     unreadable: std::collections::HashSet<String>,
+    asks: Option<std::time::Duration>,
     fault_at: Option<(Call, Error)>,
     budgets: Option<(u32, u32)>,
     /// The most bytes of an upload; `None` is what a key has that nothing was voted for.
@@ -470,6 +471,11 @@ impl FakeDao {
         self.state().faults.push_back(error);
     }
 
+    /// The refusals of the DAO name a wait of `secs`.
+    pub fn asks_to_wait(&self, secs: u64) {
+        self.state().asks = Some(std::time::Duration::from_secs(secs));
+    }
+
     /// Every look at this reply gives an answer that does not read.
     pub fn unreadable(&self, id: &str) {
         self.state().unreadable.insert(id.into());
@@ -561,6 +567,10 @@ impl State {
 }
 
 impl Dao for FakeDao {
+    fn rest(&self) -> Option<std::time::Duration> {
+        self.state().asks
+    }
+
     async fn bots(&self) -> Result<Bots, Error> {
         self.call(Call::Bots, |s| {
             let bots = s.bots.iter().filter(|(_, b)| b.key == s.key).map(|(id, b)| {

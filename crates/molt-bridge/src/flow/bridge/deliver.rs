@@ -39,16 +39,18 @@ pub trait Messenger {
 
 impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     /// The look before a part says whose bot it is now: under another machine nothing leaves and nothing begins.
-    pub(super) fn other_machine(&mut self, v: &ActionView, report: &mut impl FnMut(Event)) -> bool {
+    pub(super) fn other_machine(&mut self, v: &ActionView, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let own = self.key.public();
         if v.machine.as_ref().is_some_and(|named| named.as_deref() != Some(own.as_str())) {
             self.former = true;
             self.replaced = v.machine.iter().flatten().next().is_some();
+            // at once: no round may come after this one
+            if self.replaced { self.store.drop_waiting()?; }
             self.kept = None;
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });
         }
-        self.former
+        Ok(self.former)
     }
 
     /// `v` is the DAO's word of this moment: no part leaves on an older one.
@@ -104,7 +106,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                     // a stop during that look: it was the call under way, and no part follows it
                     if self.stopping.get() { return Ok(false); }
                     let now = now.saturating_add(asked.elapsed().as_secs());
-                    if self.other_machine(&later, report) || soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
+                    if self.other_machine(&later, report)? || soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
                         return Ok(false);
                     }
                     (&later, now, bytes)

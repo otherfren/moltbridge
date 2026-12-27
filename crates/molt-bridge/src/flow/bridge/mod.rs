@@ -147,6 +147,8 @@ pub struct Rounds<'a, D, M> {
     former: bool,
     /// Another machine is named. A key that is not the bot's says nothing about the machine: with a new one it goes on.
     replaced: bool,
+    /// The customer whose file was brought last.
+    brought: String,
     /// Whose turn it is among the kinds of calls, for checks and for polls.
     turns: (usize, usize),
     /// The one served last of a kind, so that the next of it comes behind.
@@ -177,7 +179,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
-            sync_cost: 2, former: false, replaced: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
+            sync_cost: 2, former: false, replaced: false, brought: String::new(), turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
         })
     }
@@ -265,7 +267,9 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             return Ok(Some(Some(self.unnamed(report))));
         };
         self.former = row.pk != self.key.public();
-        self.replaced = self.former;
+        // what waits is dropped for good, so only for a name that is a key
+        self.replaced = self.former && b::is_hex(&row.pk, 64);
+        if self.replaced { self.store.drop_waiting()?; }
         if self.former {
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });
