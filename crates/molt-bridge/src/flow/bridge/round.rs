@@ -58,7 +58,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let here = self.store.bridge()?;
         // an invitation may be newer than the list a start met: one look at the list, out of the polls
         if !self.former && here.starts().0 > 0 && now >= self.early && self.poll(calls) {
-            self.early = now.saturating_add(EARLY);
+            // a quarter of the polls that come in, as the look at bot and customers
+            let polls = u64::from(self.told.unwrap_or(run::UNTOLD).polls_per_min.max(1));
+            self.early = now.saturating_add(EARLY.max(320_u64.div_ceil(polls)));
             self.bot(&here, report).await?;
         }
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
@@ -82,7 +84,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         };
         if !self.former {
             w.events = due.events;
-            w.bring = due.bring.into();
+            // one a round: each may take minutes, and all else waits that long
+            w.bring = due.bring.into_iter().take(1).collect();
             let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
             w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
             let waiting = due.contacts.into_iter().filter(|c| !self.rests(&contact_key(&c.customer), now)).collect();

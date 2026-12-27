@@ -22,7 +22,7 @@ const LOOK_MAX: u64 = 30;
 
 /// Seconds before the DAO is asked again how large a customer's file may be.
 const FILES_MAX_AGE: u64 = 600;
-/// Seconds between two looks at the list that starts bring forward, however many wait.
+/// The least seconds between two looks at the list that starts bring forward, however many wait.
 const EARLY: u64 = 10;
 
 /// Seconds an event rests after a word that names no time.

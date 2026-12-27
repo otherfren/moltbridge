@@ -167,8 +167,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
 - **A code the list does not name** may belong to an invitation newer than the list, so the start waits, in the bridge's
   record and in the same commit as the offset, for a list asked for after it came: code, chat, name and username, no text.
   That list decides: a pending redemption, or nothing. At most 256 wait, one per sender (the newest); with more the oldest
-  goes and `status` counts it. Waiting starts bring one look at the bot's row forward, at most one in 10 seconds and out of
-  the polls. The person hears nothing either way. What they write before the code proved valid is not kept.
+  goes and `status` counts it. Waiting starts bring one look at the bot's row forward, out of the
+  polls: at most a quarter of them, and one in 10 seconds. The person hears nothing either way. What they write before the code proved valid is not kept.
 - **A blocked customer's message** may come after the block was lifted and before the bridge knows, so it waits the same
   way for one list of customers begun after it: at most 10 messages or 64 KiB of one customer, 64 messages of all, the
   oldest goes. A list that names the customer active lets all of them in, in their order, as events of the new
