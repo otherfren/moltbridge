@@ -29,10 +29,9 @@ before the switch: it would read Telegram again and send a second time.
 
 1. The move above against real nodes.
 2. A second bot for one DAO: customers, limits, keys and replies apart.
-3. The app has no switch for the feature `consulate-bots` yet; the setup guide names the tool.
-4. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
-5. The load run with 10 GB in the bridge mode.
-6. Tests still missing:
+3. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
+4. The load run with 10 GB in the bridge mode.
+5. Tests still missing:
    - a false digest or size in the DAO's answer to an upload;
    - the rest after `limit` counted from the answer;
    - the size of files asked again after ten minutes;

@@ -43,7 +43,10 @@ In Telegram, open **@BotFather**. Check the name, there are imitations.
 
 ## 2. Prepare the DAO
 
-1. **Vote the two features on**: `propose` with surface `organization` and payload
+1. **Vote the two features on.** In the app: Organization, Status, the pencil beside **Features**,
+   tick **Bots**, then **Propose**. That ticks **Consulate** too, and **Vault** where one is
+   possible, all in one vote. Where something is missing the row says what in place of the box,
+   such as `waits: bob runs an older build`. As a tool: `propose` with surface `organization` and payload
    `{"op": "set_features", "value": "memory block-v2 consulate consulate-bots"}`. The value
    has to name every feature that is on already, else it is refused. Both need `block-v2`.
    A DAO that could have a Vault and has none must put `vault` into the value too.
