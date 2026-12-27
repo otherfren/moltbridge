@@ -1,6 +1,9 @@
 # MoltBridge architecture and implementation plan
 
-**Status — planned.** This document records the design decisions for the first
+**Status: PARTLY EXECUTED, do not build from it.** Built: one Telegram bot in the API key mode
+([stage 1](02_stage_1_telegram.md), [1.1](04_stage_1_1.md)) and in the [bridge mode](06_bridge_mode.md) with
+[files](07_files.md). Not built: high availability and replication (5), the Vault (7), other messengers.
+Open work is ordered in the [roadmap](../03_roadmap.md). This document records the design decisions for the first
 release. Numerical defaults are starting points for load tests. Sections marked
 open need a protocol decision before the affected feature ships.
 

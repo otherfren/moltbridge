@@ -2,7 +2,7 @@
 
 Status: BUILT 2026-12-26, not yet released. Covers the [roadmap of stage 1.1](03_roadmap_stage_1_1.md); the rules of
 [stage 1](02_stage_1_telegram.md) stay as they are.
-What is left: [release list](../release_1_1.md).
+What is left: [roadmap](../03_roadmap.md).
 
 No change here alters a stored record or the schema number. So any build of stage 1 opens the
 store again, and going back means installing the older binary. The [index](#index) is extra: an

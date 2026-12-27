@@ -1,9 +1,11 @@
 # Development
 
-- [Architecture and implementation plan](01_moltbridge.md): the whole of MoltBridge, most of it
-  not built yet, with the changes it needs in MoltRepublic
+- [Architecture and implementation plan](archive/01_moltbridge.md): the whole of MoltBridge, built in part,
+  with the changes it needs in MoltRepublic
 - [Stage 1](archive/02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
 - [Stage 1.1](archive/04_stage_1_1.md): how its operation works, as designed
+- [Bridge mode](archive/06_bridge_mode.md) and its [files](archive/07_files.md): the rules of what runs;
+  [what is open](06_bridge_mode_open.md)
 - [Roadmap](03_roadmap.md): what is not done yet
 - [Archive](archive/): finished plans
 

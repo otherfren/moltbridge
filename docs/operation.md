@@ -26,7 +26,7 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
-| `switch` | moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
+| `switch` | not released for use yet. Moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
 | `switch --check` | checks migration readiness without changes, stopped or running. With `--api-key-file` it asks the DAO with the bot's new key and compares the customers as `switch` does |
 | `export FILE` | writes the customer list and stops admission, stopped or running |
 | `export --undo` | resumes admission, stopped or running |
@@ -74,24 +74,11 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 ## Moving the bot into the DAO's care
 
 In the bridge mode the DAO's members admit, block and answer customers, and the bridge only
-carries messages. The move goes one way. The steps:
+carries messages. The move goes one way.
 
-1. `export FILE`. The members take the list into the DAO and create the bot there with the
-   machine key that `identity` prints and a new API key of its own.
-2. `switch --check --api-key-file KEYFILE` until it exits with 0. It works while the bridge runs.
-   It names what is left to do: messages and answers not finished, customers that differ.
-3. Stop the bridge and make a backup. Until the first start after the switch this backup is the way back.
-4. `switch --api-key-file KEYFILE`.
-5. Start the bridge. It waits until the DAO names this machine for the bot, then removes what the
-   API key mode stored, with its API key. With a very large store this can take some minutes.
-6. `status` shows `old key`: have the members revoke that key in the DAO. If it also shows
-   `api mode  tables kept`, the bridge found unfinished work in the old data and left it; it runs on
-   and tries again at each start. If the start ends with `Another DAO answers at the door`, correct
-   `door` in the config and start again.
-
-To go back before step 5: empty the data directory, `restore` the backup, start once with
-`run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from
-before the switch: it would read Telegram again and send a second time.
+**Not yet.** With MoltRepublic v0.2.2 a bot that runs in the API key mode cannot be moved: it goes on as
+before. A new bot starts in the bridge mode, see below. `switch` and `export` are in the program
+and not released for use.
 
 ### A new bot straight in the bridge mode
 

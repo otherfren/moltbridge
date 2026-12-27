@@ -1,6 +1,6 @@
 # Roadmap of stage 1.1
 
-Status: BUILT 2026-12-26, taken out of the [roadmap](../03_roadmap.md). Design: [stage 1.1](04_stage_1_1.md). Boxes without a tick are open in the roadmap or in the [release list](../release_1_1.md).
+Status: BUILT 2026-12-26, taken out of the [roadmap](../03_roadmap.md). Design: [stage 1.1](04_stage_1_1.md). Boxes without a tick are open in the roadmap or in the [release list](release_1_1.md).
 
 ## 2. Stage 1.1 · Operating a single Telegram bot
 

@@ -18,6 +18,10 @@ molt-bridge --config config.toml run &
 molt-bridge --config config.toml invite --valid 7d   # a link that admits one customer
 ```
 
+This is the API key mode. A new bot should start in the bridge mode, where the DAO's members admit and
+answer customers: [Operation](docs/operation.md#a-new-bot-straight-in-the-bridge-mode). A bot already
+running in the API key mode goes on as it is and cannot be moved yet.
+
 **Before real customers**, set up the text check on every node whose agents read requests.
 `invite` requires the local node to report protection on. MoltRepublic up to v0.2.1 cannot
 report it. See [Upgrading](docs/operation.md#upgrading).
