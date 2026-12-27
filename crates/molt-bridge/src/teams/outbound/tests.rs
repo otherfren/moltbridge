@@ -196,7 +196,6 @@ async fn every_answer_has_its_meaning() {
         (say(403, "BotNotInConversationRoster"), refused("the app was removed", true)),
         (say(403, "ForbiddenOperationException"), refused("the app was removed", true)),
         (say(403, "MessageWritesBlocked"), refused("blocked", true)),
-        (say(403, "BotDisabledByAdmin"), refused(BANNED, true)),
         (say(403, "Else"), refused("Teams refused it", false)),
         (Post::Say(403, None, "<html>".into()), refused("Teams refused it", false)),
         (say(400, "BadSyntax"), refused("Teams refused it", false)),
@@ -300,17 +299,26 @@ async fn an_answer_lost_leaves_a_doubt_and_no_second_message() {
 }
 
 #[tokio::test]
-async fn who_blocked_the_bot_has_left_and_an_administrators_ban_is_the_operators_to_see() {
+async fn while_an_administrator_has_the_bot_turned_off_replies_wait() {
     let d = Desk::new().await;
-    d.then([say(403, "BotDisabledByAdmin")]);
     let connector = d.connector();
+    d.then([say(403, "BotDisabledByAdmin")]);
     let id = d.reply(&"x".repeat(PART_MAX + 1), &[]);
-    d.rounds(&connector, 6, 60).await;
-    assert_eq!(d.reasons(&id).await, [Some(BANNED.to_owned())]);
-    assert_eq!((d.state(&id).await, d.posted().len()), (D::CustomerLeft, 1));
+    d.rounds(&connector, 6, 900).await;
+    assert_eq!((d.state(&id).await, d.posted().len()), (D::Begun, 1), "asked once, nothing ended");
     assert_eq!(connector.trouble().map(|(_, why)| why), Some(BANNED));
-    assert!(matches!(d.send(&connector).await, Sent::Accepted { .. }));
-    assert_eq!(connector.trouble(), None);
+    // the next one waits behind it
+    let next = d.reply("On its way.", &[]);
+    d.rounds(&connector, 6, 900).await;
+    assert_eq!((d.state(&next).await, d.posted().len()), (D::Waiting, 1));
+    // turned on again: found out by trying after a while
+    let mut connector = d.connector();
+    connector.pause = Duration::ZERO;
+    d.then([say(403, "BotDisabledByAdmin")]);
+    assert_eq!(d.send(&connector).await, Sent::NotSent { wait: 60 });
+    d.rounds(&connector, 12, 900).await;
+    assert_eq!((d.state(&id).await, d.state(&next).await, connector.trouble()), (D::Done, D::Done, None));
+    assert_eq!(d.posted().len(), 5, "two refused, then every part once");
 }
 
 #[tokio::test]

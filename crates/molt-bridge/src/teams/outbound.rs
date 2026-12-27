@@ -42,7 +42,7 @@ pub struct Connector {
     store: Arc<Store>,
     api: Arc<Api>,
     trouble: Mutex<Option<Trouble>>,
-    /// How long a refused secret or token rests.
+    /// How long a refused secret or token rests, and a bot turned off.
     pause: Duration,
 }
 
@@ -107,8 +107,8 @@ impl Connector {
                 "ConversationBlockedByUser" | "MessageWritesBlocked" => refused("blocked", true),
                 "BotNotInConversationRoster" | "ForbiddenOperationException" => refused("the app was removed", true),
                 "BotDisabledByAdmin" => {
-                    self.note(BANNED, false);
-                    return refused(BANNED, true);
+                    self.note(BANNED, true);
+                    return not_sent(None);
                 }
                 _ => refused("Teams refused it", false),
             },

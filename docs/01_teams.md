@@ -258,13 +258,14 @@ conversation 7 a second and 1,800 an hour [doc]; one part after the other stays 
 | 2xx without an id | uncertain |
 | 429 | not sent; wait `Retry-After`, else 60 s |
 | 401 | not sent; new token once, then stop and tell the operator |
-| 403 `ConversationBlockedByUser`, `BotNotInConversationRoster`, `ForbiddenOperationException`, `MessageWritesBlocked`, `BotDisabledByAdmin` | refused, customer has left; the last one also as a line in `status` |
+| 403 `ConversationBlockedByUser`, `BotNotInConversationRoster`, `ForbiddenOperationException`, `MessageWritesBlocked` | refused, customer has left |
+| 403 `BotDisabledByAdmin` | not sent, replies wait, a line in `status`, tried again every 15 minutes |
 | 400, 404, 413, other 403 | refused |
 | 412, 500, 502, 503, 504, other | **uncertain**. Microsoft advises repeating most of these; we do not, as no key against double sending is documented |
 | connection broke after the first byte | uncertain |
 | no connection, no token | not sent |
 
-A refused secret, or a second refused token, rests 15 minutes or until a new secret; then it is tried again. `Retry-After`
+A refused secret, a second refused token or a bot turned off rests 15 minutes or until a new secret; then it is tried again. `Retry-After`
 is followed up to an hour. A restart forgets both waits, which costs one early try. After a move to
 another machine a chat is known with the customer's next message; until then a reply is refused, and the members read why.
 While Microsoft is asked whose chat it is, that one reply waits. The parts of files are refused without fetching them.

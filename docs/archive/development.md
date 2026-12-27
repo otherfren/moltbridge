@@ -24,7 +24,7 @@ the hashed and signed bytes, and `bridge_calls_v1.json`, the calls of a bridge.
 
 ## Real nodes
 
-Run all eight tests before a release and after a Consulate contract change.
+Run all ten tests before a release and after a Consulate contract change.
 Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
 name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
 
@@ -38,8 +38,10 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `a_verdict_outlives_a_killed_node` | required | required | 30 min |
 | `many_texts_of_another_client_do_not_crowd_out_customers` | required | required | 15 min |
 | `the_bridge_says_how_a_real_node_checks` | required, newer than v0.2.1 | required | 15 min |
+| `a_teams_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 15 min |
+| `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 5 min |
 
-From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all eight.
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all ten.
 
 ```sh
 (cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)
@@ -83,7 +85,7 @@ Before a release, `OLD_BRIDGE=/path/to/molt-bridge cargo test --locked -p molt-b
 -- --ignored an_older_program` upgrades a store of the version before, goes back and upgrades again.
 
 With `BRIDGE` the tests of `operator` run a finished program. Name a copy outside `target`, as `cargo test` builds its own over the one there.
-This runs all 76, the three ignored ones included; they need `OLD_BRIDGE`, a systemd user session, `bwrap` and a static program.
+This runs all of them, the ignored ones included; they need `OLD_BRIDGE`, a systemd user session, `bwrap` and a static program built without `testing`.
 
 ```sh
 BRIDGE=/path/to/copy OLD_BRIDGE=/path/to/older cargo test --locked -p molt-bridge --test operator -- --include-ignored

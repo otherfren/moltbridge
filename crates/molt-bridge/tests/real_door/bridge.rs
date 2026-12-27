@@ -52,6 +52,24 @@ impl Bridge {
         fs::write(self.path("config.toml"), text).expect("config");
     }
 
+    /// A Teams bot that listens on `port`.
+    pub fn configure_teams(&self, door: u16, port: u16, microsoft: &str) {
+        use molt_bridge::testing::microsoft::{APP, TENANT};
+        let text = format!(
+            "door = \"http://127.0.0.1:{door}\"\ntor = \"off\"\ndata_dir = \"{}\"\nkey_file = \"{}\"\n\
+             [teams]\ntenant = \"{TENANT}\"\napp = \"{APP}\"\nlisten = \"127.0.0.1:{port}\"\n\
+             public = \"http://127.0.0.1:{port}/api/messages\"\nsecret_ends = \"2999-12-31\"\ntrial = true\nmicrosoft = \"{microsoft}\"\n",
+            self.path("data").display(), self.path("keys/store.key").display(),
+        );
+        fs::write(self.path("config.toml"), text).expect("config");
+    }
+
+    /// A new file for a secret.
+    pub fn keep(&self, name: &str, secret: &str) {
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(self.path(name));
+        file.and_then(|mut f| writeln!(f, "{secret}")).expect("secret");
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.path("molt-bridge"));
         c.arg("--config").arg(self.path("config.toml")).args(args).stdin(Stdio::null());
@@ -72,7 +90,7 @@ impl Bridge {
         text
     }
 
-    async fn ask(&self, args: &[&str]) -> (bool, String) {
+    pub async fn ask(&self, args: &[&str]) -> (bool, String) {
         let mut c = self.command(args);
         let out = tokio::task::spawn_blocking(move || c.output().expect("runs")).await.expect("join");
         let text = [String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)].concat();

@@ -1,4 +1,4 @@
-//! The eight ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
+//! The ten ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
 
 #[path = "real_door/bridge.rs"]
 mod bridge;
@@ -10,6 +10,8 @@ mod door;
 mod lab;
 #[path = "real_door/model.rs"]
 mod model;
+#[path = "real_door/teams.rs"]
+mod teams;
 #[path = "real_door/whole.rs"]
 mod whole;
 #[path = "real_door/wire.rs"]
@@ -67,7 +69,7 @@ fn without_the_programs_the_real_door_fails() {
     let mut c = std::process::Command::new(std::env::current_exe().expect("exe"));
     let out = c.arg("--ignored").env_remove("MOLTD").env_remove("DEV_RELAY").env_remove("MOLT_CHECK").env_remove("RECORD").output().expect("run");
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains(" 0 passed; 8 failed;"), "{said}");
+    assert!(!out.status.success() && said.contains(" 0 passed; 10 failed;"), "{said}");
 }
 
 async fn real() -> Contract {
@@ -117,6 +119,18 @@ async fn a_bridge_lives_with_a_real_dao() {
     w.away().await;
     at("end");
     w.end().await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd and dev_relay, a quarter of an hour"]
+async fn a_teams_bot_lives_with_a_real_dao() {
+    teams::Teams::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await.live().await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd newer than v0.2.2 and dev_relay, five minutes"]
+async fn colleagues_of_a_voted_list_need_no_code() {
+    teams::Teams::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await.listed().await;
 }
 
 async fn checked(set_up: bool) -> whole::Whole {

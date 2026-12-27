@@ -87,6 +87,8 @@ struct RawTeams {
     listen: String,
     public: String,
     secret_ends: String,
+    /// The client secret goes there, so only the tests' build knows it.
+    #[cfg(feature = "testing")]
     microsoft: Option<String>,
     #[serde(default)]
     trial: bool,
@@ -109,7 +111,10 @@ impl RawTeams {
             public: self.public.strip_suffix(teams::PATH).ok_or(PUBLIC)?.to_owned(),
             ends_at: day.map_err(|_| "teams.secret_ends: a day is needed, like 2027-12-31")?.unix_timestamp(),
             ends: self.secret_ends,
+            #[cfg(feature = "testing")]
             microsoft: self.microsoft,
+            #[cfg(not(feature = "testing"))]
+            microsoft: None,
             trial: self.trial,
         })
     }

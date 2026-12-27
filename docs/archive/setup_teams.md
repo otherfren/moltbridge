@@ -116,17 +116,18 @@ colleagues to the bridge. Only this setting keeps them out.
 1. `consulate_invite_create` with the bot, then the vote. `consulate_invite_reveal` shows the code once.
 2. Make the link: `https://teams.microsoft.com/l/chat/0/0?users=28:<app id>&message=<code>`. It opens the chat with the code
    in the text box; the colleague presses **Send**. Pasting the code alone does the same.
+   Somebody who was refused can try again after five minutes.
 3. The bot says nothing. Tell the colleague that they can write a moment later.
 
 ## What `status` shows
 
 | It shows | Do |
 |---|---|
-| `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet, and `doctor` too. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good |
+| `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet, and `doctor` too. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good, or a message named a chat that is not the customer's own |
 | `microsoft  failing for ... - no key list, so no message is taken` | Microsoft's list of keys cannot be fetched. The bridge tries again |
 | `sending  failing for ... - Microsoft refused the client secret - ...` | It ran out or was deleted. Make a new one, then `new-token`. Messages from known customers still come in |
 | `sending  failing for ... - Microsoft refused the bot's token` | Look at the bot in the Developer Portal. The bridge tries again every 15 minutes |
-| `sending  failing for ... - an administrator turned the bot off` | Ask your Teams administrator |
+| `sending  failing for ... - an administrator turned the bot off` | Ask your Teams administrator. Replies wait, and the bridge tries again every 15 minutes |
 
 A reply refused with `chat not known here until the customer writes again`: after a move to another machine the bridge
 learns a chat only from the customer's next message.
