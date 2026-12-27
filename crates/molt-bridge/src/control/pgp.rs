@@ -12,7 +12,8 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use super::vault::{self, Dao, Node};
+use super::config::real;
+use super::vault::{self, Dao, Handed, Node};
 use super::{run, secret, show, Done, Fail};
 use crate::email::{self, Broken, Cert, MainKey, Request, State};
 use crate::file;
@@ -114,6 +115,9 @@ fn new(place: Place, address: &str, name: &str, json: bool) -> Done<String> {
         }
         (None, Some(backup)) => {
             free(backup)?;
+            if [MAIN, KEY].iter().any(|name| real(Path::new(name)) == real(backup)) {
+                return Err(Fail::operator(format!("--backup: {MAIN} and {KEY} are names of the public files.")));
+            }
             say(NO_VAULT);
             let phrase = new_passphrase()?;
             let (main, end) = make()?;
@@ -129,36 +133,50 @@ fn new(place: Place, address: &str, name: &str, json: bool) -> Done<String> {
     put(Path::new(MAIN), &public.armored().map_err(broken(MAIN))?)?;
     say(&format!("Main key {}\n{MAIN} is written. Give it to the operator of the bridge, who runs: molt-bridge pgp request {MAIN}", main.fingerprint()));
 
+    let mut handed = Handed::default();
+    let mut finish = || {
+        let request = asked_request(&public)?;
+        let cert = email::certify(&main, &request, SystemTime::now()).map_err(broken("request"))?;
+        hand_over(&cert, &main, &end, vault.as_ref(), &mut handed)?;
+        Ok(cert)
+    };
+    let done = finish();
     let lost = |e: Fail| Fail { text: match &place.backup {
+        None if handed.unanswered || !handed.votes.is_empty() => format!(
+            "{}\nThe key may be in the Vault. Look for the votes `{}` and `{}`{}.\n\
+             If both are there and get sealed, its elected reader runs: molt-bridge pgp certify --node .. --secret ID --current {MAIN} REQUEST\n\
+             If not, decline the one there is, delete {MAIN} and start again.",
+            e.text, deposit_name(&main), deposit_name_of_end(&main),
+            handed.votes.iter().map(|v| format!(", {v}")).collect::<String>(),
+        ),
         None => format!("{}\nThe main key is gone. Delete {MAIN} and start again.", e.text),
         Some(b) => format!("{}\nGo on with: molt-bridge pgp certify --backup {} --current {MAIN} REQUEST", e.text, b.display()),
     }, ..e };
-    let finish = || {
-        let request = asked_request(&public)?;
-        let cert = email::certify(&main, &request, SystemTime::now()).map_err(broken("request"))?;
-        let votes = hand_over(&cert, &main, &end, vault.as_ref())?;
-        report(&cert, Some(&public), &[MAIN, KEY], &votes, json)
-    };
-    finish().map_err(lost)
+    report(&done.map_err(lost)?, Some(&public), &[MAIN, KEY], &handed.votes, json)
+}
+
+fn deposit_name(main: &MainKey) -> String {
+    format!("mail key {}", main.fingerprint())
+}
+
+fn deposit_name_of_end(main: &MainKey) -> String {
+    format!("mail key end {}", main.fingerprint())
 }
 
 /// The public key goes to its place only once the deposits are up for a vote.
-fn hand_over(cert: &Cert, main: &MainKey, end: &Private, vault: Option<&(Node, Dao)>) -> Done<Vec<u64>> {
+fn hand_over(cert: &Cert, main: &MainKey, end: &Private, vault: Option<&(Node, Dao)>, handed: &mut Handed) -> Done<()> {
     let text = cert.armored().map_err(broken(KEY))?;
     let Some((node, dao)) = vault else {
-        return put(Path::new(KEY), &text).map(|()| Vec::new());
+        return put(Path::new(KEY), &text);
     };
     free(Path::new(KEY))?;
-    let id = main.fingerprint();
-    let (name, name_of_end) = (format!("mail key {id}"), format!("mail key end {id}"));
+    let (name, name_of_end) = (deposit_name(main), deposit_name_of_end(main));
     let armored = main.armored().map_err(broken("main key"))?;
     file::put_made(Path::new(KEY), false, |mut new, _| {
         new.write_all(text.as_bytes())?;
         // if only one arrives, it is the one that gives nothing away
         let deposits = [(name_of_end.as_str(), "revocation", end), (name.as_str(), "key", &armored)];
-        run::unless_ended(node.deposit(dao, deposits))?.map_err(|e| Fail {
-            text: format!("{}\nDecline a vote on `{name}` or `{name_of_end}` if there is one.", e.text), ..e
-        })
+        run::unless_ended(node.deposit(dao, deposits, handed))?
     })
 }
 
@@ -167,8 +185,9 @@ fn asked_request(main: &Cert) -> Done<Request> {
     loop {
         let path = PathBuf::from(line("Request file: ")?);
         let good = request(&path).and_then(|r| {
-            r.cert().since(main).map_err(broken(path.display()))?;
-            Ok(r)
+            let changes = r.cert().since(main).map_err(broken(path.display()))?;
+            // certified by this key, which is new: nobody can have made it by the way shown here
+            if changes.new.is_empty() { Ok(r) } else { Err(Fail::operator(format!("{}: holds other signing keys", path.display()))) }
         });
         match good {
             Ok(request) => {
@@ -204,6 +223,8 @@ fn certify(kept: Kept, current: &Path, revoke: &[String], asked: &Path, json: bo
     agree("Did the operator see the same new key on the bridge, and is the rest right? yes/no: ")?;
 
     let main = MainKey::from_armored(&from.take(false)?).map_err(broken("main key"))?;
+    // the holders may have taken a day
+    let now = SystemTime::now();
     let mut done = email::certify(&main, &asked, now).map_err(broken(&asked_by))?;
     for subkey in &revoke {
         done = email::revoke(&main, &done, subkey, now).map_err(broken("--revoke"))?;

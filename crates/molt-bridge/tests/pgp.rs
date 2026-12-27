@@ -30,7 +30,13 @@ enum Seals {
     Quotes,
     /// Takes the first and hangs up on the second.
     HangsUp,
+    /// Takes both and hangs up in place of the second answer.
+    Swallows,
+    /// Takes one and never answers.
+    Stalls,
 }
+
+const STALL: &str = "stall";
 
 struct State {
     vault: Value,
@@ -40,6 +46,10 @@ struct State {
     seals: Seals,
     sealed: Vec<(String, String, String)>,
     deposits: BTreeMap<String, String>,
+    /// The public file, looked for at each deposit.
+    watched: Option<PathBuf>,
+    /// Somebody else puts a file there at the second.
+    plants: bool,
     /// Answers `vault_pending` that often.
     pending: u8,
     calls: Vec<String>,
@@ -56,7 +66,7 @@ impl Node {
         let port = listener.local_addr().expect("address").port();
         let state = Arc::new(Mutex::new(State {
             vault: json!(vault), founded: 7, cards: (0, 10), seals: Seals::Takes, sealed: vec![], deposits: BTreeMap::new(),
-            pending: 0, calls: vec![],
+            watched: None, plants: false, pending: 0, calls: vec![],
         }));
         let of = state.clone();
         thread::spawn(move || {
@@ -110,6 +120,11 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
                     let text = serde_json::to_string_pretty(&v).expect("json");
                     reply["result"] = json!({"content": [{"type": "text", "text": text}], "isError": false});
                 }
+                Some(Err(text)) if text == STALL => {
+                    drop(s);
+                    thread::sleep(LONG);
+                    return Ok(());
+                }
                 Some(Err(text)) => reply["result"] = json!({"content": [{"type": "text", "text": text}], "isError": true}),
                 None => return Ok(()),
             }
@@ -140,6 +155,18 @@ fn call(s: &mut State, tool: &str, args: &Value) -> Option<Result<Value, String>
                 _ => {}
             }
             s.sealed.push((arg("name"), arg("kind"), text));
+            if let Some(file) = &s.watched {
+                assert!(!file.exists(), "there before both deposits are");
+                if s.plants && s.sealed.len() == 2 {
+                    fs::write(file, "mine").expect("write");
+                }
+            }
+            if s.seals == Seals::Stalls {
+                return Some(Err(STALL.into()));
+            }
+            if s.seals == Seals::Swallows && s.sealed.len() == 2 {
+                return None;
+            }
             json!({"reply": "proposed", "id": 40 + s.sealed.len(), "warnings": []})
         }
         "vault_read" => {
@@ -228,7 +255,9 @@ impl Desk {
 
     /// Neither printed nor in any file here.
     fn nowhere(&self, ended: &Ended, secret: &str) {
-        let parts: Vec<&str> = secret.lines().filter(|l| l.len() >= 16 && !l.contains("-----")).collect();
+        // the secret number stands in the second line; the end of a key is its public signature, which
+        // now and then falls into the same letters as in the public file
+        let parts: Vec<&str> = secret.lines().filter(|l| l.len() >= 16 && !l.contains("-----")).take(2).collect();
         assert!(!parts.is_empty());
         for part in parts {
             assert!(!ended.out.contains(part) && !ended.err.contains(part), "printed");
@@ -307,6 +336,7 @@ fn in_use(node: &Node) -> (Desk, MainKey, String) {
 #[test]
 fn the_main_key_reaches_only_the_vault() {
     let (node, desk) = (Node::new("on"), Desk::new());
+    node.set(|s| s.watched = Some(desk.path("key.pub")));
     let at = node.at();
     let mut run = desk.start(&new_at(&["--node", &at]));
     run.say(TOKEN);
@@ -475,7 +505,7 @@ fn what_lies_there_stays() {
 
 #[test]
 fn a_deposit_that_fails_leaves_no_public_key_and_quotes_nothing() {
-    for (seals, held) in [(Seals::Quotes, 0), (Seals::HangsUp, 1)] {
+    for (seals, held) in [(Seals::Quotes, 0), (Seals::HangsUp, 1), (Seals::Swallows, 2)] {
         let (node, desk) = (Node::new("on"), Desk::new());
         node.set(|s| s.seals = seals);
         let at = node.at();
@@ -487,12 +517,88 @@ fn a_deposit_that_fails_leaves_no_public_key_and_quotes_nothing() {
         run.say("yes");
         let done = run.end();
         assert_eq!((done.code, node.sealed().len()), (Some(1), held), "{}", done.err);
-        assert!(done.err.contains("start again") && done.err.contains("mail key"), "{}", done.err);
+        assert!(done.err.contains("start again"), "{}", done.err);
+        assert_eq!(done.err.contains("The main key is gone"), held == 0, "{}", done.err);
+        assert_eq!(done.err.contains("may be in the Vault") && done.err.contains("mail key end "), held > 0, "{}", done.err);
         assert_eq!(desk.names(), ["main.pub", "request.pub"]);
         // 16 letters in a row of armor are of the secret
         let run_of = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/').any(|w| w.len() > 40);
         assert!(!run_of(&done.err) && !done.err.contains("BEGIN"), "{}", done.err);
     }
+}
+
+/// Whatever stops it once the node has something: the person is not told that the key is gone.
+#[test]
+fn a_key_that_may_be_in_the_vault_is_not_called_gone() {
+    for interrupted in [false, true] {
+        let (node, desk) = (Node::new("on"), Desk::new());
+        node.set(|s| (s.watched, s.plants) = (Some(desk.path("key.pub")), true));
+        let at = node.at();
+        let mut run = desk.start(&new_at(&["--node", &at]));
+        run.say(TOKEN);
+        run.hear("Request file: ");
+        desk.request("main.pub", "request.pub", 2);
+        run.say("request.pub");
+        run.hear("yes/no");
+        if interrupted {
+            node.set(|s| s.seals = Seals::Stalls);
+            run.say("yes");
+            let start = Instant::now();
+            while node.sealed().is_empty() {
+                assert!(start.elapsed() < LONG, "no deposit");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let pid = rustix::process::Pid::from_child(&run.child);
+            rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("signal");
+            let done = run.end();
+            assert!(done.code == Some(1) && done.err.contains("interrupted") && done.err.contains("may be in the Vault"), "{}", done.err);
+            assert_eq!(desk.names(), ["main.pub", "request.pub"]);
+            continue;
+        }
+        run.say("yes");
+        let done = run.end();
+        assert!(done.err.contains("may be in the Vault") && done.err.contains(", 41, 42."), "{}", done.err);
+        assert_eq!((desk.read("key.pub"), node.sealed().len()), ("mine".to_owned(), 2));
+        assert_eq!(desk.names(), ["key.pub", "main.pub", "request.pub"]);
+    }
+}
+
+#[test]
+fn the_first_request_holds_no_other_key_and_a_backup_no_public_name() {
+    let desk = Desk::new();
+    for name in ["key.pub", "./main.pub", desk.path("key.pub").to_str().expect("path")] {
+        let done = desk.run(&new_at(&["--backup", name]), &[PHRASE, PHRASE]);
+        assert!(done.code == Some(2) && done.err.contains("--backup"), "{}", done.err);
+        assert_eq!(desk.names().len(), 0);
+    }
+    let mut run = desk.start(&new_at(&["--backup", "main.backup"]));
+    run.say(PHRASE);
+    run.say(PHRASE);
+    run.hear("Request file: ");
+    let (main, _) = email::unlock(&desk.read("main.backup"), &Private::new(PHRASE)).expect("opens");
+    let main = MainKey::from_armored(&main).expect("main key");
+    desk.request("main.pub", "first.pub", 2);
+    let first = Request::from_armored(&desk.read("first.pub")).expect("request");
+    let cert = email::certify(&main, &first, SystemTime::now()).expect("certify");
+    desk.write("other.pub", &cert.armored().expect("armor"));
+    desk.request("other.pub", "request.pub", 3);
+    run.say("request.pub");
+    run.hear("request.pub: holds other signing keys");
+    assert_ne!(run.end().code, Some(0));
+}
+
+/// A subkey made more than a day ahead is refused, so the time of the signature shows.
+#[test]
+fn the_clock_is_read_after_the_wait_for_the_holders() {
+    let node = Node::new("on");
+    let (desk, _, _) = in_use(&node);
+    node.set(|s| s.pending = 3);
+    let made = SystemTime::now() + Duration::from_secs(24 * 60 * 60 + 4);
+    let (_, request) = email::request(&desk.cert("current.pub"), made, &Zeroizing::new([3; 32])).expect("request");
+    desk.write("request.pub", &request.armored().expect("armor"));
+    let done = desk.run(&["certify", "--node", &node.at(), "--secret", ID, "--current", "current.pub", "request.pub"], &["yes", TOKEN]);
+    assert_eq!(done.code, Some(0), "{}", done.err);
+    assert!(done.out.contains("not valid yet"), "{}", done.out);
 }
 
 #[test]
@@ -640,8 +746,10 @@ fn revoke_ends_the_key_without_the_main_key() {
     assert!(desk.cert("ended.pub").ended());
     assert!(done.out.lines().any(|l| l.contains(&first) && l.contains("revoked")), "{}", done.out);
     desk.nowhere(&done, end.expose());
-    let not_the_reader = desk.run(&["certify", "--node", &at, "--secret", &"0".repeat(64), "--current", "current.pub", "first.pub"], &["yes", TOKEN]);
-    assert_eq!(not_the_reader.code, Some(2), "{}", not_the_reader.err);
+    desk.request("current.pub", "next.pub", 7);
+    let done = desk.run(&["certify", "--node", &at, "--secret", &"0".repeat(64), "--current", "current.pub", "next.pub"], &["yes", TOKEN]);
+    assert!(done.code == Some(2) && done.err.contains("not the reader"), "{}", done.err);
+    assert_eq!((node.calls().last().map(String::as_str), desk.path("key.pub").exists()), (Some("vault_read"), false));
 }
 
 /// GnuPG opens the backup without this program, and what is in it does not end the key by accident.

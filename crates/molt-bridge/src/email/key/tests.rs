@@ -424,3 +424,27 @@ fn what_an_old_request_forgets_is_named() {
     assert_eq!(one.since(&ended), Err(Broken::Ended));
     assert_eq!(ended.since(&one), Ok(Changes::default()));
 }
+
+/// Numbers with zeros in front are written shorter: 1 of 256 keys, and 1 of 128 signatures.
+#[test]
+fn every_key_comes_back_out_of_its_file() {
+    let mut seeds: Vec<[u8; 32]> = (0..600u32).map(|n| <sha2::Sha256 as sha2::Digest>::digest(n.to_le_bytes()).into()).collect();
+    for zeros in 1..4 {
+        let mut seed = [7; 32];
+        seed[..zeros].fill(0);
+        seeds.push(seed);
+        seed.reverse();
+        seeds.push(seed);
+    }
+    for seed in seeds {
+        let seed = Zeroizing::new(seed);
+        let main = main("Example help", ACCOUNT, at(0.0), &seed).expect("a main key");
+        let again = MainKey::from_armored(&main.armored().expect("armor")).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+        let end_of = revocation(&again, at(0.1)).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+        end(&cert_sent(&main.cert()), &end_of).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+        let (subkey, asked) = request(&main.cert(), at(0.1), &seed).expect("request");
+        let subkey = Subkey::from_stored(&subkey.stored().expect("stored")).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+        let cert = certify(&again, &sent(&asked), at(0.2)).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+        accept(subkey, &cert_sent(&cert), ACCOUNT, at(0.3)).unwrap_or_else(|e| panic!("{seed:?}: {e}"));
+    }
+}

@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
-use super::{show, Done, Fail};
+use super::{show, Done, Fail, OPERATOR};
 use crate::store::Private;
 
 /// For one answer. A deposit is sealed and stored before it comes.
@@ -22,6 +22,15 @@ const MOST: usize = 8 * 1024 * 1024;
 pub(super) struct Node {
     at: SocketAddr,
     token: Private,
+}
+
+/// What the node has of the two deposits.
+#[derive(Default)]
+pub(super) struct Handed {
+    /// The votes it named.
+    pub votes: Vec<u64>,
+    /// One more may be there.
+    pub unanswered: bool,
 }
 
 /// The DAO the node has open.
@@ -106,8 +115,8 @@ impl Node {
     }
 
     /// Puts the deposits up for a vote, in this order, if the node still has the same DAO open.
-    /// Returns the numbers of the votes.
-    pub(super) async fn deposit(&self, of: &Dao, deposits: [(&str, &str, &Private); 2]) -> Done<Vec<u64>> {
+    /// `handed` tells how far it came, also when this is broken off.
+    pub(super) async fn deposit(&self, of: &Dao, deposits: [(&str, &str, &Private); 2], handed: &mut Handed) -> Done<()> {
         #[derive(Serialize)]
         struct Deposit<'a> {
             name: &'a str,
@@ -118,15 +127,19 @@ impl Node {
         if session.dao().await?.founded != of.founded {
             return Err(Fail::operator("The node has another DAO open now."));
         }
-        let mut votes = Vec::new();
         for (name, kind, text) in deposits {
             let args = Deposit { name, kind, text: text.expose() };
-            match session.tool("vault_seal", args, text).await.map_err(|e| Fail::new(e.text))? {
-                Said::Proposed { id } => votes.push(id),
+            handed.unanswered = true;
+            let said = session.tool("vault_seal", args, text).await;
+            // the node's own no; all else leaves it open
+            handed.unanswered = !matches!(&said, Err(e) if e.code == OPERATOR);
+            match said.map_err(|e| Fail::new(e.text))? {
+                Said::Proposed { id } => handed.votes.push(id),
                 _ => return Err(strange()),
             }
+            handed.unanswered = false;
         }
-        Ok(votes)
+        Ok(())
     }
 
     /// Waits as long as the holders need. `told` hears how many have answered.
@@ -226,7 +239,7 @@ impl Session {
     }
 
     async fn exchange(&mut self, line: &[u8]) -> Done<Zeroizing<Vec<u8>>> {
-        let failed = |e| Fail::io("node", e);
+        let failed = |e| Fail::new(format!("node: {e}"));
         self.stream.write_all(line).await.map_err(failed)?;
         let mut answer = Zeroizing::new(Vec::with_capacity(ROOM));
         while answer.last() != Some(&b'\n') {
