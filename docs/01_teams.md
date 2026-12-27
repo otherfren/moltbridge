@@ -341,7 +341,7 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 | T2 | Token check and listener with its limits | built |
 | T3 | Proxy examples probed against the bridge, Unix socket | Caddy probed (an ignored test, `CADDY=<program>`); the listener takes a socket; nginx not run |
 | T4 | Sending | built |
-| T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; the run with real nodes is open |
+| T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; [run with real nodes](archive/development.md#recorded-runs) passed, Microsoft simulated |
 | T6 | Files from the customer | open, after T5 |
 | T7 | Admission by list (section 3.1) | open, not decided |
 

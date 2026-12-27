@@ -39,7 +39,7 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `many_texts_of_another_client_do_not_crowd_out_customers` | required | required | 15 min |
 | `the_bridge_says_how_a_real_node_checks` | required, newer than v0.2.1 | required | 15 min |
 | `a_teams_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 15 min |
-| `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 5 min |
+| `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 2 min |
 
 From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all ten.
 
@@ -78,6 +78,8 @@ used by the regular suite.
 | `f776f3c` | v0.2.1 release build | `a_verdict_outlives_a_killed_node` | 29 min 18 s | passed |
 | `f776f3c` | v0.2.1 release build | `many_texts_of_another_client_do_not_crowd_out_customers` | 10 min 11 s | passed |
 | `bbf582f` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 44 min 3 s | passed |
+| `500c715` | v0.2.2 release build | `a_teams_bot_lives_with_a_real_dao` | 11 min 18 s | passed; a colleague was let in 10 s after the code, somebody refused before after 303 s |
+| `500c715` | `42ccae42`, debug build that calls itself 0.2.3 | `colleagues_of_a_voted_list_need_no_code` | 1 min 38 s | passed; two colleagues let in 7 s after the start of the vote |
 
 ## An older program
 
