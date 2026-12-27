@@ -945,6 +945,11 @@ impl Reply {
     }
 
     fn doubt(&self, current: &str, part: u32) -> bool {
+        // who told what comes before a part may have sent it: told by the present machine, nothing is in doubt
+        let before = part.checked_sub(1).and_then(|p| {
+            self.reports.iter().find(|x| matches!(position(&x.step), (2 | 3, i) if i == p))
+        });
+        if before.is_some_and(|x| x.pk == current) { return false; }
         self.beginnings().any(|b| b.pk != current && (0..part).all(|p| {
             self.reports.iter().any(|x| x.pk == b.pk && matches!(position(&x.step), (2..=4, i) if i == p))
         }))

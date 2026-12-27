@@ -58,6 +58,9 @@ struct Part {
     /// A file of the reply: its digest is the file's, and it has no text.
     #[serde(default)]
     file: Option<Attached>,
+    /// Its doubt is the door's word of a part this machine never began to send. Without it a doubt is this machine's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copied: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,7 +201,7 @@ impl Delivery {
         if p.mark != from || self.ended || ((self.stopped.is_some() || self.closing) && from != Mark::Sending) {
             return Err(ORDER);
         }
-        p.mark = mark;
+        (p.mark, p.copied) = (mark, false);
         self.report(b, step, at)
     }
 
@@ -268,6 +271,21 @@ impl Delivery {
         self.parts.iter().position(|p| p.mark == Mark::Uncertain).map(|i| i as u32)
     }
 
+    /// A doubt only copied from the door ends when the door names that part next to this machine: nobody had leave to
+    /// send it, so it is a part never touched. Called with a view of the door asked for just now, never the one copied from.
+    fn follow(&mut self, b: &Bridge, v: &ActionView) {
+        let next = v.results.len();
+        let named = v.machine.as_ref().is_some_and(|m| m.as_deref() == Some(b.row.pk.as_str()));
+        if !named || v.state != D::Begun || v.stop.is_some() || v.next != Some(next as u32)
+            || v.results.values().any(|r| matches!(r, PartResult::Uncertain { .. }))
+        {
+            return;
+        }
+        for p in self.parts.iter_mut().skip(next).filter(|p| p.copied && p.mark == Mark::Uncertain) {
+            (p.mark, p.copied) = (Mark::Waiting, false);
+        }
+    }
+
     fn take_results(&mut self, v: &ActionView) -> Result<()> {
         if self.ended || self.stopped.is_some() || self.head().is_some() || !self.matches(v)
             || v.results.len() > self.parts.len() || self.parts[v.results.len()..].iter().any(|p| p.mark != Mark::Waiting)
@@ -282,6 +300,7 @@ impl Delivery {
                 Some(PartResult::Refused { .. }) => {}
                 _ => return Err(ORDER),
             }
+            p.copied = false;
         }
         Ok(())
     }
@@ -359,7 +378,8 @@ impl Store {
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 let file = i.checked_sub(files).and_then(|n| v.files.get(n)).map(Attached::of);
-                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file });
+                let copied = mark == Mark::Uncertain;
+                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file, copied });
             }
             if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
@@ -458,6 +478,8 @@ impl Store {
                 }
                 for (p, result) in d.parts.iter_mut().zip(v.results.values()) {
                     if p.mark == Mark::Waiting || p.mark == Mark::Uncertain {
+                        // a doubt on a part never touched here is the door's; one of this machine's own stays its own
+                        p.copied = matches!(result, PartResult::Uncertain { .. }) && (p.mark == Mark::Waiting || p.copied);
                         p.mark = Mark::from_result(result);
                     }
                 }
@@ -466,6 +488,7 @@ impl Store {
             if !matches!(v.state, D::Begun | D::Done) { return Err(ORDER); }
             // results are taken once its own reports are told
             if v.state == D::Begun && d.head().is_some() { return d.save(tx); }
+            d.follow(b, v);
             d.take_results(v)?;
             if v.state == D::Done {
                 if v.next.is_some() || v.results.len() != d.parts.len() { return Err(ORDER); }
@@ -836,6 +859,7 @@ impl Delivery {
             && self.parts.iter().all(|p| decode::<32>(&p.digest).is_some()
                 && p.text.as_ref().is_none_or(|t| p.file.is_none() && digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
+            && self.parts.iter().all(|p| !p.copied || p.mark == Mark::Uncertain)
             && self.next <= self.stored && self.stored <= self.reports.len()
             && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()
                 && self.head().is_some() && self.reports[self.next..].iter().all(|r| part_of(r).is_some())))

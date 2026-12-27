@@ -193,6 +193,10 @@ the DAO has stored is deleted here in the commit that notes its answer.
   row, counted: the next `/start` has another id.
 - **After a change of machine** the first part without a result, of a delivery another machine began, stands among the results as
   `uncertain`, without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
+  Such a doubt is the door's word, not this machine's, and the store marks it so. It ends without the operator only when a
+  view asked for later names this machine, has no stop and no part in doubt, and names exactly that part next: then nobody
+  had leave to send it (it comes after a part whose result this machine told), and it is a part never touched, with every
+  check of one. A doubt of this machine's own send, and one in a record from before the mark, only its operator ends.
 - **After the loss of the store** under the same machine key the DAO sees no change. So a delivery that has begun there and is not
   known here gets its first part without a result reported as `uncertain`, and is not sent.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.

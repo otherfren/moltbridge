@@ -29,3 +29,6 @@
   (an invitation voted seconds before). The start itself is not lost.
 - Bridge mode: more than 256 starts with unknown codes, or more than 64 messages of blocked customers,
   between two lists from the DAO push out the oldest. `status` counts them.
+- Bridge mode: a `/start` sent before the bridge has heard that this customer was ended is lost, and
+  the bridge says nothing to the person. Sent again after the next look at the customers, 30 seconds
+  later or more with a small `polls_per_min`, it works.
