@@ -101,9 +101,6 @@ async fn nothing_of_a_redemption_leaves_before_the_person_is_known() {
     assert_eq!((c.name.expose(), c.username.as_ref().map(Private::expose)), ("Ada E.", Some("ada@example.org")));
     assert_eq!(due.events[0].text.as_ref().map(Private::expose), Some("first words"));
     assert!(s.place_of(&c.customer).expect("place").is_some_and(|p| p.conversation.expose() == "a:1"));
-    // a chat that was made anew
-    take(&s, call(1, 3, json!({"text": "x", "conversation": {"conversationType": "personal", "id": "a:new"}})));
-    assert!(s.place_of(&c.customer).expect("place").is_some_and(|p| p.conversation.expose() == "a:new"));
     s.check_records().expect("valid");
 }
 
@@ -241,4 +238,113 @@ async fn nothing_kept_names_a_refused_guest() {
     s.checked(guest.context.expose(), &guest.op, None, 0).expect("refused");
     let kept = serde_json::to_string(&s.bridge().expect("bridge")).expect("text");
     assert!(!kept.contains("99999999-8888"), "{kept}");
+}
+
+/// Person 1 as a customer whose chat `a:1` was checked: the context and the customer id.
+fn admitted(s: &Store) -> (String, String) {
+    take(s, call(1, 1, text(&code())));
+    let open = s.unchecked(0).expect("open").remove(0);
+    let context = open.context.expose().to_owned();
+    s.checked(&context, &open.op, colleague(), 0).expect("checked");
+    s.redemption_answer(&context, &open.op, A::Admitted { generation: 1 }).expect("admitted");
+    let customer = b::customer_id(BOT, &b::context_id(&[3; 32], "teams", ACCOUNT, &context));
+    (context, customer)
+}
+
+fn chat(s: &Store, customer: &str) -> String {
+    s.place_of(customer).expect("store").map(|p| p.conversation.expose().to_owned()).unwrap_or_default()
+}
+
+/// From another conversation than before.
+fn moved(n: u64, more: Value) -> b::Inbound {
+    let mut all = json!({"conversation": {"conversationType": "personal", "id": "a:new"}});
+    all.as_object_mut().expect("object").extend(more.as_object().expect("object").clone());
+    call(1, n, all)
+}
+
+const AT: u64 = 1_672_531_200;
+
+#[tokio::test]
+async fn another_chat_of_a_customer_counts_once_it_is_checked() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    let (context, customer) = admitted(&s);
+    assert!(!s.chat_in_check(&context).expect("store"));
+    take(&s, moved(2, text("from the new one")));
+    take(&s, moved(3, json!({"type": "installationUpdate", "action": "remove"})));
+    take(&s, call(1, 4, text("from the old one")));
+    assert_eq!((chat(&s, &customer).as_str(), raw_get(&s, Table::Events).len()), ("a:1", 1));
+    assert!(s.chat_in_check(&context).expect("store") && s.due(21, "").expect("due").contacts[0].reachable);
+    s.check_records().expect("valid");
+    let open = s.unchecked(AT).expect("open");
+    assert!(open.len() == 1 && open[0].known && open[0].place.conversation.expose() == "a:new");
+    assert!(s.checked(&context, &open[0].op, colleague(), AT).expect("checked"));
+    assert_eq!((chat(&s, &customer).as_str(), raw_get(&s, Table::Events).len()), ("a:new", 2));
+    assert!(!s.chat_in_check(&context).expect("store") && !s.due(21, "").expect("due").contacts[0].reachable);
+    assert!(s.unchecked(AT).expect("none").is_empty());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn another_chat_that_is_not_the_customers_changes_nothing() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    let (context, customer) = admitted(&s);
+    for (n, end) in [(2, false), (3, true)] {
+        take(&s, moved(n, text("words")));
+        let open = s.unchecked(AT).expect("open").remove(0);
+        if end {
+            // nobody could say for a day
+            assert_eq!(s.unchecked(crate::store::unix_now() as u64 + 86_401).expect("over").len(), 0);
+        } else {
+            assert!(s.checked(&context, &open.op, None, AT).expect("refused"));
+        }
+        assert!(!s.chat_in_check(&context).expect("store"));
+        assert_eq!((chat(&s, &customer).as_str(), s.due(21, "").expect("due").dropped), ("a:1", n - 1));
+    }
+    assert!(raw_get(&s, Table::Events).is_empty());
+    // no more chats than a few wait, and what is left out is counted
+    for n in 4..10 {
+        take(&s, call(1, n, json!({"text": "x", "conversation": {"conversationType": "personal", "id": format!("a:x{n}")}})));
+    }
+    assert_eq!((s.unchecked(AT).expect("open").len(), s.due(21, "").expect("due").dropped), (3, 5));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_customer_of_the_list_is_checked_with_the_first_message() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    let step = call(1, 2, text("hello"));
+    let cid = b::context_id(&[3; 32], "teams", ACCOUNT, step.context.expose());
+    let customer = b::customer_id(BOT, &cid);
+    let row = |state| b::CustomerRow {
+        customer: customer.clone(), context_id: Some(cid.clone()), context: None, generation: 1, state, held_until: None,
+    };
+    assert_eq!(s.take_customers(&[row(b::CustomerState::Active)]).expect("listed"), 0);
+    take(&s, step);
+    assert!(raw_get(&s, Table::Events).is_empty() && s.unchecked(AT).expect("open").len() == 1);
+    // blocked meanwhile: nothing waits any more
+    assert_eq!(s.take_customers(&[row(b::CustomerState::Blocked)]).expect("listed"), 0);
+    assert!(s.unchecked(AT).expect("open").is_empty());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn while_a_code_waits_only_the_code_moves_the_chat_and_losses_are_counted() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    take(&s, call(1, 1, text(&code())));
+    take(&s, moved(2, text("not taken")));
+    let at = |s: &Store| s.unchecked(0).expect("open").remove(0);
+    assert_eq!(at(&s).place.conversation.expose(), "a:1");
+    take(&s, moved(3, text(&code())));
+    let open = at(&s);
+    assert_eq!(open.place.conversation.expose(), "a:new");
+    for n in 4..16 {
+        take(&s, moved(n, text("words")));
+    }
+    s.checked(open.context.expose(), &open.op, colleague(), 0).expect("checked");
+    s.redemption_answer(open.context.expose(), &open.op, A::Admitted { generation: 1 }).expect("admitted");
+    assert_eq!((raw_get(&s, Table::Events).len(), s.due(21, "").expect("due").dropped), (10, 3));
 }

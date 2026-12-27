@@ -15,6 +15,8 @@ use crate::store::{hex, Private};
 const TEXT_MAX: usize = 65_536;
 /// Stands before the second version of a text whose two versions differ.
 pub const DIFFERS: &str = "[Teams also sent this as plain text, and it differs:]";
+/// Before that line where the customer wrote it.
+const THEIRS: &str = "[Written by the customer:] ";
 
 /// The bot's organisation and app, both in lower case.
 #[derive(Clone, Debug)]
@@ -137,7 +139,7 @@ fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
 /// The text, and the DAO's word for what is not in it. Never neither.
 fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
     let sent = v["text"].as_str().unwrap_or_default().trim();
-    let (mut shown, mut bare, mut omitted) = (String::new(), String::new(), None);
+    let (mut shown, mut bare, mut omitted, mut lost) = (String::new(), String::new(), None, false);
     for a in v["attachments"].as_array().into_iter().flatten() {
         let kind = a["contentType"].as_str().unwrap_or_default();
         if kind == "text/html" {
@@ -146,8 +148,9 @@ fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
                     if !shown.is_empty() { shown.push('\n'); }
                     shown.push_str(&p.text);
                     bare.push_str(&p.bare);
+                    lost |= p.lost;
                 }
-                None => omitted = Some("other"),
+                None => lost = true,
             }
         } else {
             omitted = omitted.or(Some(match kind {
@@ -158,16 +161,18 @@ fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
             }));
         }
     }
+    let marked = |s: &str| s.replace(DIFFERS, &format!("{THEIRS}{DIFFERS}"));
     let text = if shown.is_empty() {
-        sent.to_owned()
+        marked(sent)
     } else if sent.is_empty() || sent.chars().filter(|c| !c.is_whitespace()).eq(bare.chars()) {
-        shown
+        marked(&shown)
     } else {
-        format!("{shown}\n{DIFFERS}\n{sent}")
+        format!("{}\n{DIFFERS}\n{}", marked(&shown), marked(sent))
     };
-    if text.len() > TEXT_MAX { omitted = Some("other"); }
+    lost |= text.len() > TEXT_MAX;
     let text = Some(cut(&text, TEXT_MAX)).filter(|t| !t.is_empty()).map(str::to_owned);
-    let omitted = omitted.or(text.is_none().then_some("other"));
+    // missing text counts for more than a picture
+    let omitted = if lost { Some("other") } else { omitted.or(text.is_none().then_some("other")) };
     (text, omitted)
 }
 
@@ -312,6 +317,14 @@ mod tests {
         v["attachments"][0]["content"] = json!("\u{e4}".repeat(40_000));
         let (text, word) = said(&v);
         assert_eq!((text.len(), word.as_deref()), (TEXT_MAX, Some("other")));
+        v["attachments"] = json!([{"contentType": "text/html", "content": "<p>hi<script>x</script></p>"}]);
+        assert_eq!(said(&v), ("hi".into(), Some("other".into())));
+        // written by the customer, the line is marked as theirs
+        v["text"] = json!(format!("a\n{DIFFERS}\nb"));
+        v["attachments"] = json!([]);
+        assert!(!said(&v).0.lines().any(|line| line == DIFFERS) && said(&v).0.contains(DIFFERS));
+        v["text"] = json!("hi");
+        v["attachments"] = json!([{"contentType": "text/html", "content": "\u{e4}".repeat(40_000)}]);
         // the missing text counts for more than the picture
         v["attachments"] = json!([{"contentType": "image/png"}, v["attachments"][0]]);
         assert_eq!(said(&v).1.as_deref(), Some("other"));

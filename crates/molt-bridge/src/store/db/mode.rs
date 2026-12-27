@@ -13,7 +13,7 @@ use crate::bridge::{
 use crate::store::operator::{FIRST_LINEAGE, LINEAGE};
 use crate::store::{Bot, Cursor, Lineage, Private};
 use super::{
-    backup::each, definition, index::get, schema_value, Error, Result, Store, Table, Tx, BOT, CURSOR, SCHEMA, SCHEMA_KEY,
+    backup::each, definition, index::get, schema_value, text_len, Error, Result, Store, Table, Tx, BOT, CURSOR, SCHEMA, SCHEMA_KEY,
     SEEN, SEEN_MAX,
 };
 use delivery::Delivery;
@@ -141,9 +141,31 @@ struct Person {
     /// The files of waiting events that the messenger holds, by event.
     #[serde(default)]
     files: std::collections::BTreeMap<String, Held>,
+    /// The chat replies go to: only one the messenger said is theirs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<Place>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moved: Vec<Moved>,
 }
+
+/// Another chat a customer seems to write from. What came from it waits until the messenger says whose it is.
+#[derive(Serialize, Deserialize)]
+struct Moved {
+    /// The step that began it.
+    op: String,
+    place: Place,
+    /// By the own clock: nobody vouches for the time a message names.
+    since: u64,
+    messages: Vec<Incoming>,
+    /// Whether they can be reached there, and since when, in milliseconds.
+    reachable: Option<(bool, u64)>,
+}
+
+/// Such chats of one customer, and how long one waits in seconds.
+const MOVED_MAX: usize = 3;
+const MOVED_TIME: u64 = 86_400;
+/// Messages and bytes that wait for whoever is not known yet.
+const EARLY: (usize, usize) = (10, 65_536);
 
 /// A customer's file on its way to the DAO.
 #[derive(Serialize, Deserialize)]
@@ -182,10 +204,15 @@ struct Pending {
     /// Not known yet to belong to the organisation: nothing of it goes to the DAO.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unchecked: bool,
+    /// Messages there was no room for.
+    #[serde(default)]
+    dropped: u64,
 }
 
-/// Who sent a fitting code and may still be a guest.
+/// Whom to ask the messenger about.
 pub struct Unchecked {
+    /// A customer in another chat, not somebody with a code who may still be a guest.
+    pub known: bool,
     pub context: Private,
     pub op: String,
     pub place: Place,
@@ -340,6 +367,16 @@ fn enter(tx: &Tx, b: &Bridge) -> Result<()> {
     let schema = schema_value(tx.sealer, SCHEMA)?;
     tx.tx.open_table(definition(Table::Meta))?.insert(SCHEMA_KEY, schema.as_slice())?;
     tx.put(Table::Bridge, ID, b)
+}
+
+impl Moved {
+    fn lapsed(&self, now: u64) -> bool {
+        self.since.saturating_add(MOVED_TIME) <= now
+    }
+}
+
+fn early(messages: &[Incoming]) -> usize {
+    messages.iter().map(|m| text_len(&m.text)).sum()
 }
 
 impl Person {
@@ -523,6 +560,15 @@ impl Store {
         self.place_of(&b::customer_id(&b.row.bot, &b.context(context)?))
     }
 
+    /// Whether something of this customer waits until the messenger says whose chat it came from.
+    pub fn chat_in_check(&self, context: &str) -> Result<bool> {
+        let tx = self.db.begin_read()?;
+        let b: Bridge = get(&tx, &self.sealer, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
+        let id = b::customer_id(&b.row.bot, &b.context(context)?);
+        let p: Option<Person> = get(&tx, &self.sealer, Table::People, id.as_bytes())?;
+        Ok(p.is_some_and(|p| !p.moved.is_empty()))
+    }
+
     /// Whom to ask the messenger about at `now`. Those whose invitation is over are gone.
     pub fn unchecked(&self, now: u64) -> Result<Vec<Unchecked>> {
         self.bridge_mode()?;
@@ -534,12 +580,31 @@ impl Store {
             if intake::lapsed(&b, &p, now) {
                 over.push(p.contact.customer);
             } else if p.unchecked {
-                open.push(Unchecked { context: p.redemption.context, op: p.redemption.op, place: p.place.ok_or(Error::Inconsistent)? });
+                open.push(Unchecked { known: false, context: p.redemption.context, op: p.redemption.op, place: p.place.ok_or(Error::Inconsistent)? });
             }
             Ok(())
         })?;
-        if !over.is_empty() {
+        let mut late = Vec::new();
+        each(&tx, &self.sealer, Table::People, |p: Person, _| {
+            for m in p.moved {
+                if m.lapsed(now) {
+                    late.push(p.row.customer.clone());
+                } else {
+                    let context = p.row.context.clone().ok_or(Error::Inconsistent)?;
+                    open.push(Unchecked { known: true, context, op: m.op, place: m.place });
+                }
+            }
+            Ok(())
+        })?;
+        if !over.is_empty() || !late.is_empty() {
             self.change_bridge(|tx, b| {
+                for id in &late {
+                    let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { continue };
+                    let (gone, open): (Vec<_>, Vec<_>) = std::mem::take(&mut p.moved).into_iter().partition(|m| m.lapsed(now));
+                    p.dropped += gone.iter().map(|m| m.messages.len() as u64).sum::<u64>();
+                    p.moved = open;
+                    p.save(tx)?;
+                }
                 for id in &over {
                     if tx.get::<Pending>(Table::Pending, id.as_bytes())?.is_some_and(|p| intake::lapsed(b, &p, now)) {
                         tx.remove(Table::Pending, id.as_bytes())?;
@@ -842,7 +907,6 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     use std::collections::HashMap;
     use crate::bridge::Signed;
     use crate::flow::intake::WAITING_CAP;
-    use super::text_len;
 
     let bad = Error::Inconsistent;
     let b: Bridge = get(tx, s, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
@@ -870,6 +934,8 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
             None => r.context.is_none() && p.contact.is_none() && p.waiting.is_empty(),
         };
         if key != s.record_key(Table::People, r.customer.as_bytes()) || r.generation == 0 || !placed
+            || p.moved.len() > MOVED_MAX || p.moved.iter().any(|m| m.messages.len() > EARLY.0 || early(&m.messages) > EARLY.1)
+            || (!p.moved.is_empty() && (r.context.is_none() || r.state != CustomerState::Active))
             || p.waiting.len() > WAITING_CAP.messages || (p.told && p.contact.is_none())
             || (!p.waiting.is_empty() && matches!(r.state, CustomerState::Blocked | CustomerState::Ended))
         {
@@ -912,8 +978,8 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let hash = b::code_hash(&decode(r.code.expose()).ok_or(Error::Inconsistent)?);
         if Some(&r.op) != intake::operation(&b, &r, &cid, &hash, &p.step).as_ref() { return Err(Error::Inconsistent); }
         if key != s.record_key(Table::Pending, p.contact.customer.as_bytes()) || r.bot != b.row.bot
-            || (p.unchecked && (p.place.is_none() || p.submitted)) || r.context != p.contact.context || r.signed_as(&b.row.provider, &b.rid).is_err() || p.messages.len() > 10
-            || p.messages.iter().map(|m| text_len(&m.text)).sum::<usize>() > 65536
+            || (p.unchecked && (p.place.is_none() || p.submitted)) || r.context != p.contact.context || r.signed_as(&b.row.provider, &b.rid).is_err() || p.messages.len() > EARLY.0
+            || early(&p.messages) > EARLY.1
         {
             return Err(Error::Inconsistent);
         }

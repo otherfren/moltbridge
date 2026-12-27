@@ -15,6 +15,8 @@ pub struct Plain {
     pub text: String,
     /// All characters without blanks and without what was added here, such as addresses.
     pub bare: String,
+    /// A script or a style with something in it was left out.
+    pub lost: bool,
 }
 
 /// `None`: longer than `MOST`.
@@ -26,7 +28,7 @@ pub fn plain(html: &str) -> Option<Plain> {
     let _ = t.feed(&input);
     t.end();
     t.sink.close_link();
-    Some(Plain { text: t.sink.text.take().trim().to_owned(), bare: t.sink.bare.take() })
+    Some(Plain { text: t.sink.text.take().trim().to_owned(), bare: t.sink.bare.take(), lost: t.sink.lost.get() })
 }
 
 #[derive(Default)]
@@ -35,6 +37,7 @@ struct Page {
     bare: RefCell<String>,
     /// Inside a script or a style.
     dropped: Cell<bool>,
+    lost: Cell<bool>,
     /// Blanks count inside `pre`.
     pre: Cell<u32>,
     quotes: Cell<usize>,
@@ -63,7 +66,10 @@ impl Page {
     }
 
     fn characters(&self, s: &str) {
-        if self.dropped.get() { return; }
+        if self.dropped.get() {
+            if !s.trim().is_empty() { self.lost.set(true); }
+            return;
+        }
         self.write(s);
         self.bare.borrow_mut().extend(s.chars().filter(|c| !c.is_whitespace()));
     }
@@ -145,6 +151,16 @@ mod tests {
 
     fn text(html: &str) -> String {
         plain(html).expect("short").text
+    }
+
+    #[test]
+    fn what_is_left_out_is_told() {
+        for (html, lost) in [
+            ("a<script>b</script>", true), ("a<script>rest", true), ("a<style> \n</style>b", false),
+            ("<svg><style/></svg>visible", true), ("<p>a</p>", false),
+        ] {
+            assert_eq!(plain(html).expect("page").lost, lost, "{html}");
+        }
     }
 
     #[test]
