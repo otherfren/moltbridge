@@ -52,6 +52,10 @@ fn contact_key(customer: &str) -> String {
     format!("contact {customer}")
 }
 
+fn report_key(action: &str) -> String {
+    format!("report {action}")
+}
+
 impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     /// Tells the DAO what the store owes it and carries every reply one step on. True if something went.
     pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
@@ -76,16 +80,20 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         if let Some(k) = &self.kept {
             if !self.store.deliveries()?.iter().any(|d| d.action == k.action && d.next == Some(k.part)) { self.kept = None; }
         }
-        let due = self.store.due_without(now, &self.after, |customer| self.resting.contains_key(customer))?;
+        let mut due = self.store.due_without(now, &self.after, |customer| self.resting.contains_key(customer))?;
+        let reports = due.reports.into_iter().filter(|r| !self.rests(&report_key(&r.action), now)).collect();
         let mut w = Work {
             rid: here.rid, bot: here.row.bot, events: Vec::new(),
-            reports: self.in_turn(due.reports, |r| r.action.as_str(), Kind::Reports),
+            reports: self.in_turn(reports, |r| r.action.as_str(), Kind::Reports),
             redemptions: VecDeque::new(), contacts: VecDeque::new(), bring: VecDeque::new(), seen: HashSet::new(), list: true,
             started: std::time::Instant::now(),
         };
         if !self.former {
             w.events = due.events;
             // one a round: each may take minutes, and all else waits that long
+            due.bring.sort_by(|x, y| x.customer.cmp(&y.customer));
+            let from = due.bring.partition_point(|x| x.customer <= self.brought);
+            due.bring.rotate_left(from);
             w.bring = due.bring.into_iter().take(1).collect();
             let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
             w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
@@ -93,6 +101,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             w.contacts = self.in_turn(waiting, |c| c.customer.as_str(), Kind::Contacts);
         }
         let mut went = false;
+        let mut met = false;
         // asked before the list takes the poll, or a small budget never comes to it
         if !w.bring.is_empty() { self.files_max(calls).await?; }
         loop {
@@ -111,15 +120,30 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 if !(if checks { self.check(calls) } else { self.poll(calls) }) { continue; }
                 *(if checks { &mut self.turns.0 } else { &mut self.turns.1 }) = i + 1;
                 called = true;
-                went |= self.one(ring[i], &mut w, now, calls, report).await?;
+                let done = self.one(ring[i], &mut w, now, calls, report).await;
+                went |= if ring[i] == Kind::List { done? } else { self.aside(done, &mut met, report)? };
             }
             // files come in beside the two rings, on their own budget
             if !w.bring.is_empty() && !self.stopping.get() && !self.former && self.kept.is_none() {
                 let (polls, files) = (calls.polls, calls.files);
-                went |= self.bring(&mut w, now, calls, report).await?;
+                let done = self.bring(&mut w, now, calls, report).await;
+                went |= self.aside(done, &mut met, report)?;
                 called |= (polls, files) != (calls.polls, calls.files);
             }
             if !called { return Ok(went); }
+        }
+    }
+
+    /// One answer a round that does not read is that thing's own, which rests by now: the others still have their
+    /// turn, as the look at the DAO before the next round may take every call of a small budget. A second one, or
+    /// one that names a wait, ends the round.
+    fn aside(&self, done: Result<bool, Halt>, met: &mut bool, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
+        match done {
+            Err(Halt::Dao(e)) if unclear(&e) && self.dao.rest().is_none() && !std::mem::replace(met, true) => {
+                report(Event::Odd { what: "answer", why: "not understood, asked again later" });
+                Ok(false)
+            }
+            done => done,
         }
     }
 
@@ -151,6 +175,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     async fn bring(&mut self, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let Some(max) = self.files_max(calls).await? else { return Ok(false) };
         let Some(x) = w.bring.front() else { return Ok(false) };
+        if calls.files > 0 { self.brought.clone_from(&x.customer); }
         let source = match &x.was {
             Some((i, _)) => x.file.sources.get(*i).map(|s| (*i, s)),
             None => choose(&x.file.sources, max),
@@ -295,11 +320,18 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                     report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
                     return Ok(true);
                 }
-                if whole(&no) { return Err(Halt::Dao(b::Error::Refused(no))); }
+                if whole(&no) {
+                    let e = b::Error::Refused(no);
+                    self.unread(&report_key(&r.action), &e, now);
+                    return Err(Halt::Dao(e));
+                }
                 report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
                 Ok(went)
             }
-            Err(e) => Err(Halt::Dao(e)),
+            Err(e) => {
+                self.unread(&report_key(&r.action), &e, now);
+                Err(Halt::Dao(e))
+            }
         }
     }
 
@@ -460,7 +492,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
             Err(e) => return Err(Halt::Dao(e)),
         };
-        if self.other_machine(&v, report) { return Ok(false); }
+        if self.other_machine(&v, report)? { return Ok(false); }
         let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
         let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
             Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), calls, report).await?,
@@ -503,7 +535,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             self.looked(action, false, now);
             return Ok(false);
         };
-        if self.other_machine(&v, report) { return Ok(false); }
+        if self.other_machine(&v, report)? { return Ok(false); }
         if Store::said_ended(&v) {
             // an earlier machine called it ended: shown to the operator, whose word alone ends it
             self.store.said_ended_seen(&v);
