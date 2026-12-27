@@ -2552,3 +2552,65 @@ async fn a_round_brings_one_file_and_the_next_round_the_next() {
     w.turn(&mut r).await;
     assert!((0..3).all(|n| w.dao.files_of(&customer(n)).len() == 1));
 }
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_read_rests_and_the_others_go_on() {
+    for begun in [false, true] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        for n in 0..2 {
+            w.admitted(&mut r, n).await;
+            w.says(n, "Where is my parcel?");
+        }
+        w.turn(&mut r).await;
+        // the list goes by customer: the one that cannot be read comes first
+        let (one, two) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+        let bad = w.dao.reply(&customer(one), "Yours.", w.now.get() + 50_000);
+        w.pass(600);
+        if begun {
+            w.dao.seats(1, 2);
+            w.turn(&mut r).await;
+            w.dao.seats(2, 2);
+        }
+        w.dao.unreadable(&bad);
+        let good = w.dao.reply(&customer(two), "Yours too.", w.now.get() + 50_000);
+        w.pass(600);
+        let looks = w.dao.looks(&bad);
+        let mut halts = 0;
+        for _ in 0..30 {
+            w.pass(2);
+            let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+            halts += usize::from(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+        }
+        assert_eq!(w.state(&good).await, D::Done, "begun {begun}");
+        // after 2, 4, 8, 16 and 30 seconds, not in every round
+        let looks = w.dao.looks(&bad) - looks;
+        assert!((3..=6).contains(&looks) && halts == looks, "begun {begun}: {looks} looks, {halts} halts");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_refused_with_an_unknown_word_goes_again_one_by_one_and_then_rests() {
+    for error in [b::Error::Refused(No::Other { status: 418 }), b::Error::MaybeSent] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        w.admitted(&mut r, 1).await;
+        w.says(0, "one");
+        w.says(1, "two");
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        w.dao.fault_at(Call::Events, error);
+        let before = w.calls(Call::Events);
+        // the batch, then each alone: every one rests after it
+        for _ in 0..3 {
+            assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+        }
+        assert_eq!(w.calls(Call::Events) - before, 3);
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("nothing left to send now");
+        assert_eq!(w.calls(Call::Events) - before, 3);
+        w.dao.no_fault();
+        w.pass(30);
+        w.turn(&mut r).await;
+        assert_eq!((w.dao.heard(&customer(0)), w.dao.heard(&customer(1))), (1, 1));
+    }
+}

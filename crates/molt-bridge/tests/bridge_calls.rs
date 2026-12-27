@@ -407,3 +407,15 @@ async fn a_wait_is_kept_though_the_refusal_does_not_read() {
         assert!(api.rest().is_some_and(|d| d.as_secs() > 100));
     }
 }
+
+#[tokio::test]
+async fn a_field_that_is_new_at_a_file_of_a_reply_is_no_fault() {
+    let all = calls();
+    let call = call(&all, "GET", "/v1/bridge/actions/");
+    let with = |a: &&Value| a["body"]["files"].as_array().is_some_and(|f| !f.is_empty());
+    let answer = list(&call["answers"]).iter().find(with).expect("an example with files");
+    let mut body = answer["body"].clone();
+    body["files"][0]["scanned"] = json!(true);
+    let (api, _) = door(200, None, body.to_string()).await;
+    assert_eq!(run(&api, call, None).await.expect("reads"), answer["body"]);
+}

@@ -301,6 +301,12 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         }
     }
 
+    /// An answer about one thing that does not read, or a word not known: that thing rests, or it would end
+    /// every round before the others have their turn.
+    fn unread(&mut self, key: &str, e: &b::Error, now: u64) {
+        if unclear(e) { self.looked(key, false, now); }
+    }
+
     /// What came in since the last call is counted just before the next one.
     fn fill(&mut self, calls: &mut Calls) {
         if let Some(saved) = &mut self.saved {
@@ -333,6 +339,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 fn whole(no: &No) -> bool {
     matches!(no, No::InvalidKey | No::Forbidden | No::RateLimited | No::NoBridge | No::NotSynced | No::Busy
         | No::NotYourBot | No::Machine | No::Other { .. })
+}
+
+/// An answer that may be the fault of the one thing asked about, though it ends the round.
+fn unclear(e: &b::Error) -> bool {
+    matches!(e, b::Error::MaybeSent | b::Error::Refused(No::Other { .. }))
 }
 
 /// The one thing stays; the round goes on.
