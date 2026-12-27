@@ -1016,6 +1016,8 @@ async fn a_file_brought_again_comes_from_the_same_source_with_the_same_bytes() {
     w.dao.fault_at(Call::Events, b::Error::NotSent);
     let mut calls = Calls { polls: 100, checks: 100, files: 100 };
     r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    // a round brings one: the second comes with no poll left for the event of the first
+    r.round(w.now.get(), &mut Calls { polls: 0, checks: 100, files: 100 }, &mut |_| {}).await.expect("round");
     assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
     let mut first = w.fetched();
     first.sort();
@@ -2500,4 +2502,156 @@ async fn a_kill_between_release_and_report_keeps_the_order_and_tells_each_once()
     w.turn(&mut w.rounds()).await;
     assert_eq!(w.dao.told(&customer(1)), ["one", "two", "three"].map(|text| told(Some(text), None, 0)));
     w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn starts_with_unknown_codes_leave_a_small_budget_to_all_else() {
+    let w = World::new().await;
+    w.dao.budgets(1, 1);
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.says(0, "Where is my parcel?");
+    w.turn(&mut r).await;
+    w.pass(600);
+    start(&w, 2, &code(2));
+    w.intake(0, InboundOp::Contact { name: Private::new("Aurelia Q"), username: None });
+    w.says(0, "Hello?");
+    let new = w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    w.dao.advance(600);
+    let (looks, heard) = (w.calls(Call::Bots), w.dao.heard(&customer(0)));
+    // a minute's count of one lets a poll in every 80 seconds
+    for n in 0..12 {
+        garbage(&w, n, n + 1, None);
+        w.pass(80);
+        let mut calls = Calls { polls: 1, checks: 1, files: 0 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert_eq!(w.calls(Call::Bots) - looks, 3);
+    assert_eq!(w.dao.pending(BOT).len(), 2);
+    assert_eq!(w.store.backlog().expect("backlog").1, 0);
+    assert_eq!(w.dao.heard(&customer(0)), heard + 1);
+    assert_eq!(w.state(&new).await, D::Done);
+}
+
+#[tokio::test]
+async fn a_round_brings_one_file_and_the_next_round_the_next() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    for n in 0..3 {
+        w.admitted(&mut r, n).await;
+    }
+    for n in 0..3 {
+        w.holds(&format!("f{n}"), Got::Bytes(b"one".to_vec()));
+        w.sends(n, None, &[(&format!("f{n}"), Some(3))]);
+    }
+    for brought in 1..=3 {
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round"));
+        assert_eq!((w.fetched().len(), w.calls(Call::Upload)), (brought, brought));
+    }
+    w.turn(&mut r).await;
+    assert!((0..3).all(|n| w.dao.files_of(&customer(n)).len() == 1));
+}
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_read_rests_and_the_others_go_on() {
+    for begun in [false, true] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        for n in 0..2 {
+            w.admitted(&mut r, n).await;
+            w.says(n, "Where is my parcel?");
+        }
+        w.turn(&mut r).await;
+        // the list goes by customer: the one that cannot be read comes first
+        let (one, two) = if customer(0) < customer(1) { (0, 1) } else { (1, 0) };
+        let bad = w.dao.reply(&customer(one), "Yours.", w.now.get() + 50_000);
+        w.pass(600);
+        if begun {
+            w.dao.seats(1, 2);
+            w.turn(&mut r).await;
+            w.dao.seats(2, 2);
+        }
+        w.dao.unreadable(&bad);
+        let good = w.dao.reply(&customer(two), "Yours too.", w.now.get() + 50_000);
+        w.pass(600);
+        let looks = w.dao.looks(&bad);
+        let mut halts = 0;
+        for _ in 0..30 {
+            w.pass(2);
+            let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+            halts += usize::from(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+        }
+        assert_eq!(w.state(&good).await, D::Done, "begun {begun}");
+        // after 2, 4, 8, 16 and 30 seconds, not in every round
+        let looks = w.dao.looks(&bad) - looks;
+        assert!((3..=6).contains(&looks) && halts == looks, "begun {begun}: {looks} looks, {halts} halts");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_refused_with_an_unknown_word_goes_again_one_by_one_and_then_rests() {
+    for error in [b::Error::Refused(No::Other { status: 418 }), b::Error::MaybeSent] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        w.admitted(&mut r, 1).await;
+        w.says(0, "one");
+        w.says(1, "two");
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        w.dao.fault_at(Call::Events, error);
+        let before = w.calls(Call::Events);
+        // the batch, then each alone: every one rests after it
+        for _ in 0..3 {
+            assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+        }
+        assert_eq!(w.calls(Call::Events) - before, 3);
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("nothing left to send now");
+        assert_eq!(w.calls(Call::Events) - before, 3);
+        w.dao.no_fault();
+        w.pass(30);
+        w.turn(&mut r).await;
+        assert_eq!((w.dao.heard(&customer(0)), w.dao.heard(&customer(1))), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_customer_rests_an_hour_at_most_before_the_dao_is_asked_again() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.dao.hold(&customer(0), 200_000);
+    w.says(0, "Still there?");
+    let round = async |r: &mut R<'_>| {
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    };
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 0);
+    w.dao.release(&customer(0));
+    w.pass(3599);
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 0);
+    w.pass(1);
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 1);
+}
+
+#[tokio::test]
+async fn a_replaced_machine_drops_what_waits_for_a_list_and_one_with_an_old_key_keeps_it() {
+    for replaced in [true, false] {
+        let w = World::new().await;
+        let mut r = blocked(&w).await;
+        w.says(1, "Let me in.");
+        garbage(&w, 0, 3, None);
+        let b = w.store.bridge().expect("bridge");
+        assert_eq!((b.starts(), b.blocked()), ((3, 0), (1, 0)));
+        let (key, pk) = if replaced { (KEY, "c".repeat(64)) } else { ("mrk_0123456789abcdef_other", b.row.pk) };
+        w.dao.machine(BOT, key, &pk);
+        w.pass(600);
+        w.turn(&mut r).await;
+        let b = w.store.bridge().expect("bridge");
+        assert_eq!((b.starts(), b.blocked()), if replaced { ((0, 3), (0, 1)) } else { ((3, 0), (1, 0)) });
+        w.store.check_records().expect("valid");
+    }
 }

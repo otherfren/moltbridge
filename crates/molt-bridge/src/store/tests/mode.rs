@@ -399,6 +399,27 @@ async fn contact_changes_once_and_outdated_advances_time() {
 }
 
 #[tokio::test]
+async fn a_time_far_ahead_is_not_taken_from_the_door_and_the_intake_goes_on() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    s.take_customers(&[row(CHAT)]).expect("page");
+    let change = |id, name| IntakeStep { update_id: id, at: 5, ops: vec![
+        IntakeOp::Profile { user_id: TelegramId(CHAT), profile: profile(name) },
+    ] };
+    intake(&s, &[change(1, "Aurelia")]);
+    let c = due(&s).contacts.remove(0);
+    let ahead = unix_now() as u64 * 1000 + 2 * 86_400_000;
+    for at_ms in [ahead, u64::MAX - 1, u64::MAX] {
+        let told = s.contact_answer(&c.customer, c.at_ms, b::ContactResult::Outdated { at_ms });
+        assert!(matches!(told, Err(Error::Illegal(_))), "{at_ms}");
+        assert_eq!(due(&s).contacts[0].at_ms, 5000);
+    }
+    intake(&s, &[change(2, "Alba")]);
+    assert_eq!(due(&s).contacts[0].at_ms, 5001);
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
 async fn a_round_opens_only_heads_in_turn() {
     async fn reads(n: i64) -> usize {
         let p = Place::new();

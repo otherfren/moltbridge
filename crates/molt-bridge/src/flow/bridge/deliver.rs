@@ -43,6 +43,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let own = self.key.public();
         if v.machine.as_ref().is_some_and(|named| named.as_deref() != Some(own.as_str())) {
             self.former = true;
+            self.replaced = v.machine.iter().flatten().next().is_some();
             self.kept = None;
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });

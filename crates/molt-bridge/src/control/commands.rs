@@ -168,21 +168,7 @@ impl Bridge {
     }
 
     pub(super) fn storage(&self) -> storage::Storage {
-        use storage::State::*;
-        let dir = &self.config.data_dir;
-        let mut state = self.storage_state.lock().expect("storage state");
-        let s = storage::current(&self.config, self.store.payload(), (self.disk)(dir), *state);
-        if *state != s.state {
-            *state = s.state;
-            let line = match s.state {
-                Ok => log::info("storage_ok"),
-                Warning => log::warn("storage_warning"),
-                Paused(reason) => log::alert("storage_paused").with("reason", word(reason)),
-            };
-            let free = s.disk_free.map_or_else(|| "unknown".into(), |n| n.to_string());
-            line.with("used", s.used).with("free", free).write();
-        }
-        s
+        storage::watched(&self.config, self.store.payload(), self.disk, &self.storage_state)
     }
 
     /// Read for the operator alone: no message waits for it or depends on it.

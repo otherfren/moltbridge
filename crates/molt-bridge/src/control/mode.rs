@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use super::commands::Request;
 use super::config::Config;
 use super::marker::{Marker, Standing};
-use super::{log, run, socket, Done, Fail};
+use super::{log, run, socket, storage, Done, Fail};
 use crate::bridge::{self, BotState, Dao, Step};
 use crate::flow::bridge::{Event, Halt, Pace, Rounds};
 use crate::flow::unless;
@@ -31,6 +31,8 @@ pub(super) struct Machine {
     checked: watch::Sender<bool>,
     /// What the API key mode left is gone, or a run went on beside it before: nothing is read or told before.
     cleared: watch::Sender<bool>,
+    disk: fn(&std::path::Path) -> Option<(u64, u64)>,
+    storage_state: std::sync::Mutex<storage::State>,
 }
 
 fn now() -> u64 {
@@ -49,12 +51,15 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
         reading: Default::default(),
         checked: watch::channel(false).0,
         cleared: watch::channel(false).0,
+        disk: storage::disk,
+        storage_state: Default::default(),
         config,
     })
 }
 
 pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Signals) -> Done<()> {
     let socket = socket::Socket::bind(&m.config.socket).await?;
+    m.storage();
     log::info("ready").with("version", env!("CARGO_PKG_VERSION")).with("mode", "bridge").write();
 
     let (stop, stopped) = watch::channel(false);
@@ -62,7 +67,7 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Si
     let owner = rustix::process::geteuid().as_raw();
     let mut all = std::pin::pin!(async {
         tokio::try_join!(
-            async { m.updates(stopped.clone()).await.map_err(Fail::from) },
+            async { m.updates(stopped.clone(), telegram::Pace::default()).await.map_err(Fail::from) },
             m.rounds(stopped.clone()),
             m.leftovers(stopped.clone()),
             async { marker.follow(&m.store, stopped.clone()).await.map_err(Fail::from) },
@@ -89,7 +94,7 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Si
 
 impl Machine {
     /// Nothing is read before the messenger has said that the credential is this bot's.
-    async fn updates(&self, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    async fn updates(&self, mut stop: watch::Receiver<bool>, pace: telegram::Pace) -> Result<(), store::Error> {
         let account = self.store.bridge()?.row.account;
         let mut pause = Duration::from_secs(1);
         loop {
@@ -114,8 +119,8 @@ impl Machine {
         if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
         self.checked.send_replace(true);
         // who writes is judged by the DAO's list as this run read it, and only while this is the bot's machine
-        let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
-        poller.run(stop, || self.store.listed(), |e| {
+        let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), pace);
+        poller.run(stop, || self.store.listed() && self.storage().reason.is_none(), |e| {
             log::updates(&e).write();
             match e {
                 telegram::Event::Failed { error, .. } => self.read(Some(error.to_string())),
@@ -123,6 +128,11 @@ impl Machine {
                 telegram::Event::Batch { .. } | telegram::Event::Back => self.read(None),
             }
         }).await
+    }
+
+    /// While it is paused nothing is read; what is owed to the DAO and its replies go on.
+    fn storage(&self) -> storage::Storage {
+        storage::watched(&self.config, self.store.payload(), self.disk, &self.storage_state)
     }
 
     /// Reading the messenger failed with `error`, or works again.
@@ -332,6 +342,7 @@ impl Machine {
             "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
+            "storage": self.storage(),
             "files": super::show::files(self.store.files_max()),
             "dropped": due.dropped,
             "starts": {"waiting": b.starts().0, "dropped": b.starts().1},
@@ -547,5 +558,94 @@ mod tests {
         let renewed = own_key(&old, &Private::new("mrk_0123456789abcdef_second")).expect_err("the same key, renewed");
         assert!(renewed.text.contains("new key of its own"));
         own_key(&old, &Private::new("mrk_fedcba9876543210_second")).expect("another key");
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_stops_the_reading_and_nothing_else() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::bridge::{customer_id, context_id, DeliveryState, Inbound, InboundOp, Incoming, Mark};
+        use crate::control::storage::MB;
+        use crate::flow::bridge::Calls;
+        use crate::store::{create_key_file, mode::Access, Lineage};
+        use crate::testing::{dao::FakeDao, dao_http::FakeDaoServer, telegram::{FakeTelegram, BOT_ID, TOKEN}};
+        static FREE: AtomicU64 = AtomicU64::new(63 * MB);
+        const BOT: &str = "00000000000000aa";
+        const KEY: &str = "mrk_0123456789abcdef_first";
+        const ANNA: i64 = 7_314_159_265;
+
+        let dir = tempfile::tempdir().expect("directory");
+        let (rid, code) = ("a".repeat(64), format!("{:064x}", 0xb0));
+        let (t, dao) = (FakeTelegram::start().await, Arc::new(FakeDao::new(&rid, KEY)));
+        t.meet(ANNA);
+        dao.advance(now());
+        let server = FakeDaoServer::start(dao.clone()).await;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!(
+            "door = '{}'\ntelegram = '{}'\ntor = 'off'\ndata_dir = '{}/data'\nkey_file = '{}/key'",
+            server.origin(), t.origin(), dir.path().display(), dir.path().display(),
+        )).expect("config");
+        let config = Config::load(&path).expect("load");
+        create_key_file(&config.key_file).expect("key");
+        let mut store = Store::create(&config.data_dir, &config.key_file).expect("create");
+        store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+        dao.bot(BOT, &BOT_ID.to_string(), [3; 32], KEY, &store.ensure_machine_key().expect("identity").public());
+        dao.invite(BOT, "0000000000000001", &Private::new(&code), now() + 90_000);
+        let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
+        store.found_bridge(&rid, row, Access { key: Private::new(KEY), credential: Private::new(TOKEN) }).expect("bridge");
+        let mut m = machine(config, store).unwrap_or_else(|e| panic!("{}", e.text));
+        m.disk = |_| Some((FREE.load(Ordering::Relaxed), 1000 * MB));
+
+        // from before: a customer with a reply that waits
+        let step = |id: u64, op| m.store.bridge_intake(Mark::Telegram { offset: id as i64 + 1, received_at: 0 }, &[Inbound {
+            id: id.to_string(), context: Private::new(ANNA.to_string()), at: id, contact_ms: id * 1000, ops: vec![op],
+        }]).expect("intake");
+        let rounds = async || {
+            let mut r = Rounds::new(&*dao, &*m.telegram, &m.store).expect("rounds");
+            let mut calls = Calls { polls: 100, checks: 100, files: 0 };
+            r.sync(&mut calls, &mut |_| {}).await.expect("sync");
+            for _ in 0..3 {
+                r.round(now(), &mut calls, &mut |_| {}).await.expect("round");
+            }
+        };
+        rounds().await;
+        step(1, InboundOp::Redeem { code: Private::new(&code), name: Private::new("Aurelia"), username: None });
+        rounds().await;
+        dao.admit(BOT, &dao.pending(BOT).remove(0));
+        dao.advance(600);
+        rounds().await;
+        step(2, InboundOp::Message(Incoming {
+            event: "m:2".into(), edits: None, reply_to: None, at: 2, text: Some(Private::new("Where is my parcel?")),
+            omitted: None, file: None,
+        }));
+        rounds().await;
+        let customer = customer_id(BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &ANNA.to_string()));
+        let id = dao.reply(&customer, "On its way.", now() + 50_000);
+        dao.advance(600);
+
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..3000 {
+                if done() { return; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never: {what}");
+        };
+        let (stop, stopped) = watch::channel(false);
+        m.cleared.send_replace(true);
+        let pace = telegram::Pace { storage: Duration::from_millis(10), ..Default::default() };
+        let test = async {
+            until("the reply", &|| t.sent().iter().any(|s| s.chat_id == ANNA)).await;
+            until("its reports", &|| m.store.deliveries().expect("rows").is_empty()).await;
+            assert_eq!(dao.action(&id).await.expect("action").state, DeliveryState::Done);
+            assert!(t.polls().is_empty() && m.store.listed(), "read on a full disk");
+            let status = m.status().expect("status");
+            assert_eq!((&status["storage"]["state"], &status["storage"]["reason"]), (&json!("paused"), &json!("disk")));
+            FREE.store(500 * MB, Ordering::Relaxed);
+            until("reading", &|| !t.polls().is_empty()).await;
+            assert_ne!(m.status().expect("status")["storage"]["state"], "paused");
+            stop.send_replace(true);
+        };
+        let (updates, rounds, ()) = tokio::join!(m.updates(stopped.clone(), pace), m.rounds(stopped), test);
+        updates.expect("updates");
+        assert!(rounds.is_ok());
     }
 }

@@ -22,7 +22,7 @@ const LOOK_MAX: u64 = 30;
 
 /// Seconds before the DAO is asked again how large a customer's file may be.
 const FILES_MAX_AGE: u64 = 600;
-/// Seconds between two looks at the list that starts bring forward, however many wait.
+/// The least seconds between two looks at the list that starts bring forward, however many wait.
 const EARLY: u64 = 10;
 
 /// Seconds an event rests after a word that names no time.
@@ -145,6 +145,8 @@ pub struct Rounds<'a, D, M> {
     sync_cost: u32,
     /// The DAO names another machine for the bot: this one sends no part and only reports what it did.
     former: bool,
+    /// Another machine is named. A key that is not the bot's says nothing about the machine: with a new one it goes on.
+    replaced: bool,
     /// Whose turn it is among the kinds of calls, for checks and for polls.
     turns: (usize, usize),
     /// The one served last of a kind, so that the next of it comes behind.
@@ -175,13 +177,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
-            sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
+            sync_cost: 2, former: false, replaced: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
         })
     }
 
     /// The bot's row and the customers as the DAO has them. `None` until the customers are read to their end.
     pub async fn sync(&mut self, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<Option<Budgets>, Halt> {
+        if self.replaced { self.store.drop_waiting()?; }
         let here = self.store.bridge()?;
         if self.customers.is_none() {
             if !self.poll(calls) { return Ok(None); }
@@ -262,6 +265,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             return Ok(Some(Some(self.unnamed(report))));
         };
         self.former = row.pk != self.key.public();
+        self.replaced = self.former;
         if self.former {
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });
@@ -301,6 +305,12 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         }
     }
 
+    /// An answer about one thing that does not read, or a word not known: that thing rests, or it would end
+    /// every round before the others have their turn.
+    fn unread(&mut self, key: &str, e: &b::Error, now: u64) {
+        if unclear(e) { self.looked(key, false, now); }
+    }
+
     /// What came in since the last call is counted just before the next one.
     fn fill(&mut self, calls: &mut Calls) {
         if let Some(saved) = &mut self.saved {
@@ -333,6 +343,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 fn whole(no: &No) -> bool {
     matches!(no, No::InvalidKey | No::Forbidden | No::RateLimited | No::NoBridge | No::NotSynced | No::Busy
         | No::NotYourBot | No::Machine | No::Other { .. })
+}
+
+/// An answer that may be the fault of the one thing asked about, though it ends the round.
+fn unclear(e: &b::Error) -> bool {
+    matches!(e, b::Error::MaybeSent | b::Error::Refused(No::Other { .. }))
 }
 
 /// The one thing stays; the round goes on.

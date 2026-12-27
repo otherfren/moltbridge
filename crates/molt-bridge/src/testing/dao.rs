@@ -58,6 +58,7 @@ struct State {
     customers: BTreeMap<String, Customer>,
     replies: Vec<Reply>,
     faults: VecDeque<Error>,
+    unreadable: std::collections::HashSet<String>,
     fault_at: Option<(Call, Error)>,
     budgets: Option<(u32, u32)>,
     /// The most bytes of an upload; `None` is what a key has that nothing was voted for.
@@ -469,6 +470,11 @@ impl FakeDao {
         self.state().faults.push_back(error);
     }
 
+    /// Every look at this reply gives an answer that does not read.
+    pub fn unreadable(&self, id: &str) {
+        self.state().unreadable.insert(id.into());
+    }
+
     /// Every call of this kind fails so from now on.
     pub fn fault_at(&self, call: Call, error: Error) {
         self.state().fault_at = Some((call, error));
@@ -677,6 +683,10 @@ impl Dao for FakeDao {
 
     async fn action(&self, id: &str) -> Result<ActionView, Error> {
         AT_LOOK.with_borrow_mut(|then| if let Some(then) = then { then() });
+        if self.state().unreadable.contains(id) {
+            self.state().looked.push(id.into());
+            return Err(Error::MaybeSent);
+        }
         self.call(Call::Action, |s| {
             s.looked.push(id.into());
             let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;
