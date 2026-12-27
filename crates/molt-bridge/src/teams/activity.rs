@@ -82,11 +82,13 @@ pub fn read(body: &[u8], vouched: &str, own: &Own) -> Read {
     let Some((event, ms, what)) = ops(&v, ms) else { return Read::Nothing };
     let place = Place { conversation: Private::new(conversation), service: Private::new(url) };
     Read::Step(Inbound {
-        // two people's messages can have the same number; hashed, as it is kept of those who are refused too
-        id: hex(&Sha256::digest(format!("{person}/{event}"))),
+        // two people's messages can have the same number, and a call can name another chat with the same one;
+        // hashed, as it is kept of those who are refused too
+        id: hex(&Sha256::digest(format!("{person}/{event}/{conversation}"))),
         context: Private::new(format!("{}/{person}", own.tenant)),
         at: ms / 1000,
-        contact_ms: ms,
+        // a time to come would outlast every later one
+        contact_ms: ms.min(crate::store::unix_now().max(0) as u64 * 1000 + 999),
         ops: std::iter::once(InboundOp::Place(place)).chain(what).collect(),
     })
 }
@@ -243,6 +245,12 @@ mod tests {
         let m = message(&v);
         assert_eq!((m.event.as_str(), m.edits, m.at), ("m:1485983408511", None, 1_666_977_579));
         assert_eq!((m.text.expect("text").expose(), m.omitted), ("Hello Bot. Sending bold-italic rich text.", None));
+        let mut elsewhere = v.clone();
+        elsewhere["conversation"]["id"] = json!("a:other");
+        assert_ne!(step(&elsewhere).id, step(&v).id);
+        // no later message would count as later
+        v["timestamp"] = json!("2999-01-01T00:00:00Z");
+        assert!(step(&v).contact_ms <= crate::store::unix_now() as u64 * 1000 + 999);
         v["timestamp"] = json!("yesterday");
         assert_eq!(step(&v).contact_ms, 1_485_983_408_511);
     }

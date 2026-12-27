@@ -15,6 +15,7 @@ pub enum Member {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Details {
+    id: Option<String>,
     /// Microsoft's pages show both names for it.
     object_id: Option<String>,
     aad_object_id: Option<String>,
@@ -26,7 +27,11 @@ struct Details {
 
 /// `None`: not member details at all, which is a failed call. `person` is the object id of the call's sender.
 pub fn member(reply: &[u8], person: &str, own: &Own) -> Option<Member> {
-    let all: Vec<Details> = serde_json::from_slice(reply).ok()?;
+    let mut all: Vec<Details> = serde_json::from_slice(reply).ok()?;
+    let bot = |id: &str| id.strip_prefix("28:").is_some_and(|app| app.eq_ignore_ascii_case(&own.app));
+    all.retain(|d| !d.id.as_deref().is_some_and(bot));
+    // in a chat of several, others would read the replies
+    if all.len() != 1 { return Some(Member::Stranger); }
     let is = |id: &Option<String>| id.as_ref().is_none_or(|id| id.eq_ignore_ascii_case(person));
     let found = all.into_iter().find(|d| (d.object_id.is_some() || d.aad_object_id.is_some()) && is(&d.object_id) && is(&d.aad_object_id));
     let Some(d) = found else { return Some(Member::Stranger) };
@@ -64,7 +69,7 @@ mod tests {
     fn a_colleague_is_known_by_the_sign_in_name() {
         let named = Some(("Ada Example".into(), "Ada@example.org".into()));
         assert_eq!(of(&json!([colleague()])), named);
-        assert_eq!(of(&json!([{"objectId": TENANT, "userPrincipalName": "b@example.org"}, colleague()])), named);
+        assert_eq!(of(&json!([{"id": format!("28:{PERSON}"), "name": "Bot"}, colleague()])), named);
         let mut c = colleague();
         c["aadObjectId"] = c["objectId"].take();
         c["email"].take();
@@ -84,6 +89,10 @@ mod tests {
             assert_eq!(of(&json!([c])), None, "{field} {value}");
         }
         assert_eq!(of(&json!([])), None);
+        // a chat that others read too
+        for other in [json!({"objectId": TENANT, "userPrincipalName": "b@example.org"}), json!({"id": "28:x"}), colleague()] {
+            assert_eq!(of(&json!([other, colleague()])), None);
+        }
         let own = Own { tenant: TENANT.into(), app: PERSON.into() };
         for failed in ["", "{}", "<html>", "[1]", "{\"error\":{}}"] {
             assert!(member(failed.as_bytes(), PERSON, &own).is_none(), "{failed}");

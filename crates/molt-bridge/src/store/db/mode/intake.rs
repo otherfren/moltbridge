@@ -130,16 +130,28 @@ impl Store {
         })
     }
 
+    /// The messenger did not say whose chat it is: it gives way when there is no room for another one.
+    pub fn no_answer(&self, u: &Unchecked) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let id = b::customer_id(&b.row.bot, &b.context(u.context.expose())?);
+            let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { return Ok(()) };
+            let Some(m) = p.moved.iter_mut().find(|m| m.is(u) && !m.asked) else { return Ok(()) };
+            m.asked = true;
+            p.save(tx)
+        })
+    }
+
     /// What the messenger said of somebody `unchecked` gave: their name and address, or `None` for a guest, who
     /// leaves nothing, and for a chat that is not the customer's. The code stays good. False if they are not waiting
     /// any more, or the invitation is over at `now`.
-    pub fn checked(&self, context: &str, op: &str, who: Option<(Private, Private)>, now: u64) -> Result<bool> {
+    pub fn checked(&self, u: &Unchecked, who: Option<(Private, Private)>, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
-            let id = b::customer_id(&b.row.bot, &b.context(context)?);
-            let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?.filter(|p| p.unchecked && p.redemption.op == op);
+            let id = b::customer_id(&b.row.bot, &b.context(u.context.expose())?);
+            let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?
+                .filter(|p| p.unchecked && p.redemption.op == u.op && p.place.as_ref() == Some(&u.place));
             let Some(mut p) = waits else {
                 let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { return Ok(false) };
-                let Some(at) = p.moved.iter().position(|m| m.op == op) else { return Ok(false) };
+                let Some(at) = p.moved.iter().position(|m| m.is(u)) else { return Ok(false) };
                 let m = p.moved.remove(at);
                 let late = who.is_some() && m.lapsed(now);
                 match who.filter(|_| !late) {
@@ -585,6 +597,8 @@ fn update(c: &mut Contact, step: &Inbound, ms: u64) -> bool {
         match op {
             InboundOp::Left => c.reachable = false,
             InboundOp::Returned => c.reachable = true,
+            // the word that they are back can be lost; only calls of Teams name a place
+            InboundOp::Message(m) if m.edits.is_none() && ms > c.at_ms && matches!(step.ops[0], InboundOp::Place(_)) => c.reachable = true,
             InboundOp::Contact { name, username } => (c.name, c.username) = (name.clone(), username.clone()),
             _ => {}
         }
@@ -611,7 +625,7 @@ impl Person {
         self.dropped += w.dropped;
         if let (true, Some(place)) = (w.unchecked, w.place.clone()) {
             self.moved.push(Moved { op: w.redemption.op, place, since: now(), messages: w.messages,
-                reachable: (!w.contact.reachable).then_some((false, w.contact.at_ms)) });
+                reachable: (!w.contact.reachable).then_some((false, w.contact.at_ms)), asked: false });
             return Ok(());
         }
         self.contact = Some(w.contact);
@@ -636,12 +650,15 @@ impl Person {
         let known = self.moved.iter().position(|m| m.place.conversation.expose() == place.conversation.expose());
         let messages = step.ops.iter().filter_map(|op| if let InboundOp::Message(m) = op { Some(m) } else { None });
         if known.is_none() && self.moved.len() >= MOVED_MAX {
-            self.dropped += messages.count() as u64;
-            return 0;
+            let Some(old) = self.moved.iter().position(|m| m.asked) else {
+                self.dropped += messages.count() as u64;
+                return 0;
+            };
+            self.dropped += self.moved.remove(old).messages.len() as u64;
         }
         let at = known.unwrap_or(self.moved.len());
         if known.is_none() {
-            self.moved.push(Moved { op: step.id.clone(), place: place.clone(), since: now(), messages: Vec::new(), reachable: None });
+            self.moved.push(Moved { op: step.id.clone(), place: place.clone(), since: now(), messages: Vec::new(), reachable: None, asked: false });
         }
         let moved = &mut self.moved[at];
         moved.place = place.clone();
@@ -653,6 +670,9 @@ impl Person {
             match op {
                 InboundOp::Left => moved.reachable = Some((false, step.contact_ms)),
                 InboundOp::Returned => moved.reachable = Some((true, step.contact_ms)),
+                InboundOp::Message(m) if m.edits.is_none() && moved.reachable.is_none_or(|(_, at)| at < step.contact_ms) => {
+                    moved.reachable = Some((true, step.contact_ms));
+                }
                 _ => {}
             }
         }
@@ -671,7 +691,7 @@ impl Person {
             self.told = false;
         }
         if let (Some(c), Some((reachable, ms))) = (self.contact.as_mut(), m.reachable) {
-            if c.reachable != reachable {
+            if c.reachable != reachable && (!reachable || ms > c.at_ms) {
                 (c.reachable, c.at_ms) = (reachable, next(c.at_ms, ms));
                 self.told = false;
             }
@@ -722,7 +742,7 @@ mod tests {
     fn a_chat_that_waited_a_day_takes_no_new_message_with_it() {
         let place = Place { conversation: Private::new("a:1"), service: Private::new("s") };
         let words = |event: &str| Incoming { event: event.into(), edits: None, reply_to: None, at: 1, text: Some(Private::new("x")), omitted: None, file: None };
-        let old = Moved { op: "old".into(), place: place.clone(), since: 1, messages: vec![words("m:1")], reachable: None };
+        let old = Moved { op: "old".into(), place: place.clone(), since: 1, messages: vec![words("m:1")], reachable: None, asked: false };
         let row = CustomerRow { customer: "c".into(), context_id: None, context: None, generation: 1, state: CustomerState::Active, held_until: None };
         let mut p = Person { row, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None, moved: vec![old] };
         let step = Inbound { id: "new".into(), context: Private::new("t/p"), at: 1, contact_ms: 1, ops: vec![InboundOp::Message(words("m:2"))] };
