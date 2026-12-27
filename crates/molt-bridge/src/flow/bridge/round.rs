@@ -585,6 +585,6 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
 }
 
 /// The reply rests on its own. A time further off than any pause is left from a clock that was set back.
-fn resting(d: &Standing, now: u64) -> bool {
+pub(crate) fn resting(d: &Standing, now: u64) -> bool {
     d.later > now && d.later - now <= b::WAIT_MAX
 }

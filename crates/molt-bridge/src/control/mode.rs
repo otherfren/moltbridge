@@ -452,6 +452,9 @@ impl<M: Runs> Machine<M> {
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
+            "later": self.store.deliveries()?.iter().filter(|d| d.next.is_some() && crate::flow::bridge::resting(d, now())).map(|d| {
+                json!({"reply": d.action, "seconds": left(d.later), "tries": d.tries})
+            }).collect::<Vec<_>>(),
             "sending": {"waits": seen.waits, "last_answer": self.messenger.last_answer().map(|d| d.as_secs()),
                 "trouble": self.messenger.trouble().map(|(since, error)| json!({"failing": since.as_secs(), "error": error})),
             },

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
@@ -28,10 +28,18 @@ use crate::store::Private;
 pub struct Mailer {
     server: Secure,
     user: Private,
-    password: Mutex<Private>,
+    password: Mutex<Login>,
     limits: Limits,
     /// The send under way, if there is one.
     under_way: Mutex<Weak<Mark>>,
+}
+
+struct Login {
+    password: Private,
+    /// Counts the passwords: the word about an earlier one says nothing about this one.
+    number: u64,
+    /// The server refused it: nothing is tried with it again, or the account gets locked.
+    refused: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +128,9 @@ pub enum Step {
     Sender,
     #[error("recipient")]
     Recipient,
+    /// The word before the content: nothing of it has left.
+    #[error("data")]
+    Data,
     #[error("content")]
     Content,
     #[error("after the content")]
@@ -170,7 +181,7 @@ impl fmt::Debug for Post<'_> {
 
 impl Mailer {
     pub fn new(server: Secure, user: Private, password: Private) -> Mailer {
-        Mailer { server, user, password: Mutex::new(password), limits: Limits::default(), under_way: Default::default() }
+        Mailer { server, user, password: Mutex::new(Login { password, number: 1, refused: false }), limits: Limits::default(), under_way: Default::default() }
     }
 
     pub fn limits(self, limits: Limits) -> Mailer {
@@ -179,7 +190,22 @@ impl Mailer {
 
     /// A mail under way goes on with the old one.
     pub fn set_password(&self, new: Private) {
-        *self.password.lock().unwrap_or_else(PoisonError::into_inner) = new;
+        let mut login = self.kept();
+        *login = Login { password: new, number: login.number + 1, refused: false };
+    }
+
+    /// Whether the server refused the password in use.
+    pub fn refused(&self) -> bool {
+        self.kept().refused
+    }
+
+    fn refuse(&self, number: u64) {
+        let mut login = self.kept();
+        login.refused |= login.number == number;
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Login> {
+        self.password.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the server takes this login. No mail is begun.
@@ -242,10 +268,17 @@ impl Mailer {
     }
 
     async fn log_in(&self, c: &mut AsyncSmtpConnection, mark: &Mark) -> Result<(), Why> {
+        // both at once: another password may come while this one is on its way
+        let (password, number) = { let login = self.kept(); (login.password.clone(), login.number) };
+        let ended = self.log_in_with(c, mark, &password).await;
+        if matches!(ended, Err(Why::Answer(a)) if a.code / 100 == 5) { self.refuse(number); }
+        ended
+    }
+
+    async fn log_in_with(&self, c: &mut AsyncSmtpConnection, mark: &Mark, password: &Private) -> Result<(), Why> {
         let answer = self.limits.answer;
         mark.at(Step::Login);
         let how = c.server_info().get_auth_mechanism(LOGINS).ok_or(Why::NoLogin)?;
-        let password = self.password.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let login = || Credentials::new(self.user.expose().to_owned(), password.expose().to_owned());
         // step by step: lettre's `auth` says goodbye before it hands out a refusal, and may wait there for good
         let mut said = within(answer, c.command(Auth::new(how, login(), None).map_err(|e| why(&e))?)).await?;
@@ -264,8 +297,9 @@ impl Mailer {
         expect(within(answer, c.command(Mail::new(Some(post.sender.clone()), Vec::new()))).await?, &[250])?;
         mark.at(Step::Recipient);
         expect(within(answer, c.command(Rcpt::new(post.to.clone(), Vec::new()))).await?, &[250, 251])?;
-        mark.at(Step::Content);
+        mark.at(Step::Data);
         expect(within(answer, c.command(Data)).await?, &[354])?;
+        mark.at(Step::Content);
 
         // lettre writes the final dot as soon as there is no piece left
         let end = std::iter::from_fn(|| {
@@ -295,7 +329,8 @@ fn judge(fault: Fault) -> Sent {
     match (fault.step, class) {
         (Step::Verdict, 4) => Sent::NotSent(fault),
         (Step::Login, 5) => Sent::LoginRefused(fault),
-        (Step::Sender | Step::Recipient | Step::Content | Step::Verdict, 5) => Sent::Refused(fault),
+        // the sender is the same for every mail: what is wrong with it is not the reply's fault
+        (Step::Recipient | Step::Data | Step::Content | Step::Verdict, 5) => Sent::Refused(fault),
         (Step::Verdict, _) => Sent::Uncertain(fault),
         _ => Sent::NotSent(fault),
     }

@@ -143,7 +143,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         if self.messenger_until > now || self.stopping.get() { return Ok(false); }
         let answers = v.answers.last().filter(|_| part == 0).cloned();
         let attempt = |context, piece| Attempt { action: d.action.clone(), part, context, answers, piece };
-        let asked = std::time::Instant::now();
+        let (asked, began) = (std::time::Instant::now(), now);
         let file = if d.file && !self.whole { soft(self.store.part_file(v, part, now), "part", report)?.flatten() } else { None };
         let files = match file {
             Some(file) => vec![file],
@@ -167,7 +167,8 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
                 return self.went(d, part, sent, now.saturating_add(asked.elapsed().as_secs()), report);
             }
         };
-        let kept = self.kept.take().and_then(|k| k.of(&v.action, part, files.iter().map(|f| f.sha256.as_str())));
+        // what is kept for another reply stays, or two that collect would drop each other's files for ever
+        let kept = self.kept.take_if(|k| k.action == v.action).and_then(|k| k.of(&v.action, part, files.iter().map(|f| f.sha256.as_str())));
         let mut had = kept.unwrap_or_default();
         let enough = had.len() == files.len();
         while let Some(file) = files.get(had.len()) {
@@ -227,8 +228,8 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
             let Some(context) = soft(self.store.send_file(v, part, now), "part", report)? else { return Ok(false) };
             self.leave(attempt(context, Piece::File { file, bytes })).await
         };
-        // `now` is the time of the look; the answer may have been long in coming
-        self.went(d, part, sent, now.saturating_add(asked.elapsed().as_secs()), report)
+        // the answer may have been long in coming
+        self.went(d, part, sent, began.saturating_add(asked.elapsed().as_secs()), report)
     }
 
     /// What the messenger says of the reply before anything is fetched or begun. A fault of the bridge is told once.

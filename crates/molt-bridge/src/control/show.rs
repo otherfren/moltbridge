@@ -200,6 +200,11 @@ fn bridge_status(s: &Value) -> String {
     for r in list(&s["seats"]) {
         rows.push(("waiting", format!("{} for seats, {} of {}", plain(&r["reply"]), r["have"], r["need"])));
     }
+    for r in list(&s["later"]) {
+        let tries = r["tries"].as_u64().filter(|n| *n > 0).map(|n| format!(", {n} of 5 tries broke off")).unwrap_or_default();
+        let next = age(r["seconds"].as_i64().unwrap_or_default());
+        rows.push(("waiting", format!("{} not taken yet{tries} - next try in {next}", plain(&r["reply"]))));
+    }
     for r in list(&s["held"]) {
         let why = match (r["why"].as_str(), r["seconds"].as_i64()) {
             (Some("held"), Some(s)) => format!("customer held, {} left", age(s)),
@@ -367,11 +372,14 @@ mod tests {
             "storage": {"state": "paused", "reason": "disk", "used": MB, "budget": 100 * MB, "disk_free": 63 * MB},
             "sending": {"waits": null, "last_answer": null, "trouble": {"failing": 720, "error": "connect: deadline passed"}},
             "uncertain": [{"reply": "r1", "part": 1, "message_id": "<00aa@example.org>"}],
+            "later": [{"reply": "r2", "seconds": 720, "tries": 0}, {"reply": "r3", "seconds": 720, "tries": 2}],
         }));
         for line in [
             "storage    paused (disk) - 1 of 100 MB used, 63 MB free",
             "sending    failing for 12 min - connect: deadline passed",
             "uncertain  r1 part 1 - Message-ID <00aa@example.org>",
+            "waiting    r2 not taken yet - next try in 12 min",
+            "waiting    r3 not taken yet, 2 of 5 tries broke off - next try in 12 min",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }

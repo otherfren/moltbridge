@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::commands::Request;
 use super::{log, pgp, Done, Fail};
-use crate::email::{self, Broken, Cert, Subkey};
+use crate::email::{self, Broken, Cert, State, Subkey};
 use crate::store::mode::MailKey;
 use crate::store::Store;
 
@@ -66,16 +66,26 @@ fn take(store: &Store, text: &str) -> Done<Value> {
         return Ok(json!({"ok": true, "main": cert.fingerprint(), "done": "The main key is ended. Nothing is sent from now on."}));
     }
     let mut why = Broken::OtherKey;
-    for subkey in asked.into_iter().chain(used.map(|u| u.subkey)) {
-        match Subkey::from_stored(&subkey).and_then(|s| email::accept(s, &cert, &account, SystemTime::now())) {
+    for subkey in asked.iter().chain(used.as_ref().map(|u| &u.subkey)) {
+        match Subkey::from_stored(subkey).and_then(|s| email::accept(s, &cert, &account, SystemTime::now())) {
             Ok(signer) => {
-                store.take_mail_key(&MailKey { subkey, cert: armored })?;
+                store.take_mail_key(&MailKey { subkey: subkey.clone(), cert: armored })?;
                 log::info("mail_key_taken").with("key", signer.fingerprint()).write();
                 return Ok(json!({"ok": true, "main": cert.fingerprint(), "fingerprint": signer.fingerprint(), "runs_out": signer.until()}));
             }
             // the word about the key that is in the file, if one is
             Err(Broken::OtherKey) => {}
             Err(e) => why = e,
+        }
+    }
+    // so is the end of the signing key in use, with no other to follow it yet
+    if let (Some(used), false) = (used, other) {
+        let id = Subkey::from_stored(&used.subkey).map_err(wrong)?.fingerprint();
+        if cert.subkeys(SystemTime::now()).map_err(wrong)?.iter().any(|s| s.fingerprint == id && s.state == State::Revoked) {
+            store.take_mail_key(&MailKey { subkey: used.subkey, cert: armored })?;
+            log::warn("mail_key_revoked").with("key", id).write();
+            let done = "The signing key is revoked. Nothing is sent until there is another: run pgp request.";
+            return Ok(json!({"ok": true, "main": cert.fingerprint(), "done": done}));
         }
     }
     Err(match why {

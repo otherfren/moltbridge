@@ -368,6 +368,10 @@ impl Subkey {
         armored(&vec![Packet::from(self.main.clone()), Packet::from(self.key.clone())], BlockType::PrivateKey).map(Private::new)
     }
 
+    pub fn fingerprint(&self) -> String {
+        self.key.fingerprint().to_string()
+    }
+
     pub fn from_stored(text: &Private) -> Result<Self, Broken> {
         let mut all = packets(text.expose(), BlockType::PrivateKey)?;
         match (all.pop(), all.pop(), all.is_empty()) {
