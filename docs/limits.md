@@ -7,8 +7,8 @@
 - A customer can exchange a photo or file by editing the message. The bridge brings no file of an
   edit: the members see the new caption and the word for the kind, and the file they have is the
   first one.
-- A slow file, up to 180 seconds, holds up the whole round: other customers' messages and replies
-  wait that long.
+- A slow file, up to 180 seconds, holds up other customers' messages and replies that long. A round
+  brings one customer's file, so between two of them all else has its turn.
 - Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
   messages or 1 MiB; what comes on top is dropped and counted in `status`.
 - [Storage pressure](operation.md#storage) pauses intake at 90% of the budget or below
@@ -29,3 +29,6 @@
   (an invitation voted seconds before). The start itself is not lost.
 - Bridge mode: more than 256 starts with unknown codes, or more than 64 messages of blocked customers,
   between two lists from the DAO push out the oldest. `status` counts them.
+- Bridge mode: a `/start` sent before the bridge has heard that this customer was ended is lost, and
+  the bridge says nothing to the person. Sent again after the next look at the customers, 30 seconds
+  later or more with a small `polls_per_min`, it works.

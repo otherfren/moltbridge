@@ -58,6 +58,9 @@ struct Part {
     /// A file of the reply: its digest is the file's, and it has no text.
     #[serde(default)]
     file: Option<Attached>,
+    /// Its doubt is the door's word of a part this machine never began to send. Without it a doubt is this machine's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copied: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,7 +201,7 @@ impl Delivery {
         if p.mark != from || self.ended || ((self.stopped.is_some() || self.closing) && from != Mark::Sending) {
             return Err(ORDER);
         }
-        p.mark = mark;
+        (p.mark, p.copied) = (mark, false);
         self.report(b, step, at)
     }
 
@@ -268,6 +271,27 @@ impl Delivery {
         self.parts.iter().position(|p| p.mark == Mark::Uncertain).map(|i| i as u32)
     }
 
+    /// A doubt only copied from the door ends when the door names that part next to this machine, behind a part whose
+    /// result this store told itself: nobody had leave to send it, so it is a part never touched. The door's word alone
+    /// is not enough: after the loss of a store the same key may have sent it, and a node that is behind names it next.
+    /// Called with a view of the door asked for just now, never the one copied from.
+    fn follow(&mut self, b: &Bridge, v: &ActionView) {
+        let next = v.results.len();
+        let named = v.machine.as_ref().is_some_and(|m| m.as_deref() == Some(b.row.pk.as_str()));
+        let told = self.reports.iter().any(|r| match r.step {
+            Step::Accepted { part, .. } | Step::Refused { part, .. } => part as usize + 1 == next,
+            _ => false,
+        });
+        if !named || !told || v.state != D::Begun || v.stop.is_some() || v.next != Some(next as u32)
+            || v.results.values().any(|r| matches!(r, PartResult::Uncertain { .. }))
+        {
+            return;
+        }
+        for p in self.parts.iter_mut().skip(next).filter(|p| p.copied) {
+            (p.mark, p.copied) = (Mark::Waiting, false);
+        }
+    }
+
     fn take_results(&mut self, v: &ActionView) -> Result<()> {
         if self.ended || self.stopped.is_some() || self.head().is_some() || !self.matches(v)
             || v.results.len() > self.parts.len() || self.parts[v.results.len()..].iter().any(|p| p.mark != Mark::Waiting)
@@ -282,6 +306,7 @@ impl Delivery {
                 Some(PartResult::Refused { .. }) => {}
                 _ => return Err(ORDER),
             }
+            p.copied = false;
         }
         Ok(())
     }
@@ -359,7 +384,8 @@ impl Store {
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 let file = i.checked_sub(files).and_then(|n| v.files.get(n)).map(Attached::of);
-                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file });
+                let copied = mark == Mark::Uncertain;
+                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file, copied });
             }
             if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
@@ -458,6 +484,8 @@ impl Store {
                 }
                 for (p, result) in d.parts.iter_mut().zip(v.results.values()) {
                     if p.mark == Mark::Waiting || p.mark == Mark::Uncertain {
+                        // a doubt on a part never touched here is the door's; one of this machine's own stays its own
+                        p.copied = matches!(result, PartResult::Uncertain { .. }) && (p.mark == Mark::Waiting || p.copied);
                         p.mark = Mark::from_result(result);
                     }
                 }
@@ -466,6 +494,7 @@ impl Store {
             if !matches!(v.state, D::Begun | D::Done) { return Err(ORDER); }
             // results are taken once its own reports are told
             if v.state == D::Begun && d.head().is_some() { return d.save(tx); }
+            d.follow(b, v);
             d.take_results(v)?;
             if v.state == D::Done {
                 if v.next.is_some() || v.results.len() != d.parts.len() { return Err(ORDER); }
@@ -587,7 +616,10 @@ impl Store {
         self.bridge_mode()?;
         let tx = self.db.begin_read()?;
         let d: Option<Delivery> = get(&tx, &self.sealer, Table::Deliveries, action.as_bytes())?;
-        d.ok_or(ORDER)?.rest()
+        match d {
+            Some(d) if !d.ended => d.rest(),
+            _ => Err(Error::Illegal("nothing is left to settle")),
+        }
     }
 
     /// The operator's end of a reply at rest, whatever the DAO waits for: one `cancelled`, and nothing more is sent.
@@ -836,6 +868,7 @@ impl Delivery {
             && self.parts.iter().all(|p| decode::<32>(&p.digest).is_some()
                 && p.text.as_ref().is_none_or(|t| p.file.is_none() && digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
+            && self.parts.iter().all(|p| !p.copied || p.mark == Mark::Uncertain)
             && self.next <= self.stored && self.stored <= self.reports.len()
             && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()
                 && self.head().is_some() && self.reports[self.next..].iter().all(|r| part_of(r).is_some())))
@@ -853,7 +886,8 @@ impl Delivery {
                     Step::Begun { parts } => i == 0 && parts.iter().eq(self.parts.iter().map(|p| &p.digest)),
                     Step::Accepted { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark == Mark::Accepted),
                     Step::Refused { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark.firm()),
-                    Step::Uncertain { part, .. } => (*part as usize) < self.parts.len(),
+                    // a doubt this store told is its own
+                    Step::Uncertain { part, .. } => self.parts.get(*part as usize).is_some_and(|p| !p.copied),
                     _ => self.ended && i+1 == self.reports.len(),
                 })
             && self.ended == self.reports.last().is_some_and(|r| matches!(r.step,

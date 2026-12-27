@@ -125,7 +125,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 Err(halt) => {
                     failures += 1;
                     let pause = pace.first.saturating_mul(1 << (failures - 1).min(16)).min(pace.longest);
-                    let pause = pause.max(self.dao.rest().unwrap_or_default());
+                    let pause = pause.max(self.dao.rest().unwrap_or_default().min(Duration::from_secs(b::WAIT_MAX)));
                     report(Event::Halted { why: halt.to_string(), pause });
                     pause
                 }

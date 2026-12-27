@@ -407,3 +407,26 @@ async fn a_wait_is_kept_though_the_refusal_does_not_read() {
         assert!(api.rest().is_some_and(|d| d.as_secs() > 100));
     }
 }
+
+#[tokio::test]
+async fn a_field_that_is_new_at_a_file_of_a_reply_is_no_fault() {
+    let all = calls();
+    let call = call(&all, "GET", "/v1/bridge/actions/");
+    let with = |a: &&Value| a["body"]["files"].as_array().is_some_and(|f| !f.is_empty());
+    let answer = list(&call["answers"]).iter().find(with).expect("an example with files");
+    let mut body = answer["body"].clone();
+    body["files"][0]["scanned"] = json!(true);
+    let (api, _) = door(200, None, body.to_string()).await;
+    assert_eq!(run(&api, call, None).await.expect("reads"), answer["body"]);
+}
+
+#[tokio::test]
+async fn no_wait_the_door_names_is_longer_than_an_hour() {
+    for wait in [3601, 10_000_000, u64::MAX] {
+        for body in [json!({"error": "busy", "retry_after_seconds": wait}), json!({"error": "busy"})] {
+            let (api, _) = door(503, Some(wait), body.to_string()).await;
+            assert_eq!(api.bots().await.err(), Some(Error::Refused(No::Busy)));
+            assert!(api.rest().is_some_and(|d| (3500..=3600).contains(&d.as_secs())), "{wait}: {:?}", api.rest());
+        }
+    }
+}

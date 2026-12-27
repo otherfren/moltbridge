@@ -58,6 +58,8 @@ struct State {
     customers: BTreeMap<String, Customer>,
     replies: Vec<Reply>,
     faults: VecDeque<Error>,
+    unreadable: std::collections::HashSet<String>,
+    asks: Option<std::time::Duration>,
     fault_at: Option<(Call, Error)>,
     budgets: Option<(u32, u32)>,
     /// The most bytes of an upload; `None` is what a key has that nothing was voted for.
@@ -469,6 +471,16 @@ impl FakeDao {
         self.state().faults.push_back(error);
     }
 
+    /// The refusals of the DAO name a wait of `secs`.
+    pub fn asks_to_wait(&self, secs: u64) {
+        self.state().asks = Some(std::time::Duration::from_secs(secs));
+    }
+
+    /// Every look at this reply gives an answer that does not read.
+    pub fn unreadable(&self, id: &str) {
+        self.state().unreadable.insert(id.into());
+    }
+
     /// Every call of this kind fails so from now on.
     pub fn fault_at(&self, call: Call, error: Error) {
         self.state().fault_at = Some((call, error));
@@ -555,6 +567,10 @@ impl State {
 }
 
 impl Dao for FakeDao {
+    fn rest(&self) -> Option<std::time::Duration> {
+        self.state().asks
+    }
+
     async fn bots(&self) -> Result<Bots, Error> {
         self.call(Call::Bots, |s| {
             let bots = s.bots.iter().filter(|(_, b)| b.key == s.key).map(|(id, b)| {
@@ -677,6 +693,10 @@ impl Dao for FakeDao {
 
     async fn action(&self, id: &str) -> Result<ActionView, Error> {
         AT_LOOK.with_borrow_mut(|then| if let Some(then) = then { then() });
+        if self.state().unreadable.contains(id) {
+            self.state().looked.push(id.into());
+            return Err(Error::MaybeSent);
+        }
         self.call(Call::Action, |s| {
             s.looked.push(id.into());
             let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;
@@ -944,10 +964,13 @@ impl Reply {
         self.beginnings().nth(1).is_some()
     }
 
+    /// Who told what comes before a part may have sent it: another machine than the present one leaves a doubt.
     fn doubt(&self, current: &str, part: u32) -> bool {
-        self.beginnings().any(|b| b.pk != current && (0..part).all(|p| {
-            self.reports.iter().any(|x| x.pk == b.pk && matches!(position(&x.step), (2..=4, i) if i == p))
-        }))
+        match part.checked_sub(1) {
+            None => self.beginnings().any(|b| b.pk != current),
+            Some(before) => self.reports.iter().find(|x| matches!(position(&x.step), (2 | 3, i) if i == before))
+                .is_some_and(|x| x.pk != current),
+        }
     }
 
     fn visible(&self, gate: u64) -> bool {

@@ -413,6 +413,19 @@ impl Store {
         Ok(())
     }
 
+    /// The DAO names another machine, so no list will judge what waits for one: it goes, and is counted.
+    pub fn drop_waiting(&self) -> Result<()> {
+        let b = self.bridge()?;
+        if b.starts.is_empty() && b.blocked.is_empty() { return Ok(()); }
+        self.change_bridge(|tx, b| {
+            b.starts_dropped += b.starts.len() as u64;
+            b.blocked_dropped += b.blocked.len() as u64;
+            b.starts.clear();
+            b.blocked.clear();
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
     /// What this run met, without what is over at `now`.
     pub fn seen(&self, now: u64) -> Seen {
         let mut seen = self.seen_mut().clone();

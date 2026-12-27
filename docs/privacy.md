@@ -13,6 +13,12 @@ Your privacy policy has to say this in your own words:
 What the DAO writes about a request of a removed customer is a text to an unknown request: the
 bridge reads it and keeps it for 7 days.
 
-`remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
+In the bridge mode there is no `remove`: the members end a customer. Then the bridge drops name, chat id
+and waiting messages; hashed ids stay. Of a person the members have not decided about it keeps
+code, name, username, chat id and up to 10 messages or 64 KiB, until they decide. A machine the DAO
+replaced drops waiting `/start`s and blocked customers' messages when it learns of it. The rest, also
+of undecided persons, stays until you delete its data folder and its backups.
+
+In the API key mode `remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
 copies, their backups or yours. The DAO keeps the ids and hashes of requests and votes for
 good, but no text.

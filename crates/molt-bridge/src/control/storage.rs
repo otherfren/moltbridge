@@ -60,6 +60,26 @@ pub(super) fn current(config: &super::config::Config, payload: u64, disk: Option
     measure(payload, file, config.budget, min, free, before)
 }
 
+/// As `current`, from the state of the last look on; a change is logged.
+pub(super) fn watched(
+    config: &super::config::Config, payload: u64, disk: fn(&std::path::Path) -> Option<(u64, u64)>, last: &std::sync::Mutex<State>,
+) -> Storage {
+    use super::log;
+    let mut state = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let s = current(config, payload, disk(&config.data_dir), *state);
+    if *state != s.state {
+        *state = s.state;
+        let line = match s.state {
+            State::Ok => log::info("storage_ok"),
+            State::Warning => log::warn("storage_warning"),
+            State::Paused(reason) => log::alert("storage_paused").with("reason", log::word(reason)),
+        };
+        let free = s.disk_free.map_or_else(|| "unknown".into(), |n| n.to_string());
+        line.with("used", s.used).with("free", free).write();
+    }
+    s
+}
+
 pub(super) fn measure(
     payload: u64, file: Option<u64>, budget: u64, disk_min_free: Option<u64>, disk_free: Option<u64>, before: State,
 ) -> Storage {

@@ -162,11 +162,20 @@ struct ViewTold {
     results: BTreeMap<u32, PartTold>,
     contradicted: bool,
     text: Option<Private>,
-    files: Vec<File>,
+    files: Vec<FileTold>,
     answers: Vec<String>,
     begun: MaybeBegun,
     #[serde(deserialize_with = "told")]
     machine: Option<Option<String>>,
+}
+
+/// As `File`, but a field a later node adds is no fault.
+#[derive(Deserialize)]
+struct FileTold {
+    name: Private,
+    mime: Private,
+    size: u64,
+    sha256: String,
 }
 
 /// A field that is there, `null` included.
@@ -252,7 +261,7 @@ fn delivery(word: &str) -> DeliveryState {
     }
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
@@ -302,7 +311,7 @@ impl Api {
         let r = object_bytes::<Refusal>(&reply.body);
         let told = r.as_ref().and_then(|r| r.retry_after_seconds).map(Duration::from_secs);
         if let Some(wait) = told.or(reply.retry_after) {
-            *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now().checked_add(wait);
+            *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + wait.min(Duration::from_secs(WAIT_MAX)));
         }
         let Some(r) = r else { return Error::MaybeSent };
         Error::Refused(match (reply.status, r.error.as_str()) {
@@ -462,7 +471,8 @@ impl Dao for Api {
             action: v.action, bot: v.bot, customer: v.customer, gen: v.gen, state, until: v.until,
             stop: if unknown { Some(Stop::Unknown) } else { stop(v.stop) },
             next: v.next, parts: v.parts, results, contradicted: v.contradicted,
-            text: v.text.filter(|_| !unknown), files: v.files, answers: v.answers,
+            text: v.text.filter(|_| !unknown), answers: v.answers,
+            files: v.files.into_iter().map(|f| File { name: f.name, mime: f.mime, size: f.size, sha256: f.sha256 }).collect(),
             begun: match v.begun {
                 MaybeBegun::Some(b) => Some(BegunBy { machine: b.machine, at: b.at }),
                 MaybeBegun::None(()) => None,

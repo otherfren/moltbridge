@@ -102,9 +102,10 @@ Open: a second bot, the second test with real nodes.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id, and the next customer has the turn.
-- **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
-  for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers. A customer
-  who rests takes none of the 32 places of a batch.
+- **Events of a customer** rest after `limit` and `held` until the time named, an hour at most, after any other word
+  that leaves them for 30 seconds; what the list of customers calls held waits as long as the list says so. A hold that
+  is lifted or shortened ends that rest with the next look at the customers. A customer who rests takes none of the 32
+  places of a batch.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
@@ -167,8 +168,9 @@ the DAO has stored is deleted here in the commit that notes its answer.
 - **A code the list does not name** may belong to an invitation newer than the list, so the start waits, in the bridge's
   record and in the same commit as the offset, for a list asked for after it came: code, chat, name and username, no text.
   That list decides: a pending redemption, or nothing. At most 256 wait, one per sender (the newest); with more the oldest
-  goes and `status` counts it. Waiting starts bring one look at the bot's row forward, at most one in 10 seconds and out of
-  the polls. The person hears nothing either way. What they write before the code proved valid is not kept.
+  goes and `status` counts it. Waiting starts bring one look at the bot's row forward, out of the
+  polls: at most a quarter of them, and one in 10 seconds. The person hears nothing either way. What they write before
+  the code proved valid is not kept.
 - **A blocked customer's message** may come after the block was lifted and before the bridge knows, so it waits the same
   way for one list of customers begun after it: at most 10 messages or 64 KiB of one customer, 64 messages of all, the
   oldest goes. A list that names the customer active lets all of them in, in their order, as events of the new
@@ -193,8 +195,17 @@ the DAO has stored is deleted here in the commit that notes its answer.
   row, counted: the next `/start` has another id.
 - **After a change of machine** the first part without a result, of a delivery another machine began, stands among the results as
   `uncertain`, without a text. It is never sent from here unasked; the operator resolves it or the old machine's report does.
+  Such a doubt is the door's word, not this machine's, and the store marks it so. It ends without the operator only when
+  this store itself told the result of the part before it, and a view asked for later names this machine, has no stop and
+  no part in doubt, and names exactly that part next: then nobody had leave to send it, and it is a part never touched,
+  with every check of one. The first part of a reply, and a part behind a result somebody else told, wait for the operator.
+  A doubt of this machine's own send, and one in a record from before the mark, only its operator ends. An older version
+  does not know the mark and drops it when it writes the record: the doubt is then an own one.
 - **After the loss of the store** under the same machine key the DAO sees no change. So a delivery that has begun there and is not
   known here gets its first part without a result reported as `uncertain`, and is not sent.
+  Which part that is the node says: a result the lost store told seconds before, which that node does not hold yet, puts the
+  doubt one part too early, and the part behind it may leave twice. A result the operator gives a second time counts as told here
+  too, though the lost store sent the part behind it. Nothing but the door's comparison with enough seats bounds either.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
 - **A stop hinders sending, never the storing of what is told.** The DAO stores a `begun` that is in time by its own clock
   under any stop, and every answer to a report names the stop of now.
