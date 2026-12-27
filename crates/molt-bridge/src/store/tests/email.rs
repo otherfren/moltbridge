@@ -88,3 +88,51 @@ async fn a_telegram_customer_without_a_profile_gets_none() {
     listed(&s, &d).await;
     assert!(contacts(&s).is_empty());
 }
+
+#[tokio::test]
+async fn a_signing_key_outlives_the_bots_row_and_is_sealed() {
+    let p = Place::new();
+    let (mut s, d, done) = found(&p, "email", OFFICE).await;
+    done.expect("founded");
+    let (one, two) = (Private::new("the first subkey"), Private::new("the second subkey"));
+    let key = |k: &Private| crate::store::mode::MailKey { subkey: k.clone(), cert: "public".into() };
+    // only a key this store made is taken
+    assert!(s.take_mail_key(&key(&one)).is_err());
+    s.ask_mail_key(&one).expect("asked");
+    s.take_mail_key(&key(&one)).expect("taken");
+    s.ask_mail_key(&two).expect("asked again");
+    let held = |s: &Store| {
+        let (used, asked) = s.mail_keys().expect("keys");
+        (used.map(|k| k.subkey.expose().to_owned()), asked.map(|k| k.expose().to_owned()))
+    };
+    let both = (Some("the first subkey".to_owned()), Some("the second subkey".to_owned()));
+    // the next look at the bot writes its row anew
+    d.pause(BOT, true);
+    s.set_bridge(RID, d.bots().await.expect("bots").bots.pop().expect("bot")).expect("row");
+    assert_eq!(held(&s), both);
+    drop(s);
+    s = p.open();
+    assert_eq!(held(&s), both);
+    s.check_records().expect("valid");
+    let raw = p.raw();
+    assert!(!raw.windows(6).any(|w| w == b"subkey"));
+    s.take_mail_key(&key(&two)).expect("renewed");
+    assert_eq!(held(&s), (Some("the second subkey".into()), None));
+}
+
+#[tokio::test]
+async fn a_telegram_bot_holds_no_signing_key() {
+    let (s, _, done) = found(&Place::new(), "telegram", "42").await;
+    done.expect("founded");
+    assert!(s.ask_mail_key(&Private::new("subkey")).is_err());
+}
+
+#[tokio::test]
+async fn a_message_id_is_the_same_on_every_machine_and_another_for_every_mail() {
+    let (a, b) = (found(&Place::new(), "email", OFFICE).await.0, found(&Place::new(), "email", OFFICE).await.0);
+    let id = |s: &Store, action, part| s.bridge().expect("bridge").message_id(action, part).expect("id");
+    let one = id(&a, "a1", 0);
+    assert!(one.starts_with('<') && one.ends_with("@example.org>") && one.len() == 32 + "<@example.org>".len());
+    assert_eq!(one, id(&b, "a1", 0));
+    assert!(one != id(&a, "a2", 0) && one != id(&a, "a1", 1));
+}

@@ -22,7 +22,8 @@ use crate::store;
 
 pub(super) const NOT_RUNNING: &str = "The bridge is not running.";
 pub(super) const MALFORMED: &str = "malformed request";
-const REQUEST_MAX: u64 = 8 * 1024;
+/// Room for a public key, with a line break written as two characters.
+const REQUEST_MAX: u64 = 72 * 1024;
 const REPLY_MAX: u64 = 64 << 20;
 const READ: Duration = Duration::from_secs(5);
 const WRITE: Duration = Duration::from_secs(5);

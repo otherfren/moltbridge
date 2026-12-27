@@ -20,6 +20,15 @@ pub fn customer_id(bot: &str, context_id: &str) -> String {
     hex(&Sha256::digest(&bytes)[..8])
 }
 
+/// 32 hex digits for the `Message-ID` of a mail.
+pub fn message_id(secret: &[u8; 32], bot: &str, action: &str, part: u32) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes a key of any length");
+    let mut bytes = fields(&["molt-bridge-message-id-v1", bot, action]);
+    put(&mut bytes, part.to_le_bytes());
+    mac.update(&bytes);
+    hex(&mac.finalize().into_bytes()[..16])
+}
+
 pub fn event_id(bot: &str, context_id: &str, gen: u32, provider_event: &str) -> String {
     let mut bytes = fields(&["molt-bridge-event-id-v1", bot, context_id]);
     put(&mut bytes, gen.to_le_bytes());

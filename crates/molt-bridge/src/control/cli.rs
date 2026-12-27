@@ -108,6 +108,8 @@ enum Command {
         #[arg(long)]
         discard: bool,
     },
+    /// Email: say that a customer's address works again
+    Reachable { customer: String },
     /// Say whether an uncertain part of an answer arrived
     Resolve {
         answer: String,
@@ -279,6 +281,7 @@ fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
         Request::Identity {} => serde_json::json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}),
         Request::Export { undo } => super::commands::export(&store, *undo)?,
         Request::NewKey { .. } | Request::NewToken { .. } => super::mode::renew(config, &store, request)?,
+        Request::AskMailKey { .. } | Request::TakeMailKey { .. } | Request::MailKey {} => super::mailkey::act(&store, request)?,
         _ => unreachable!(),
     };
     if commits.has_changed().expect("store holds sender") {
@@ -309,7 +312,7 @@ fn act(cli: Cli) -> Done<String> {
         return run::run(|| Config::load(&cli.config), accept_restored_state).map(|()| String::new());
     }
     if let Command::Pgp(what) = cli.command {
-        return super::pgp::act(what, cli.json);
+        return super::pgp::act(what, cli.json, |request| local(&Config::load(&cli.config)?, &request));
     }
     let config = Config::load(&cli.config)?;
     if let Command::Backup { file } | Command::Export { file: Some(file), .. } = &cli.command {
@@ -318,6 +321,7 @@ fn act(cli: Cli) -> Done<String> {
             return Err(Fail::operator("Choose a new file outside the data directory, separate from the marker."));
         }
     }
+    let credential = if config.email.is_some() { "Mailbox password" } else { "Bot token" };
     let mut target = None;
     let request = match cli.command {
         Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } | Command::Pgp(_) => unreachable!(),
@@ -367,11 +371,12 @@ fn act(cli: Cli) -> Done<String> {
         Command::Resolve { answer, part, outcome } => {
             Request::Resolve { answer, part, arrived: outcome == Outcome::Sent }
         }
+        Command::Reachable { customer } => Request::Reachable { customer },
         Command::Settle { answer, rest } => Request::Settle { answer, rest },
         Command::Decide { message, keys, what } => Request::Decide { message, keys, again: what == Decision::Again },
         Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
         Command::NewToken { token_file } => {
-            Request::NewToken { token: secret::read("Bot token", token_file.as_deref())? }
+            Request::NewToken { token: secret::read(credential, token_file.as_deref())? }
         }
     };
     let reply = match request {

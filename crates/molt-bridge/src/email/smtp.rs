@@ -28,7 +28,7 @@ use crate::store::Private;
 pub struct Mailer {
     server: Secure,
     user: Private,
-    password: Private,
+    password: Mutex<Private>,
     limits: Limits,
     /// The send under way, if there is one.
     under_way: Mutex<Weak<Mark>>,
@@ -98,6 +98,11 @@ pub struct Fault {
 
 impl Fault {
     /// The server says that this mailbox does not exist.
+    /// For good: another password is needed.
+    pub fn login_refused(&self) -> bool {
+        self.step == Step::Login && matches!(self.why, Why::Answer(a) if a.code / 100 == 5)
+    }
+
     pub fn no_such_mailbox(&self) -> bool {
         self.step == Step::Recipient && matches!(self.why, Why::Answer(Answer { detail: Some((5, 1, 1)), .. }))
     }
@@ -165,11 +170,29 @@ impl fmt::Debug for Post<'_> {
 
 impl Mailer {
     pub fn new(server: Secure, user: Private, password: Private) -> Mailer {
-        Mailer { server, user, password, limits: Limits::default(), under_way: Default::default() }
+        Mailer { server, user, password: Mutex::new(password), limits: Limits::default(), under_way: Default::default() }
     }
 
     pub fn limits(self, limits: Limits) -> Mailer {
         Mailer { limits, ..self }
+    }
+
+    /// A mail under way goes on with the old one.
+    pub fn set_password(&self, new: Private) {
+        *self.password.lock().unwrap_or_else(PoisonError::into_inner) = new;
+    }
+
+    /// Whether the server takes this login. No mail is begun.
+    pub async fn login(&self) -> Result<(), Fault> {
+        let mark = Arc::new(Mark::default());
+        let run = async {
+            let wire = self.server.connect(self.limits.connect).await.map_err(Why::Net)?;
+            let mut c = self.greet(wire, &mark).await?;
+            self.log_in(&mut c, &mark).await?;
+            let _ = within(self.limits.answer, c.command(Quit)).await;
+            Ok(())
+        };
+        run.await.map_err(|why| Fault { step: mark.step(), why })
     }
 
     /// `stop` ends it as long as nothing can have been sent. After that only dropping the future does,
@@ -199,12 +222,16 @@ impl Mailer {
         }
     }
 
-    async fn converse<S: Wire>(&self, wire: S, post: &Post<'_>, mark: &Arc<Mark>) -> Result<(), Why> {
+    async fn greet<S: Wire>(&self, wire: S, mark: &Arc<Mark>) -> Result<AsyncSmtpConnection, Why> {
         mark.at(Step::Greeting);
         let lines = Lines { wire, ahead: Vec::new(), last: 0, flushing: false, mark: mark.clone() };
         // the real name of this machine is nobody's business
         let hello = ClientId::Ipv4(Ipv4Addr::LOCALHOST);
-        let mut c = within(self.limits.answer, AsyncSmtpConnection::connect_with_transport(Box::new(lines), &hello)).await?;
+        within(self.limits.answer, AsyncSmtpConnection::connect_with_transport(Box::new(lines), &hello)).await
+    }
+
+    async fn converse<S: Wire>(&self, wire: S, post: &Post<'_>, mark: &Arc<Mark>) -> Result<(), Why> {
+        let mut c = self.greet(wire, mark).await?;
         let ended = self.hand_over(&mut c, post, mark).await;
         if matches!(ended, Ok(()) | Err(Why::Answer(Answer { code: 400.., .. }))) {
             // the result is known: written if there is room, and not waited for, or a stop would hide it
@@ -214,11 +241,12 @@ impl Mailer {
         ended
     }
 
-    async fn hand_over(&self, c: &mut AsyncSmtpConnection, post: &Post<'_>, mark: &Mark) -> Result<(), Why> {
+    async fn log_in(&self, c: &mut AsyncSmtpConnection, mark: &Mark) -> Result<(), Why> {
         let answer = self.limits.answer;
         mark.at(Step::Login);
         let how = c.server_info().get_auth_mechanism(LOGINS).ok_or(Why::NoLogin)?;
-        let login = || Credentials::new(self.user.expose().to_owned(), self.password.expose().to_owned());
+        let password = self.password.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let login = || Credentials::new(self.user.expose().to_owned(), password.expose().to_owned());
         // step by step: lettre's `auth` says goodbye before it hands out a refusal, and may wait there for good
         let mut said = within(answer, c.command(Auth::new(how, login(), None).map_err(|e| why(&e))?)).await?;
         for _user_then_password in 0..2 {
@@ -226,7 +254,12 @@ impl Mailer {
                 said = within(answer, c.command(Auth::new_from_response(how, login(), &said).map_err(|e| why(&e))?)).await?;
             }
         }
-        expect(said, &[235])?;
+        expect(said, &[235])
+    }
+
+    async fn hand_over(&self, c: &mut AsyncSmtpConnection, post: &Post<'_>, mark: &Mark) -> Result<(), Why> {
+        let answer = self.limits.answer;
+        self.log_in(c, mark).await?;
         mark.at(Step::Sender);
         expect(within(answer, c.command(Mail::new(Some(post.sender.clone()), Vec::new()))).await?, &[250])?;
         mark.at(Step::Recipient);

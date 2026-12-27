@@ -59,6 +59,11 @@ pub(super) enum Request {
     Decide { message: String, keys: Keys, again: bool },
     NewKey { key: Private },
     NewToken { token: Private },
+    Reachable { customer: String },
+    /// Public keys, armored.
+    AskMailKey { cert: String },
+    TakeMailKey { cert: String },
+    MailKey {},
 }
 
 /// All that runs, over one store.
@@ -157,6 +162,9 @@ impl Bridge {
                 Ok(_alone) => self.new_token(token).await,
                 Err(_) => Err(RENEWING.into()),
             },
+            Request::Reachable { .. } | Request::AskMailKey { .. } | Request::TakeMailKey { .. } | Request::MailKey {} => {
+                Err("only for an email bot".into())
+            }
         };
         match done {
             Ok(mut reply) => {

@@ -58,6 +58,12 @@ pub struct Bridge {
     blocked: Vec<Wait>,
     #[serde(default)]
     blocked_dropped: u64,
+    /// What an email bot signs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail_key: Option<MailKey>,
+    /// A subkey whose holder waits for the main key's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_key: Option<Private>,
 }
 
 /// The most messages of blocked customers that wait for a list, of all together; with more the oldest goes.
@@ -112,6 +118,15 @@ pub struct Access {
     pub key: Private,
     /// The messenger's, such as a bot token.
     pub credential: Private,
+}
+
+/// The signing key of an email bot.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MailKey {
+    /// It never leaves this store.
+    pub subkey: Private,
+    /// The public key as customers have it, armored.
+    pub cert: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +238,7 @@ impl Bridge {
             _ => false,
         };
         account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
+            && (self.row.provider == "email" || (self.mail_key.is_none() && self.asked_key.is_none()))
             && self.seen.len() <= SEEN_MAX && self.starts.len() <= STARTS_MAX && self.blocked.len() <= BLOCKED_MAX
             && self.blocked.iter().all(|w| w.seq <= self.starts_seq)
             && self.starts.iter().all(|s| s.seq <= self.starts_seq && decode::<32>(s.code.expose()).is_some())
@@ -247,6 +263,12 @@ impl Bridge {
             _ if self.whole() => Ok(vec![Cut::whole(text, &v.files)]),
             _ => Err(Error::Inconsistent),
         }
+    }
+
+    /// The `Message-ID` of a part: the same after a crash and on another machine, and not to be guessed.
+    pub fn message_id(&self, action: &str, part: u32) -> Result<String> {
+        let domain = self.row.account.rsplit_once('@').ok_or(Error::Inconsistent)?.1;
+        Ok(format!("<{}@{domain}>", b::message_id(&*self.secret()?, &self.row.bot, action, part)))
     }
 
     /// Whether this version reads what the bot's customers write.
@@ -281,7 +303,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -314,7 +336,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -343,7 +365,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -586,6 +608,7 @@ impl Store {
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
                 old_key: old.old_key.clone(), starts: Vec::new(), starts_seq: old.starts_seq, starts_dropped: old.starts_dropped,
                 blocked: old.blocked.clone(), blocked_dropped: old.blocked_dropped,
+                mail_key: old.mail_key.clone(), asked_key: old.asked_key.clone(),
             };
             for start in &old.starts {
                 if start.seq > mark {
@@ -628,6 +651,35 @@ impl Store {
             tx.put(Table::Bridge, ID, b)
         })?;
         // what was wrong with the old one is over
+        self.waits(None);
+        Ok(())
+    }
+
+    /// The signing key in use, and one that waits to be certified.
+    pub fn mail_keys(&self) -> Result<(Option<MailKey>, Option<Private>)> {
+        let b = self.bridge()?;
+        Ok((b.mail_key, b.asked_key))
+    }
+
+    /// Keeps a new subkey until the certified key comes back. One asked for before is gone.
+    pub fn ask_mail_key(&self, subkey: &Private) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            if b.row.provider != "email" { return Err(Error::Illegal("not an email bot")); }
+            b.asked_key = Some(subkey.clone());
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
+    /// The caller checked that `cert` certifies the subkey, which is one of the two this store holds.
+    pub fn take_mail_key(&self, key: &MailKey) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let same = |k: Option<&Private>| k.is_some_and(|k| k.expose() == key.subkey.expose());
+            let asked = same(b.asked_key.as_ref());
+            if !asked && !same(b.mail_key.as_ref().map(|k| &k.subkey)) { return Err(ORDER); }
+            if asked { b.asked_key = None; }
+            b.mail_key = Some(key.clone());
+            tx.put(Table::Bridge, ID, b)
+        })?;
         self.waits(None);
         Ok(())
     }

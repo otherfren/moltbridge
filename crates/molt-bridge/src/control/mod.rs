@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod lock;
 mod log;
+mod mailkey;
 mod marker;
 mod mode;
 mod pgp;

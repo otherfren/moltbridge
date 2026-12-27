@@ -1,22 +1,26 @@
 //! Mail that only goes out: a signed message as bytes, the keys behind the signature, and the way to the
-//! server. But for `smtp` there is no clock and no network here, and but for `backup` no randomness: the
-//! caller hands them in.
+//! server. But for `smtp` and `connector` there is no clock and no network here, and but for `backup` and
+//! `connector` no randomness: the caller hands them in.
 
 mod backup;
 mod build;
+mod connector;
 mod key;
 mod sign;
 mod smtp;
+mod wkd;
 
 #[cfg(test)]
 mod gpg;
 
 pub use backup::{lock, unlock};
 pub use build::{build, subject, Attachment, Letter};
+pub use connector::{Connector, Settings};
 pub use key::{
     accept, certify, end, main, request, revocation, revoke, Cert, Changes, MainKey, Request, Shown, State, Subkey, FILE_MAX,
 };
 pub use sign::Signer;
+pub use wkd::directory;
 pub use smtp::{Answer, Fault, Limits, Mailer, Post, Sent, Step, Why};
 
 /// Names what is wrong, never the value.

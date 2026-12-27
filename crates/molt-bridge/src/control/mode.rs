@@ -15,7 +15,7 @@ use crate::bridge::{self, BotState, Dao, Step};
 use crate::flow::bridge::{Connector, Event, Halt, Pace, Rounds};
 use crate::flow::unless;
 use crate::store::{self, unix_now, Private, Store};
-use crate::telegram;
+use crate::{email, telegram};
 
 /// Why a messenger does not say whose the credential is.
 pub(super) struct Away {
@@ -35,6 +35,30 @@ pub(super) trait Runs: Connector + Send + Sync + Sized + 'static {
     /// Whether `new` is a credential of `account`.
     fn check_credential(config: &Config, account: &str, new: &Private) -> impl Future<Output = Done<()>> + Send;
     fn set_credential(&self, new: Private) -> Done<()>;
+    /// Since when nothing gets through on the way out, and why.
+    fn trouble(&self) -> Option<(Duration, String)> {
+        None
+    }
+}
+
+impl Runs for email::Connector {
+    /// The login names no account: the address is what the operator set.
+    async fn account(&self) -> Result<String, Away> {
+        Ok(self.address().to_owned())
+    }
+
+    async fn check_credential(config: &Config, _: &str, new: &Private) -> Done<()> {
+        password_checked(config, new).await
+    }
+
+    fn set_credential(&self, new: Private) -> Done<()> {
+        self.set_password(new);
+        Ok(())
+    }
+
+    fn trouble(&self) -> Option<(Duration, String)> {
+        email::Connector::trouble(self).map(|(since, fault)| (since, fault.to_string()))
+    }
 }
 
 impl Runs for telegram::Api {
@@ -84,22 +108,32 @@ fn now() -> u64 {
 /// Runs the bot with the messenger its row names, until the bridge is told to stop.
 pub(super) async fn start(config: Config, store: Store, marker: Marker, signals: &mut run::Signals) -> Done<()> {
     let provider = store.bridge()?.row.provider;
+    let store = Arc::new(store);
     match provider.as_str() {
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
+        "email" => serve(Arc::new(on_email(config, store)?), marker, signals).await,
         _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
     }
 }
 
-fn on_telegram(config: Config, store: Store) -> Done<Machine<telegram::Api>> {
+fn on_email(config: Config, store: Arc<Store>) -> Done<Machine<email::Connector>> {
+    let wrong = |e| Fail::operator(format!("config: {e}"));
+    let mailer = config.mailer(store.bridge_access()?.credential).map_err(wrong)?;
+    let settings = config.email.as_ref().map(|e| e.settings.clone()).ok_or_else(|| wrong("the section [email] is missing".into()))?;
+    let connector = email::Connector::new(store.clone(), settings, mailer);
+    machine(config, store, connector)
+}
+
+fn on_telegram(config: Config, store: Arc<Store>) -> Done<Machine<telegram::Api>> {
     let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, store.bridge_access()?.credential);
     machine(config, store, telegram.map_err(|e| Fail::new(e.to_string()))?)
 }
 
-fn machine<M>(config: Config, store: Store, messenger: M) -> Done<Machine<M>> {
+fn machine<M>(config: Config, store: Arc<Store>, messenger: M) -> Done<Machine<M>> {
     Ok(Machine {
         messenger: Arc::new(messenger),
         dao: bridge::Api::new(config.door_client().map_err(Fail::operator)?, store.bridge_access()?.key),
-        store: Arc::new(store),
+        store,
         started: Instant::now(),
         halted: Default::default(),
         reading: Default::default(),
@@ -319,6 +353,10 @@ impl<M: Runs> Machine<M> {
                 return json!({"ok": false, "operator": true, "checks": checks});
             }
             Request::Doctor { offline } => return super::doctor::bridge_running(&self.config, &self.store, offline).await,
+            Request::Reachable { customer } => self.store.reachable(&customer, now()).map(|()| json!({"done": "Noted. The DAO is told."})),
+            Request::AskMailKey { .. } | Request::TakeMailKey { .. } | Request::MailKey {} => {
+                return told(super::mailkey::act(&self.store, &request));
+            }
             _ => return json!({"ok": false, "operator": true, "error": "not in the bridge mode"}),
         };
         match done {
@@ -363,7 +401,7 @@ impl<M: Runs> Machine<M> {
         self.store.renew_credential(&token)?;
         self.messenger.set_credential(token)?;
         log::info("token_renewed").write();
-        Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+        Ok(json!({"ok": true, "done": renewed(&self.store.bridge()?.row.provider)}))
     }
 
     async fn new_key(&self, key: Private) -> Done<Value> {
@@ -384,6 +422,7 @@ impl<M: Runs> Machine<M> {
         let left = |until: u64| until.saturating_sub(now());
         Ok(json!({
             "mode": "bridge",
+            "provider": b.row.provider,
             "up": self.started.elapsed().as_secs(),
             "bot": b.row.bot,
             "state": log::word(b.row.state),
@@ -404,12 +443,18 @@ impl<M: Runs> Machine<M> {
                 let customer = due.doubts.iter().find(|(action, _)| action == reply).map(|(_, customer)| customer);
                 json!({"reply": reply, "why": why, "customer": customer})
             }).collect::<Vec<_>>(),
-            "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
+            "uncertain": due.uncertain.iter().map(|(reply, part)| {
+                // what to look for in the mail server's log
+                let id = if b.row.provider == "email" { b.message_id(reply, *part).ok() } else { None };
+                json!({"reply": reply, "part": part + 1, "message_id": id})
+            }).collect::<Vec<_>>(),
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
-            "sending": {"waits": seen.waits, "last_answer": self.messenger.last_answer().map(|d| d.as_secs())},
+            "sending": {"waits": seen.waits, "last_answer": self.messenger.last_answer().map(|d| d.as_secs()),
+                "trouble": self.messenger.trouble().map(|(since, error)| json!({"failing": since.as_secs(), "error": error})),
+            },
             "dropped": due.dropped,
             "starts": {"waiting": b.starts().0, "dropped": b.starts().1},
             "blocked": {"waiting": b.blocked().0, "dropped": b.blocked().1},
@@ -441,6 +486,19 @@ async fn token_checked(config: &Config, account: &str, token: &Private) -> Done<
     Ok(())
 }
 
+/// Whose mailbox the login opens the server does not say; that it takes the login is all there is to check.
+pub(super) async fn password_checked(config: &Config, password: &Private) -> Done<()> {
+    let mailer = config.mailer(password.clone()).map_err(|e| Fail::operator(format!("config: {e}")))?;
+    mailer.login().await.map_err(|fault| match fault {
+        fault if fault.login_refused() => Fail::operator("The mail server does not take this password."),
+        fault => Fail::new(format!("mail server: {fault}")),
+    })
+}
+
+fn renewed(provider: &str) -> &'static str {
+    if provider == "email" { "Password checked and stored." } else { "Bot token checked and stored." }
+}
+
 /// A key is taken only when the same DAO, asked with it, names this machine for this bot.
 async fn key_checked(config: &Config, b: &crate::store::mode::Bridge, key: &Private) -> Done<()> {
     if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
@@ -462,9 +520,13 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
     run::unless_ended(async {
         match request {
             Request::NewToken { token } => {
-                token_checked(config, &b.row.account, token).await?;
+                if b.row.provider == "email" {
+                    password_checked(config, token).await?;
+                } else {
+                    token_checked(config, &b.row.account, token).await?;
+                }
                 store.renew_credential(token)?;
-                Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+                Ok(json!({"ok": true, "done": renewed(&b.row.provider)}))
             }
             Request::NewKey { key } => {
                 key_checked(config, &b, key).await?;
@@ -658,7 +720,7 @@ mod tests {
         dao.invite(BOT, "0000000000000001", &Private::new(&code), now() + 90_000);
         let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
         store.found_bridge(&rid, row, Access { key: Private::new(KEY), credential: Private::new(TOKEN) }).expect("bridge");
-        let mut m = on_telegram(config, store).unwrap_or_else(|e| panic!("{}", e.text));
+        let mut m = on_telegram(config, Arc::new(store)).unwrap_or_else(|e| panic!("{}", e.text));
         m.disk = |_| Some((FREE.load(Ordering::Relaxed), 1000 * MB));
 
         // from before: a customer with a reply that waits
@@ -765,7 +827,7 @@ mod tests {
         let id = dao.reply(&anna, "On its way.", now() + 50_000);
         dao.advance(600);
 
-        let m = machine(config, store, Silent::default()).unwrap_or_else(|e| panic!("{}", e.text));
+        let m = machine(config, Arc::new(store), Silent::default()).unwrap_or_else(|e| panic!("{}", e.text));
         let (stop, stopped) = watch::channel(false);
         let test = async {
             for _ in 0..3000 {

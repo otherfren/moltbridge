@@ -5,13 +5,15 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write as _};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
-use serde_json::json;
+use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use super::commands::Request as Asked;
 use super::config::real;
 use super::vault::{self, Dao, Handed, Node};
 use super::{run, secret, show, Done, Fail};
@@ -23,6 +25,8 @@ pub(super) const NO_VAULT: &str = "No Vault here. The main key will lie with you
 const MAIN: &str = "main.pub";
 const KEY: &str = "key.pub";
 const ENDED: &str = "ended.pub";
+const REQUEST: &str = "request.pub";
+const WKD: &str = "openpgpkey";
 /// The rounds of an OpenPGP passphrase cost a guesser little: length has to do it.
 const PASSPHRASE: usize = 20;
 
@@ -59,6 +63,15 @@ pub(super) enum Pgp {
         /// The public key customers have now
         current: PathBuf,
     },
+    /// On the bridge: make a signing key; writes request.pub
+    Request {
+        /// main.pub, or for a renewal the public key customers have now
+        current: PathBuf,
+    },
+    /// On the bridge: take key.pub, and sign with it from now on
+    Accept { key: PathBuf },
+    /// On the bridge: write the folder openpgpkey for the web server's .well-known
+    Wkd,
 }
 
 #[derive(Args)]
@@ -86,12 +99,58 @@ enum From {
     Backup(PathBuf),
 }
 
-pub(super) fn act(what: Pgp, json: bool) -> Done<String> {
+/// `bridge` asks the store or the bridge that runs over it.
+pub(super) fn act(what: Pgp, json: bool, bridge: impl Fn(Asked) -> Done<Value>) -> Done<String> {
     match what {
+        Pgp::Request { current } => ask(&current, json, bridge),
+        Pgp::Accept { key } => {
+            let told = bridge(Asked::TakeMailKey { cert: cert(&key)?.armored().map_err(broken(key.display()))? })?;
+            Ok(if json { show::json(&told) } else { taken_key(&told) })
+        }
+        Pgp::Wkd => wkd(json, bridge),
         Pgp::New { place, address, name } => new(place, &address, &name, json),
         Pgp::Certify { kept, current, revoke, request } => certify(kept, &current, &revoke, &request, json),
         Pgp::Revoke { kept, current } => revoke(kept, &current, json),
     }
+}
+
+fn ask(current: &Path, json: bool, bridge: impl Fn(Asked) -> Done<Value>) -> Done<String> {
+    free(Path::new(REQUEST))?;
+    let told = bridge(Asked::AskMailKey { cert: cert(current)?.armored().map_err(broken(current.display()))? })?;
+    put(Path::new(REQUEST), told["request"].as_str().unwrap_or_default())?;
+    if json { return Ok(show::json(&told)); }
+    let word = |name: &str| told[name].as_str().unwrap_or_default().to_owned();
+    let other = if told["other_main"] == true { "\nThis is another main key than the one in use." } else { "" };
+    Ok(format!(
+        "Main key {}{other}\nSigning key {}\nWritten: {REQUEST}. Give it to the holder of the main key and compare the signing key by voice.",
+        word("main"), word("fingerprint"),
+    ))
+}
+
+fn taken_key(told: &Value) -> String {
+    if let Some(done) = told["done"].as_str() { return done.to_owned(); }
+    let word = |name: &str| told[name].as_str().unwrap_or_default().to_owned();
+    let until = told["runs_out"].as_u64().and_then(|t| u32::try_from(t).ok()).map(day).unwrap_or_default();
+    format!("Main key {}\nSigning key {}, runs out {until}\nMails are signed with it from now on. Next: molt-bridge pgp wkd", word("main"), word("fingerprint"))
+}
+
+fn wkd(json: bool, bridge: impl Fn(Asked) -> Done<Value>) -> Done<String> {
+    free(Path::new(WKD))?;
+    let told = bridge(Asked::MailKey {})?;
+    let word = |name: &str| told[name].as_str().unwrap_or_default().to_owned();
+    let cert = Cert::from_armored(&word("cert")).map_err(broken("public key"))?;
+    for (name, bytes) in email::directory(&word("address"), &cert).map_err(broken("public key"))? {
+        let path = Path::new(WKD).join(name);
+        let failed = |e| Fail::io(path.display(), e);
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(failed)?;
+        std::fs::write(&path, bytes).map_err(failed)?;
+        // the web server has to read them, whatever the umask
+        for (path, mode) in path.ancestors().take_while(|p| !p.as_os_str().is_empty()).zip([0o644, 0o755, 0o755, 0o755]) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(failed)?;
+        }
+    }
+    if json { return Ok(show::json(&json!({"ok": true, "fingerprint": cert.fingerprint(), "files": [WKD]}))); }
+    Ok(format!("Main key {}\nWritten: {WKD}. Copy it into the folder .well-known of the web server.", cert.fingerprint()))
 }
 
 fn new(place: Place, address: &str, name: &str, json: bool) -> Done<String> {
@@ -283,7 +342,7 @@ impl From {
 }
 
 /// The library binds what the request shows. What an old one leaves out would be gone or valid again.
-fn nothing_lost(after: &Cert, before: &Cert, what: &str) -> Done<()> {
+pub(super) fn nothing_lost(after: &Cert, before: &Cert, what: &str) -> Done<()> {
     let changes = after.since(before).map_err(broken(what))?;
     let missing = changes.missing.iter().map(|f| format!("\n  {f}  missing"));
     let lost: String = missing.chain(changes.unrevoked.iter().map(|f| format!("\n  {f}  revoked, but not here"))).collect();

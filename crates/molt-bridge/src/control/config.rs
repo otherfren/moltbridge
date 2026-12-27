@@ -7,9 +7,11 @@ use serde::Deserialize;
 use super::storage::MB;
 use super::{Done, Fail};
 use crate::file::beside;
+use crate::email::{Mailer, Settings};
 use crate::flow::fair::Limits;
 use crate::flow::gate::Gate;
-use crate::net::{Client, Dialer};
+use crate::net::{Client, Dialer, Secure};
+use crate::store::Private;
 
 const TELEGRAM: &str = "https://api.telegram.org";
 
@@ -27,6 +29,13 @@ pub(super) struct Config {
     pub limits: Limits,
     pub budget: u64,
     pub min_free: Option<u64>,
+    pub email: Option<Email>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Email {
+    pub settings: Settings,
+    smtp: String,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +52,19 @@ struct Raw {
     limits: RawLimits,
     #[serde(default)]
     storage: RawStorage,
+    email: Option<RawEmail>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEmail {
+    address: String,
+    display_name: String,
+    subject: String,
+    closing: String,
+    smtp: String,
+    reply_to: Option<String>,
+    bounces: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -146,6 +168,13 @@ impl Config {
             limits,
             budget,
             min_free,
+            email: raw.email.map(|e| Email {
+                settings: Settings {
+                    address: e.address, display_name: e.display_name, subject: e.subject, closing: e.closing,
+                    reply_to: e.reply_to, bounces: e.bounces,
+                },
+                smtp: e.smtp,
+            }),
         };
         let paths = [("data_dir", &config.data_dir), ("key_file", &config.key_file), ("marker_file", &config.marker_file), ("socket", &config.socket)];
         for (name, path) in paths {
@@ -155,6 +184,13 @@ impl Config {
         }
         config.door_client()?;
         config.telegram_client()?;
+        if let Some(email) = &config.email {
+            match email.settings.wrong() {
+                Some("closing") => return Err("email.closing: one line of 10 to 300 characters is needed".into()),
+                Some(name) => return Err(format!("email.{name}: not a value a mail can carry")),
+                None => drop(config.mailer(Private::new(""))?),
+            }
+        }
         Ok(config)
     }
 
@@ -164,6 +200,14 @@ impl Config {
             Some(Ok(client)) => Ok(client),
             _ => Err("door: http:// and a loopback address are needed, like http://127.0.0.1:4050".into()),
         }
+    }
+
+    /// The way to the mailbox's own server, over Tor if it is configured.
+    pub fn mailer(&self, password: Private) -> Result<Mailer, String> {
+        let email = self.email.as_ref().ok_or("the section [email] is missing")?;
+        let dialer = self.tor.map_or_else(|| Ok(Dialer::direct()), Dialer::tor).map_err(|e| format!("tor: {e}"))?;
+        let server = Secure::mail(&email.smtp, dialer).map_err(|_| "email.smtp: the server's name and port are needed, like mail.example.org:465")?;
+        Ok(Mailer::new(server, Private::new(&email.settings.address), password))
     }
 
     /// Over Tor if it is configured. The token goes to Telegram, or to a Bot API server on
@@ -211,6 +255,32 @@ mod tests {
         assert!(read("unknown = 1").is_err());
         assert_eq!(read("budget_mb = 100").expect("minimum").budget, 100 << 20);
         assert_eq!(read("").expect("defaults").min_free, None);
+    }
+
+    #[test]
+    fn the_email_section_is_judged_before_anything_starts() {
+        let example = include_str!("../../../../scripts/molt-bridge.example.toml");
+        let good = [
+            ("address", "office@example.org"), ("display_name", "Example"), ("subject", "Message from Example"),
+            ("closing", "This address is not read."), ("smtp", "mail.example.org:465"),
+        ];
+        let read = |rows: &[(&str, &str)]| {
+            let rows: String = rows.iter().map(|(name, value)| format!("{name} = \"{value}\"\n")).collect();
+            Config::read(&format!("{example}\n[email]\n{rows}"))
+        };
+        assert_eq!(read(&good).expect("good").email.expect("email").settings.address, "office@example.org");
+        assert!(Config::read(example).expect("without").email.is_none());
+        for (i, (name, bad)) in [("address", "Office@Example.org"), ("display_name", ""), ("subject", " x"), ("closing", "short"), ("smtp", "mail.example.org")].iter().enumerate() {
+            let mut rows = good;
+            rows[i] = (name, bad);
+            let error = read(&rows).expect_err(name);
+            assert!(error.starts_with(&format!("email.{name}:")), "{error}");
+            rows[i] = good[(i + 1) % good.len()];
+            assert!(read(&rows).is_err(), "{name} left out");
+        }
+        for more in [("reply_to", "nobody"), ("bounces", "nobody"), ("imap", "mail.example.org:993")] {
+            assert!(read(&[&good[..], &[more]].concat()).is_err(), "{more:?}");
+        }
     }
 
     #[test]

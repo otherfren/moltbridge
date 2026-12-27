@@ -401,6 +401,16 @@ async fn a_mailbox_that_does_not_exist_ends_the_reply_and_is_told() {
     assert_eq!(w.state(&id).await, D::Done);
     let c = w.dao.contact_of(&anna).expect("contact");
     assert!(!c.reachable && c.at_ms > 1);
+    // no mail comes in that could say it: the operator does
+    assert!(w.store.reachable("0000000000000000", w.now.get()).is_err());
+    w.store.reachable(&anna, w.now.get()).expect("reachable");
+    assert!(w.store.reachable(&anna, w.now.get()).is_err());
+    w.settled(&mut w.rounds()).await;
+    let now = w.dao.contact_of(&anna).expect("contact");
+    assert!(now.reachable && now.at_ms > c.at_ms);
+    let id = w.mail(&anna, "Once more.", &[]);
+    w.settled(&mut w.rounds()).await;
+    assert_eq!((w.state(&id).await, w.mails().len()), (D::Done, 2));
 }
 
 #[tokio::test]

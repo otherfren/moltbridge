@@ -205,6 +205,17 @@ impl Cert {
         Ok(changes)
     }
 
+    /// Whether customers of this mailbox see their correspondent in it.
+    pub fn is_for(&self, account: &str) -> bool {
+        let mailbox = format!(" <{account}>");
+        self.0.details.users.iter().any(|u| u.id.as_str().is_some_and(|id| id.ends_with(&mailbox)))
+    }
+
+    /// Not armored, as a key directory gives it.
+    pub fn bytes(&self) -> Result<Vec<u8>, Broken> {
+        self.0.to_bytes().map_err(bad)
+    }
+
     pub fn ended(&self) -> bool {
         !self.0.details.revocation_signatures.is_empty()
     }
@@ -374,8 +385,7 @@ pub fn accept(subkey: Subkey, cert: &Cert, account: &str, now: SystemTime) -> Re
     if cert.ended() {
         return Err(Broken::Ended);
     }
-    let mailbox = format!(" <{account}>");
-    if !cert.0.details.users.iter().any(|u| u.id.as_str().is_some_and(|id| id.ends_with(&mailbox))) {
+    if !cert.is_for(account) {
         return Err(Broken::OtherKey);
     }
     let own = cert.0.public_subkeys.iter().find(|s| s.key.fingerprint() == subkey.key.fingerprint()).ok_or(Broken::OtherKey)?;

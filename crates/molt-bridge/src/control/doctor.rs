@@ -12,6 +12,8 @@ const SWITCH: &[&str] = &["store", "machine", "customers", "answers", "requests"
 const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", "index", "telegram", "door", "protection"];
 
 const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao", "files"];
+/// The same of a bot that sends mail.
+const MAIL: &[&str] = &["config", "paths", "permissions", "store", "mail server", "dao", "files"];
 
 struct Report {
     names: &'static [&'static str],
@@ -202,17 +204,26 @@ impl Report {
             Standing::New => return Err(run::unfinished()),
             Standing::Old => return Err(run::restored()),
         }
+        if b.row.provider == "email" { self.names = &MAIL[MAIL.len() - self.names.len()..]; }
         self.add("store", "ok", "setup complete, marker current, bridge mode");
         if offline {
             self.skip("offline");
             return Ok(());
         }
         let access = b.access();
-        let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
-        match check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await {
-            Ok((id, name)) if id.to_string() == b.row.account => self.add("telegram", "ok", &format!("@{name}")),
-            Ok(_) => self.failed("telegram", Error::OtherBot.into()),
-            Err(e) => self.failed("telegram", e),
+        // a mailbox's password goes to its own server and nowhere else
+        if b.row.provider == "email" {
+            match super::mode::password_checked(config, &access.credential).await {
+                Ok(()) => self.add("mail server", "ok", "login taken"),
+                Err(e) => self.failed("mail server", e),
+            }
+        } else {
+            let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
+            match check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await {
+                Ok((id, name)) if id.to_string() == b.row.account => self.add("telegram", "ok", &format!("@{name}")),
+                Ok(_) => self.failed("telegram", Error::OtherBot.into()),
+                Err(e) => self.failed("telegram", e),
+            }
         }
         let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, access.key);
         let told = async {

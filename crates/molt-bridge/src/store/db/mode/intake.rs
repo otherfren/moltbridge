@@ -102,6 +102,20 @@ impl Store {
         })
     }
 
+    /// The operator's word that a customer can be written to again: a bot that only sends hears it from nobody else.
+    pub fn reachable(&self, customer: &str, at: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            if b.reads() { return Err(Error::Illegal("the messenger tells it by itself")); }
+            let p = tx.get::<Person>(Table::People, customer.as_bytes())?.filter(|p| p.row.state != CustomerState::Ended);
+            let mut p = p.ok_or(Error::Illegal("unknown customer"))?;
+            let c = p.contact.as_mut().filter(|c| !c.reachable).ok_or(Error::Illegal("nothing says that they cannot be reached"))?;
+            c.at_ms = next(c.at_ms, at.saturating_mul(1000));
+            c.reachable = true;
+            p.told = false;
+            p.save(tx)
+        })
+    }
+
     pub fn redemption_answer(&self, context: &str, op: &str, state: A) -> Result<()> {
         self.change_bridge(|tx, b| {
             let cid = b.context(context)?;

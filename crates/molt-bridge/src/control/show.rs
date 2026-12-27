@@ -156,7 +156,7 @@ fn storage(s: &Value) -> String {
         let _ = write!(text, " ({reason})");
     }
     let _ = write!(text, " - {} of {} MB used, {} MB free", mb("used"), mb("budget"), mb("disk_free"));
-    if disk["state"] == "paused" {
+    if disk["state"] == "paused" && s["provider"].as_str().is_none_or(|p| p == "telegram") {
         text.push_str(" - Telegram keeps updates for 24 hours");
     }
     text
@@ -175,6 +175,10 @@ fn bridge_status(s: &Value) -> String {
     }
     if let Some(why) = s["sending"]["waits"].as_str() {
         rows.push(("sending", format!("nothing leaves - {why}")));
+    }
+    if let Some(error) = s["sending"]["trouble"]["error"].as_str() {
+        let failing = age(s["sending"]["trouble"]["failing"].as_i64().unwrap_or_default());
+        rows.push(("sending", format!("failing for {failing} - {error}")));
     }
     if let Some(secs) = s["sending"]["last_answer"].as_i64() {
         rows.push(("sending", format!("waiting for the mail server's last answer for {}", age(secs))));
@@ -208,7 +212,8 @@ fn bridge_status(s: &Value) -> String {
         rows.push(("customer", format!("{} over the DAO's limit, messages wait {left}", plain(&r["customer"]))));
     }
     for r in list(&s["uncertain"]) {
-        rows.push(("uncertain", format!("{} part {}", plain(&r["reply"]), r["part"])));
+        let id = r["message_id"].as_str().map(|id| format!(" - Message-ID {id}")).unwrap_or_default();
+        rows.push(("uncertain", format!("{} part {}{id}", plain(&r["reply"]), r["part"])));
     }
     for r in list(&s["stopped"]) {
         let of = if r["customer"].is_string() { format!(" - customer {}", plain(&r["customer"])) } else { String::new() };
@@ -350,6 +355,23 @@ mod tests {
             "waiting    r1 customer held, 14 min left - customer c1",
             "waiting    r2 bot paused - customer c2",
             "customer   c3 over the DAO's limit, messages wait 40 s",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn an_email_bot_is_shown_with_what_its_operator_needs() {
+        let text = bridge_status(&json!({
+            "mode": "bridge", "provider": "email", "up": 5, "bot": "00000000000000aa", "state": "on", "waiting": {},
+            "storage": {"state": "paused", "reason": "disk", "used": MB, "budget": 100 * MB, "disk_free": 63 * MB},
+            "sending": {"waits": null, "last_answer": null, "trouble": {"failing": 720, "error": "connect: deadline passed"}},
+            "uncertain": [{"reply": "r1", "part": 1, "message_id": "<00aa@example.org>"}],
+        }));
+        for line in [
+            "storage    paused (disk) - 1 of 100 MB used, 63 MB free",
+            "sending    failing for 12 min - connect: deadline passed",
+            "uncertain  r1 part 1 - Message-ID <00aa@example.org>",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
