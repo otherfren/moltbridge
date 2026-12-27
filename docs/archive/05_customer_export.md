@@ -1,7 +1,7 @@
 # Customer export, version 1
 
 Status: AGREED with MoltRepublic 2026-12-25, `export` built. The list that `molt-bridge export` writes and a vote of the
-DAO binds by its digest (MoltRepublic `docs/17_bots_and_customers.md`, "Migration").
+DAO binds by its digest (MoltRepublic `docs_archive/consulate/bots_and_customers.md`, "Migration").
 
 ## Digest
 

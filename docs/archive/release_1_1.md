@@ -1,6 +1,6 @@
 # Release of stage 1.1
 
-Status: PREPARED, not published. The version number, the build and the publication are the owner's.
+Status: REHEARSED 2026-12-26, not published. What is left for the owner: [roadmap](../03_roadmap.md).
 
 ## Release notes
 
@@ -22,7 +22,7 @@ Status: PREPARED, not published. The version number, the build and the publicati
 - A normal start no longer checks every page for damage. `backup` does.
 - Install the new service file too.
 
-Steps: [Upgrading](operation.md#upgrading). To go back, install the older program: it opens the same store.
+Steps: [Upgrading](../operation.md#upgrading). To go back, install the older program: it opens the same store.
 
 ## Rehearsed on one machine, without root and without Telegram
 
@@ -32,8 +32,8 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 | The release program itself | all 72 tests of `operator`, with `BRIDGE` naming it | passed, the next two among them |
 | Service file | `the_service_outlasts_an_outage_and_stays_down_on_damage`, under `systemctl --user` | passed; the parts only root can do are not covered |
 | Upgrade, going back, upgrade again, with a kill | `an_older_program_and_back`, release build of `f603ff0` | passed |
-| [The setup guide](setup_telegram.md), steps 3 to 5, then `backup` and `restore --verify` | its commands in a namespace of `bwrap`, with a made-up Telegram and DAO | passed. Not covered: steps 1 and 2, `useradd`, the owner of the two directories, `sudo -u`, `systemctl enable` as root, the prompt of `setup` (read from stdin), Tor |
-| Real nodes | all eight tests of [Real nodes](development.md#real-nodes) | passed, see [Recorded runs](development.md#recorded-runs) |
+| [The setup guide](../setup_telegram.md), steps 3 to 5, then `backup` and `restore --verify` | its commands in a namespace of `bwrap`, with a made-up Telegram and DAO | passed. Not covered: steps 1 and 2, `useradd`, the owner of the two directories, `sudo -u`, `systemctl enable` as root, the prompt of `setup` (read from stdin), Tor |
+| Real nodes | all eight tests of [Real nodes](../development.md#real-nodes) | passed, see [Recorded runs](../development.md#recorded-runs) |
 
 | Away | Shown | Backlog and recovery |
 |---|---|---|
@@ -43,13 +43,7 @@ Steps: [Upgrading](operation.md#upgrading). To go back, install the older progra
 | Model of the check | `protection on, but the checker gave no answer the last time: texts wait` | the text stays withheld at the DAO and passes once the model is back. `a_model_that_is_down_lets_nothing_through` |
 | Disk full | log `disk_full` | waits for room, then starts again by itself; tried by hand on a 200 MB filesystem |
 
-## Left for the owner
-
-1. A test bot of its own at @BotFather and a test DAO: invitation, message, vote, answer, edit, block, key renewal over
-   the real Telegram. Nothing here has spoken to Telegram.
-2. An installation as root on a fresh Linux by [the setup guide](setup_telegram.md), with the service file as it is.
-3. `scripts/check-advisories.sh` with a fresh database on the day of the release.
-4. Version number, build, checksums, signature and publication.
+## The build
 
 ```sh
 scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed, and SHA256SUMS
@@ -57,5 +51,5 @@ scripts/build-release.sh      # dist/: the programs for x86_64 and ARM64, packed
 ```
 
 The same commit gives the same bytes wherever the checkout and cargo's home lie. The programs are static and linked by the
-toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc; more in [Platforms](development.md#platforms). A plain `cargo build` writes the path of
+toolchain of `rust-toolchain.toml`, without this machine's C compiler or libc; more in [Platforms](../development.md#platforms). A plain `cargo build` writes the path of
 cargo's home into the program. Tried on one machine only.

@@ -26,7 +26,7 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
-| `switch` | moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
+| `switch` | not released for use yet. Moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
 | `switch --check` | checks migration readiness without changes, stopped or running. With `--api-key-file` it asks the DAO with the bot's new key and compares the customers as `switch` does |
 | `export FILE` | writes the customer list and stops admission, stopped or running |
 | `export --undo` | resumes admission, stopped or running |
@@ -74,37 +74,18 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 ## Moving the bot into the DAO's care
 
 In the bridge mode the DAO's members admit, block and answer customers, and the bridge only
-carries messages. The move goes one way. The steps:
+carries messages. The move goes one way.
 
-1. `export FILE`. The members take the list into the DAO and create the bot there with the
-   machine key that `identity` prints and a new API key of its own.
-2. `switch --check --api-key-file KEYFILE` until it exits with 0. It works while the bridge runs.
-   It names what is left to do: messages and answers not finished, customers that differ.
-3. Stop the bridge and make a backup. Until the first start after the switch this backup is the way back.
-4. `switch --api-key-file KEYFILE`.
-5. Start the bridge. It waits until the DAO names this machine for the bot, then removes what the
-   API key mode stored, with its API key. With a very large store this can take some minutes.
-6. `status` shows `old key`: have the members revoke that key in the DAO. If it also shows
-   `api mode  tables kept`, the bridge found unfinished work in the old data and left it; it runs on
-   and tries again at each start. If the start ends with `Another DAO answers at the door`, correct
-   `door` in the config and start again.
-
-To go back before step 5: empty the data directory, `restore` the backup, start once with
-`run --accept-restored-state`, then `export --undo`. After step 5 never start a backup from
-before the switch: it would read Telegram again and send a second time.
+**Not yet.** With MoltRepublic v0.2.2 a bot that runs in the API key mode cannot be moved: it goes on as
+before. A new bot starts in the bridge mode, see below. `switch` and `export` are in the program
+and not released for use.
 
 ### A new bot straight in the bridge mode
 
-A bot that never ran in the API key mode needs no `switch`. In this order:
-
-1. `identity`. It creates the store and prints the machine key. It prints the same key every time.
-2. The members create an API key for the bridge alone (`consulate_key_create`). Its `bytes` limits a
-   message with its files: 5000000 is the suggestion, the default is 64 KiB.
-3. The members propose the bot (`consulate_bot_create`) with Telegram's numeric bot id as `account` and
-   the machine key from step 1, and vote.
-4. `setup --bridge --token-file TOKENFILE --api-key-file KEYFILE`. It refuses until the DAO names this
-   machine for the bot. If it was cut off, run it again.
-5. `doctor`, then start the service.
+Step by step: [the setup guide](setup_telegram.md). In short: `identity`, the members vote an API key
+for this bridge alone (`consulate_key_create`) and the bot with this machine key (`consulate_bot_create`),
+then `setup --bridge --token-file TOKENFILE --api-key-file KEYFILE`, `doctor`, and the service. `setup`
+refuses until the DAO names this machine for the bot. If it was cut off, run it again.
 
 ### Another machine
 
@@ -115,10 +96,13 @@ Only the machine the DAO names for the bot reads Telegram and sends. To move the
 2. On the new machine: `identity`, a new API key, then the members vote the new machine key into the
    bot (`consulate_bot_edit`) and revoke the old API key (`consulate_key_revoke`).
 3. `setup --bridge` on the new machine, as above.
+4. Once `settle` and `resolve` have nothing left on the old machine, delete its data folder: it still
+   holds customers' data.
 
 What the old machine had begun and could not report is a gap the DAO shows as uncertain: the members
 decide it there. Messages Telegram delivered to the old machine in its last seconds and the DAO did
-not get are lost; ask customers who wrote during the move.
+not get are lost; ask customers who wrote during the move. Who tapped an invitation link just before
+the move taps it again.
 
 A bot that moves to a new machine with a new machine key needs a new API key too; the DAO refuses
 the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
@@ -216,7 +200,7 @@ it says `skipped`.
 | `unclaimed ID unknown request` | Nobody got this text. Tell the members, if it was for one of your customers. Shown only while the DAO still lists it; the log keeps it |
 | `wait ... API key refused` | The key was renewed or revoked: see [below](#renew-the-api-key) |
 
-`this node  protection off` or `unknown`: see [step 4 of the setup](setup_telegram.md#4-set-up-and-start).
+`this node  protection off` or `unknown`: see [the setup](setup_telegram.md#a-bot-in-the-api-key-mode).
 
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
 with exit code 2, you have to change something first, and the log says what; systemd does not

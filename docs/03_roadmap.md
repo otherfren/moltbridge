@@ -1,22 +1,22 @@
 # MoltBridge development roadmap after Stage 1
 
-Updated 26 December 2026 · Open work only. What is done is in the [archive](archive/).
+Updated 27 December 2026 · Open work only. What is done is in the [archive](archive/).
 
-**Next is the native MoltRepublic integration.** Stage 1.1, the reliable operation of one Telegram bot, is built and waits for its release. Supporting several bots and bridges will require new contracts with MoltRepublic.
+**Built and waiting for their release:** stage 1.1, the reliable operation of one Telegram bot, and of stage 2 the bridge mode for a new bot. **Next:** email and Microsoft Teams, private chats only.
 
 ## 1. Starting point and sequence
 
-[Stage 1](archive/02_stage_1_telegram.md) describes the Telegram flow in use today. The [architecture plan](01_moltbridge.md) describes the long-term design. This roadmap orders the work and proposes release criteria. New commands, limits and protocol features below are proposals.
+[Stage 1](archive/02_stage_1_telegram.md) describes the Telegram flow in use today. The [architecture plan](archive/01_moltbridge.md) describes the long-term design and is built in part. This roadmap orders the work and proposes release criteria. New commands, limits and protocol features below are proposals.
 
 | Stage | Outcome | Release criteria |
 |---|---|---|
 | 1.1, built | One Telegram bot under operator supervision | See section 2 |
-| 2 | Customer relationships and bots managed by the Consulate | Versioned contract and tested migration of existing installations |
+| 2, built in part | Customer relationships and bots managed by the Consulate | Versioned contract and tested migration of existing installations |
 | 3 | Controlled takeover by a second bridge | Exclusive authority, state reconciliation and Vault release verified |
 | 4 | More messengers | Common interface tested with Telegram and Matrix |
 | 5 | Platforms and distribution | Installation, upgrade and load tests for each supported platform |
 
-Today one instance connects one bot to a local Consulate door with one API key. It supports private text chats, single-use invitations, customer management, encrypted storage, Tor, delivery reports and manual resolution of uncertain sends. The service and CLI are available. The [operating limits](limits.md) apply until the relevant changes ship.
+Today one instance connects one bot to a local Consulate door with one API key, in the API key mode or the bridge mode. It supports private chats, in the bridge mode with files, single-use invitations, customer management, encrypted storage, Tor, delivery reports and manual resolution of uncertain sends. The service and CLI are available. The [operating limits](limits.md) apply until the relevant changes ship.
 
 ### Rules for every stage
 
@@ -32,49 +32,21 @@ Built: [design](archive/04_stage_1_1.md), [work list](archive/03_roadmap_stage_1
 
 - [ ] Load-test 10 GB per instance. Done so far: [Load](development.md#load-runs).
 - [ ] Before each release and after changes to the Consulate contract, run the [real-node tests](development.md#real-nodes) and record them.
-- [ ] Release it: [what is left for the owner](release_1_1.md#left-for-the-owner).
+- [ ] Release it. [Rehearsed](archive/release_1_1.md); left for the owner:
+
+  1. A test bot of its own at @BotFather and a test DAO: invitation, message, vote, answer, edit, block, key renewal over
+     the real Telegram. Nothing here has spoken to Telegram.
+  2. An installation as root on a fresh Linux by [the setup guide](setup_telegram.md), with the service file as it is.
+  3. `scripts/check-advisories.sh` with a fresh database on the day of the release.
+  4. Version number, build, checksums, signature and publication.
 
 ## 3. Stage 2 · Native MoltRepublic integration
 
-### 2-A · Agree on a shared contract
+Built as the [bridge mode](archive/06_bridge_mode.md) with [files](archive/07_files.md): the DAO names the bot's machine,
+admits and blocks its customers and holds every reply; both projects run against the same examples
+(`crates/molt-bridge/tests/bridge_vectors_v1.json`, `bridge_calls_v1.json`). API keys stay for existing clients.
 
-Keep API keys available to existing clients. Give paired bridges separate customer queues in place of shared key limits.
-
-| Responsibility | MoltRepublic | MoltBridge |
-|---|---|---|
-| Pairing | Single-use code, DAO identity, admission and revocation | Create machine identity, verify peer, store pairing |
-| Bot registry | Accounts, authorized bridges, capabilities and policies | Report stable provider ID and supported functions |
-| Customers | Invitation, approval, block, generation, limits | Apply technical mapping and local filters |
-| Inbound events | Deduplicate events and associate edits | Preserve event IDs across retries and endpoint changes |
-| Outbound actions | Track approvals and terminal state | Execute actions and report outcomes with provider references |
-| Operations | Same rights and commands in UI and MCP | Local diagnostics and machine-readable status |
-
-- [ ] Share fixtures for supported versions, missing rights, expired pairing, duplicate events and unknown actions. Run both projects against the same examples.
-- [ ] Agree how a mixed set of older and newer nodes activates features. Ordinary API keys gain no additional rights.
-- [ ] Address customers by provider, stable bot ID and context. The same person on two bots has separate relationships. Descriptions and Wiki content stay in the DAO.
-- [ ] Decide which local TOML settings survive pairing and how upgrades carry them forward.
-
-**Acceptance.** A paired bridge and an API client work concurrently. A version conflict is visible before the first send. One event arriving in different batches at two endpoints produces one request. A later edit remains distinguishable.
-
-### 2-B · Run the first paired bot end to end
-
-- [ ] Use a new test bot for pairing, DAO invitation, admission, message, decision, send and receipt.
-- [ ] Verify per-relationship limits and fair processing. Two concurrent redemptions of the same invitation can activate only one relationship.
-- [ ] A local block holds work. A DAO block discards pending work and invalidates the generation. Explain both effects in the interface. Refresh policy before processing stored data after an outage.
-- [ ] Record receipts for multipart answers. Keep manual resolution when Telegram acceptance is uncertain. Flag unsupported actions before voting.
-- [ ] Add a second bot for the same DAO. Keep customers, limits, keys and answers separate.
-
-**Acceptance.** After a block, reactivation and restoration of an older backup, no old-generation message reaches a customer. UI and MCP enforce the same permissions and effects. Changing endpoints preserves the destination of every answer.
-
-### 2-C · Migrate existing bots
-
-1. **Inventory.** Record the bot ID and count customers, blocks, open invitations, outstanding requests and unresolved deliveries. Create and verify an offline backup.
-2. **Prepare.** Create target relationships with sending disabled. Show each conflict. Decide whether existing invitations will expire or be replaced.
-3. **Drain.** Pause new intake and complete or explicitly map outstanding work. Halt the switch for any uncertain delivery. Watch Telegram's retention window.
-4. **Switch.** Stop the old poller, transfer the last confirmed offset and compare the bot ID and mappings. Then activate the paired instance.
-5. **Verify.** Check receipt and reply with a test customer. Compare counters and outstanding work. Revoke old rights only after completing the migration contract.
-
-**Rollback.** Before the first external operation, stop the new service and verify the unchanged old state before reactivation. After new intake or sends, reconcile offsets, events and receipts first. Keep both senders stopped while any state is unclear. Test interruption after each step before release.
+Left: [what is open](06_bridge_mode_open.md), first the move of a bot from the API key mode and a second bot.
 
 ## 4. Stage 3 · Availability and Vault
 
@@ -123,7 +95,7 @@ Enable automatic takeover for a bot only after demonstrating when the former bri
 | Discord | Distinguish server, channel and thread, show missing permissions |
 | Email over IMAP/SMTP | Repeated fetch without duplicate requests, preserve reply references, handle uncertain SMTP acceptance |
 
-Release Telegram files, buttons, groups and reactions separately. Before the first file transfer define size limits, storage, checking, deletion and handling of unsupported content.
+Telegram files are built in the bridge mode. Release buttons, groups and reactions separately.
 
 ## 6. Stage 5 · Distribution and load tests
 

@@ -1,7 +1,8 @@
 # Bridge mode
 
-Status: PARTLY BUILT, see the table. The bridge as a machine the DAO names, beside the API key mode, which stays as it is.
-The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sides hash and sign are pinned in
+Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../06_bridge_mode_open.md).
+The bridge as a machine the DAO names, beside the API key mode, which stays as it is.
+The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md` (`docs/17_bots_and_customers.md` until it landed); the bytes both sides hash and sign are pinned in
 `crates/molt-bridge/tests/bridge_vectors_v1.json`, a copy of MoltRepublic's.
 
 ## Packages
@@ -15,8 +16,6 @@ The contract is MoltRepublic `docs/17_bots_and_customers.md`; the bytes both sid
 | M5 | `switch --check` | built; with `--api-key-file` it asks the DAO |
 | M6 | The rounds: the store is brought up to the DAO, what it owes is told, replies are delivered; Telegram as the way in and out | built against the simulated DAO |
 | M7 | `run`, `status`, `resolve`, `settle` in the bridge mode, and `switch` | built; a first run against two real nodes, `switch` not among it |
-
-Open: a second bot, the second test with real nodes.
 
 ## The end of the API key mode
 
@@ -221,7 +220,7 @@ the DAO has stored is deleted here in the commit that notes its answer.
   to be told the bridge reports `cancelled`, or `customer_left` if the customer left. A part under way gets its result first;
   an uncertain part stays uncertain at the DAO. Once heard, such a stop is kept: no part leaves after it, whatever a node that
   is behind says later. It ends a reply taken over from another machine too. A node that does not hold the `begun` yet ends nothing.
-- **A part leaves only what enough seats hold** (MoltRepublic docs/17).
+- **A part leaves only what enough seats hold** (MoltRepublic `docs_archive/consulate/bots_and_customers.md`).
   Under the stop `seats` nothing is sent and the bridge asks for the action again; `status` shows the reply as waiting for
   seats. Without leave for the first part by `until` the reply never leaves: the bridge reports `cancelled`. Results count
   whenever they come. If the `begun` that counts at the DAO is not the one on this disk, the bridge neither sends nor ends:

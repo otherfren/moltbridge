@@ -1,8 +1,9 @@
 # Files in the bridge mode
 
-Status: F1 to F4 built; open: the second run with real nodes. A customer's file reaches the DAO with their message,
+Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../06_bridge_mode_open.md).
+A customer's file reaches the DAO with their message,
 and a reply's files reach the customer.
-The contract is MoltRepublic `docs/17_bots_and_customers.md` at `ea4549c3` ("Members' files", "Files") and
+The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md` (`docs/17_bots_and_customers.md` at `ea4549c3`) ("Members' files", "Files") and
 `crates/molt-bridge/tests/bridge_calls_v1.json`. The API key mode stays as it is: it takes no files.
 
 ## What was there before
@@ -100,11 +101,3 @@ F1 lands alone: it frees the customer's later replies and is the path every late
   event, between fetch and send, an answer lost).
 - For each rule a test that is seen red with the rule taken out; the kill points of a delivery get the file part too.
 - The shared JSON has no example of an action of files alone; the bridge's client gets one of its own.
-
-## Open
-
-1. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
-2. Second bot, the second run with real nodes: `06_bridge_mode.md`.
-3. Tests still missing: a false digest or size in the DAO's answer to an upload; the rest after `limit` counted
-   from the answer; the size of files asked again after ten minutes; an answer about the size that arrives after
-   the key was replaced; `settle --rest` on a reply the bridge stopped meanwhile.
