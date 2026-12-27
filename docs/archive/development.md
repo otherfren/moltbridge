@@ -5,7 +5,7 @@
 - [Stage 1](02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
 - [Stage 1.1](04_stage_1_1.md): how its operation works, as designed
 - [Bridge mode](06_bridge_mode.md) and its [files](07_files.md): the rules of what runs;
-  [what is open](../06_bridge_mode_open.md)
+  [what is open](../02_bridge_mode_open.md)
 - [Roadmap](../03_roadmap.md): what is not done yet
 - [Archive](./): finished plans and the guides
 

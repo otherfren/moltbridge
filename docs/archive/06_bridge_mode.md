@@ -1,6 +1,6 @@
 # Bridge mode
 
-Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../06_bridge_mode_open.md).
+Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../02_bridge_mode_open.md).
 The bridge as a machine the DAO names, beside the API key mode, which stays as it is.
 The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md` (`docs/17_bots_and_customers.md` until it landed); the bytes both sides hash and sign are pinned in
 `crates/molt-bridge/tests/bridge_vectors_v1.json`, a copy of MoltRepublic's.
