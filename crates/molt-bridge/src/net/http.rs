@@ -44,7 +44,10 @@ pub struct Limits {
 pub struct Request {
     pub(super) path: String,
     bearer: Option<String>,
-    json: Option<Vec<u8>>,
+    /// Content type and bytes.
+    body: Option<(String, Bytes)>,
+    /// The most bytes of a reply with status 200, where that is not `Limits::reply`.
+    whole: Option<usize>,
 }
 
 #[must_use]
@@ -67,22 +70,33 @@ pub struct Reply {
 
 impl Request {
     pub fn get(path: impl Into<String>) -> Request {
-        Request { path: path.into(), bearer: None, json: None }
+        Request { path: path.into(), bearer: None, body: None, whole: None }
     }
 
     pub fn post(path: impl Into<String>, json: impl Into<Vec<u8>>) -> Request {
-        Request { path: path.into(), bearer: None, json: Some(json.into()) }
+        Request::post_as(path, "application/json", json.into())
+    }
+
+    /// A body that is not JSON; its type must fit into a header.
+    pub fn post_as(path: impl Into<String>, content_type: &str, body: Vec<u8>) -> Request {
+        Request { path: path.into(), bearer: None, body: Some((content_type.into(), body.into())), whole: None }
     }
 
     pub fn bearer(mut self, key: impl Into<String>) -> Request {
         self.bearer = Some(key.into());
         self
     }
+
+    /// A reply with status 200 is read up to `max` bytes; every other up to `Limits::reply`.
+    pub fn whole(mut self, max: usize) -> Request {
+        self.whole = Some(max);
+        self
+    }
 }
 
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.json.is_some() { "Request(POST)" } else { "Request(GET)" })
+        f.write_str(if self.body.is_some() { "Request(POST)" } else { "Request(GET)" })
     }
 }
 
@@ -181,6 +195,7 @@ impl Client {
     }
 
     async fn run(&self, request: &Request, limits: Limits, touched: Arc<AtomicBool>) -> Result<Reply, Kind> {
+        let max = (limits.reply, request.whole);
         let request = request.build(&self.authority)?;
         let connect = async {
             let tcp = self.dialer.dial(&self.host, self.port).await?;
@@ -191,8 +206,8 @@ impl Client {
         };
         let stream = tokio::time::timeout(limits.connect, connect).await.map_err(|_| Kind::ConnectDeadline)??;
         match stream {
-            Stream::Plain(stream) => converse(Marked { stream, touched }, request, limits.reply).await,
-            Stream::Tls(stream) => converse(Marked { stream, touched }, request, limits.reply).await,
+            Stream::Plain(stream) => converse(Marked { stream, touched }, request, max).await,
+            Stream::Tls(stream) => converse(Marked { stream, touched }, request, max).await,
         }
     }
 }
@@ -241,7 +256,7 @@ impl Request {
             return Err(Kind::Request);
         }
         let mut b = http::Request::builder()
-            .method(if self.json.is_some() { Method::POST } else { Method::GET })
+            .method(if self.body.is_some() { Method::POST } else { Method::GET })
             .uri(self.path.as_str())
             .header(header::HOST, authority)
             .header(header::CONNECTION, "close");
@@ -250,14 +265,16 @@ impl Request {
             value.set_sensitive(true);
             b = b.header(header::AUTHORIZATION, value);
         }
-        if self.json.is_some() {
-            b = b.header(header::CONTENT_TYPE, "application/json");
+        if let Some((content_type, _)) = &self.body {
+            b = b.header(header::CONTENT_TYPE, HeaderValue::try_from(content_type.as_str()).map_err(|_| Kind::Request)?);
         }
-        b.body(Full::from(self.json.clone().unwrap_or_default())).map_err(|_| Kind::Request)
+        b.body(Full::from(self.body.as_ref().map(|(_, bytes)| bytes.clone()).unwrap_or_default())).map_err(|_| Kind::Request)
     }
 }
 
-pub(super) async fn converse<S>(stream: Marked<S>, request: http::Request<Full<Bytes>>, max: usize) -> Result<Reply, Kind>
+pub(super) async fn converse<S>(
+    stream: Marked<S>, request: http::Request<Full<Bytes>>, max: (usize, Option<usize>),
+) -> Result<Reply, Kind>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -276,8 +293,13 @@ where
     reply.await
 }
 
-async fn read_reply(reply: http::Response<Incoming>, max: usize) -> Result<Reply, Kind> {
+/// `max`: the most bytes of a body, and of the body of a 200 where that differs.
+async fn read_reply(reply: http::Response<Incoming>, max: (usize, Option<usize>)) -> Result<Reply, Kind> {
     let (head, mut incoming) = reply.into_parts();
+    let file = max.1.filter(|_| head.status == http::StatusCode::OK);
+    // a refusal too long to read is no word about the file's size
+    let over = if max.1.is_some() && file.is_none() { Kind::Malformed } else { Kind::TooLarge };
+    let max = file.unwrap_or(max.0);
     if head.status.is_informational() {
         return Err(Kind::Malformed);
     }
@@ -289,13 +311,13 @@ async fn read_reply(reply: http::Response<Incoming>, max: usize) -> Result<Reply
         return Err(Kind::Unframed);
     }
     if length.is_some_and(|n| n > max as u64) {
-        return Err(Kind::TooLarge);
+        return Err(over);
     }
     let mut body = Vec::new();
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(|_| Kind::Lost)?.into_data() {
             if data.len() > max - body.len() {
-                return Err(Kind::TooLarge);
+                return Err(over);
             }
             body.extend_from_slice(&data);
         }

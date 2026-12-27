@@ -244,7 +244,7 @@ fn offset(mark: b::Mark) -> i64 {
 
 /// Telegram's steps as its connector hands them over.
 fn take(s: &Store, c: Cursor, steps: &[IntakeStep], to_bot: &[i64]) -> crate::store::Result<()> {
-    let steps = crate::telegram::inbound(steps, to_bot, c.received_at).expect("one chat a step");
+    let steps = crate::telegram::inbound(steps, to_bot, &[], c.received_at).expect("one chat a step");
     s.bridge_intake(b::Mark::Telegram { offset: c.offset, received_at: c.received_at }, &steps).map(drop)
 }
 
@@ -597,6 +597,8 @@ async fn random_orders_match_a_queue_model() {
         let (mut gen, mut active, mut held, mut dropped) = (1, true, false, 0);
         let mut ended = false;
         let mut model = std::collections::VecDeque::new();
+        // what they wrote while blocked: let in with them, gone with their end
+        let mut behind = Vec::new();
         s.take_customers(&[row(CHAT)]).expect("page");
         for id in 1..=80 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -604,6 +606,7 @@ async fn random_orders_match_a_queue_model() {
                 0..=2 => {
                     intake(&s, &[message(CHAT, id, TEXT)]);
                     if active { model.push_back(format!("m:{id}")); }
+                    else if !ended && behind.len() < 10 { behind.push(format!("m:{id}")); }
                 }
                 3 | 4 => {
                     if let Some(e) = due(&s).events.pop() {
@@ -617,6 +620,7 @@ async fn random_orders_match_a_queue_model() {
                         model.clear();
                         active = false;
                         ended |= seed & 1 == 0;
+                        if ended { behind.clear(); }
                     } else if op == 6 {
                         if ended {
                             intake(&s, &[IntakeStep { update_id: id, ..start(CODE) }]);
@@ -628,6 +632,7 @@ async fn random_orders_match_a_queue_model() {
                         gen += u32::from(!active);
                         active = true;
                         held = false;
+                        model.extend(behind.drain(..));
                     } else {
                         held = !held;
                     }
@@ -644,6 +649,7 @@ async fn random_orders_match_a_queue_model() {
             assert_eq!(batch.dropped, dropped);
             assert_eq!(batch.events.first().map(|e| &e.provider_event), model.front().filter(|_| !held));
             assert_eq!(raw_get(&s, Table::Events).len(), model.len());
+            assert_eq!(s.bridge().expect("bridge").blocked().0, behind.len());
             counted(&s);
         }
     }
@@ -2011,6 +2017,90 @@ async fn a_part_leaves_only_what_enough_seats_hold() {
 }
 
 #[tokio::test]
+async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    // its beginning is owed
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1200).is_err());
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (0, 0, 3));
+    a.seats(2, 2);
+    s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+    // a part is on its way
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1203).is_err());
+    s.part_result(&id, accepted(0), 1203).expect("sent");
+    // its result is owed
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1203).is_err());
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 3));
+    assert_eq!(due(&s).seats, [(id.clone(), 1, 2)]);
+    s.end_rest(&id, 1204).expect("ended");
+    assert!(matches!(head(&s).step, Step::Cancelled) && due(&s).seats.is_empty());
+    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1205).is_err());
+    assert!(s.send_part(&a.action(&id).await.expect("waits"), 1, 1205).is_err());
+    s.check_records().expect("valid");
+    // the DAO takes the end while the seats are missing
+    tell(&s, &a).await;
+    assert_eq!(a.action(&id).await.expect("ended").state, D::Cancelled);
+    assert!(raw_get(&s, Table::Deliveries).is_empty() && !a.broken());
+}
+
+#[tokio::test]
+async fn a_new_token_or_key_is_one_commit_and_leaves_what_is_in_doubt() {
+    for after in [false, true] {
+        let p = Place::new();
+        let (mut s, a, _, id) = reply(&p, 8193).await;
+        tell(&s, &a).await;
+        s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+        s.part_result(&id, Step::Uncertain { part: 0, reason: Private::new("lost") }, 1203).expect("doubt");
+        let before = (s.mark().expect("mark"), due(&s).uncertain, s.deliveries().expect("rows").len(), s.backlog().expect("backlog"));
+        let old = s.bridge_access().expect("access");
+        let (token, key) = (Private::new("42:InventedNewToken"), Private::new("mrk_0123456789abcdef_InventedNewSecret"));
+        for swap in 0..2 {
+            s.kill_at(1, after);
+            let crash = catch_unwind(AssertUnwindSafe(|| if swap == 0 { s.renew_credential(&token) } else { s.renew_key(&key) }));
+            assert!(crash.is_err_and(|e| e.is::<Killed>()));
+            drop(s);
+            s = p.open();
+            s.check_records().expect("after restart");
+            // one or the other, never a half
+            let now = s.bridge_access().expect("access");
+            let (was, new) = if swap == 0 { (&old.credential, &token) } else { (&old.key, &key) };
+            let got = if swap == 0 { &now.credential } else { &now.key };
+            assert!(got == if after { new } else { was });
+            if !after {
+                if swap == 0 { s.renew_credential(&token) } else { s.renew_key(&key) }.expect("again");
+            }
+        }
+        let now = s.bridge_access().expect("access");
+        assert!(now.credential == token && now.key == key);
+        // what the DAO takes of a customer was the old key's
+        s.set_files_max(5);
+        s.renew_key(&key).expect("key");
+        assert_eq!(s.files_max(), None);
+        assert!(before == (s.mark().expect("mark"), due(&s).uncertain, s.deliveries().expect("rows").len(), s.backlog().expect("backlog")));
+        assert_eq!(due(&s).uncertain, [(id.clone(), 0)]);
+    }
+}
+
+#[tokio::test]
+async fn a_part_in_doubt_is_resolved_before_the_rest_is_ended() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    tell(&s, &a).await;
+    s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+    s.part_result(&id, Step::Uncertain { part: 0, reason: Private::new("lost") }, 1203).expect("doubt");
+    tell(&s, &a).await;
+    assert!(matches!(s.delivery_rest(&id), Err(crate::store::Error::Illegal(why)) if why.contains("resolve")));
+    assert!(s.end_rest(&id, 1204).is_err());
+    s.resolve_delivery(&id, accepted(0), 1205).expect("resolved");
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 3));
+}
+
+#[tokio::test]
 async fn a_reply_without_seats_by_its_time_never_leaves() {
     for sent in [false, true] {
         let p = Place::new();
@@ -2186,6 +2276,99 @@ async fn a_beginning_refused_as_uncertain_leaves_the_reply_to_the_operator() {
     s.drop_delivery(&id).expect("ended");
     let d = due(&s);
     assert!(d.owed == 1 && matches!(d.reports[0].step, Step::Cancelled));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_file_part_is_refused_in_its_turn_and_never_sent_as_a_text() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "x", &[("a.pdf", "application/pdf", b"one")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    let Step::Begun { parts } = head(&s).step else { panic!("begun") };
+    assert_eq!(parts.len(), 2);
+    tell(&s, &a).await;
+    // the file waits for the text before it, and the text is no file
+    let v = a.action(&id).await.expect("begun");
+    assert!(s.refuse_file(&v, 1, "no", 1201).is_err() && s.refuse_file(&v, 0, "no", 1201).is_err());
+    s.send_part(&v, 0, 1201).expect("text");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("one part told");
+    let rows = s.deliveries().expect("rows");
+    assert!(rows[0].next == Some(1) && rows[0].file);
+    assert!(s.send_part(&v, 1, 1203).is_err());
+    // a store that comes back knows the file as one
+    drop(s);
+    let s = p.open();
+    assert!(due(&s).uncertain.is_empty());
+    s.refuse_file(&v, 1, "files not supported", 1203).expect("refused");
+    assert!(s.refuse_file(&v, 1, "files not supported", 1203).is_err());
+    assert!(matches!(&head(&s).step, Step::Refused { part: 1, reason } if reason.expose() == "files not supported"));
+    s.check_records().expect("valid");
+    tell(&s, &a).await;
+    assert!(s.deliveries().expect("rows")[0].complete && !a.broken());
+}
+
+#[tokio::test]
+async fn a_file_on_its_way_when_the_bridge_died_is_in_doubt() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "", &[("a.pdf", "application/pdf", b"one"), ("b.pdf", "application/pdf", b"two")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_file(&v, 0, 1201).expect("on its way");
+    drop(s);
+    let s = p.open();
+    assert_eq!(due(&s).uncertain, [(id.clone(), 0)]);
+    assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }));
+    assert!(s.send_file(&v, 0, 1202).is_err() && s.send_file(&v, 1, 1202).is_err());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_refused_part_is_not_counted_as_sent_and_a_reply_with_no_part_left_is_not_ended_by_word() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "x", &[("a.pdf", "application/pdf", b"one")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_part(&v, 0, 1201).expect("text");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 2));
+    let v = a.action(&id).await.expect("one part told");
+    s.refuse_file(&v, 1, "not found", 1203).expect("refused");
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 1, 2));
+    assert!(matches!(s.end_rest(&id, 1204), Err(crate::store::Error::Illegal(why)) if why.contains("no part")));
     s.check_records().expect("valid");
 }
 
@@ -2504,4 +2687,103 @@ async fn results_without_a_begun_are_no_leave_to_begin() {
     v.results.insert(0, b::PartResult::Accepted { reference: "10".into() });
     assert!(matches!(s.begin_delivery(&v, 1), Err(Error::Illegal(_))));
     assert!(raw_get(&s, Table::Deliveries).is_empty());
+}
+
+#[tokio::test]
+async fn what_a_blocked_customer_writes_waits_for_one_list_and_leaves_nothing() {
+    const SECRET: &str = "a text only this test writes";
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let blocked = |chat: i64| b::CustomerRow { state: C::Blocked, context: Some(Private::new(chat.to_string())), ..row(chat) };
+    assert_eq!(s.take_customers(&[blocked(CHAT), b::CustomerRow { state: C::Ended, ..blocked(CHAT + 1) }]).expect("page"), 0);
+    // the record as it is sealed; an event would hold the text too
+    let held = |s: &Store| {
+        assert!(due(s).events.is_empty());
+        serde_json::to_string(&s.bridge().expect("bridge")).expect("json").contains(SECRET)
+    };
+    // an ended customer and a stranger get nothing kept
+    intake(&s, &[message(CHAT + 1, 1, SECRET), message(CHAT + 2, 2, SECRET)]);
+    assert!(!held(&s));
+    intake(&s, &[message(CHAT, 3, SECRET)]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 0));
+    assert!(held(&s));
+    let mark = s.bridge().expect("bridge").starts_mark();
+    // a list asked for before the message says nothing of it
+    s.take_customers_after(&[blocked(CHAT)], mark - 1).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 0));
+    s.take_customers_after(&[blocked(CHAT)], mark).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 1));
+    assert!(!held(&s));
+    assert!(due(&s).events.is_empty());
+    // 64 KiB of one, and not a byte more
+    intake(&s, &[message(CHAT, 4, &"x".repeat(65536))]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 1));
+    intake(&s, &[message(CHAT, 5, "y")]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 2));
+    s.take_customers_after(&[blocked(CHAT)], s.bridge().expect("bridge").starts_mark()).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 3));
+    // ten of one, and no more than the bound of all together: the oldest go
+    for id in 0..12 { intake(&s, &[message(CHAT, 10 + id, "x")]); }
+    assert_eq!(s.bridge().expect("bridge").blocked(), (10, 5));
+    let many: Vec<_> = (0..8).map(|n| blocked(CHAT + 10 + n)).collect();
+    s.take_customers(&many).expect("page");
+    for n in 0..8 {
+        for id in 0..10 { intake(&s, &[message(CHAT + 10 + n, 100 + n * 10 + id, &format!("{n}-{id}"))]); }
+    }
+    assert_eq!(s.bridge().expect("bridge").blocked(), (64, 5 + 26));
+    s.take_customers(&[b::CustomerRow { state: C::Active, generation: 2, ..blocked(CHAT + 11) }]).expect("let in");
+    let texts = waiting_texts(&s);
+    assert_eq!(texts, ["1-6", "1-7", "1-8", "1-9"]);
+    // a customer no list names any more
+    s.customers_whole_after(s.bridge().expect("bridge").starts_mark()).expect("whole");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 5 + 26 + 60));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_list_asked_for_before_a_start_does_not_judge_it() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    intake(&s, &[start(&format!("{:064x}", 0xfeed))]);
+    let b = s.bridge().expect("bridge");
+    let (rid, mark) = (b.rid.clone(), b.starts_mark());
+    assert_eq!(b.starts(), (1, 0));
+    s.set_bridge_after(&rid, b.row, mark - 1).expect("an older list");
+    assert_eq!(s.bridge().expect("bridge").starts(), (1, 0));
+    let row = s.bridge().expect("bridge").row;
+    s.set_bridge_after(&rid, row, mark).expect("a newer list");
+    assert_eq!(s.bridge().expect("bridge").starts(), (0, 0));
+    assert!(due(&s).redemptions.is_empty());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_customer_let_back_in_gets_all_they_wrote_in_its_order() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    // imported and blocked: their chat is not known before they write
+    let imported = b::CustomerRow { state: C::Blocked, context_id: None, ..row(CHAT) };
+    s.take_customers(std::slice::from_ref(&imported)).expect("page");
+    intake(&s, &[message(CHAT, 1, "first")]);
+    let mark = s.bridge().expect("bridge").starts_mark();
+    intake(&s, &[message(CHAT, 2, "second")]);
+    // a list begun between the two names them active: nothing stays behind to come after a later message
+    s.take_customers_after(&[b::CustomerRow { state: C::Active, generation: 2, ..imported }], mark).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 0));
+    intake(&s, &[message(CHAT, 3, "third")]);
+    let texts = waiting_texts(&s);
+    assert_eq!(texts, ["first", "second", "third"]);
+    s.check_records().expect("valid");
+}
+
+/// The texts of the events that wait, in the order they go to the DAO; each is answered as stored.
+fn waiting_texts(s: &Store) -> Vec<String> {
+    let mut texts = Vec::new();
+    loop {
+        let events = due(s).events;
+        if events.is_empty() { return texts; }
+        texts.extend(events.iter().map(|e| e.text.as_ref().expect("text").expose().to_owned()));
+        let batch = events.into_iter().map(|e| (e.customer.clone(), e.id(), E::Stored)).collect::<Vec<_>>();
+        s.event_answers(&batch).expect("answers");
+    }
 }

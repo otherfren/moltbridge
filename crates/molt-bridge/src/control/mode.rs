@@ -25,6 +25,8 @@ pub(super) struct Machine {
     started: Instant,
     /// Why the last round ended early, while that still holds.
     halted: std::sync::Mutex<Option<String>>,
+    /// Since when reading the messenger fails, and the last error.
+    reading: std::sync::Mutex<Option<(Instant, String)>>,
     /// The messenger said that the credential is this bot's: nothing is read or sent before.
     checked: watch::Sender<bool>,
     /// What the API key mode left is gone, or a run went on beside it before: nothing is read or told before.
@@ -44,6 +46,7 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
         store: Arc::new(store),
         started: Instant::now(),
         halted: Default::default(),
+        reading: Default::default(),
         checked: watch::channel(false).0,
         cleared: watch::channel(false).0,
         config,
@@ -99,18 +102,34 @@ impl Machine {
                         pause = told.min(Duration::from_secs(3600));
                     }
                     log::warn("bot_not_checked").with("error", &error).with("retry_s", pause.as_secs()).write();
+                    self.read(Some(error.to_string()));
                 }
             }
             if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() { return Ok(()); }
             pause = (pause * 2).min(Duration::from_secs(60));
         }
         log::info("bot_checked").write();
+        self.read(None);
         let mut cleared = self.cleared.subscribe();
         if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
         self.checked.send_replace(true);
         // who writes is judged by the DAO's list as this run read it, and only while this is the bot's machine
         let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), telegram::Pace::default());
-        poller.run(stop, || self.store.listed(), |e| log::updates(&e).write()).await
+        poller.run(stop, || self.store.listed(), |e| {
+            log::updates(&e).write();
+            match e {
+                telegram::Event::Failed { error, .. } => self.read(Some(error.to_string())),
+                telegram::Event::Stuck { .. } => self.read(Some("telegram: unreadable updates".into())),
+                telegram::Event::Batch { .. } | telegram::Event::Back => self.read(None),
+            }
+        }).await
+    }
+
+    /// Reading the messenger failed with `error`, or works again.
+    fn read(&self, error: Option<String>) {
+        let mut reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = reading.as_ref().map_or_else(Instant::now, |(since, _)| *since);
+        *reading = error.map(|error| (since, error));
     }
 
     /// The first run after `switch`: once the DAO names this machine for the bot under the new key, what the
@@ -193,11 +212,33 @@ impl Machine {
                 };
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
-            Request::Settle { answer } => match self.store.said_ended_report(&answer) {
-                Ok(Some(report)) => return self.end(report).await,
-                Ok(None) => self.store.drop_delivery(&answer).map(|()| json!({"done": "Ended."})),
+            // the second word ends a reply at rest and nothing else, whatever became of it meanwhile
+            Request::Settle { answer, rest: true } => match self.store.delivery_rest(&answer) {
+                Ok((sent, refused, all)) if sent + refused == all => {
+                    return json!({"ok": false, "operator": true, "error": rest_line(&answer, sent, refused, all)});
+                }
+                Ok(_) => self.store.end_rest(&answer, now()).map(|()| {
+                    log::info("reply_ended").with("reply", &answer).write();
+                    json!({"done": "Ended."})
+                }),
                 Err(e) => Err(e),
             },
+            Request::Settle { answer, rest: false } => match self.store.said_ended_report(&answer) {
+                Ok(Some(report)) => return self.end(report).await,
+                Ok(None) => match self.store.drop_delivery(&answer) {
+                    // not stopped for the operator: it may be one that waits
+                    Err(store::Error::Illegal(_)) => match self.store.delivery_rest(&answer) {
+                        Ok((sent, refused, all)) => {
+                            return json!({"ok": false, "operator": true, "error": rest_line(&answer, sent, refused, all)});
+                        }
+                        Err(e) => Err(e),
+                    },
+                    done => done.map(|()| json!({"done": "Ended."})),
+                },
+                Err(e) => Err(e),
+            },
+            Request::NewToken { token } => return told(self.new_token(token).await),
+            Request::NewKey { key } => return told(self.new_key(key).await),
             Request::SwitchCheck { .. } => {
                 let checks = json!([{"check": "store", "result": "failed", "detail": "already switched"}]);
                 return json!({"ok": false, "operator": true, "checks": checks});
@@ -236,10 +277,26 @@ impl Machine {
             Ok(_) => failed("Not ended - try again. The DAO did not store it.".into()),
             Err(error) => {
                 // as in a round: a key the DAO takes no more ends the reading
-                if matches!(error, bridge::Error::Refused(bridge::BridgeRefusal::InvalidKey)) { self.store.unlisted(); }
+                if matches!(error, bridge::Error::Refused(bridge::BridgeRefusal::InvalidKey)) { self.store.unlisted("API key refused"); }
                 failed(format!("Not ended - try again. DAO: {error}"))
             }
         }
+    }
+
+    async fn new_token(&self, token: Private) -> Done<Value> {
+        token_checked(&self.config, &self.store.bridge()?.row.account, &token).await?;
+        self.store.renew_credential(&token)?;
+        self.telegram.set_token(token).map_err(|e| Fail::new(e.to_string()))?;
+        log::info("token_renewed").write();
+        Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+    }
+
+    async fn new_key(&self, key: Private) -> Done<Value> {
+        key_checked(&self.config, &self.store.bridge()?, &key).await?;
+        self.store.renew_key(&key)?;
+        self.dao.set_key(key);
+        log::info("key_renewed").write();
+        Ok(json!({"ok": true, "done": "API key checked and stored."}))
     }
 
     fn status(&self) -> store::Result<Value> {
@@ -247,12 +304,23 @@ impl Machine {
         let due = self.store.due(now(), "")?;
         let (redemptions, contacts, customers) = self.store.backlog()?;
         let halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let seen = self.store.seen(now());
+        let left = |until: u64| until.saturating_sub(now());
         Ok(json!({
             "mode": "bridge",
             "up": self.started.elapsed().as_secs(),
             "bot": b.row.bot,
             "state": log::word(b.row.state),
             "dao": halted,
+            "machine": seen.unnamed,
+            "telegram": reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
+            "held": seen.held.iter().map(|(reply, (customer, why, until))| {
+                json!({"reply": reply, "customer": customer, "why": why, "seconds": until.map(left)})
+            }).collect::<Vec<_>>(),
+            "resting": seen.resting.iter().filter(|(_, (_, why))| *why == "limit").map(|(customer, (until, _))| {
+                json!({"customer": customer, "seconds": left(*until)})
+            }).collect::<Vec<_>>(),
             "waiting": {
                 "redemptions": redemptions, "contacts": contacts, "customers": customers,
                 "reports": due.owed,
@@ -264,11 +332,71 @@ impl Machine {
             "uncertain": due.uncertain.iter().map(|(reply, part)| json!({"reply": reply, "part": part + 1})).collect::<Vec<_>>(),
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
+            "files": super::show::files(self.store.files_max()),
             "dropped": due.dropped,
+            "starts": {"waiting": b.starts().0, "dropped": b.starts().1},
+            "blocked": {"waiting": b.blocked().0, "dropped": b.blocked().1},
             "old_key": b.old_key,
             "api_mode": b.leftovers.map(|l| if l.kept { "kept" } else { "there" }),
         }))
     }
+}
+
+/// What `settle` says of a reply at rest.
+fn rest_line(answer: &str, sent: usize, refused: usize, all: usize) -> String {
+    let refused_too = if refused > 0 { format!(", {refused} refused") } else { String::new() };
+    if sent + refused == all {
+        format!("{sent} of {all} parts sent{refused_too} - only the DAO's answer is missing")
+    } else {
+        format!("{sent} of {all} parts sent{refused_too} - the rest waits. To end it: settle {answer} --rest")
+    }
+}
+
+fn told(done: Done<Value>) -> Value {
+    done.unwrap_or_else(|e| json!({"ok": false, "operator": e.code == super::OPERATOR, "error": e.text}))
+}
+
+/// A token is taken only when the messenger says it is the bot's this bridge runs.
+async fn token_checked(config: &Config, account: &str, token: &Private) -> Done<()> {
+    let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
+    let (id, _) = super::check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await?;
+    if id.to_string() != account { return Err(Fail::operator("This token is another bot's.")); }
+    Ok(())
+}
+
+/// A key is taken only when the same DAO, asked with it, names this machine for this bot.
+async fn key_checked(config: &Config, b: &crate::store::mode::Bridge, key: &Private) -> Done<()> {
+    if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
+    let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
+    if !dao.speaks().await.map_err(refused)? {
+        return Err(Fail::operator("This node does not know the bridge mode."));
+    }
+    let bots = dao.bots().await.map_err(refused)?;
+    if bots.rid != b.rid { return Err(Fail::operator("Another DAO answers at the door.")); }
+    if !bots.bots.iter().any(|r| r.bot == b.row.bot && r.pk == b.row.pk) {
+        return Err(Fail::operator("The DAO does not name this machine for the bot under this key."));
+    }
+    Ok(())
+}
+
+/// `new-token` and `new-key` with the bridge stopped.
+pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<Value> {
+    let b = store.bridge()?;
+    run::unless_ended(async {
+        match request {
+            Request::NewToken { token } => {
+                token_checked(config, &b.row.account, token).await?;
+                store.renew_credential(token)?;
+                Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
+            }
+            Request::NewKey { key } => {
+                key_checked(config, &b, key).await?;
+                store.renew_key(key)?;
+                Ok(json!({"ok": true, "done": "API key checked and stored."}))
+            }
+            _ => Err(Fail::new("no renewal")),
+        }
+    })?
 }
 
 /// `identity` before anything else: the DAO has to name the machine before a bridge can be set up for it.
@@ -313,7 +441,9 @@ pub(super) async fn asked(
 pub(super) fn refused(e: bridge::Error) -> Fail {
     use bridge::BridgeRefusal as No;
     match e {
-        bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NoBridge | No::NotSynced | No::RateLimited) => {
+        // nothing to wait for: the members have to vote the bot first
+        bridge::Error::Refused(No::NoBridge) => Fail::operator("The DAO names no bot for this key."),
+        bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NotSynced | No::RateLimited) => {
             Fail::operator(format!("DAO: {no}"))
         }
         e => Fail::new(e.to_string()),
@@ -400,6 +530,13 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_counts_what_arrived_and_offers_an_end_only_where_a_part_is_left() {
+        assert_eq!(rest_line("r1", 1, 1, 3), "1 of 3 parts sent, 1 refused - the rest waits. To end it: settle r1 --rest");
+        assert_eq!(rest_line("r1", 0, 0, 1), "0 of 1 parts sent - the rest waits. To end it: settle r1 --rest");
+        assert_eq!(rest_line("r1", 1, 1, 2), "1 of 2 parts sent, 1 refused - only the DAO's answer is missing");
+    }
 
     #[test]
     fn the_old_key_is_refused_by_name() {

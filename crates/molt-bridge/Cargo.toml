@@ -9,6 +9,10 @@ publish = false
 # fakes for the tests of this package; never for a release build
 testing = ["hyper/server"]
 
+[[example]]
+name = "fake_telegram"
+required-features = ["testing"]
+
 [dependencies]
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }

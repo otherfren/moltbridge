@@ -44,6 +44,53 @@ pub struct Bridge {
     /// The id of the API key of that mode: the DAO's members revoke it.
     #[serde(default)]
     pub old_key: Option<String>,
+    /// Starts with a code the list did not name when they came: an invitation may be newer than the list.
+    #[serde(default)]
+    starts: Vec<Start>,
+    /// Counts the starts ever kept, so that a list is known to be newer than a start.
+    #[serde(default)]
+    starts_seq: u64,
+    /// Starts that went unjudged because more waited than are kept.
+    #[serde(default)]
+    starts_dropped: u64,
+    /// What blocked customers wrote: the block may be lifted, and the list older than that.
+    #[serde(default)]
+    blocked: Vec<Wait>,
+    #[serde(default)]
+    blocked_dropped: u64,
+}
+
+/// The most messages of blocked customers that wait for a list, of all together; with more the oldest goes.
+pub(super) const BLOCKED_MAX: usize = 64;
+/// And of one of them, as for a person whose invitation is pending.
+pub(super) const BLOCKED_ONE: (usize, usize) = (10, 65536);
+
+/// A message of a blocked customer that waits for a list of customers begun after it. `seq` counts with the starts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Wait {
+    pub(super) seq: u64,
+    pub(super) customer: String,
+    /// The chat it came from: an imported customer's is not known before they write.
+    pub(super) context: Private,
+    pub(super) message: Incoming,
+}
+
+/// The most starts that wait for a list; with more the oldest goes.
+pub(super) const STARTS_MAX: usize = 256;
+
+/// A start that waits for a list fetched after it. Of the person only what a redemption needs.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Start {
+    pub(super) seq: u64,
+    pub(super) customer: String,
+    pub(super) context: Private,
+    pub(super) code: Private,
+    pub(super) name: Private,
+    pub(super) username: Option<Private>,
+    /// The messenger's id of the step, and its times.
+    pub(super) step: String,
+    pub(super) at: u64,
+    pub(super) ms: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +121,33 @@ struct Person {
     told: bool,
     waiting: Vec<(String, usize)>,
     dropped: u64,
+    /// The files of waiting events that the messenger holds, by event.
+    #[serde(default)]
+    files: std::collections::BTreeMap<String, Held>,
+}
+
+/// A customer's file on its way to the DAO.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    file: b::Carried,
+    /// The DAO's word for what it is, which the event carries while it does not name the file.
+    kind: String,
+    /// The DAO has it, and the event names it.
+    brought: bool,
+    /// Times the messenger did not give it.
+    tries: u8,
+    /// Which of the sources was brought, and its digest: the event's bytes are fixed from then on.
+    #[serde(default)]
+    was: Option<(usize, String)>,
+}
+
+/// A file to bring before its event goes.
+pub struct Bring {
+    pub customer: String,
+    pub event: String,
+    pub file: b::Carried,
+    /// Brought before: only this source, and only with this digest.
+    pub was: Option<(usize, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +165,8 @@ pub struct Due {
     pub redemptions: Vec<Redemption>,
     pub contacts: Vec<Contact>,
     pub events: Vec<Event>,
+    /// Files to bring first; their events, and what the same customers wrote later, wait for them.
+    pub bring: Vec<Bring>,
     pub reports: Vec<Report>,
     /// All reports the DAO has not stored, of which `reports` holds the next of each reply.
     pub owed: usize,
@@ -104,6 +180,17 @@ pub struct Due {
     pub dropped: u64,
 }
 
+/// What this run met that keeps it from its work, for `status`. Nothing of it is kept.
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// Why the messenger is not this machine's to read.
+    pub unnamed: Option<&'static str>,
+    /// Replies the DAO keeps back: customer, the word for it, and until when if it said.
+    pub held: std::collections::BTreeMap<String, (String, &'static str, Option<u64>)>,
+    /// Customers whose messages rest: until when, and why.
+    pub resting: std::collections::BTreeMap<String, (u64, &'static str)>,
+}
+
 /// Tables of the API key mode that must be empty at the switch.
 pub(super) const WORK: [Table; 3] = [Table::Waiting, Table::Unfinished, Table::Shelf];
 
@@ -112,13 +199,31 @@ impl Bridge {
         self.access.clone()
     }
 
+    /// The count of starts kept so far: read before the list is asked for, it says which starts that list may judge.
+    pub fn starts_mark(&self) -> u64 {
+        self.starts_seq
+    }
+
+    /// Starts that wait for a list, and those that went unjudged.
+    pub fn starts(&self) -> (usize, u64) {
+        (self.starts.len(), self.starts_dropped)
+    }
+
+    /// Messages of blocked customers that wait for a list, and those that went.
+    pub fn blocked(&self) -> (usize, u64) {
+        (self.blocked.len(), self.blocked_dropped)
+    }
+
     fn valid(&self) -> bool {
         let account = match self.row.provider.as_str() {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
             _ => false,
         };
         account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
-            && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
+            && self.seen.len() <= SEEN_MAX && self.starts.len() <= STARTS_MAX && self.blocked.len() <= BLOCKED_MAX
+            && self.blocked.iter().all(|w| w.seq <= self.starts_seq)
+            && self.starts.iter().all(|s| s.seq <= self.starts_seq && decode::<32>(s.code.expose()).is_some())
+            && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
             })
@@ -158,7 +263,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -191,7 +296,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -220,7 +325,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -288,13 +393,64 @@ impl Store {
 
     /// The DAO's customers were read to their end.
     pub fn customers_whole(&self) -> Result<()> {
+        self.customers_whole_after(0)
+    }
+
+    /// The list of customers, begun after `mark` was read, is read to its end.
+    pub fn customers_whole_after(&self, mark: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if b.synced { return Ok(()); }
+            // a customer the list did not name is no one's
+            let before = b.blocked.len();
+            b.blocked.retain(|w| w.seq > mark);
+            let gone = before - b.blocked.len();
+            if b.synced && gone == 0 { return Ok(()); }
+            b.blocked_dropped += gone as u64;
             b.synced = true;
             tx.put(Table::Bridge, ID, b)
         })?;
         self.listed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.seen_mut().unnamed = None;
         Ok(())
+    }
+
+    /// What this run met, without what is over at `now`.
+    pub fn seen(&self, now: u64) -> Seen {
+        let mut seen = self.seen_mut().clone();
+        seen.resting.retain(|_, (until, _)| *until > now);
+        seen.held.retain(|_, (_, _, until)| until.is_none_or(|t| t > now));
+        seen
+    }
+
+    fn seen_mut(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A customer's messages rest until `until`; `None` ends it.
+    pub fn rests(&self, customer: &str, rest: Option<(u64, &'static str)>) {
+        let mut seen = self.seen_mut();
+        match rest {
+            Some(rest) => { seen.resting.insert(customer.into(), rest); }
+            None => { seen.resting.remove(customer); }
+        }
+    }
+
+    /// A row of the DAO's list: whether the reply is kept back there.
+    pub fn held_seen(&self, row: &b::ActionRow) {
+        let word = match row.stop {
+            Some(b::Stop::Held { until }) => Some(("held", Some(until))),
+            Some(b::Stop::Paused) => Some(("paused", None)),
+            _ => None,
+        };
+        let mut seen = self.seen_mut();
+        match word {
+            Some((word, until)) => { seen.held.insert(row.action.clone(), (row.customer.clone(), word, until)); }
+            None => { seen.held.remove(&row.action); }
+        }
+    }
+
+    /// The whole list was read: what it no longer names is kept back no more.
+    pub fn held_listed(&self, listed: &std::collections::HashSet<String>) {
+        self.seen_mut().held.retain(|action, _| listed.contains(action));
     }
 
     /// Whether the messenger may be read: who writes is judged by the DAO's list of this run.
@@ -302,8 +458,23 @@ impl Store {
         self.listed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The most bytes of a customer's file this run brings; `None` until the DAO was asked.
+    pub fn files_max(&self) -> Option<u64> {
+        Some(self.files_max.load(std::sync::atomic::Ordering::Relaxed)).filter(|max| *max != u64::MAX)
+    }
+
+    /// Counts the API keys this run had.
+    pub fn key_count(&self) -> u64 {
+        self.keys.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_files_max(&self, bytes: u64) {
+        self.files_max.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The DAO names another machine, or does not take this key: its replies are not this machine's to end either.
-    pub fn unlisted(&self) {
+    pub fn unlisted(&self, why: &'static str) {
+        self.seen_mut().unnamed = Some(why);
         self.listed.store(false, std::sync::atomic::Ordering::Relaxed);
         self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
@@ -362,11 +533,29 @@ impl Store {
     }
 
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
+        self.set_bridge_after(rid, row, 0)
+    }
+
+    /// The bot's row as the DAO gave it after `mark` was read: starts up to there are judged by its invitations.
+    pub fn set_bridge_after(&self, rid: &str, row: BotRow, mark: u64) -> Result<()> {
         self.change_bridge(|tx, old| {
-            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
+            let mut b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
-                old_key: old.old_key.clone(),
+                old_key: old.old_key.clone(), starts: Vec::new(), starts_seq: old.starts_seq, starts_dropped: old.starts_dropped,
+                blocked: old.blocked.clone(), blocked_dropped: old.blocked_dropped,
             };
+            for start in &old.starts {
+                if start.seq > mark {
+                    b.starts.push(start.clone());
+                } else {
+                    // one the list does not name either leaves nothing, as a code that fits nothing always did
+                    match intake::judge(tx, &b, start) {
+                        // one that cannot be judged would keep every later row from being stored
+                        Err(Error::Illegal(_) | Error::Inconsistent) => b.starts_dropped += 1,
+                        other => other?,
+                    }
+                }
+            }
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
                 || (old.row.state == BotState::Ended && b.row.state != BotState::Ended)
@@ -387,6 +576,27 @@ impl Store {
 
     pub fn bridge_access(&self) -> Result<Access> {
         Ok(self.bridge()?.access)
+    }
+
+    /// The messenger's new credential for the same account. The caller asked the messenger whose it is.
+    pub fn renew_credential(&self, credential: &Private) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            b.access.credential = credential.clone();
+            tx.put(Table::Bridge, ID, b)
+        })
+    }
+
+    /// Another API key for the same bot and machine. The caller asked the DAO with it.
+    pub fn renew_key(&self, key: &Private) -> Result<()> {
+        if crate::store::door_key_id(key.expose()).is_none() { return Err(Error::Illegal("not an API key")); }
+        self.change_bridge(|tx, b| {
+            b.access.key = key.clone();
+            tx.put(Table::Bridge, ID, b)
+        })?;
+        // what the DAO takes of a customer is the key's: asked anew, and an answer under way is not taken
+        self.keys.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.set_files_max(u64::MAX);
+        Ok(())
     }
 
     /// How far the messenger was read.
@@ -438,12 +648,13 @@ impl Store {
             })?;
         }
         let mut heads = Vec::new();
-        each(&tx, s, Table::People, |p: Person, _| {
+        each(&tx, s, Table::People, |mut p: Person, _| {
             due.dropped += p.dropped;
             if b.row.state == BotState::On {
                 if p.active(now) && !rests(&p.row.customer) {
                     if let Some((id, _)) = p.waiting.into_iter().next() {
-                        heads.push((p.row.customer, id));
+                        let held = p.files.remove(&id).filter(|h| !h.brought);
+                        heads.push((p.row.customer, id, held.map(|h| (h.file, h.was))));
                     }
                 }
                 if !p.told && matches!(p.row.state, CustomerState::Active | CustomerState::Blocked) {
@@ -453,10 +664,16 @@ impl Store {
             Ok(())
         })?;
         heads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let turn = heads.partition_point(|(c, _)| c.as_str() <= after);
+        let turn = heads.partition_point(|(c, ..)| c.as_str() <= after);
         heads.rotate_left(turn);
-        for (_, id) in heads.into_iter().take(b::EVENTS_MAX) {
-            due.events.push(get(&tx, s, Table::Events, id.as_bytes())?.ok_or(Error::Inconsistent)?);
+        for (customer, event, file) in heads {
+            match file {
+                Some((file, was)) => due.bring.push(Bring { customer, event, file, was }),
+                None if due.events.len() < b::EVENTS_MAX => {
+                    due.events.push(get(&tx, s, Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?);
+                }
+                None => {}
+            }
         }
         Ok(due)
     }
@@ -486,6 +703,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         Ok(())
     };
     let mut waiting = HashMap::new();
+    let mut files = HashMap::new();
     each(tx, s, Table::People, |p: Person, key| {
         let r = p.row;
         let placed = match &r.context_id {
@@ -506,6 +724,10 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
             if c.customer != r.customer || Some(c.context) != r.context { return Err(Error::Inconsistent); }
         }
         let mut room = WAITING_CAP.bytes;
+        for (id, held) in p.files {
+            if !p.waiting.iter().any(|(event, _)| *event == id) || !held.file.valid() { return Err(Error::Inconsistent); }
+            files.insert(id, held.brought);
+        }
         for (id, bytes) in p.waiting {
             room = room.checked_sub(bytes).ok_or(Error::Inconsistent)?;
             if waiting.insert(id, (r.customer.clone(), r.generation, bytes)).is_some() { return Err(Error::Inconsistent); }
@@ -516,6 +738,8 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let id = e.id();
         if key != s.record_key(Table::Events, id.as_bytes()) || e.bot != b.row.bot
             || e.signed_bytes(&b.rid).is_err() || waiting.remove(&id) != Some((e.customer, e.gen, text_len(&e.text)))
+            // an event names a file only once the DAO has it
+            || e.files.len() != usize::from(files.get(&id).copied().unwrap_or(false))
         {
             return Err(Error::Inconsistent);
         }

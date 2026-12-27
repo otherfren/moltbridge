@@ -67,6 +67,7 @@ pub(super) fn updates(e: &telegram::Event) -> Line {
         Stuck { unreadable, pause } => {
             alert("updates_stuck").with("unreadable", unreadable).with("retry_s", pause.as_secs())
         }
+        Back => info("updates_back"),
     }
 }
 

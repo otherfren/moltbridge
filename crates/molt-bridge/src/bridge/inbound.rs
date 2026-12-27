@@ -37,6 +37,27 @@ pub struct Incoming {
     pub text: Option<Private>,
     /// One of the DAO's words.
     pub omitted: Option<String>,
+    /// The file `omitted` names, if the messenger gives it.
+    #[serde(default)]
+    pub file: Option<Carried>,
+}
+
+/// A file the messenger holds for a message: where to get it and what it said of it. No bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carried {
+    /// The messenger's references of it, each with its size if it said one; the best last.
+    pub sources: Vec<(Private, Option<u64>)>,
+    pub name: Private,
+    pub mime: Private,
+}
+
+impl Carried {
+    /// Whether an event can name it.
+    pub fn valid(&self) -> bool {
+        let fits = |s: &Private| (1..=256).contains(&s.expose().len());
+        (1..=8).contains(&self.sources.len()) && fits(&self.name) && fits(&self.mime)
+            && self.sources.iter().all(|(reference, _)| (1..=512).contains(&reference.expose().len()))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

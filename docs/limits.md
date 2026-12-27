@@ -1,7 +1,14 @@
 # Known limits
 
-- One bot, one DAO, one key, private chats, text. Of a photo or file the DAO sees only that
-  there was one, and its caption.
+- One bot, one DAO, one key, private chats. In the API key mode text only: of a photo or file
+  the DAO sees only that there was one, and its caption. In the bridge mode files go both ways: a
+  customer's up to 5 MB and what the DAO voted, a reply's up to 20 MB each. An album arrives as
+  single messages.
+- A customer can exchange a photo or file by editing the message. The bridge brings no file of an
+  edit: the members see the new caption and the word for the kind, and the file they have is the
+  first one.
+- A slow file, up to 180 seconds, holds up the whole round: other customers' messages and replies
+  wait that long.
 - Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
   messages or 1 MiB; what comes on top is dropped and counted in `status`.
 - [Storage pressure](operation.md#storage) pauses intake at 90% of the budget or below
@@ -15,3 +22,10 @@
 - An answer that was sent cannot be recalled, also if the DAO changes its mind.
 - A paused Consulate takes no requests and releases no answers. Messages wait in the
   bridge, up to ten minutes longer than the pause.
+- Bridge mode: with a small `polls_per_min` everything is slow, also what has a budget of its own.
+  At 1 a minute a round comes about every 160 seconds, and a raised budget is noticed after some
+  minutes.
+- Bridge mode: what a person writes right after `/start` is lost if the bridge did not know the code yet
+  (an invitation voted seconds before). The start itself is not lost.
+- Bridge mode: more than 256 starts with unknown codes, or more than 64 messages of blocked customers,
+  between two lists from the DAO push out the oldest. `status` counts them.

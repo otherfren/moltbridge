@@ -6,6 +6,7 @@ Your privacy policy has to say this in your own words:
 |---|---|---|
 | Telegram | All messages, both ways. Bot chats are not end-to-end encrypted | As Telegram decides |
 | Bridge | Names, id, texts, encrypted | Texts until the last answer is settled, a text from the DAO to an unknown request 7 days, the link to the request 30 days more, the customer until `remove` |
+| Bridge | Of a `/start` whose code the bridge does not know yet: code, chat id, name, username, no text. Of a blocked customer: up to 10 messages. Both encrypted | Until the next list from the DAO, so seconds to minutes, or as long as the DAO cannot be reached. At most 256 starts and 64 messages |
 | Every member's node | Text, name, username, Telegram id, answers | 3 days after the request ended, unless the DAO chose otherwise |
 | Members and their agents | Whatever they copied, quoted, or gave to an AI service | Nobody can tell |
 

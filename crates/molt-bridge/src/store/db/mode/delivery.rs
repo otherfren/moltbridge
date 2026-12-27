@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::bridge::{ActionView, BridgeRefusal as No, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
+use crate::bridge::{ActionView, BridgeRefusal as No, File, DeliveryState as D, PartResult, ReportResult, ReportTold, Signed, Step, Stop};
 use crate::store::hex;
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +45,8 @@ pub struct Standing {
     pub idle: bool,
     /// The part to send next, once every part before has a firm result.
     pub next: Option<u32>,
+    /// That part is a file, or not known to be a text.
+    pub file: bool,
     pub complete: bool,
 }
 
@@ -53,6 +55,22 @@ struct Part {
     text: Option<Private>,
     digest: String,
     mark: Mark,
+    /// A file of the reply: its digest is the file's, and it has no text.
+    #[serde(default)]
+    file: Option<Attached>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attached {
+    name: Private,
+    mime: Private,
+    size: u64,
+}
+
+impl Attached {
+    fn of(f: &crate::bridge::File) -> Attached {
+        Attached { name: f.name.clone(), mime: f.mime.clone(), size: f.size }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -84,12 +102,31 @@ fn digest(text: &str) -> String {
 fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<Private> {
     let p: Person = tx.get(Table::People, v.customer.as_bytes())?.ok_or(ORDER)?;
     if v.bot != b.row.bot || b.row.state != BotState::On || p.row.generation != v.gen || !p.active(now)
-        || v.stop.is_some() || v.until.is_none_or(|t| v.parts.is_none() && t <= now) || !v.files.is_empty()
+        || v.stop.is_some() || v.until.is_none_or(|t| v.parts.is_none() && t <= now)
         || p.contact.is_some_and(|c| !c.reachable)
     {
         return Err(ORDER);
     }
     p.row.context.ok_or(ORDER)
+}
+
+/// The reply whose part `part` waits and may leave now by the DAO's word `v`, and the customer's context.
+fn turn(tx: &Tx, b: &Bridge, v: &ActionView, part: u32, now: u64) -> Result<(Private, Delivery)> {
+    let chat = ready(tx, b, v, now)?;
+    let mut d = Delivery::load(tx, &v.action)?;
+    if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
+        return Err(ORDER);
+    }
+    d.take_results(v)?;
+    let late = d.unsent() && v.until.is_none_or(|t| t <= now);
+    if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
+        .any(|other| other.customer == d.customer && other.stopped.is_some())
+    {
+        return Err(ORDER);
+    }
+    d.fill(b, v)?;
+    if d.parts.get(part as usize).is_none_or(|p| p.mark != Mark::Waiting) { return Err(ORDER); }
+    Ok((chat, d))
 }
 
 /// A stop that never goes away.
@@ -163,6 +200,16 @@ impl Delivery {
         }
         p.mark = mark;
         self.report(b, step, at)
+    }
+
+    /// Nothing on its way, nothing owed and nothing in doubt: the parts that arrived, the refused ones, and all.
+    fn rest(&self) -> Result<(usize, usize, usize)> {
+        if self.stopped.is_some() || self.ended || self.closing || self.sending() || self.head().is_some() || !self.known() {
+            return Err(ORDER);
+        }
+        if self.uncertain().is_some() { return Err(Error::Illegal("a part is uncertain - resolve it first")); }
+        let count = |mark| self.parts.iter().filter(|p| p.mark == mark).count();
+        Ok((count(Mark::Accepted), count(Mark::Refused), self.parts.len()))
     }
 
     /// The DAO holds a `begun` of this reply.
@@ -239,6 +286,24 @@ impl Delivery {
         Ok(())
     }
 
+    /// Texts and files of a reply taken over without them, from the DAO's word of now.
+    fn fill(&mut self, b: &Bridge, v: &ActionView) -> Result<()> {
+        if self.parts.iter().all(|p| p.text.is_some() || p.file.is_some()) { return Ok(()); }
+        let texts = v.text.as_ref().map(|t| b.parts(t.expose())).transpose()?.unwrap_or_default();
+        let digests = texts.iter().map(|t| digest(t)).chain(v.files.iter().map(|f| f.sha256.clone()));
+        if !digests.eq(self.parts.iter().map(|p| p.digest.clone())) {
+            return Err(Error::Illegal("parts differ - check delivery"));
+        }
+        let (of_text, of_files) = self.parts.split_at_mut(texts.len());
+        for (p, text) in of_text.iter_mut().zip(texts) {
+            p.text = Some(Private::new(text));
+        }
+        for (p, f) in of_files.iter_mut().zip(&v.files) {
+            p.file = Some(Attached::of(f));
+        }
+        Ok(())
+    }
+
     fn matches(&self, v: &ActionView) -> bool {
         v.customer == self.customer && v.gen == self.gen && v.parts.as_ref().is_some_and(|parts| {
             parts.iter().eq(self.parts.iter().map(|p| &p.digest))
@@ -249,7 +314,8 @@ impl Delivery {
 impl Store {
     pub fn begin_delivery(&self, v: &ActionView, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if v.bot != b.row.bot || decode::<32>(&v.action).is_none() || !v.files.is_empty()
+            if v.bot != b.row.bot || decode::<32>(&v.action).is_none()
+                || v.files.iter().any(|f| decode::<32>(&f.sha256).is_none())
                 || tx.get::<Delivery>(Table::Deliveries, v.action.as_bytes())?.is_some()
             {
                 return Err(ORDER);
@@ -261,10 +327,13 @@ impl Store {
             if doubt && !conflict && !over && v.stop != Some(Stop::Uncertain) { return Err(ORDER); }
             if !doubt && !over { ready(tx, b, v, at)?; }
             let texts = v.text.as_ref().map(|t| b.parts(t.expose())).transpose()?.unwrap_or_default();
-            let mut digests: Vec<_> = texts.iter().map(|t| digest(t)).collect();
+            // the text's parts first, then one a file in their order
+            let mut digests: Vec<_> = texts.iter().map(|t| digest(t)).chain(v.files.iter().map(|f| f.sha256.clone())).collect();
+            let mut files = texts.len();
             if let Some(parts) = &v.parts {
-                if (doubt || over) && v.text.is_none() {
+                if (doubt || over) && v.text.is_none() && parts != &digests {
                     digests.clone_from(parts);
+                    files = usize::MAX;
                 } else if parts != &digests {
                     return Err(Error::Illegal("parts differ - check delivery"));
                 }
@@ -289,7 +358,8 @@ impl Store {
             };
             for (i, digest) in digests.iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
-                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark });
+                let file = i.checked_sub(files).and_then(|n| v.files.get(n)).map(Attached::of);
+                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file });
             }
             if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
@@ -409,33 +479,47 @@ impl Store {
     /// The customer's context at the messenger, and the text.
     pub fn send_part(&self, v: &ActionView, part: u32, now: u64) -> Result<(Private, Private)> {
         self.change_bridge(|tx, b| {
-            let chat = ready(tx, b, v, now)?;
-            let mut d = Delivery::load(tx, &v.action)?;
-            if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
-                return Err(ORDER);
-            }
-            d.take_results(v)?;
-            let late = d.unsent() && v.until.is_none_or(|t| t <= now);
-            if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
-                .any(|other| other.customer == d.customer && other.stopped.is_some())
-            {
-                return Err(ORDER);
-            }
-            if d.parts.iter().any(|p| p.text.is_none()) {
-                let texts = b.parts(v.text.as_ref().ok_or(ORDER)?.expose())?;
-                if texts.len() != d.parts.len() || texts.iter().zip(&d.parts).any(|(t, p)| digest(t) != p.digest) {
-                    return Err(Error::Illegal("parts differ - check delivery"));
-                }
-                for (p, text) in d.parts.iter_mut().zip(texts) {
-                    p.text = Some(Private::new(text));
-                }
-            }
-            let p = d.parts.get_mut(part as usize).filter(|p| p.mark == Mark::Waiting).ok_or(ORDER)?;
+            let (chat, mut d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_none()).ok_or(ORDER)?;
             let text = p.text.clone().ok_or(ORDER)?;
             p.mark = Mark::Sending;
             d.seats = None;
             d.save(tx)?;
             Ok((chat, text))
+        })
+    }
+
+    /// The file the part is that may leave now; `None` for a text.
+    pub fn part_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Option<File>> {
+        self.change_bridge(|tx, b| {
+            let (_, d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get(part as usize).ok_or(ORDER)?;
+            let file = p.file.as_ref().map(|f| File { name: f.name.clone(), mime: f.mime.clone(), size: f.size, sha256: p.digest.clone() });
+            d.save(tx)?;
+            Ok(file)
+        })
+    }
+
+    /// The customer's context at the messenger, for a file part that leaves now.
+    pub fn send_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Private> {
+        self.change_bridge(|tx, b| {
+            let (chat, mut d) = turn(tx, b, v, part, now)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_some()).ok_or(ORDER)?;
+            p.mark = Mark::Sending;
+            d.seats = None;
+            d.save(tx)?;
+            Ok(chat)
+        })
+    }
+
+    /// A file part that does not go: told as refused with `reason`, under the rules a part is sent by.
+    pub fn refuse_file(&self, v: &ActionView, part: u32, reason: &str, now: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let (_, mut d) = turn(tx, b, v, part, now)?;
+            if d.parts.get(part as usize).is_none_or(|p| p.file.is_none()) { return Err(ORDER); }
+            d.result(b, Step::Refused { part, reason: Private::new(reason) }, now, Mark::Waiting)?;
+            d.seats = None;
+            d.save(tx)
         })
     }
 
@@ -494,6 +578,27 @@ impl Store {
             }
             d.ended = true;
             d.report(b, step, at)?;
+            d.save(tx)
+        })
+    }
+
+    /// A reply at rest, for the operator who ends it: how many of its parts have a result, and how many it has.
+    pub fn delivery_rest(&self, action: &str) -> Result<(usize, usize, usize)> {
+        self.bridge_mode()?;
+        let tx = self.db.begin_read()?;
+        let d: Option<Delivery> = get(&tx, &self.sealer, Table::Deliveries, action.as_bytes())?;
+        d.ok_or(ORDER)?.rest()
+    }
+
+    /// The operator's end of a reply at rest, whatever the DAO waits for: one `cancelled`, and nothing more is sent.
+    pub fn end_rest(&self, action: &str, at: u64) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut d = Delivery::load(tx, action)?;
+            let (sent, refused, all) = d.rest()?;
+            // every part has its end: the reply ends by itself once the DAO answers
+            if sent + refused == all { return Err(Error::Illegal("no part is left to send")); }
+            (d.ended, d.seats) = (true, None);
+            d.report(b, Step::Cancelled, at)?;
             d.save(tx)
         })
     }
@@ -695,6 +800,7 @@ impl Store {
                 stopped: d.stopped.is_some(),
                 idle: d.closing || d.ended || d.over,
                 next: d.parts.get(firm).filter(|p| p.mark == Mark::Waiting).map(|_| firm as u32),
+                file: d.parts.get(firm).is_some_and(|p| p.text.is_none()),
                 complete: firm == d.parts.len(),
                 action: d.action,
                 customer: d.customer,
@@ -728,7 +834,7 @@ impl Delivery {
         decode::<32>(&self.action).is_some() && decode::<8>(&self.customer).is_some() && self.gen > 0
             && (1..=1024).contains(&self.parts.len())
             && self.parts.iter().all(|p| decode::<32>(&p.digest).is_some()
-                && p.text.as_ref().is_none_or(|t| digest(t.expose()) == p.digest))
+                && p.text.as_ref().is_none_or(|t| p.file.is_none() && digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
             && self.next <= self.stored && self.stored <= self.reports.len()
             && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()

@@ -77,14 +77,18 @@ pub struct Poll {
     pub allowed_updates: Vec<String>,
 }
 
+/// A document: name, type and bytes.
+pub type Document = (String, String, Vec<u8>);
+
 /// One message Telegram accepted.
 #[derive(Clone, PartialEq)]
 pub struct Sent {
     pub chat_id: i64,
     pub message_id: i64,
     pub text: String,
-    /// The whole request.
+    /// The whole request; of a document its fields.
     pub params: Value,
+    pub file: Option<Document>,
 }
 
 // a failed assertion prints these
@@ -151,6 +155,12 @@ struct State {
     /// Number of the long poll that may still answer.
     poller: u64,
     sent: Vec<Sent>,
+    /// Files of customers by their id; `None` is one over the size a bot may fetch.
+    files: HashMap<String, Option<Vec<u8>>>,
+    /// Paths asked for below the file root.
+    downloads: Vec<String>,
+    /// Where the next download is sent to instead.
+    redirect: Option<String>,
     /// Chats whose messages wait before they have any effect.
     stalled: HashSet<i64>,
     unanswered: HashSet<i64>,
@@ -183,7 +193,12 @@ impl Drop for FakeTelegram {
 
 impl FakeTelegram {
     pub async fn start() -> FakeTelegram {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        Self::start_at(0).await
+    }
+
+    /// At a port of this machine; 0 takes a free one.
+    pub async fn start_at(port: u16) -> FakeTelegram {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = State {
             connections: 0,
@@ -201,6 +216,9 @@ impl FakeTelegram {
             polls: Vec::new(),
             poller: 0,
             sent: Vec::new(),
+            files: HashMap::new(),
+            downloads: Vec::new(),
+            redirect: None,
             stalled: HashSet::new(),
             unanswered: HashSet::new(),
             check_stalled: None,
@@ -264,6 +282,25 @@ impl FakeTelegram {
 
     pub fn polls(&self) -> Vec<Poll> {
         self.shared.lock().polls.clone()
+    }
+
+    /// A file a customer's message can name by `id`; `None` is one over the size a bot may fetch.
+    pub fn hold_file(&self, id: &str, bytes: Option<&[u8]>) {
+        self.shared.lock().files.insert(id.into(), bytes.map(<[u8]>::to_vec));
+    }
+
+    pub fn drop_file(&self, id: &str) {
+        self.shared.lock().files.remove(id);
+    }
+
+    /// The next download is answered with a redirect to `to`.
+    pub fn redirect(&self, to: &str) {
+        self.shared.lock().redirect = Some(to.into());
+    }
+
+    /// The paths asked for below the file root, without the token.
+    pub fn downloads(&self) -> Vec<String> {
+        self.shared.lock().downloads.clone()
     }
 
     pub fn send_calls(&self) -> usize {
@@ -476,7 +513,27 @@ fn error(code: u16, description: &str) -> Reply {
 
 async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
     let path = request.uri().path().to_owned();
+    let form = request.headers().get("content-type").and_then(|v| v.to_str().ok()?.strip_prefix("multipart/form-data; boundary="))
+        .map(str::to_owned);
     let body = request.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    if let Some((token, file)) = path.strip_prefix("/file/bot").and_then(|p| p.split_once('/')) {
+        let mut s = shared.lock();
+        if token != s.token {
+            return error(401, "Unauthorized");
+        }
+        s.downloads.push(file.to_owned());
+        // a fault queued for `download` breaks the file's own call
+        if let Some(Fault::Before(b) | Fault::After(b)) = s.faults.get_mut("download").and_then(VecDeque::pop_front) {
+            return broken(b);
+        }
+        if let Some(to) = s.redirect.take() {
+            return Ok(Response::builder().status(302).header("location", to).body(Full::default()).expect("reply"));
+        }
+        return match file.strip_prefix("documents/").and_then(|id| s.files.get(id)) {
+            Some(Some(bytes)) => Ok(Response::builder().status(200).body(Full::from(bytes.clone())).expect("reply")),
+            _ => error(404, "Not Found"),
+        };
+    }
     let Some((token, method)) = path.strip_prefix("/bot").and_then(|p| p.split_once('/')) else {
         return error(404, "Not Found");
     };
@@ -484,8 +541,17 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         return error(401, "Unauthorized");
     }
     let method = method.to_ascii_lowercase();
-    let params: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body)? };
-    if method == "sendmessage" {
+    let mut file = None;
+    let params: Value = match form {
+        Some(boundary) => {
+            let Some((fields, document)) = read_form(&boundary, &body) else { return error(400, "Bad Request: form not read") };
+            file = document;
+            fields
+        }
+        None if body.is_empty() => json!({}),
+        None => serde_json::from_slice(&body)?,
+    };
+    if method == "sendmessage" || method == "senddocument" {
         shared.lock().sends += 1;
         let chat_id = params["chat_id"].as_i64();
         shared.pass(|s| chat_id.is_some_and(|id| s.stalled.contains(&id))).await;
@@ -510,6 +576,20 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
         "sendmessage" => {
             let chat_id = params["chat_id"].as_i64();
             let done = send_message(&mut shared.lock(), params);
+            shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
+            done
+        }
+        "getfile" => {
+            let id = params["file_id"].as_str().unwrap_or_default();
+            match shared.lock().files.get(id) {
+                Some(Some(bytes)) => reply(200, ok(json!({"file_id": id, "file_size": bytes.len(), "file_path": format!("documents/{id}")}))),
+                Some(None) => error(400, "Bad Request: file is too big"),
+                None => error(400, "Bad Request: wrong file_id or the file is temporarily unavailable"),
+            }
+        }
+        "senddocument" => {
+            let chat_id = params["chat_id"].as_i64();
+            let done = send_document(&mut shared.lock(), params, file);
             shared.pass(|s| chat_id.is_some_and(|id| s.unanswered.contains(&id))).await;
             done
         }
@@ -621,6 +701,71 @@ fn send_message(s: &mut State, params: Value) -> Reply {
         "date": s.now,
         "text": text,
     });
-    s.sent.push(Sent { chat_id, message_id, text, params });
+    s.sent.push(Sent { chat_id, message_id, text, params, file: None });
+    reply(200, ok(message))
+}
+
+/// The fields of a form as an object, numbers and objects read as such, and its one file. Strict: this is what the bridge writes.
+fn read_form(boundary: &str, body: &[u8]) -> Option<(Value, Option<Document>)> {
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let first = format!("--{boundary}\r\n");
+    let last = format!("\r\n--{boundary}--\r\n");
+    let between = format!("\r\n--{boundary}\r\n");
+    let mut rest = body.strip_prefix(first.as_bytes())?.strip_suffix(last.as_bytes())?;
+    let mut fields = serde_json::Map::new();
+    let mut file = None;
+    loop {
+        let (part, more) = match find(rest, between.as_bytes()) {
+            Some(at) => (&rest[..at], Some(&rest[at + between.len()..])),
+            None => (rest, None),
+        };
+        let at = find(part, b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&part[..at]).ok()?;
+        let content = &part[at + 4..];
+        let mut lines = head.split("\r\n");
+        let disposition = lines.next()?.strip_prefix("Content-Disposition: form-data; name=\"")?;
+        match disposition.split_once("\"; filename=\"") {
+            Some((name, filename)) => {
+                let mime = lines.next()?.strip_prefix("Content-Type: ")?;
+                if name != "document" || file.is_some() || lines.next().is_some() { return None; }
+                file = Some((filename.strip_suffix('"')?.to_owned(), mime.to_owned(), content.to_vec()));
+            }
+            None => {
+                let text = std::str::from_utf8(content).ok()?;
+                if lines.next().is_some() { return None; }
+                fields.insert(disposition.strip_suffix('"')?.to_owned(), serde_json::from_str(text).unwrap_or_else(|_| json!(text)));
+            }
+        }
+        match more {
+            Some(more) => rest = more,
+            None => return Some((Value::Object(fields), file)),
+        }
+    }
+}
+
+fn send_document(s: &mut State, params: Value, file: Option<Document>) -> Reply {
+    let (Some(chat_id), Some(file)) = (params["chat_id"].as_i64(), file) else {
+        return error(400, "Bad Request: chat_id or document is missing");
+    };
+    if file.2.is_empty() {
+        return error(400, "Bad Request: file must be non-empty");
+    }
+    if file.2.len() > 50_000_000 {
+        return error(413, "Request Entity Too Large");
+    }
+    if !s.met.contains(&chat_id) {
+        return error(400, "Bad Request: chat not found");
+    }
+    if s.blocked.contains(&chat_id) {
+        return error(403, "Forbidden: bot was blocked by the user");
+    }
+    let message_id = s.take_message_id();
+    let message = json!({
+        "message_id": message_id,
+        "chat": {"id": chat_id, "type": "private"},
+        "date": s.now,
+        "document": {"file_id": format!("sent-{message_id}"), "file_name": file.0, "mime_type": file.1, "file_size": file.2.len()},
+    });
+    s.sent.push(Sent { chat_id, message_id, text: String::new(), params, file: Some(file) });
     reply(200, ok(message))
 }

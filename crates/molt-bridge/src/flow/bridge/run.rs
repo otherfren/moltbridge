@@ -35,13 +35,13 @@ pub(super) const UNTOLD: Budgets = Budgets { polls_per_min: 30, checks_per_min: 
 /// that starts again and again makes no more calls than one that runs.
 pub(super) struct Saved {
     at: Instant,
-    parts: (f64, f64),
+    parts: (f64, f64, f64),
     minute: Duration,
 }
 
 impl Saved {
     pub(super) fn new(at: Instant, minute: Duration) -> Saved {
-        Saved { at, parts: (0.0, 0.0), minute }
+        Saved { at, parts: (0.0, 0.0, 0.0), minute }
     }
 
     /// Counted at each call, so that time in which the calls waited unused brings no more than may wait.
@@ -63,6 +63,8 @@ impl Saved {
         // with no poll at all a new budget would never be heard
         add(&mut calls.polls, &mut self.parts.0, b.polls_per_min.max(1));
         add(&mut calls.checks, &mut self.parts.1, b.checks_per_min);
+        // files have as many a minute as the polls, counted beside them
+        add(&mut calls.files, &mut self.parts.2, b.polls_per_min);
     }
 }
 
@@ -72,7 +74,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         &mut self, mut stop: watch::Receiver<bool>, pace: Pace, clock: impl Fn() -> u64, mut report: impl FnMut(Event),
     ) -> Result<(), Halt> {
         self.saved = Some(Saved::new(Instant::now(), pace.minute));
-        let mut calls = Calls { polls: 0, checks: 0 };
+        let mut calls = Calls { polls: 0, checks: 0, files: 0 };
         let mut synced: Option<Instant> = None;
         let mut failures = 0u32;
         loop {
@@ -107,7 +109,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             let least = pace.minute.mul_f64(8.0 / 3.0 / f64::from(budgets.polls_per_min.max(1)));
             // a key the DAO takes no more: the messenger is not this machine's to read, whichever call said so
             if matches!(ended, Err(Halt::Dao(b::Error::Refused(No::InvalidKey)))) {
-                self.store.unlisted();
+                self.store.unlisted("API key refused");
                 if self.former { return Err(Halt::Former); }
             }
             let pause = match ended {
@@ -143,8 +145,8 @@ mod tests {
             let told = Some(Budgets { polls_per_min: n, checks_per_min: n });
             let start = Instant::now();
             let mut saved = Saved::new(start, Duration::from_secs(60));
-            let mut calls = Calls { polls: 0, checks: 0 };
-            let mut at = Vec::new();
+            let mut calls = Calls { polls: 0, checks: 0, files: 0 };
+            let (mut at, mut files) = (Vec::new(), 0);
             // every call is made as soon as it may be, but for two minutes of rest
             for tick in 0..6000u64 {
                 if (2400..3600).contains(&tick) { continue; }
@@ -152,7 +154,12 @@ mod tests {
                 while calls.poll() {
                     at.push(tick);
                 }
+                while calls.file() {
+                    files += 1;
+                }
             }
+            // files come in as the polls do, beside them
+            assert_eq!(files, at.len(), "{n}");
             let most = (0..at.len()).map(|i| at[i..].iter().take_while(|t| **t < at[i] + 600).count()).max();
             assert!(most.expect("calls") <= n as usize, "{n}: {most:?}");
             assert!(at.len() >= 5 * n as usize, "{n}: {}", at.len());

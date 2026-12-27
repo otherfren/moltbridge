@@ -7,6 +7,18 @@ pub const EVENTS_MAX: usize = 32;
 pub const PAGE_MAX: usize = 100;
 pub const AHEAD_MS: u64 = 600_000;
 pub const REPLY_WAIT_MAX: u64 = 30 * 86_400;
+/// The most bytes of a reply's file the bridge takes: it holds one whole file in memory.
+pub const FILE_OUT_MAX: u64 = 20_000_000;
+/// The most bytes of a customer's file the bridge brings, whatever the DAO would take.
+pub const FILE_IN_MAX: u64 = 5_000_000;
+
+impl File {
+    /// Whether `bytes` are this file: its size and its digest.
+    pub fn holds(&self, bytes: &[u8]) -> bool {
+        use sha2::Digest;
+        bytes.len() as u64 == self.size && crate::store::hex(&sha2::Sha256::digest(bytes)) == self.sha256
+    }
+}
 
 pub struct ByMachine<T> {
     pub said: T,
@@ -243,6 +255,12 @@ pub trait Dao {
     async fn actions(&self, bot: &str, after: Option<&str>) -> Result<Page<ActionRow>, Error>;
     async fn action(&self, id: &str) -> Result<ActionView, Error>;
     async fn report(&self, report: ByMachine<Report>) -> Result<ReportTold, Error>;
+    /// The bytes of a released reply's file, unchecked, at most `max`: `TooLarge` beyond. Given while the reply has no stop.
+    async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error>;
+    /// Brings a customer's file before its event; the DAO keeps it an hour.
+    async fn upload(&self, bytes: Vec<u8>) -> Result<(), Error>;
+    /// The most bytes of a file the DAO takes for this key; 0 if it takes none.
+    async fn files_max(&self) -> Result<u64, Error>;
 
     /// How long the DAO asked to be left alone, by its last refusal that named a wait.
     fn rest(&self) -> Option<std::time::Duration> {

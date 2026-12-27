@@ -109,7 +109,8 @@ Open: a second bot, the second test with real nodes.
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
   the customer's message.
-- **A stop** lets the call under way end, a part included, and makes no further one.
+- **A stop** lets the call under way end, a part included, and makes no further one: no look and no part after a
+  file was fetched, no upload after a download, and of a download's two calls not the second.
 - **The DAO out of reach or refusing the bridge as a whole** ends the round; the next comes after 1 second, doubling
   to 60, and not before a wait the DAO named. It begins with the look at the bot's row. Nothing is dropped.
 - **Another DAO at the door** ends the service.
@@ -162,7 +163,17 @@ the DAO has stored is deleted here in the commit that notes its answer.
 
 - **Intake** is one commit with the Telegram offset, as today. A message of a customer becomes an event of the generation
   known then. A `/start` whose code's hash is known becomes a pending redemption; its operation id is the SHA-256 over bot,
-  context id, invitation, code hash, `gen` and update id, so a repeated update gives the same. A code that fits nothing leaves nothing.
+  context id, invitation, code hash, `gen` and update id, so a repeated update gives the same.
+- **A code the list does not name** may belong to an invitation newer than the list, so the start waits, in the bridge's
+  record and in the same commit as the offset, for a list asked for after it came: code, chat, name and username, no text.
+  That list decides: a pending redemption, or nothing. At most 256 wait, one per sender (the newest); with more the oldest
+  goes and `status` counts it. Waiting starts bring one look at the bot's row forward, at most one in 10 seconds and out of
+  the polls. The person hears nothing either way. What they write before the code proved valid is not kept.
+- **A blocked customer's message** may come after the block was lifted and before the bridge knows, so it waits the same
+  way for one list of customers begun after it: at most 10 messages or 64 KiB of one customer, 64 messages of all, the
+  oldest goes. A list that names the customer active lets all of them in, in their order, as events of the new
+  generation, also an older list: the DAO judges each event. Only a list begun after a message drops it, in that commit,
+  and `status` counts it. No look is brought forward for them. Strangers and ended customers get nothing kept.
 - **Caps** are today's: 100 waiting messages or 1 MiB per customer; what is over is counted, not stored.
 - **Answers to events:** `stored`, `duplicate` and `conflict` end an event here. `limit`, `held`, `paused`, `after_earlier`,
   `unknown_customer` and an unknown word leave it. `too_large` and `stale_generation` end it and are counted, as they never pass.

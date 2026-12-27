@@ -18,11 +18,13 @@ pub const PROTOCOL: &str = "molt-bridge-v1";
 const LIMITS: Limits = Limits { connect: Duration::from_secs(5), total: Duration::from_secs(20), reply: 4 << 20 };
 const EVENTS_BYTES: usize = 4 << 20;
 const OTHER_BYTES: usize = 256 << 10;
+/// A file of 20 MB at a megabit a second.
+const FILE: Limits = Limits { connect: Duration::from_secs(5), total: Duration::from_secs(180), reply: 0 };
 
 /// Never shows the key, nor anything the door wrote.
 pub struct Api {
     http: Client,
-    key: Private,
+    key: Mutex<Private>,
     rest: Mutex<Option<Instant>>,
 }
 
@@ -203,6 +205,19 @@ struct ReportAnswer {
 struct Capabilities {
     #[serde(default)]
     bridge_protocols: Vec<String>,
+    files: Option<FilesTold>,
+}
+
+#[derive(Deserialize)]
+struct FilesTold {
+    accepted: bool,
+    max_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct UploadTold {
+    sha256: String,
+    size: u64,
 }
 
 fn stop(told: MaybeStop) -> Option<Stop> {
@@ -243,7 +258,16 @@ fn is_hex(s: &str, len: usize) -> bool {
 
 impl Api {
     pub fn new(http: Client, key: Private) -> Api {
-        Api { http, key, rest: Mutex::new(None) }
+        Api { http, key: Mutex::new(key), rest: Mutex::new(None) }
+    }
+
+    /// Takes effect with the next call. The caller checks that the DAO names this machine under it.
+    pub fn set_key(&self, key: Private) {
+        *self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    }
+
+    fn key(&self) -> Private {
+        self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Whether this node speaks the bridge's protocol; without it no other call is made.
@@ -265,7 +289,7 @@ impl Api {
     }
 
     async fn call<T: for<'a> Deserialize<'a>>(&self, request: Request) -> Result<T, Error> {
-        match self.http.exchange(&request.bearer(self.key.expose()), LIMITS).await {
+        match self.http.exchange(&request.bearer(self.key().expose()), LIMITS).await {
             Outcome::NotSent(_) => Err(Error::NotSent),
             Outcome::MaybeSent(_) => Err(Error::MaybeSent),
             Outcome::Reply(reply) if reply.status >= 400 => Err(self.refused(&reply)),
@@ -444,6 +468,44 @@ impl Dao for Api {
                 MaybeBegun::None(()) => None,
             },
         })
+    }
+
+    async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error> {
+        if !is_hex(action, 64) || !is_hex(sha256, 64) { return Err(Error::Refused(No::NotFound)); }
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        let request = Request::get(format!("/v1/bridge/actions/{action}/files/{sha256}")).bearer(self.key().expose()).whole(max);
+        let limits = Limits { reply: OTHER_BYTES, ..FILE };
+        match self.http.exchange(&request, limits).await {
+            Outcome::NotSent(_) => Err(Error::NotSent),
+            Outcome::MaybeSent(e) if e.kind == crate::net::Kind::TooLarge => Err(Error::Refused(No::TooLarge)),
+            Outcome::MaybeSent(_) => Err(Error::MaybeSent),
+            Outcome::Reply(reply) if reply.status >= 400 => Err(self.refused(&reply)),
+            Outcome::Reply(reply) if reply.status == 200 => Ok(reply.body),
+            Outcome::Reply(_) => Err(Error::MaybeSent),
+        }
+    }
+
+    async fn upload(&self, bytes: Vec<u8>) -> Result<(), Error> {
+        use sha2::Digest;
+        if bytes.is_empty() { return Err(Error::Refused(No::Malformed { why: Private::new("") })); }
+        let (size, digest) = (bytes.len() as u64, crate::store::hex(&sha2::Sha256::digest(&bytes)));
+        let request = Request::post_as("/v1/files", "application/octet-stream", bytes).bearer(self.key().expose());
+        match self.http.exchange(&request, Limits { reply: OTHER_BYTES, ..FILE }).await {
+            Outcome::NotSent(_) => Err(Error::NotSent),
+            Outcome::MaybeSent(_) => Err(Error::MaybeSent),
+            Outcome::Reply(reply) if reply.status >= 400 => Err(self.refused(&reply)),
+            Outcome::Reply(reply) if reply.status == 201 => match object_bytes::<UploadTold>(&reply.body) {
+                Some(told) if told.sha256 == digest && told.size == size => Ok(()),
+                // the DAO holds other bytes than were sent
+                _ => Err(Error::MaybeSent),
+            },
+            Outcome::Reply(_) => Err(Error::MaybeSent),
+        }
+    }
+
+    async fn files_max(&self) -> Result<u64, Error> {
+        let c: Capabilities = self.get("/v1/capabilities".into()).await?;
+        Ok(c.files.filter(|f| f.accepted).map_or(0, |f| f.max_bytes))
     }
 
     async fn report(&self, report: ByMachine<Report>) -> Result<ReportTold, Error> {

@@ -6,6 +6,9 @@ use crate::flow::intake::WAITING_CAP;
 use crate::store::hex;
 use super::super::text_len;
 
+/// Times the messenger is asked for a file before the event goes without it.
+const FILE_TRIES: u8 = 5;
+
 impl Store {
     /// Counts the messages taken in, and those of chats that are no customer's.
     pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<(usize, usize)> {
@@ -29,16 +32,43 @@ impl Store {
 
     /// The rows not taken are counted: one of them does not hold back the others.
     pub fn take_customers(&self, rows: &[CustomerRow]) -> Result<usize> {
+        self.take_customers_after(rows, 0)
+    }
+
+    /// A page of a list of customers begun after `mark` was read: it judges what blocked customers wrote up to there.
+    pub fn take_customers_after(&self, rows: &[CustomerRow], mark: u64) -> Result<usize> {
         self.change_bridge(|tx, b| {
             if rows.len() > b::PAGE_MAX { return Err(ORDER); }
-            let mut left = 0;
+            let (mut left, mut judged) = (0, false);
             for row in rows {
                 match person(tx, b, row) {
-                    Ok(p) => p.save(tx)?,
+                    Ok(mut p) => {
+                        // let in, all they wrote goes on in its order, and the DAO judges each event anyway;
+                        // still blocked, only what this list can know of goes; ended, nothing of theirs is kept
+                        let active = p.row.state == CustomerState::Active;
+                        let ended = p.row.state == CustomerState::Ended;
+                        let (theirs, others): (Vec<_>, Vec<_>) = std::mem::take(&mut b.blocked).into_iter()
+                            .partition(|w| w.customer == row.customer && (active || ended || w.seq <= mark));
+                        b.blocked = others;
+                        judged |= !theirs.is_empty();
+                        if let (true, Some(first)) = (active && p.row.context_id.is_none(), theirs.first()) {
+                            p.row.context_id = Some(b.context(first.context.expose())?);
+                            p.row.context = Some(first.context.clone());
+                        }
+                        if active {
+                            for w in &theirs {
+                                p.enqueue(tx, b, &w.message)?;
+                            }
+                        } else {
+                            b.blocked_dropped += theirs.len() as u64;
+                        }
+                        p.save(tx)?;
+                    }
                     Err(Error::Illegal(_)) => left += 1,
                     Err(e) => return Err(e),
                 }
             }
+            if judged { tx.put(Table::Bridge, ID, b)?; }
             Ok(left)
         })
     }
@@ -117,6 +147,53 @@ impl Store {
         })
     }
 
+    /// The DAO has the file of a waiting event: the event names it from now on, in place of the word for its kind.
+    /// `source`: which of the messenger's sources it is.
+    pub fn event_file(&self, customer: &str, event: &str, file: b::File, source: usize) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            if held.was.as_ref().is_some_and(|was| *was != (source, file.sha256.clone())) {
+                return Err(Error::Illegal("not the bytes brought before"));
+            }
+            held.was = Some((source, file.sha256.clone()));
+            held.brought = true;
+            let mut e: Event = tx.get(Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?;
+            (e.omitted, e.files) = (None, vec![file]);
+            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            tx.put(Table::Events, event.as_bytes(), &e)?;
+            p.save(tx)
+        })
+    }
+
+    /// The file of a waiting event is not brought: the event goes with the word for its kind and the why, for good.
+    pub fn event_file_left(&self, customer: &str, event: &str, why: &str) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.remove(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            let e = without_file(tx, event, &held.kind, Some(why))?;
+            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            p.save(tx)
+        })
+    }
+
+    /// The messenger did not give the file this time. True once it was asked often enough: the event then
+    /// goes without it as `gone`, by the same commit.
+    pub fn event_file_failed(&self, customer: &str, event: &str) -> Result<bool> {
+        self.change_bridge(|tx, b| {
+            let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
+            let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            held.tries = held.tries.saturating_add(1);
+            let enough = held.tries >= FILE_TRIES;
+            if enough {
+                let kind = p.files.remove(event).ok_or(Error::Inconsistent)?.kind;
+                if without_file(tx, event, &kind, Some("gone"))?.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            }
+            p.save(tx)?;
+            Ok(enough)
+        })
+    }
+
     pub fn event_answers(&self, answers: &[(String, String, E)]) -> Result<()> {
         self.change_bridge(|tx, _| {
             if !(1..=b::EVENTS_MAX).contains(&answers.len()) { return Err(ORDER); }
@@ -127,18 +204,44 @@ impl Store {
                     Some(0) => {}
                     Some(_) => return Err(ORDER),
                 }
+                let brought = p.files.get(id).is_some_and(|h| h.brought);
                 match result {
                     E::Stored | E::Duplicate | E::Conflict => {}
+                    // the DAO kept the file an hour and no longer has it: it is brought again
+                    E::FileMissing if brought => {
+                        let held = p.files.get_mut(id).ok_or(Error::Inconsistent)?;
+                        held.brought = false;
+                        without_file(tx, id, &held.kind, None)?;
+                        p.save(tx)?;
+                        continue;
+                    }
+                    // text and file are too much for this customer: the event goes without the file
+                    E::TooLarge if brought => {
+                        let held = p.files.remove(id).ok_or(Error::Inconsistent)?;
+                        without_file(tx, id, &held.kind, Some("too_large"))?;
+                        p.save(tx)?;
+                        continue;
+                    }
                     E::StaleGeneration | E::TooLarge => p.dropped += 1,
                     _ => continue,
                 }
                 p.waiting.remove(0);
+                p.files.remove(id);
                 tx.remove(Table::Events, id.as_bytes())?;
                 p.save(tx)?;
             }
             Ok(())
         })
     }
+}
+
+/// The event as it goes when its file does not: the word for the kind beside its text.
+fn without_file(tx: &Tx, id: &str, kind: &str, why: Option<&str>) -> Result<Event> {
+    let mut e: Event = tx.get(Table::Events, id.as_bytes())?.ok_or(Error::Inconsistent)?;
+    (e.omitted, e.omitted_why) = (Some(kind.into()), why.map(Into::into));
+    e.files.clear();
+    tx.put(Table::Events, id.as_bytes(), &e)?;
+    Ok(e)
 }
 
 /// `None`: the step id is not one of the bot's messenger.
@@ -154,7 +257,7 @@ pub(super) fn operation(b: &Bridge, r: &Redemption, cid: &str, hash: &str, step:
 }
 
 /// How many of the step's messages were kept, and how many it had.
-fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
+fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     let context = step.context.expose();
     let all = step.ops.iter().filter(|op| matches!(op, InboundOp::Message(_))).count();
     if step.ops.is_empty() { return Ok((0, 0)); }
@@ -199,27 +302,79 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
             p.save(tx)?;
             return Ok((all, all));
         }
+        if p.row.state == CustomerState::Blocked {
+            // the block may be lifted and the list older than that: a list begun after this decides
+            let mut kept = 0;
+            for m in messages {
+                let (n, bytes) = b.blocked.iter().filter(|w| w.customer == id)
+                    .fold((0, 0), |(n, bytes), w| (n + 1, bytes + text_len(&w.message.text)));
+                if n >= BLOCKED_ONE.0 || bytes + text_len(&m.text) > BLOCKED_ONE.1 {
+                    b.blocked_dropped += 1;
+                    continue;
+                }
+                if b.blocked.len() >= BLOCKED_MAX {
+                    b.blocked.remove(0);
+                    b.blocked_dropped += 1;
+                }
+                b.starts_seq += 1;
+                b.blocked.push(Wait { seq: b.starts_seq, customer: id.clone(), context: Private::new(context), message: m.clone() });
+                kept += 1;
+            }
+            return Ok((kept, all));
+        }
         if p.row.state != CustomerState::Ended { return Ok((0, all)); }
         last = p.row.generation;
     }
     let Some(InboundOp::Redeem { code, name, username }) = step.ops.last() else { return Ok((0, all)) };
-    let Some(raw) = decode::<32>(code.expose()) else { return Ok((0, all)) };
-    let hash = b::code_hash(&raw);
-    let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
-        return Ok((0, all));
+    if decode::<32>(code.expose()).is_none() { return Ok((0, all)); }
+    let start = Start {
+        seq: 0, customer: id, context: Private::new(context), code: code.clone(), name: name.clone(),
+        username: username.clone(), step: step.id.clone(), at, ms,
     };
-    let Some(gen) = last.checked_add(1) else { return Ok((0, all)) };
+    // one start a sender, the newest
+    b.starts.retain(|s| s.customer != start.customer);
+    if !pend(tx, b, &start, last)? {
+        // the invitation may be newer than the list: the start waits for a list fetched after it
+        if b.starts.len() >= STARTS_MAX {
+            b.starts.remove(0);
+            b.starts_dropped += 1;
+        }
+        b.starts_seq += 1;
+        b.starts.push(Start { seq: b.starts_seq, ..start });
+    }
+    Ok((0, all))
+}
+
+/// A start that waited, against the list of now: a pending person if an open invitation has its code.
+pub(super) fn judge(tx: &Tx, b: &Bridge, start: &Start) -> Result<()> {
+    if tx.get::<Pending>(Table::Pending, start.customer.as_bytes())?.is_some() { return Ok(()); }
+    let last = match tx.get::<Person>(Table::People, start.customer.as_bytes())? {
+        Some(p) if p.row.state == CustomerState::Ended => p.row.generation,
+        Some(_) => return Ok(()),
+        None => 0,
+    };
+    pend(tx, b, start, last).map(|_| ())
+}
+
+/// False if no open invitation of the list has the start's code.
+fn pend(tx: &Tx, b: &Bridge, start: &Start, last: u32) -> Result<bool> {
+    let Some(raw) = decode::<32>(start.code.expose()) else { return Ok(false) };
+    let hash = b::code_hash(&raw);
+    let Some(i) = b.row.invites.iter().find(|i| i.until > start.at && i.code.expose() == hash) else { return Ok(false) };
+    // nothing to wait for: the customer had every generation there is
+    let Some(gen) = last.checked_add(1) else { return Ok(true) };
+    let context = start.context.expose();
     let mut redemption = Redemption {
         bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
-        context: Private::new(context), code: code.clone(), gen,
+        context: Private::new(context), code: start.code.clone(), gen,
     };
-    redemption.op = operation(b, &redemption, &cid, &hash, &step.id).ok_or(ORDER)?;
-    let mut c = contact(b, &id, context, ms);
-    (c.name, c.username) = (name.clone(), username.clone());
-    tx.put(Table::Pending, id.as_bytes(), &Pending {
-        redemption, step: step.id.clone(), submitted: false, contact: c, messages: Vec::new(),
+    redemption.op = operation(b, &redemption, &b.context(context)?, &hash, &start.step).ok_or(ORDER)?;
+    let mut c = contact(b, &start.customer, context, start.ms);
+    (c.name, c.username) = (start.name.clone(), start.username.clone());
+    tx.put(Table::Pending, start.customer.as_bytes(), &Pending {
+        redemption, step: start.step.clone(), submitted: false, contact: c, messages: Vec::new(),
     })?;
-    Ok((0, all))
+    Ok(true)
 }
 
 /// The row as it would be kept; what it must not be is refused here, with or without a store.
@@ -247,7 +402,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = settle(b, old.as_ref(), row)?;
     let Some(mut p) = old else {
-        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0 });
+        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default() });
     };
     if row.generation < p.row.generation || (row.generation == p.row.generation && row.state == CustomerState::Active
         && matches!(p.row.state, CustomerState::Blocked | CustomerState::Ended))
@@ -256,6 +411,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     }
     if row.generation != p.row.generation || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
         p.dropped += p.waiting.len() as u64;
+        p.files.clear();
         for (id, _) in p.waiting.drain(..) {
             tx.remove(Table::Events, id.as_bytes())?;
         }
@@ -272,7 +428,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
 pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     Contact {
         bot: b.row.bot.clone(), customer: id.into(), context: Private::new(chat), at_ms,
-        reachable: true, name: Private::new(""), username: None,
+        reachable: true, name: Private::new(""), username: None, home: None,
     }
 }
 
@@ -307,7 +463,7 @@ impl Person {
                 ReplyTo::Ours(reference) => Target::Message { reference: reference.clone() },
                 ReplyTo::Theirs(event) => Target::Event { event: target(event) },
             }),
-            text: m.text.clone(), files: Vec::new(), omitted: m.omitted.clone(),
+            text: m.text.clone(), files: Vec::new(), omitted: m.omitted.clone(), omitted_why: None,
         };
         let id = e.id();
         if self.waiting.iter().any(|(old, _)| old == &id) { return Ok(()); }
@@ -320,6 +476,9 @@ impl Person {
             return Ok(());
         }
         tx.put(Table::Events, id.as_bytes(), &e)?;
+        if let (Some(file), Some(kind)) = (m.file.clone().filter(b::Carried::valid), m.omitted.clone()) {
+            self.files.insert(id.clone(), Held { file, kind, brought: false, tries: 0, was: None });
+        }
         self.waiting.push((id, bytes));
         Ok(())
     }

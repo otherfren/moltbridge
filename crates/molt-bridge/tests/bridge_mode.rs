@@ -12,8 +12,9 @@ use molt_bridge::bridge::{context_id, customer_id, Dao, DeliveryState};
 use molt_bridge::store::Private;
 use molt_bridge::testing::dao::{Call, FakeDao};
 use molt_bridge::testing::dao_http::FakeDaoServer;
-use molt_bridge::testing::telegram::{FakeTelegram, Person, BOT_ID, TOKEN};
+use molt_bridge::testing::telegram::{Break, FakeTelegram, Fault, Person, BOT_ID, TOKEN};
 use rustix::process::{kill_process, Pid, Signal};
+use serde_json::json;
 
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "mrk_0123456789abcdef_InventedSecretOfTheBotsOwnKey";
@@ -171,10 +172,213 @@ impl Bench {
 }
 
 #[tokio::test]
+async fn a_reply_that_waits_for_seats_is_ended_on_the_operators_word() {
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.message(&b.anna(), QUESTION);
+    until("event", || b.dao.heard(&customer()) == 1).await;
+    b.dao.seats(1, 2);
+    let id = b.dao.reply(&customer(), ANSWER, b.now.get() + 5000);
+    b.pass(600);
+    let line = format!("{id} for seats, 1 of 2");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains(&line) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // shown first, ended only on the second word
+    b.bad(&["settle", &id], 2, "0 of 1 parts sent - the rest waits. To end it: settle").await;
+    assert_eq!(b.state(&id).await, DeliveryState::Begun);
+    assert!(b.good(&["settle", &id, "--rest"]).await.contains("Ended."));
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Cancelled {
+        assert!(start.elapsed() < Duration::from_secs(60), "not ended:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!b.good(&["status"]).await.contains(&id));
+    b.bad(&["settle", &id, "--rest"], 2, "not possible").await;
+    assert!(b.telegram.sent().iter().all(|s| s.chat_id != ANNA));
+    // a reply the DAO keeps back for a hold is shown with its customer
+    b.dao.seats(2, 2);
+    b.dao.hold(&customer(), 3000);
+    let held = b.dao.reply(&customer(), ANSWER, b.now.get() + 5000);
+    b.pass(600);
+    let line = format!("waiting    {held} customer held, ");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains(&line) {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}\n{}", b.good(&["status"]).await, run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let log = run.stop().await;
+    assert!(!b.dao.broken(), "{log}");
+}
+
+#[tokio::test]
+async fn a_new_token_and_a_new_key_are_taken_for_this_bot_and_this_machine_only() {
+    const TOKEN_2: &str = "110201543:InventedSecondTokenOfTheSameBot";
+    const TOKEN_3: &str = "110201543:InventedThirdTokenOfTheSameBot";
+    const KEY_2: &str = "mrk_0123456789abcdef_InventedSecondSecretOfTheKey";
+    const KEY_3: &str = "mrk_fedcba9876543210_InventedSecretOfAnotherKey";
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let token = b.path("token").to_string_lossy().into_owned();
+    let key = b.path("api-key").to_string_lossy().into_owned();
+
+    // stopped: the token of another bot is not taken, the same bot's is
+    b.telegram.set_token(TOKEN_2, BOT_ID + 1);
+    b.write("token", TOKEN_2);
+    b.bad(&["new-token", "--token-file", &token], 2, "another bot").await;
+    b.bad(&["doctor"], 2, "").await;
+    b.telegram.set_token(TOKEN_2, BOT_ID);
+    assert!(b.good(&["new-token", "--token-file", &token]).await.contains("Bot token checked and stored."));
+    // stopped: a key the DAO does not know, one that names another machine, and the right one
+    b.write("api-key", KEY_2);
+    b.bad(&["new-key", "--api-key-file", &key], 2, "").await;
+    b.dao.rekey(KEY_2);
+    // the key names this machine, for another bot only
+    b.dao.bot("00000000000000bb", &(BOT_ID + 1).to_string(), SECRET, KEY_2, &pk);
+    b.dao.machine(BOT, KEY, &pk);
+    b.bad(&["new-key", "--api-key-file", &key], 2, "does not name this machine").await;
+    b.dao.machine(BOT, KEY_2, &"c".repeat(64));
+    b.bad(&["new-key", "--api-key-file", &key], 2, "does not name this machine").await;
+    b.dao.machine(BOT, KEY_2, &pk);
+    // another DAO at the door, with the same bot, machine and key
+    b.dao.set_rid(&"e".repeat(64));
+    b.bad(&["new-key", "--api-key-file", &key], 2, "Another DAO answers").await;
+    b.dao.set_rid(RID);
+    assert!(b.good(&["new-key", "--api-key-file", &key]).await.contains("API key checked and stored."));
+    let doctor = b.good(&["doctor"]).await;
+    assert!(doctor.contains("ok telegram") && doctor.contains("ok dao bot on"), "{doctor}");
+
+    // running: both again, and the customer's messages go on
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.message(&b.anna(), QUESTION);
+    until("event", || b.dao.heard(&customer()) == 1).await;
+    b.telegram.set_token(TOKEN_3, BOT_ID);
+    b.telegram.message(&b.anna(), "Second.");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains("telegram   failing for") {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    b.write("token", TOKEN_2);
+    b.bad(&["new-token", "--token-file", &token], 2, "token refused").await;
+    b.write("token", TOKEN_3);
+    assert!(b.good(&["new-token", "--token-file", &token]).await.contains("Bot token checked and stored."));
+    until("second event", || b.dao.heard(&customer()) == 2).await;
+    let start = Instant::now();
+    while b.good(&["status"]).await.contains("telegram   failing") {
+        assert!(start.elapsed() < Duration::from_secs(60), "still failing:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    b.dao.rekey(KEY_3);
+    b.telegram.message(&b.anna(), "Third.");
+    let start = Instant::now();
+    while !b.good(&["status"]).await.contains("API key refused") {
+        assert!(start.elapsed() < Duration::from_secs(60), "not shown:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    b.write("api-key", KEY_3);
+    assert!(b.good(&["new-key", "--api-key-file", &key]).await.contains("API key checked and stored."));
+    until("third event", || b.dao.heard(&customer()) == 3).await;
+    let start = Instant::now();
+    while b.good(&["status"]).await.contains("API key refused") {
+        assert!(start.elapsed() < Duration::from_secs(60), "still refused:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let log = run.stop().await;
+    assert!(!b.dao.broken(), "{log}");
+    for secret in [&TOKEN_2[10..], &TOKEN_3[10..], &KEY_2[21..], &KEY_3[21..]] {
+        assert!(!log.contains(secret), "{secret} in the log:\n{log}");
+    }
+}
+
+#[tokio::test]
+async fn files_go_both_ways_through_a_running_bridge() {
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let doctor = b.good(&["doctor"]).await;
+    assert!(doctor.contains("ok files from customers up to 64 KB - the DAO can raise it by vote, to customers up to 20 MB"), "{doctor}");
+
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.hold_file("InventedFileId", Some(b"turquoise bytes"));
+    let document = json!({"file_id": "InventedFileId", "file_name": "parcel.pdf", "mime_type": "application/pdf", "file_size": 15});
+    // the first download breaks off in the middle: its address, which holds the token, is shown nowhere
+    b.telegram.fault("download", Fault::After(Break::Cut));
+    let message = b.telegram.post(&b.anna(), json!({"caption": QUESTION, "document": document}));
+    until("download", || b.telegram.downloads().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let shown = format!("{}{}", b.good(&["status"]).await, b.good(&["status", "--json"]).await);
+    assert!(b.dao.files_of(&customer()).is_empty());
+    for secret in ["InventedFileId", "/file/bot", &TOKEN[..9], &TOKEN[10..]] {
+        assert!(!shown.contains(secret), "{secret} in status:\n{shown}");
+    }
+    b.pass(600);
+    until("file", || !b.dao.files_of(&customer()).is_empty()).await;
+    assert_eq!(b.dao.files_of(&customer()), [("parcel.pdf".to_owned(), b"turquoise bytes".to_vec())]);
+    assert_eq!(b.dao.told(&customer()), [(Some(QUESTION.to_owned()), None, 1)]);
+    // the customer exchanges the file by an edit: its word says a file is not shown, and none is brought
+    b.telegram.hold_file("InventedOtherId", Some(b"other bytes"));
+    let other = json!({"file_id": "InventedOtherId", "file_name": "other.pdf", "mime_type": "application/pdf", "file_size": 11});
+    b.telegram.edit(&b.anna(), message, json!({"caption": "Edited.", "document": other}));
+    until("edit", || b.dao.told(&customer()).len() == 2).await;
+    assert_eq!(b.dao.told(&customer())[1], (Some("Edited.".to_owned()), Some("document".to_owned()), 0));
+    assert_eq!(b.dao.files_of(&customer()).len(), 1);
+    assert_eq!(b.telegram.downloads().len(), 2);
+
+    let id = b.dao.reply_files(&customer(), ANSWER, &[("hall.txt", "text/plain", b"vermilion bytes")], b.now.get() + 5000);
+    b.pass(600);
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Done {
+        assert!(start.elapsed() < Duration::from_secs(60), "not done:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent: Vec<_> = b.telegram.sent().into_iter().filter(|s| s.chat_id == ANNA).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0].text.as_str(), &sent[0].file), (ANSWER, &None));
+    assert_eq!(sent[1].file, Some(("hall.txt".to_owned(), "text/plain".to_owned(), b"vermilion bytes".to_vec())));
+    let status = b.good(&["status"]).await;
+    assert!(status.contains("files      from customers up to 64 KB - the DAO can raise it by vote, to customers up to 20 MB"), "{status}");
+
+    let log = run.stop().await;
+    assert!(!b.dao.broken(), "{log}");
+    for secret in [QUESTION, ANSWER, "InventedSecret", "InventedFileId", "parcel", "hall.txt", &ANNA.to_string(), &TOKEN[10..], "/file/bot"] {
+        assert!(!log.contains(secret), "{secret} in the log:\n{log}");
+    }
+}
+
+#[tokio::test]
 async fn a_new_bridge_takes_a_customer_in_and_carries_a_reply_out() {
     let b = Bench::new().await;
     b.bad(&["setup", "--bridge", "--token-file", "/dev/null", "--api-key-file", "/dev/null"], 2, "Run identity first").await;
     let pk = b.good(&["identity"]).await.trim().to_owned();
+    // before the members voted the bot: nothing to wait for
+    let (token, key) = (b.path("token").to_string_lossy().into_owned(), b.path("api-key").to_string_lossy().into_owned());
+    b.bad(&["setup", "--bridge", "--token-file", &token, "--api-key-file", &key], 2, "The DAO names no bot for this key.").await;
     b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
     b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
     assert!(b.setup().await.contains("Bridge mode"));

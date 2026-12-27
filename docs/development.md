@@ -53,6 +53,10 @@ To run just one, use its exact name.
 cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --exact the_real_door_says_what_was_recorded
 ```
 
+For a run by hand or by script, the simulated Telegram is a program too: `cargo run --features testing --example
+fake_telegram -- --port N` prints its address for `telegram =` in the bridge's config, takes commands as JSON lines
+and prints what the bot sent. Its commands are at the top of `crates/molt-bridge/examples/fake_telegram.rs`.
+
 Leave `RECORD` unset to review differences first. `RECORD=1` replaces the recorded replies
 used by the regular suite.
 

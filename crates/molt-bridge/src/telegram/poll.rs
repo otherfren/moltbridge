@@ -49,6 +49,8 @@ pub enum Event {
     Failed { error: Error, pause: Duration },
     /// The batch did not move the offset.
     Stuck { unreadable: usize, pause: Duration },
+    /// Telegram answers again, with nothing new.
+    Back,
 }
 
 pub struct Poller {
@@ -127,13 +129,20 @@ impl Poller {
                         }
                         // a long poll that did not wait
                         None => {
+                            if failures > 0 { report(Event::Back); }
                             failures = 0;
                             self.pace.first.saturating_sub(start.elapsed())
                         }
                     }
                 }
             };
-            if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() {
+            let rest = async {
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    () = self.api.renewed() => {}
+                }
+            };
+            if unless(&mut stop, rest).await.is_none() {
                 return Ok(());
             }
         }
@@ -142,7 +151,11 @@ impl Poller {
     fn bridge_intake(&self, cursor: Cursor, updates: Vec<Update>) -> Result<IntakeResult, store::Error> {
         let reply = |u: &Update| matches!(&u.content, Content::Message(m) | Content::Edited(m) if m.reply_to_bot);
         let to_bot: Vec<_> = updates.iter().filter(|u| reply(u)).map(|u| u.id).collect();
-        let steps = inbound(&decide(updates), &to_bot, cursor.received_at).ok_or(store::Error::Illegal("step of two chats"))?;
+        let under: Vec<_> = updates.iter().filter_map(|u| match &u.content {
+            Content::Message(m) | Content::Edited(m) => Some((u.id, m.file.clone()?)),
+            _ => None,
+        }).collect();
+        let steps = inbound(&decide(updates), &to_bot, &under, cursor.received_at).ok_or(store::Error::Illegal("step of two chats"))?;
         let mark = Mark::Telegram { offset: cursor.offset, received_at: cursor.received_at };
         let (added, refused) = self.store.bridge_intake(mark, &steps)?;
         Ok(IntakeResult { added, refused, ..IntakeResult::default() })

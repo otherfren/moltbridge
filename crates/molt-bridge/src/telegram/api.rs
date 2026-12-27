@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 
+use super::multipart;
 use super::types::{Batch, User};
 use crate::json::{object, object_bytes};
 use crate::net::{self, Client, Limits, Outcome, Reply, Request};
@@ -17,12 +18,14 @@ const CONNECT: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(20);
 const SMALL_REPLY: usize = 1 << 20;
 const BATCH_REPLY: usize = 8 << 20;
+/// A file of 20 MB at a megabit a second.
+const FILE: Duration = Duration::from_secs(160);
 /// When Telegram says 429 without a time.
 const RETRY_DEFAULT: Duration = Duration::from_secs(5);
 
 /// What is told of Telegram's words: the rest could quote a message.
 const DESCRIPTIONS: &[&str] = &[
-    "chat not found", "message is too long", "message text is empty", "text must be encoded in UTF-8",
+    "file is too big", "chat not found", "message is too long", "message text is empty", "text must be encoded in UTF-8",
     "PEER_ID_INVALID",
 ];
 
@@ -59,6 +62,7 @@ pub enum Doubt {
 pub struct Api {
     http: Client,
     token: Mutex<Private>,
+    renewed: tokio::sync::Notify,
 }
 
 impl fmt::Debug for Api {
@@ -83,6 +87,29 @@ struct Parameters {
 }
 
 #[derive(Deserialize)]
+struct FileTold {
+    file_path: Option<Private>,
+}
+
+/// What came of asking for a customer's file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Download {
+    Bytes(Vec<u8>),
+    TooLarge,
+    /// Telegram has it no more, or names a place the bridge does not go to.
+    Gone,
+    /// Worth another try, after this long if Telegram said so.
+    Failed(Option<Duration>),
+}
+
+/// A place below Telegram's file root: plain names between single slashes, nothing that leads elsewhere.
+fn below(path: &str) -> bool {
+    let name = |s: &str| !s.is_empty() && s != "." && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    path.len() <= 512 && path.split('/').all(name)
+}
+
+#[derive(Deserialize)]
 struct SentMessage {
     message_id: i64,
 }
@@ -91,14 +118,20 @@ impl Api {
     /// `BadToken` for a token that would not fit into a path.
     pub fn new(http: Client, token: Private) -> Result<Api, Error> {
         fits(&token)?;
-        Ok(Api { http, token: Mutex::new(token) })
+        Ok(Api { http, token: Mutex::new(token), renewed: tokio::sync::Notify::new() })
     }
 
     /// Takes effect with the next call. The caller checks that it is the same bot's.
     pub fn set_token(&self, token: Private) -> Result<(), Error> {
         fits(&token)?;
         *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+        self.renewed.notify_one();
         Ok(())
+    }
+
+    /// Ends once a token was set since the last time this ended: a pause for a refused token need not be waited out.
+    pub async fn renewed(&self) {
+        self.renewed.notified().await;
     }
 
     /// See [`Client::last_reply`].
@@ -146,6 +179,56 @@ impl Api {
             Error::Rejected { status: 403, .. } => Error::Blocked,
             e => e,
         })
+    }
+
+    /// A file under `name`, without a caption. Returns the message id.
+    pub async fn send_document(&self, chat: TelegramId, name: &str, mime: &str, bytes: Vec<u8>, to: Option<i64>) -> Result<i64, Error> {
+        let mut fields = vec![("chat_id", chat.0.to_string())];
+        if let Some(id) = to {
+            fields.push(("reply_parameters", json!({"message_id": id, "allow_sending_without_reply": true}).to_string()));
+        }
+        let unsent = |kind| Error::NotSent(net::Error { host: String::new(), kind });
+        let boundary = multipart::boundary(&fields, &bytes).ok_or_else(|| unsent(net::Kind::Random))?;
+        let body = multipart::body(&boundary, &fields, "document", name, mime, bytes);
+        let path = format!("/bot{}/sendDocument", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose());
+        let request = Request::post_as(path, &format!("multipart/form-data; boundary={boundary}"), body);
+        let read = |raw: &RawValue| object::<SentMessage>(raw.get()).map(|m| m.message_id);
+        let sent = match self.http.exchange(&request, limits(FILE, SMALL_REPLY)).await {
+            Outcome::NotSent(e) => Err(Error::NotSent(e)),
+            Outcome::MaybeSent(e) => Err(Error::MaybeSent(Doubt::Net(e))),
+            Outcome::Reply(reply) => judge(&reply, read),
+        };
+        sent.map_err(|e| match e {
+            Error::Rejected { status: 403, .. } => Error::Blocked,
+            e => e,
+        })
+    }
+
+    /// A customer's file by Telegram's id of it, cut off at `max` bytes whatever Telegram said of its size.
+    /// It takes two calls: the second does not begin once `stopped` says so.
+    pub async fn download(&self, file_id: &str, max: u64, stopped: &dyn Fn() -> bool) -> Download {
+        let read = |raw: &RawValue| object::<FileTold>(raw.get());
+        let told = self.call("getFile", Some(json!({"file_id": file_id})), limits(Duration::ZERO, SMALL_REPLY), read).await;
+        let path = match told {
+            Ok(FileTold { file_path: Some(path) }) if below(path.expose()) => path,
+            Ok(_) => return Download::Gone,
+            Err(Error::Rejected { description: "file is too big", .. }) => return Download::TooLarge,
+            Err(Error::Rejected { .. } | Error::Blocked) => return Download::Gone,
+            Err(Error::RetryAfter(wait)) => return Download::Failed(Some(wait)),
+            Err(_) => return Download::Failed(None),
+        };
+        if stopped() { return Download::Failed(None); }
+        // the address holds the token: it is built here and shown nowhere
+        let path = format!("/file/bot{}/{}", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose(), path.expose());
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        match self.http.exchange(&Request::get(path).whole(max), limits(FILE, SMALL_REPLY)).await {
+            Outcome::Reply(reply) if reply.status == 200 => Download::Bytes(reply.body),
+            // a redirect is not followed
+            Outcome::Reply(reply) if matches!(reply.status, 300..=399 | 400 | 404 | 410) => Download::Gone,
+            Outcome::Reply(reply) => Download::Failed(reply.retry_after),
+            Outcome::MaybeSent(e) if e.kind == net::Kind::TooLarge => Download::TooLarge,
+            Outcome::NotSent(_) | Outcome::MaybeSent(_) => Download::Failed(None),
+        }
     }
 
     async fn call<T>(

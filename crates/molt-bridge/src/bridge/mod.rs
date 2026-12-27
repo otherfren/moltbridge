@@ -15,9 +15,9 @@ use zeroize::Zeroizing;
 use crate::store::hex;
 pub use dao::*;
 pub use http::{Api, PROTOCOL};
-pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id};
-pub use inbound::{Inbound, InboundOp, Incoming, Mark, ReplyTo};
-pub use records::{Contact, Event, File, Redemption, Report, Step, Target, KINDS};
+pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id, whole_part};
+pub use inbound::{Carried, Inbound, InboundOp, Incoming, Mark, ReplyTo};
+pub use records::{Contact, Event, File, Redemption, Report, Step, Target, KINDS, OTHER_KINDS, WHYS};
 
 pub struct MachineKey(SigningKey);
 
@@ -43,10 +43,19 @@ impl MachineKey {
 }
 
 pub trait Signed {
-    fn signed_bytes(&self, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str>;
+    /// By the rules `provider` has for its ids.
+    fn signed_as(&self, provider: &str, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str>;
+
+    fn signed_bytes(&self, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        self.signed_as("telegram", rid)
+    }
 
     fn sign(&self, rid: &str, key: &MachineKey) -> Result<String, &'static str> {
-        let bytes = self.signed_bytes(rid)?;
+        self.sign_as("telegram", rid, key)
+    }
+
+    fn sign_as(&self, provider: &str, rid: &str, key: &MachineKey) -> Result<String, &'static str> {
+        let bytes = self.signed_as(provider, rid)?;
         let signature = key.0.try_sign(&bytes).map_err(|_| "signing failed")?;
         Ok(hex(&signature.to_bytes()))
     }

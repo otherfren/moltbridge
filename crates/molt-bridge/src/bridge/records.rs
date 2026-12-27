@@ -28,6 +28,9 @@ pub struct Contact {
     pub reachable: bool,
     pub name: Private,
     pub username: Option<Private>,
+    /// The organisation the messenger proves; Telegram has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Private>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,6 +46,9 @@ pub struct Event {
     pub reply_to: Option<Target>,
     pub text: Option<Private>,
     pub omitted: Option<String>,
+    /// Of [`WHYS`], only beside `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_why: Option<String>,
     pub files: Vec<File>,
 }
 
@@ -94,20 +100,36 @@ fn header(rid: &str, bot: &str) -> bool {
     valid_hex(rid, 64) && valid_hex(bot, 16)
 }
 
-fn context(id: &str) -> bool {
-    id.len() <= 20 && id.parse::<i64>().is_ok_and(|n| n != 0 && n.to_string() == id)
+fn guid_pair(v: &str) -> bool {
+    let guid = |v: &str| v.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && v.split('-').all(|s| valid_hex(s, s.len()));
+    v.split_once('/').is_some_and(|(a, b)| guid(a) && guid(b))
+}
+
+fn address(v: &str) -> bool {
+    v.len() <= 254 && v.bytes().all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase())
+        && v.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'))
+}
+
+/// A chat id in its one spelling: another would be another context.
+fn context(provider: &str, id: &str) -> bool {
+    match provider {
+        "telegram" => id.len() <= 20 && id.parse::<i64>().is_ok_and(|n| n != 0 && n.to_string() == id),
+        "teams" => guid_pair(id),
+        "email" => address(id),
+        _ => false,
+    }
 }
 
 fn reference(s: &str) -> bool {
-    (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+    (1..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Signed for Redemption {
-    fn signed_bytes(&self, rid: &str) -> Bytes {
+    fn signed_as(&self, provider: &str, rid: &str) -> Bytes {
         let code = self.code.expose();
         let chat = self.context.expose();
         if !header(rid, &self.bot) || !valid_hex(&self.op, 64) || !valid_hex(&self.invite, 16)
-            || !valid_hex(code, 64) || !context(chat) || self.gen == 0
+            || !valid_hex(code, 64) || !context(provider, chat) || self.gen == 0
         {
             return Err("invalid redemption");
         }
@@ -118,12 +140,14 @@ impl Signed for Redemption {
 }
 
 impl Signed for Contact {
-    fn signed_bytes(&self, rid: &str) -> Bytes {
+    fn signed_as(&self, provider: &str, rid: &str) -> Bytes {
         let chat = self.context.expose();
         let name = self.name.expose();
         let username = self.username.as_ref().map(Private::expose);
-        if !header(rid, &self.bot) || !valid_hex(&self.customer, 16) || !context(chat)
-            || name.len() > 1024 || username.is_some_and(|s| !(1..=64).contains(&s.len()))
+        let home = self.home.as_ref().map(Private::expose);
+        if !header(rid, &self.bot) || !valid_hex(&self.customer, 16) || !context(provider, chat)
+            || name.len() > 1024 || username.is_some_and(|s| !(1..=320).contains(&s.len()))
+            || home.is_some_and(|s| !(1..=128).contains(&s.len()) || !s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()))
         {
             return Err("invalid contact");
         }
@@ -132,6 +156,10 @@ impl Signed for Contact {
         put(&mut out, [u8::from(self.reachable)]);
         put(&mut out, name);
         put(&mut out, username.unwrap_or_default());
+        if let Some(home) = home {
+            put(&mut out, "home");
+            put(&mut out, home);
+        }
         Ok(out)
     }
 }
@@ -145,31 +173,28 @@ impl Event {
         Ok(hex(&Sha256::digest(&self.signed_bytes(rid)?)))
     }
 
-    fn telegram_id(&self) -> bool {
-        let number = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == s);
-        let mut pieces = self.provider_event.split(':');
-        let (Some(kind), Some(id)) = (pieces.next(), pieces.next()) else { return false };
-        if !number(id) {
-            return false;
-        }
-        match kind {
-            "m" => pieces.next().is_none() && self.edits.is_none(),
-            "e" => {
-                pieces.next().is_some_and(number) && pieces.next().is_some_and(number)
-                    && pieces.next().is_none() && self.edits.as_ref().is_some_and(|first| {
-                        *first == event_id(&self.bot, &self.context_id, self.gen, &format!("m:{id}"))
-                    })
-            }
-            _ => false,
-        }
+    /// Whether the id is one of `provider`'s, and `edits` the first version of the message it names.
+    fn provider_id(&self, provider: &str) -> bool {
+        let small = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == s);
+        let number = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
+        let pieces: Vec<&str> = self.provider_event.split(':').collect();
+        let first = match (provider, pieces.as_slice()) {
+            ("telegram", ["m", id]) if small(id) => None,
+            ("telegram", ["e", id, date, update]) if small(id) && small(date) && small(update) => Some(id),
+            ("teams", ["m", id]) if number(id) => None,
+            ("teams", ["e", id, time]) if number(id) && number(time) => Some(id),
+            ("email", ["m", hash]) if valid_hex(hash, 64) => None,
+            _ => return false,
+        };
+        self.edits == first.map(|id| event_id(&self.bot, &self.context_id, self.gen, &format!("m:{id}")))
     }
 }
 
 impl Signed for Event {
-    fn signed_bytes(&self, rid: &str) -> Bytes {
+    fn signed_as(&self, provider: &str, rid: &str) -> Bytes {
         if !header(rid, &self.bot) || !valid_hex(&self.context_id, 64)
             || self.customer != customer_id(&self.bot, &self.context_id) || self.gen == 0
-            || !reference(&self.provider_event) || !self.telegram_id()
+            || !reference(&self.provider_event) || !self.provider_id(provider)
         {
             return Err("invalid event id");
         }
@@ -182,7 +207,10 @@ impl Signed for Event {
         let text = self.text.as_ref().map(Private::expose);
         let omitted = self.omitted.as_deref();
         if text.is_some_and(|s| !(1..=65_536).contains(&s.len()))
-            || omitted.is_some_and(|s| s != "other" && !KINDS.contains(&s))
+            || omitted.is_some_and(|s| !KINDS.contains(&s) && !OTHER_KINDS.contains(&s))
+            || (omitted == Some("deleted")
+                && (self.edits.is_none() || text.is_some() || !self.files.is_empty() || self.omitted_why.is_some()))
+            || self.omitted_why.as_deref().is_some_and(|why| omitted.is_none() || !WHYS.contains(&why))
             || self.files.len() > 8 || (text.is_none() && omitted.is_none() && self.files.is_empty())
         {
             return Err("invalid event content");
@@ -210,12 +238,16 @@ impl Signed for Event {
             put(&mut out, file.size.to_le_bytes());
             put(&mut out, &file.sha256);
         }
+        if let Some(why) = &self.omitted_why {
+            put(&mut out, "omitted_why");
+            put(&mut out, why);
+        }
         Ok(out)
     }
 }
 
 impl Signed for Report {
-    fn signed_bytes(&self, rid: &str) -> Bytes {
+    fn signed_as(&self, _: &str, rid: &str) -> Bytes {
         if !header(rid, &self.bot) || !valid_hex(&self.action, 64) {
             return Err("invalid report");
         }
@@ -272,3 +304,9 @@ pub const KINDS: &[&str] = &[
     "video_note", "voice", "widget", "checklist", "contact", "dice", "game", "poll", "location", "invoice", "giveaway",
     "giveaway_winners", "rich_message",
 ];
+
+/// The words no parser of Telegram's finds: a card of Teams, an edit that deletes, the rest.
+pub const OTHER_KINDS: &[&str] = &["card", "deleted", "other"];
+
+/// Why a bridge left a file out: over a limit, not at the messenger any more, not taken.
+pub const WHYS: &[&str] = &["too_large", "gone", "refused"];

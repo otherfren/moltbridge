@@ -16,7 +16,9 @@ use EventResult as E;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
-    Bots, Customers, Contact, Redeem, Events, Actions, Action, Report,
+    Bots, Customers, Contact, Redeem, Events, Actions, Action, Report, File, Upload,
+    /// Not counted among the calls; a fault can be set at it.
+    FilesMax,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +32,15 @@ pub struct Limits {
 type Known = BTreeSet<(String, Option<u32>)>;
 
 pub struct FakeDao(Mutex<State>);
+
+thread_local! {
+    static AT_LOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called at every look at a reply made on this thread, before the DAO answers; `None` ends it.
+pub fn at_look(then: Option<Box<dyn FnMut()>>) {
+    AT_LOOK.set(then);
+}
 
 #[derive(Default, Clone)]
 struct State {
@@ -49,6 +60,20 @@ struct State {
     faults: VecDeque<Error>,
     fault_at: Option<(Call, Error)>,
     budgets: Option<(u32, u32)>,
+    /// The most bytes of an upload; `None` is what a key has that nothing was voted for.
+    files_max: Option<u64>,
+    /// The customer who is blocked while the next file of a reply is on its way to the bridge.
+    block_at_file: Option<String>,
+    /// The machine named for every bot right after the DAO gave the next file.
+    machine_at_file: Option<String>,
+    /// A file is a tenth of a second on its way.
+    slow_file: bool,
+    /// Uploads by digest, and when they came.
+    uploads: BTreeMap<String, (Vec<u8>, u64)>,
+    /// Files of events taken: customer, name, bytes.
+    taken: Vec<(String, String, Vec<u8>)>,
+    /// Events taken: customer, text, the word for what was left out, and the count of files.
+    told: Vec<(String, Option<String>, Option<String>, usize)>,
     looked: Vec<String>,
     calls: Vec<Call>,
     broken: bool,
@@ -128,6 +153,11 @@ struct Reply {
     expired: bool,
     reports: Vec<Receipt>,
     answers: Vec<String>,
+    /// Name, mime and bytes.
+    files: Vec<(String, String, Vec<u8>)>,
+    /// Files the DAO no longer gives, and files it gives other bytes for, by their place.
+    gone: BTreeSet<usize>,
+    spoiled: BTreeSet<usize>,
 }
 
 fn code(code: &Private) -> Private {
@@ -185,6 +215,18 @@ impl FakeDao {
             account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(),
             paused: false, ended: false,
         });
+    }
+
+    /// The caller's key has another secret or is another key: the old one is refused, its bots are the new one's.
+    /// The door answers for another DAO from now on.
+    pub fn set_rid(&self, rid: &str) {
+        self.state().rid = rid.into();
+    }
+
+    pub fn rekey(&self, key: &str) {
+        let mut s = self.state();
+        let old = std::mem::replace(&mut s.key, key.into());
+        s.bots.values_mut().filter(|b| b.key == old).for_each(|b| b.key = key.into());
     }
 
     pub fn machine(&self, bot: &str, key: &str, pk: &str) {
@@ -353,9 +395,55 @@ impl FakeDao {
         assert_eq!(c.state, C::Active);
         let id = format!("{:064x}", u64::MAX - s.replies.len() as u64);
         let r = Reply { id: id.clone(), customer: customer.into(), gen: c.gen, text: Private::new(text),
-            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new(), answers: Vec::new() };
+            until: Some(until), out: s.gate + 600, expired: false, reports: Vec::new(), answers: Vec::new(), files: Vec::new(),
+            gone: BTreeSet::new(), spoiled: BTreeSet::new() };
         s.replies.push(r);
         id
+    }
+
+    /// A reply with files, with a text or alone (`text` empty).
+    pub fn reply_files(&self, customer: &str, text: &str, files: &[(&str, &str, &[u8])], until: u64) -> String {
+        let id = self.reply(customer, text, until);
+        let mut s = self.state();
+        let r = s.replies.iter_mut().find(|r| r.id == id).expect("made");
+        r.files = files.iter().map(|(name, mime, bytes)| (name.to_string(), mime.to_string(), bytes.to_vec())).collect();
+        id
+    }
+
+    /// The file at `place` of a reply is given no more (`gone`), or with other bytes than its digest names.
+    pub fn file_fault(&self, id: &str, place: usize, gone: bool) {
+        let mut s = self.state();
+        let r = s.replies.iter_mut().find(|r| r.id == id).expect("reply");
+        if gone { r.gone.insert(place) } else { r.spoiled.insert(place) };
+    }
+
+    /// `customer` is blocked right after the DAO gave the next file.
+    pub fn block_at_file(&self, customer: &str) {
+        self.state().block_at_file = Some(customer.into());
+    }
+
+    /// Another machine is named for every bot right after the DAO gave the next file.
+    pub fn machine_at_file(&self, pk: &str) {
+        self.state().machine_at_file = Some(pk.into());
+    }
+
+    pub fn slow_file(&self, on: bool) {
+        self.state().slow_file = on;
+    }
+
+    /// The most bytes of a file the key may bring.
+    pub fn set_files_max(&self, bytes: u64) {
+        self.state().files_max = Some(bytes);
+    }
+
+    /// The events taken from `customer`: text, the word for what was left out with its why, and the count of files.
+    pub fn told(&self, customer: &str) -> Vec<(Option<String>, Option<String>, usize)> {
+        self.state().told.iter().filter(|t| t.0 == customer).map(|t| (t.1.clone(), t.2.clone(), t.3)).collect()
+    }
+
+    /// The files of events taken from `customer`: name and bytes.
+    pub fn files_of(&self, customer: &str) -> Vec<(String, Vec<u8>)> {
+        self.state().taken.iter().filter(|t| t.0 == customer).map(|t| (t.1.clone(), t.2.clone())).collect()
     }
 
     /// The messenger's ids of the customer's messages a reply answers.
@@ -588,6 +676,7 @@ impl Dao for FakeDao {
     }
 
     async fn action(&self, id: &str) -> Result<ActionView, Error> {
+        AT_LOOK.with_borrow_mut(|then| if let Some(then) = then { then() });
         self.call(Call::Action, |s| {
             s.looked.push(id.into());
             let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;
@@ -607,11 +696,51 @@ impl Dao for FakeDao {
             if s.said_ended.contains(id) && !s.closed(&v) {
                 (v.state, v.stop, v.next) = (D::Uncertain, Some(Stop::Uncertain), None);
             }
-            if v.stop.is_none() {
+            if v.stop.is_none() && !r.text.expose().is_empty() {
                 v.text = Some(r.text.clone());
             }
             Ok(v)
         })
+    }
+
+    async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error> {
+        let slow = self.state().slow_file;
+        let file = self.call(Call::File, |s| {
+            let r = s.replies.iter().find(|r| r.id == action && r.visible(s.gate)).ok_or(No::NotFound)?;
+            let v = s.delivery(r, s.now);
+            s.own(&v.bot).map_err(|_| No::NotFound)?;
+            if let Some(stop) = s.stop(r, &v) { return Err(No::Stopped { stop }); }
+            let place = v.files.iter().position(|f| f.sha256 == sha256).filter(|i| !r.gone.contains(i)).ok_or(No::NotFound)?;
+            let mut bytes = r.files[place].2.clone();
+            if bytes.len() as u64 > max { return Err(No::TooLarge); }
+            if r.spoiled.contains(&place) { bytes.iter_mut().for_each(|b| *b ^= 1); }
+            if let Some(c) = s.block_at_file.take().and_then(|c| s.customers.get_mut(&c)) {
+                c.events.values_mut().for_each(|e| e.open = false);
+                (c.state, c.hold) = (C::Blocked, None);
+            }
+            if let Some(pk) = s.machine_at_file.take() {
+                s.bots.values_mut().for_each(|b| b.pk.clone_from(&pk));
+            }
+            Ok(bytes)
+        });
+        if slow { tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
+        file
+    }
+
+    async fn upload(&self, bytes: Vec<u8>) -> Result<(), Error> {
+        self.call(Call::Upload, |s| {
+            if bytes.is_empty() { return Err(malformed("empty")); }
+            if bytes.len() as u64 > s.files_max.unwrap_or(65_536).min(50_000_000) { return Err(No::TooLarge); }
+            if s.resting { return Err(No::Busy); }
+            let digest = hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            s.uploads.insert(digest, (bytes, s.now));
+            Ok(())
+        })
+    }
+
+    async fn files_max(&self) -> Result<u64, Error> {
+        if let Some((Call::FilesMax, e)) = self.state().fault_at.clone() { return Err(e); }
+        Ok(self.state().files_max.unwrap_or(65_536).min(50_000_000))
     }
 
     async fn report(&self, m: ByMachine<Report>) -> Result<ReportTold, Error> {
@@ -735,12 +864,16 @@ impl State {
             return E::Held { until };
         }
         let limits = c.limits;
-        if e.text.as_ref().is_some_and(|t| t.expose().len() > limits.bytes) {
+        let size = e.text.as_ref().map_or(0, |t| t.expose().len()) as u64 + e.files.iter().map(|f| f.size).sum::<u64>();
+        if size > limits.bytes as u64 {
             return E::TooLarge;
         }
-        if !e.files.is_empty() {
+        let now = self.now;
+        let here = |f: &File| self.uploads.get(&f.sha256).is_some_and(|(bytes, at)| f.holds(bytes) && now < at + 3600);
+        if !e.files.iter().all(here) {
             return E::FileMissing;
         }
+        let files: Vec<_> = e.files.iter().map(|f| (e.customer.clone(), f.name.expose().to_owned(), self.uploads[&f.sha256].0.clone())).collect();
         if let Some(x) = held {
             if !x.open {
                 return E::Conflict;
@@ -764,6 +897,9 @@ impl State {
         }
         c.context.get_or_insert_with(|| e.context_id.clone());
         c.events.insert(id, Intake { at: self.now, open: true, contents: BTreeSet::from([digest]) });
+        self.taken.extend(files);
+        let omitted = e.omitted.iter().chain(&e.omitted_why).cloned().reduce(|kind, why| format!("{kind}: {why}"));
+        self.told.push((e.customer.clone(), e.text.as_ref().map(|t| t.expose().to_owned()), omitted, e.files.len()));
         E::Stored
     }
 }
@@ -874,7 +1010,11 @@ impl State {
         };
         ActionView {
             action: r.id.clone(), customer: r.customer.clone(), bot: bot.clone(),
-            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, machine: Some(Some(self.bots[bot].pk.clone())), text: None, files: vec![], answers: r.answers.clone(),
+            gen: r.gen, state, until: r.until, stop: None, next, parts, results, contradicted, machine: Some(Some(self.bots[bot].pk.clone())), text: None, answers: r.answers.clone(),
+            files: r.files.iter().map(|(name, mime, bytes)| crate::bridge::File {
+                name: Private::new(name.as_str()), mime: Private::new(mime.as_str()), size: bytes.len() as u64,
+                sha256: crate::store::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            }).collect(),
             begun: r.reports.iter().find(|x| matches!(x.step, Step::Begun { .. }))
                 .map(|x| BegunBy { machine: x.pk.clone(), at: x.at }),
         }

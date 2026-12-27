@@ -41,6 +41,25 @@ fn age(secs: i64) -> String {
     }
 }
 
+/// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
+pub(super) fn files(from: Option<u64>) -> String {
+    use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
+    // rounded down, so that a file of the size shown fits
+    let size = |n: u64| match n {
+        0..1024 => format!("{n} bytes"),
+        1024..1_000_000 => format!("{} KB", n / 1024),
+        _ if n % 1_000_000 < 100_000 => format!("{} MB", n / 1_000_000),
+        _ => format!("{}.{} MB", n / 1_000_000, n % 1_000_000 / 100_000),
+    };
+    let from = match from {
+        None => "from customers not asked yet".into(),
+        Some(0) => "none from customers - the DAO takes none".into(),
+        Some(n) if n < FILE_IN_MAX => format!("from customers up to {} - the DAO can raise it by vote", size(n)),
+        Some(n) => format!("from customers up to {}", size(n)),
+    };
+    format!("{from}, to customers up to {}", size(FILE_OUT_MAX))
+}
+
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
@@ -126,12 +145,38 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
     rows.push(("mode", "bridge".into()));
     rows.push(("bot", format!("{} - {}", plain(&s["bot"]), plain(&s["state"]))));
+    if let Some(why) = s["machine"].as_str() {
+        rows.push(("machine", format!("{why} - nothing new is read or told here")));
+    }
+    if let Some(error) = s["telegram"]["error"].as_str() {
+        rows.push(("telegram", format!("failing for {} - {error}", age(s["telegram"]["failing"].as_i64().unwrap_or_default()))));
+    }
     rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
+    rows.push(("files", plain(&s["files"])));
     rows.push(("dropped", s["dropped"].to_string()));
+    let starts = (s["starts"]["waiting"].as_u64().unwrap_or(0), s["starts"]["dropped"].as_u64().unwrap_or(0));
+    if starts != (0, 0) {
+        rows.push(("starts", format!("{} waiting for the invitations, {} dropped unjudged", starts.0, starts.1)));
+    }
+    let blocked = (s["blocked"]["waiting"].as_u64().unwrap_or(0), s["blocked"]["dropped"].as_u64().unwrap_or(0));
+    if blocked != (0, 0) {
+        rows.push(("blocked", format!("{} messages waiting for the customers, {} dropped", blocked.0, blocked.1)));
+    }
     rows.push(("conflicts", s["conflicts"].to_string()));
     for r in list(&s["seats"]) {
         rows.push(("waiting", format!("{} for seats, {} of {}", plain(&r["reply"]), r["have"], r["need"])));
+    }
+    for r in list(&s["held"]) {
+        let why = match (r["why"].as_str(), r["seconds"].as_i64()) {
+            (Some("held"), Some(s)) => format!("customer held, {} left", age(s)),
+            _ => "bot paused".into(),
+        };
+        rows.push(("waiting", format!("{} {why} - customer {}", plain(&r["reply"]), plain(&r["customer"]))));
+    }
+    for r in list(&s["resting"]) {
+        let left = age(r["seconds"].as_i64().unwrap_or_default());
+        rows.push(("customer", format!("{} over the DAO's limit, messages wait {left}", plain(&r["customer"]))));
     }
     for r in list(&s["uncertain"]) {
         rows.push(("uncertain", format!("{} part {}", plain(&r["reply"]), r["part"])));
@@ -260,6 +305,43 @@ mod tests {
         assert!(!show("ok").contains("index"));
         assert!(!show("rebuild").contains("index"));
         assert!(show("mismatch").ends_with("The index does not match the messages. Restoring this backup repairs it."));
+    }
+
+    #[test]
+    fn the_bridge_says_what_keeps_it_from_its_work() {
+        let quiet = json!({"mode": "bridge", "up": 5, "bot": "00000000000000aa", "state": "on", "waiting": {}});
+        let text = bridge_status(&quiet);
+        for row in ["machine", "telegram", "waiting", "customer "] {
+            assert!(!text.lines().any(|l| l.starts_with(row)), "{text}");
+        }
+        let mut s = quiet;
+        s["machine"] = json!("another machine is named");
+        s["telegram"] = json!({"failing": 720, "error": "telegram: token refused"});
+        s["held"] = json!([
+            {"reply": "r1", "customer": "c1", "why": "held", "seconds": 840},
+            {"reply": "r2", "customer": "c2", "why": "paused", "seconds": null},
+        ]);
+        s["resting"] = json!([{"customer": "c3", "seconds": 40}]);
+        let text = bridge_status(&s);
+        for line in [
+            "machine    another machine is named - nothing new is read or told here",
+            "telegram   failing for 12 min - telegram: token refused",
+            "waiting    r1 customer held, 14 min left - customer c1",
+            "waiting    r2 bot paused - customer c2",
+            "customer   c3 over the DAO's limit, messages wait 40 s",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_size_is_never_shown_larger_than_it_is() {
+        let from = |n| files(Some(n));
+        assert!(from(65_536).starts_with("from customers up to 64 KB - the DAO"));
+        assert!(from(100).starts_with("from customers up to 100 bytes - "));
+        assert!(from(1_999_999).starts_with("from customers up to 1.9 MB - "));
+        assert!(from(4_000_000).starts_with("from customers up to 4 MB - "));
+        assert!(from(5_000_000).ends_with("from customers up to 5 MB, to customers up to 20 MB"));
     }
 
     #[test]
