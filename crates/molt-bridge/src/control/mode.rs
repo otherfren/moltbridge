@@ -29,7 +29,7 @@ pub(super) trait Runs: Connector + Send + Sync + Sized + 'static {
     /// The account the credential is for, compared with the voted one before anything is read or sent.
     async fn account(&self) -> Result<String, Away>;
     /// Reads what customers write, until `stop`. For a messenger that only sends the check of the account is all.
-    async fn intake(m: &Machine<Self>, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    async fn intake(m: &Arc<Machine<Self>>, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
         m.known(&mut stop).await.map(|_| ())
     }
     /// Whether `new` is a credential of `account`.
@@ -37,6 +37,10 @@ pub(super) trait Runs: Connector + Send + Sync + Sized + 'static {
     fn set_credential(&self, new: Private) -> Done<()>;
     /// Since when nothing gets through on the way out, and why.
     fn trouble(&self) -> Option<(Duration, String)> {
+        None
+    }
+    /// Calls from outside that were refused, by reason, where the messenger calls the bridge.
+    fn refused_calls(&self) -> Option<Value> {
         None
     }
 }
@@ -69,7 +73,7 @@ impl Runs for telegram::Api {
         })
     }
 
-    async fn intake(m: &Machine<Self>, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+    async fn intake(m: &Arc<Machine<Self>>, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
         m.updates(stop, telegram::Pace::default()).await
     }
 
@@ -113,6 +117,10 @@ pub(super) async fn start(config: Config, store: Store, marker: Marker, signals:
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
         // built, but not offered: the setup is missing
         "email" if cfg!(feature = "testing") => serve(Arc::new(on_email(config, store)?), marker, signals).await,
+        "teams" => {
+            let bot = super::teams::Bot::new(&config, store.clone()).await?;
+            serve(Arc::new(machine(config, store, bot)?), marker, signals).await
+        }
         _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
     }
 }
@@ -202,8 +210,16 @@ impl Machine<telegram::Api> {
 }
 
 impl<M: Runs> Machine<M> {
+    pub(super) fn messenger(&self) -> &M {
+        &self.messenger
+    }
+
+    pub(super) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     /// Nothing is read or sent before the messenger has said that the credential is this bot's. False: told to stop.
-    async fn known(&self, stop: &mut watch::Receiver<bool>) -> Result<bool, store::Error> {
+    pub(super) async fn known(&self, stop: &mut watch::Receiver<bool>) -> Result<bool, store::Error> {
         let account = self.store.bridge()?.row.account;
         let mut pause = Duration::from_secs(1);
         loop {
@@ -229,12 +245,12 @@ impl<M: Runs> Machine<M> {
     }
 
     /// While it is paused nothing is read; what is owed to the DAO and its replies go on.
-    fn storage(&self) -> storage::Storage {
+    pub(super) fn storage(&self) -> storage::Storage {
         storage::watched(&self.config, self.store.payload(), self.disk, &self.storage_state)
     }
 
     /// Reading the messenger failed with `error`, or works again.
-    fn read(&self, error: Option<String>) {
+    pub(super) fn read(&self, error: Option<String>) {
         let mut reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let since = reading.as_ref().map_or_else(Instant::now, |(since, _)| *since);
         *reading = error.map(|error| (since, error));
@@ -429,7 +445,10 @@ impl<M: Runs> Machine<M> {
             "state": log::word(b.row.state),
             "dao": halted,
             "machine": seen.unnamed,
-            "telegram": reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
+            (if b.row.provider == "teams" { "microsoft" } else { "telegram" }):
+                reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
+            "trial": (b.row.provider == "teams").then_some(super::teams::UNTRIED),
+            "refused_calls": self.messenger.refused_calls(),
             "held": seen.held.iter().map(|(reply, (customer, why, until))| {
                 json!({"reply": reply, "customer": customer, "why": why, "seconds": until.map(left)})
             }).collect::<Vec<_>>(),
@@ -452,7 +471,11 @@ impl<M: Runs> Machine<M> {
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
             "storage": self.storage(),
-            "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
+            "files": match b.row.provider.as_str() {
+                "teams" => super::show::NO_FILES.into(),
+                _ if b.whole() => super::show::files_together(),
+                _ => super::show::files(self.store.files_max()),
+            },
             "later": self.store.deliveries()?.iter().filter(|d| d.next.is_some() && crate::flow::bridge::resting(d, now())).map(|d| {
                 json!({"reply": d.action, "seconds": left(d.later), "tries": d.tries})
             }).collect::<Vec<_>>(),
@@ -500,7 +523,11 @@ pub(super) async fn password_checked(config: &Config, password: &Private) -> Don
 }
 
 fn renewed(provider: &str) -> &'static str {
-    if provider == "email" { "Password checked and stored." } else { "Bot token checked and stored." }
+    match provider {
+        "email" => "Password checked and stored.",
+        "teams" => "Client secret checked and stored. Put its last day into the config, secret_ends.",
+        _ => "Bot token checked and stored.",
+    }
 }
 
 /// A key is taken only when the same DAO, asked with it, names this machine for this bot.
@@ -524,10 +551,10 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
     run::unless_ended(async {
         match request {
             Request::NewToken { token } => {
-                if b.row.provider == "email" {
-                    password_checked(config, token).await?;
-                } else {
-                    token_checked(config, &b.row.account, token).await?;
+                match b.row.provider.as_str() {
+                    "email" => password_checked(config, token).await?,
+                    "teams" => super::teams::secret_checked(config, &b.row.account, token).await?,
+                    _ => token_checked(config, &b.row.account, token).await?,
                 }
                 store.renew_credential(token)?;
                 Ok(json!({"ok": true, "done": renewed(&b.row.provider)}))
@@ -555,8 +582,8 @@ pub(super) fn first_identity(config: &Config) -> Done<Value> {
     Ok(json!({"ok": true, "machine_key": store.ensure_machine_key()?.public()}))
 }
 
-fn named(bots: Vec<bridge::BotRow>, account: &str, machine: &str) -> Done<bridge::BotRow> {
-    let row = bots.into_iter().find(|b| b.provider == "telegram" && b.account == account && b.pk == machine);
+fn named(bots: Vec<bridge::BotRow>, provider: &str, account: &str, machine: &str) -> Done<bridge::BotRow> {
+    let row = bots.into_iter().find(|b| b.provider == provider && b.account == account && b.pk == machine);
     let row = row.ok_or_else(|| Fail::operator("The DAO does not name this machine for the bot."))?;
     if row.state != BotState::On { return Err(Fail::operator("The bot is not on at the DAO.")); }
     Ok(row)
@@ -567,7 +594,7 @@ pub(super) async fn asked(
     dao: &impl bridge::Dao, account: &str, machine: &str,
 ) -> Done<(String, bridge::BotRow, Vec<bridge::CustomerRow>)> {
     let bots = dao.bots().await.map_err(refused)?;
-    let row = named(bots.bots, account, machine)?;
+    let row = named(bots.bots, "telegram", account, machine)?;
     let (mut rows, mut after) = (Vec::new(), String::new());
     loop {
         let page = dao.customers(&row.bot, &after).await.map_err(refused)?;
@@ -608,19 +635,28 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     if store.is_bridge() || store.bot()?.is_some() { return Err(Fail::operator("Already set up.")); }
     marker.check_unclaimed(Some(&store))?;
     let machine = store.machine_key()?.ok_or_else(|| Fail::operator("Run identity first."))?.public();
-    let token = super::secret::read("Bot token", token_file)?;
+    if config.teams.is_some() { super::teams::section(config)?; }
+    if config.email.is_some() { return Err(Fail::operator("This version cannot run a bot for email.")); }
+    let token = super::secret::read(config.credential(), token_file)?;
     let key = super::secret::read("API key", key_file)?;
     if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
-    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
-    let telegram = telegram.map_err(|e| Fail::new(e.to_string()))?;
     let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
     let (name, bots) = run::unless_ended(async {
-        let (id, name) = super::check::bot(&telegram).await?;
+        let (provider, account, name) = if let Some(t) = &config.teams {
+            let account = t.own.account();
+            super::teams::secret_checked(config, &account, &token).await?;
+            ("teams", account, "Client secret".to_owned())
+        } else {
+            let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
+            let telegram = telegram.map_err(|e| Fail::new(e.to_string()))?;
+            let (id, name) = super::check::bot(&telegram).await?;
+            ("telegram", id.to_string(), format!("Bot @{name}"))
+        };
         if !dao.speaks().await.map_err(refused)? {
             return Err(Fail::operator("This node does not know the bridge mode."));
         }
         let bots = dao.bots().await.map_err(refused)?;
-        let row = named(bots.bots, &id.to_string(), &machine)?;
+        let row = named(bots.bots, provider, &account, &machine)?;
         Ok((name, (bots.rid, row)))
     })??;
     let claim = marker.lock()?;
@@ -628,7 +664,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     store.found_bridge(&bots.0, bots.1, crate::store::mode::Access { key, credential: token })?;
     marker.start(&store)?;
     drop(claim);
-    Ok(json!({"ok": true, "done": format!("Bot @{name} and API key checked and stored. Bridge mode.")}))
+    Ok(json!({"ok": true, "done": format!("{name} and API key checked and stored. Bridge mode.")}))
 }
 
 /// The bot's key at the DAO is a key of its own: the one of the API key mode cannot be it.
@@ -831,7 +867,7 @@ mod tests {
         let id = dao.reply(&anna, "On its way.", now() + 50_000);
         dao.advance(600);
 
-        let m = machine(config, Arc::new(store), Silent::default()).unwrap_or_else(|e| panic!("{}", e.text));
+        let m = Arc::new(machine(config, Arc::new(store), Silent::default()).unwrap_or_else(|e| panic!("{}", e.text)));
         let (stop, stopped) = watch::channel(false);
         let test = async {
             for _ in 0..3000 {

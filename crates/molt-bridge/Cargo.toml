@@ -19,6 +19,8 @@ clap = { version = "4.6", default-features = false, features = ["derive", "error
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 # lettre brings it too, but encodes a subject word by word and so loses blanks
 email-encoding = { version = "0.4.4", default-features = false }
+# as `pgp` has it
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.2"
 hkdf = "0.12.4"
 hmac = "0.12.1"
@@ -34,6 +36,7 @@ lettre = { version = "0.11.26", default-features = false, features = ["builder",
 pgp = { version = "=0.23.1", default-features = false }
 # the traits by which `pgp` is given its randomness
 rand_core = { version = "0.10.1", default-features = false }
+rawzip = "0.5.3"
 redb = "5.0.1"
 # the key of the fake Microsoft; the bridge itself only checks signatures, through `jsonwebtoken`
 rsa = { version = "0.10.0", default-features = false, features = ["encoding"], optional = true }

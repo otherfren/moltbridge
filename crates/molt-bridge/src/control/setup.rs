@@ -13,6 +13,7 @@ use crate::{consulate, telegram};
 
 /// Creates nothing before both secrets are checked. Again on an existing store it renews them.
 pub(super) fn setup(config: &Config, token_file: Option<&Path>, key_file: Option<&Path>) -> Done<Value> {
+    if config.teams.is_some() { return Err(Fail::operator("A Teams bot runs in the bridge mode only: setup --bridge.")); }
     let existing = run::open(config)?;
     let marker = Marker::new(&config.marker_file)?;
     if let Some(store) = &existing {

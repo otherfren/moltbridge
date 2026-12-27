@@ -162,6 +162,9 @@ fn storage(s: &Value) -> String {
     text
 }
 
+/// Of a messenger that carries text alone so far.
+pub(super) const NO_FILES: &str = "text only";
+
 fn bridge_status(s: &Value) -> String {
     let mut rows: Vec<(&str, String)> = Vec::new();
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
@@ -170,8 +173,15 @@ fn bridge_status(s: &Value) -> String {
     if let Some(why) = s["machine"].as_str() {
         rows.push(("machine", format!("{why} - nothing new is read or told here")));
     }
-    if let Some(error) = s["telegram"]["error"].as_str() {
-        rows.push(("telegram", format!("failing for {} - {error}", age(s["telegram"]["failing"].as_i64().unwrap_or_default()))));
+    for messenger in ["telegram", "microsoft"] {
+        if let Some(error) = s[messenger]["error"].as_str() {
+            rows.push((messenger, format!("failing for {} - {error}", age(s[messenger]["failing"].as_i64().unwrap_or_default()))));
+        }
+    }
+    if let Some(why) = s["trial"].as_str() { rows.push(("trial", why.into())); }
+    let refused = &s["refused_calls"];
+    if ["token", "tenant", "guest"].iter().any(|why| refused[why].as_u64().is_some_and(|n| n > 0)) {
+        rows.push(("refused", format!("calls: token {}, tenant {}, guest {}", refused["token"], refused["tenant"], refused["guest"])));
     }
     if let Some(why) = s["sending"]["waits"].as_str() {
         rows.push(("sending", format!("nothing leaves - {why}")));

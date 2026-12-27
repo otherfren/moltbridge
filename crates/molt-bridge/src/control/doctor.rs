@@ -15,6 +15,10 @@ const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram",
 /// The same of a bot that sends mail.
 const MAIL: &[&str] = &["config", "paths", "permissions", "store", "mail server", "dao", "files"];
 
+const TEAMS: &[&str] = &[
+    "config", "paths", "permissions", "store", "trial", "microsoft", "secret", "public address", "guests", "dao", "files",
+];
+
 struct Report {
     names: &'static [&'static str],
     code: u8,
@@ -107,7 +111,7 @@ impl Report {
             if matches!(request, Request::SwitchCheck { .. }) { return Err(Fail::operator("already switched")); }
             self.names = BRIDGE;
             let standing = marker.compare(state.lineage)?;
-            return self.bridge(config, b, standing, matches!(request, Request::Doctor { offline: true })).await;
+            return self.bridge(config, b, standing, matches!(request, Request::Doctor { offline: true }), false).await;
         }
         let (Some(bot), Some(key)) = (state.bot, state.key) else { return Err(run::unfinished()) };
         match marker.compare(state.lineage)? {
@@ -195,8 +199,8 @@ impl Report {
         Ok(())
     }
 
-    /// The checks of a store in the bridge mode.
-    async fn bridge(&mut self, config: &Config, b: crate::store::mode::Bridge, standing: Standing, offline: bool) -> Done<()> {
+    /// The checks of a store in the bridge mode. `up`: asked by the bridge that runs.
+    async fn bridge(&mut self, config: &Config, b: crate::store::mode::Bridge, standing: Standing, offline: bool, up: bool) -> Done<()> {
         use crate::bridge::{self, BotState, BridgeRefusal as No, Dao, Error as CallError};
 
         match standing {
@@ -204,15 +208,23 @@ impl Report {
             Standing::New => return Err(run::unfinished()),
             Standing::Old => return Err(run::restored()),
         }
-        if b.row.provider == "email" { self.names = &MAIL[MAIL.len() - self.names.len()..]; }
+        // the three before `store` are the same in all
+        let from = BRIDGE.len() - self.names.len();
+        match b.row.provider.as_str() {
+            "email" => self.names = &MAIL[from..],
+            "teams" => self.names = &TEAMS[from..],
+            _ => {}
+        }
         self.add("store", "ok", "setup complete, marker current, bridge mode");
         if offline {
             self.skip("offline");
             return Ok(());
         }
         let access = b.access();
-        // a mailbox's password goes to its own server and nowhere else
-        if b.row.provider == "email" {
+        // a secret goes to its own messenger and nowhere else
+        if b.row.provider == "teams" {
+            self.teams(config, &access.credential, up).await?;
+        } else if b.row.provider == "email" {
             match super::mode::password_checked(config, &access.credential).await {
                 Ok(()) => self.add("mail server", "ok", "login taken"),
                 Err(e) => self.failed("mail server", e),
@@ -253,6 +265,10 @@ impl Report {
             self.skip("check dao");
             return Ok(());
         }
+        if b.row.provider == "teams" {
+            self.add("files", "ok", super::show::NO_FILES);
+            return Ok(());
+        }
         if !b.reads() {
             // no customer's file is ever read, so the DAO's limit for them says nothing
             self.add("files", "ok", &super::show::files_together());
@@ -262,6 +278,29 @@ impl Report {
             Ok(max) => self.add("files", "ok", &super::show::files(Some(max.min(bridge::FILE_IN_MAX)))),
             Err(e) => self.failed("files", Fail::new(e.to_string())),
         }
+        Ok(())
+    }
+
+    async fn teams(&mut self, config: &Config, secret: &crate::store::Private, up: bool) -> Done<()> {
+        use super::teams;
+        let t = teams::section(config)?;
+        self.add("trial", "ok", teams::UNTRIED);
+        match teams::hosts(config, secret).await {
+            Ok(()) => self.add("microsoft", "ok", "secret taken, all hosts answer"),
+            Err(e) => self.failed("microsoft", e),
+        }
+        match teams::end(t, crate::store::unix_now()) {
+            Ok(detail) => self.add("secret", "ok", &detail),
+            Err(e) => self.failed("secret", e),
+        }
+        if !up {
+            self.add("public address", "skipped", "start the bridge first");
+        } else if let Err(e) = teams::probe(config).await {
+            self.failed("public address", e);
+        } else {
+            self.add("public address", "ok", "reaches the bridge, and nothing else passes");
+        }
+        self.add("guests", "skipped", "look yourself: the app is only for \"Specific users or groups\"");
         Ok(())
     }
 
@@ -413,7 +452,7 @@ pub(super) async fn bridge_running(config: &Config, store: &Store, offline: bool
     let mut report = Report { names: &BRIDGE[3..], code: 0, checks: Vec::new() };
     let result = async {
         let standing = Marker::new(&config.marker_file)?.standing(store)?;
-        report.bridge(config, store.bridge()?, standing, offline).await
+        report.bridge(config, store.bridge()?, standing, offline, true).await
     }.await;
     if let Err(e) = result {
         report.stop(e);

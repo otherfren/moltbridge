@@ -95,6 +95,8 @@ Enable automatic takeover for a bot only after demonstrating when the former bri
 | Discord | Distinguish server, channel and thread, show missing permissions |
 | Email over IMAP/SMTP | Repeated fetch without duplicate requests, preserve reply references, handle uncertain SMTP acceptance |
 
+**Teams runs only as a trial**, with `trial = true`: it was never tried with Microsoft. Left: [the plan](01_teams.md).
+
 **Email is not offered yet.** The sending side, voted replies as signed mail, is in the program, but a released bridge refuses
 to start for an email bot. Left: the setup, the guide, and a run against a real mail server and a real node.
 

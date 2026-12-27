@@ -141,6 +141,8 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
     },
+    /// Teams: write the app package for the administrator
+    TeamsPackage(super::package::Package),
     /// For whoever holds the main key of a mailbox, on their own machine
     #[command(subcommand)]
     Pgp(super::pgp::Pgp),
@@ -321,10 +323,14 @@ fn act(cli: Cli) -> Done<String> {
             return Err(Fail::operator("Choose a new file outside the data directory, separate from the marker."));
         }
     }
-    let credential = if config.email.is_some() { "Mailbox password" } else { "Bot token" };
+    if let Command::TeamsPackage(p) = &cli.command {
+        let t = config.teams.as_ref().ok_or_else(|| Fail::operator("config: the section [teams] is missing"))?;
+        let done = super::package::write(p, t)?;
+        return Ok(if cli.json { show::json(&serde_json::json!({"ok": true, "done": done})) } else { done });
+    }
     let mut target = None;
     let request = match cli.command {
-        Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } | Command::Pgp(_) => unreachable!(),
+        Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } | Command::Pgp(_) | Command::TeamsPackage(_) => unreachable!(),
         Command::Switch { check: false, api_key_file } => {
             let done = super::mode::switch(&config, api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck { key: None }, &done) });
@@ -376,7 +382,7 @@ fn act(cli: Cli) -> Done<String> {
         Command::Decide { message, keys, what } => Request::Decide { message, keys, again: what == Decision::Again },
         Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
         Command::NewToken { token_file } => {
-            Request::NewToken { token: secret::read(credential, token_file.as_deref())? }
+            Request::NewToken { token: secret::read(config.credential(), token_file.as_deref())? }
         }
     };
     let reply = match request {

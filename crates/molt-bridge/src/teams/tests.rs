@@ -412,7 +412,7 @@ async fn the_example_for_caddy_passes_genuine_calls_and_nothing_else() {
     let changed = example
         .replacen("\n{\n", &format!("\n{{\n\tadmin off\n\tskip_install_trust\n\tauto_https disable_redirects\n\tstorage file_system {}\n", dir.path().join("store").display()), 1)
         .replace("bot.example.org {", &format!("https://localhost:{port} {{\n\tbind 127.0.0.1\n\ttls internal"))
-        .replace("127.0.0.1:3978", &w.at.to_string());
+        .replace("unix//run/molt-bridge/teams.sock", &w.at.to_string());
     assert!(changed.contains("tls internal") && changed.contains(&w.at.to_string()) && changed.contains("admin off"));
     let config = dir.path().join("Caddyfile");
     std::fs::write(&config, changed).expect("config");

@@ -13,6 +13,8 @@ use crate::net::{Client, Limits, Outcome, Reply, Request};
 use crate::store::Private;
 
 const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(45), reply: 256 << 10 };
+/// A message on its way ends well before the 40 s a stop may take.
+const POST: Limits = Limits { connect: Duration::from_secs(10), total: Duration::from_secs(30), reply: 64 << 10 };
 /// A token is not used in the last minutes of its life.
 const SPARE: Duration = Duration::from_secs(300);
 
@@ -24,6 +26,16 @@ pub enum Fault {
     Status(u16, Option<Duration>),
     /// No whole answer.
     Net,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Secret => f.write_str("client secret refused"),
+            Fault::Status(status, _) => write!(f, "HTTP {status}"),
+            Fault::Net => f.write_str("no answer"),
+        }
+    }
 }
 
 /// What became of one message.
@@ -57,6 +69,11 @@ impl Api {
     /// `login` and `service` lead to Microsoft's two hosts.
     pub fn new(own: Own, secret: Private, login: Client, service: Client) -> Api {
         Api { own, login, service, secret: Mutex::new(secret), held: Mutex::default() }
+    }
+
+    /// Whether Microsoft gives a token for the secret.
+    pub async fn check(&self) -> Result<(), Fault> {
+        self.token().await.map(|_| ())
     }
 
     pub fn renew_secret(&self, secret: Private) {
@@ -126,7 +143,7 @@ impl Api {
                     Err(fault) => return Posted::Not(fault),
                 },
             };
-            match self.service.exchange(&Request::post(path.as_str(), json).bearer(token.expose()), LIMITS).await {
+            match self.service.exchange(&Request::post(path.as_str(), json).bearer(token.expose()), POST).await {
                 Outcome::Reply(r) if r.status == 401 => {
                     self.forget(&token);
                     if last { return Posted::Not(Fault::Status(401, None)); }

@@ -59,6 +59,11 @@ fn file(path: &Path) -> Option<(u64, u64)> {
 impl Socket {
     /// Replaces a socket nobody listens on, and nothing else.
     pub async fn bind(path: &Path) -> Done<Socket> {
+        Socket::bind_for(path, 0o600).await
+    }
+
+    /// For others than the owner by its mode; the folder has to let them in as well.
+    pub async fn bind_for(path: &Path, mode: u32) -> Done<Socket> {
         let failed = |e: io::Error| Fail::io(format!("socket {}", path.display()), e);
         let in_use = || Fail::new(format!("socket {}: in use", path.display()));
         let lock = lock("socket", path)?;
@@ -81,8 +86,12 @@ impl Socket {
         // the umask of the process keeps others out until the mode is set
         let listener = UnixListener::bind(path).map_err(failed)?;
         let socket = Socket { listener, path: path.to_owned(), file: file(path), _lock: lock };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(failed)?;
         Ok(socket)
+    }
+
+    pub fn listener(&self) -> &UnixListener {
+        &self.listener
     }
 
     /// Listens for `owner` and root.

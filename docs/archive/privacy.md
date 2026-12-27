@@ -19,6 +19,17 @@ code, name, username, chat id and up to 10 messages or 64 KiB, until they decide
 replaced keeps what it has, waiting `/start`s and blocked customers' messages included, until you
 delete its data folder and its backups.
 
+## Teams
+
+- Microsoft and your Teams administrators can read and export all messages, both ways, and keep them by your company's
+  rules. The bridge can delete none of them.
+- The bridge also keeps, encrypted, the id of the chat and Microsoft's address for it, until the members end the customer.
+- When somebody sends a good code, the bridge asks Microsoft for name, mail address and sign-in name, to keep guests out. A
+  guest leaves nothing.
+- Your proxy sees every message on its way in. The examples write no access log.
+
+## In the API key mode
+
 In the API key mode `remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their
 copies, their backups or yours. The DAO keeps the ids and hashes of requests and votes for
 good, but no text.

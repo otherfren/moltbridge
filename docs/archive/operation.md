@@ -152,6 +152,7 @@ A reply's files reach the customer as documents, each up to 20 MB, after the tex
 | `machine  another machine is named` or `not named to this key` | This bridge reads and sends nothing. If that is wrong, the members name this machine key for the bot. If it is right, stop this bridge |
 | `machine  API key refused` | The DAO takes this key no more: [`new-key`](#new-key-or-token-in-the-bridge-mode) |
 | `telegram  failing for 12 min - ...` | Telegram cannot be read: the reason follows. `token refused`: [`new-token`](#new-key-or-token-in-the-bridge-mode). `another poller`: a second program reads with the same token |
+| `trial`, `refused`, `microsoft`, `sending` | A Teams bot: [its guide](setup_teams.md#what-status-shows) |
 | `dao  ...` | The last round ended early with this word; the bridge tries again by itself |
 | `storage  paused (disk) - ...` | Telegram is not read; replies and reports go on. See [Storage](#storage) |
 | `waiting  REPLY for seats, 1 of 2` | Too few nodes of the DAO are online for the next part. It goes on when they are back. To give it up: `settle REPLY` shows how many parts were sent, `settle REPLY --rest` ends it; the rest is not sent |

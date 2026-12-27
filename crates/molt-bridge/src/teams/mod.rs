@@ -17,4 +17,11 @@ pub use api::{Api, Fault};
 pub use guest::{member, Member};
 pub use keys::{Keys, Pace};
 pub use listen::{Event, Intake, Listener, Refused, PATH};
-pub use outbound::{Connector, PART_MAX};
+pub use outbound::{Connector, Message, PART_MAX};
+pub use keys::PATH as KEYS_PATH;
+
+/// Microsoft's three hosts: for the bot's token, for its messages, and for the keys that sign Microsoft's calls.
+pub const LOGIN_AT: &str = "https://login.microsoftonline.com";
+/// The only host that is ever shown the bot's token.
+pub const SERVICE_AT: &str = "https://smba.trafficmanager.net";
+pub const KEYS_AT: &str = "https://login.botframework.com";

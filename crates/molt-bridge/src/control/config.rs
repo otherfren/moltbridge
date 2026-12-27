@@ -12,6 +12,7 @@ use crate::flow::fair::Limits;
 use crate::flow::gate::Gate;
 use crate::net::{Client, Dialer, Secure};
 use crate::store::Private;
+use crate::teams::{self, Own};
 
 const TELEGRAM: &str = "https://api.telegram.org";
 
@@ -30,6 +31,28 @@ pub(super) struct Config {
     pub budget: u64,
     pub min_free: Option<u64>,
     pub email: Option<Email>,
+    pub teams: Option<Teams>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Teams {
+    pub own: Own,
+    pub listen: Listen,
+    /// The host of the public address.
+    public: String,
+    /// The day the client secret ends, as written and in Unix seconds.
+    pub ends: String,
+    pub ends_at: i64,
+    /// Another Microsoft on this machine.
+    microsoft: Option<String>,
+    /// The operator knows that this never ran with Microsoft.
+    pub trial: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Listen {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +76,44 @@ struct Raw {
     #[serde(default)]
     storage: RawStorage,
     email: Option<RawEmail>,
+    teams: Option<RawTeams>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTeams {
+    tenant: String,
+    app: String,
+    listen: String,
+    public: String,
+    secret_ends: String,
+    microsoft: Option<String>,
+    #[serde(default)]
+    trial: bool,
+}
+
+impl RawTeams {
+    fn read(self) -> Result<Teams, String> {
+        let own = Own::of(&format!("{}/{}", self.tenant, self.app));
+        let listen = if self.listen.starts_with('/') {
+            Some(Listen::Unix(self.listen.into()))
+        } else {
+            self.listen.parse().ok().filter(|a: &SocketAddr| a.ip().is_loopback() && a.port() > 0).map(Listen::Tcp)
+        };
+        let day = time::OffsetDateTime::parse(&format!("{}T00:00:00Z", self.secret_ends), &time::format_description::well_known::Rfc3339);
+        Ok(Teams {
+            own: own.ok_or("teams: tenant and app are ids like 11111111-2222-4333-8444-555555555555, in lower case")?,
+            listen: listen.ok_or("teams.listen: a loopback address and port, like 127.0.0.1:3978, or the path of a socket")?,
+            public: self.public.strip_suffix(teams::PATH).ok_or(PUBLIC)?.to_owned(),
+            ends_at: day.map_err(|_| "teams.secret_ends: a day is needed, like 2027-12-31")?.unix_timestamp(),
+            ends: self.secret_ends,
+            microsoft: self.microsoft,
+            trial: self.trial,
+        })
+    }
+}
+
+const PUBLIC: &str = "teams.public: the address Microsoft calls is needed, like https://bot.example.org/api/messages";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +168,10 @@ impl Config {
             ("socket", self.socket.clone()),
             ("socket's lock file", beside(&self.socket, ".lock")),
         ];
-        let places = places.map(|(name, path)| (name, real(&path)));
+        let mut places = places.map(|(name, path)| (name, real(&path))).to_vec();
+        if let Some(Teams { listen: Listen::Unix(path), .. }) = &self.teams {
+            places.extend([("teams.listen", real(path)), ("teams.listen's lock file", real(&beside(path, ".lock")))]);
+        }
         for (i, (name, path)) in places.iter().enumerate() {
             if let Some((other, _)) = places[..i].iter().find(|(_, p)| p == path) {
                 return Err(format!("{other} and {name} are the same file"));
@@ -175,7 +238,9 @@ impl Config {
                 },
                 smtp: e.smtp,
             }),
+            teams: raw.teams.map(RawTeams::read).transpose()?,
         };
+        if config.email.is_some() && config.teams.is_some() { return Err("only one of [email] and [teams] is possible".into()); }
         let paths = [("data_dir", &config.data_dir), ("key_file", &config.key_file), ("marker_file", &config.marker_file), ("socket", &config.socket)];
         for (name, path) in paths {
             if !path.is_absolute() {
@@ -191,6 +256,10 @@ impl Config {
                 None => drop(config.mailer(Private::new(""))?),
             }
         }
+        if let Some(t) = &config.teams {
+            for host in [teams::LOGIN_AT, teams::SERVICE_AT, teams::KEYS_AT] { config.microsoft_client(t, host)?; }
+            config.public_client(t)?;
+        }
         Ok(config)
     }
 
@@ -202,11 +271,36 @@ impl Config {
         }
     }
 
+    /// What the messenger's secret is called where it is asked for.
+    pub fn credential(&self) -> &'static str {
+        if self.email.is_some() { "Mailbox password" } else if self.teams.is_some() { "Client secret" } else { "Bot token" }
+    }
+
+    fn dialer(&self) -> Result<Dialer, String> {
+        self.tor.map_or_else(|| Ok(Dialer::direct()), Dialer::tor).map_err(|e| format!("tor: {e}"))
+    }
+
+    /// The way to one of Microsoft's hosts, or to what stands for all of them on this machine.
+    pub fn microsoft_client(&self, t: &Teams, host: &str) -> Result<Client, String> {
+        let refused = || "teams.microsoft: only without Tor, http:// and a loopback address".to_owned();
+        match &t.microsoft {
+            Some(own) if self.tor.is_none() && own.starts_with("http://") => Client::new(own, Dialer::loopback()).map_err(|_| refused()),
+            Some(_) => Err(refused()),
+            None => Client::new(host, self.dialer()?).map_err(|e| format!("teams: {e}")),
+        }
+    }
+
+    /// The way Microsoft comes, from outside.
+    pub fn public_client(&self, t: &Teams) -> Result<Client, String> {
+        let secure = t.public.starts_with("https://") || t.microsoft.is_some();
+        let client = Some(&t.public).filter(|_| secure).map(|p| Client::new(p, self.dialer()?).map_err(|_| PUBLIC.to_owned()));
+        client.unwrap_or_else(|| Err(PUBLIC.into()))
+    }
+
     /// The way to the mailbox's own server, over Tor if it is configured.
     pub fn mailer(&self, password: Private) -> Result<Mailer, String> {
         let email = self.email.as_ref().ok_or("the section [email] is missing")?;
-        let dialer = self.tor.map_or_else(|| Ok(Dialer::direct()), Dialer::tor).map_err(|e| format!("tor: {e}"))?;
-        let server = Secure::mail(&email.smtp, dialer).map_err(|_| "email.smtp: the server's name and port are needed, like mail.example.org:465")?;
+        let server = Secure::mail(&email.smtp, self.dialer()?).map_err(|_| "email.smtp: the server's name and port are needed, like mail.example.org:465")?;
         Ok(Mailer::new(server, Private::new(&email.settings.address), password))
     }
 
@@ -244,8 +338,48 @@ pub(super) fn real(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    const TEAMS: [(&str, &str); 5] = [
+        ("tenant", "11111111-2222-4333-8444-555555555555"), ("app", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+        ("listen", "127.0.0.1:3978"), ("public", "https://bot.example.org/api/messages"), ("secret_ends", "2027-12-31"),
+    ];
+
+    fn with_teams(rows: &[(&str, &str)]) -> Result<Config, String> {
+        let rows: String = rows.iter().map(|(name, value)| format!("{name} = \"{value}\"\n")).collect();
+        Config::read(&format!("{}\n[teams]\n{rows}", include_str!("../../../../scripts/molt-bridge.example.toml")))
+    }
+
+    pub fn teams() -> Teams {
+        with_teams(&TEAMS).expect("good").teams.expect("teams")
+    }
+
+    #[test]
+    fn the_teams_section_is_judged_before_anything_starts() {
+        let t = teams();
+        assert_eq!((t.own.account().len(), t.ends_at, t.trial), (73, 1_830_211_200, false));
+        let mut socket = TEAMS;
+        socket[2].1 = "/run/molt-bridge/teams.sock";
+        assert!(matches!(with_teams(&socket).expect("socket").teams.expect("teams").listen, Listen::Unix(_)));
+        for (i, bad) in [
+            (0, "11111111-2222-4333-8444-55555555555"), (1, "AAAAAAAA-bbbb-4ccc-8ddd-eeeeeeeeeeee"), (2, "0.0.0.0:3978"), (2, "192.0.2.1:3978"),
+            (2, "127.0.0.1:0"), (3, "https://bot.example.org/"), (3, "http://bot.example.org/api/messages"),
+            (3, "https://bot.example.org/x/api/messages"), (4, "2027-02-30"), (4, "31.12.2027"),
+        ] {
+            let mut rows = TEAMS;
+            rows[i].1 = bad;
+            let error = with_teams(&rows).expect_err(bad);
+            assert!(error.starts_with("teams"), "{error}");
+        }
+        for (i, (name, _)) in TEAMS.iter().enumerate() {
+            let rows: Vec<_> = TEAMS.into_iter().enumerate().filter(|(n, _)| *n != i).map(|(_, row)| row).collect();
+            assert!(with_teams(&rows).is_err(), "{name} left out");
+        }
+        // the example has Tor on, and the secret goes to Microsoft alone
+        assert!(with_teams(&[&TEAMS[..], &[("microsoft", "http://127.0.0.1:1")]].concat()).is_err());
+        assert!(with_teams(&[&TEAMS[..], &[("secret", "x")]].concat()).is_err());
+    }
 
     #[test]
     fn storage_config() {

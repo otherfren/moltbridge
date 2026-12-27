@@ -14,6 +14,15 @@ per_minute = 5
 per_hour = 20
 polls_per_minute = 60
 
+# A Teams bot instead of a Telegram bot: docs/archive/setup_teams.md
+# [teams]
+# tenant = "11111111-2222-4333-8444-555555555555"
+# app = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+# listen = "/run/molt-bridge/teams.sock"  # or 127.0.0.1:3978
+# public = "https://bot.example.org/api/messages"
+# secret_ends = "2027-12-31"
+# trial = true  # it was never tried with Microsoft
+
 # [storage]
 # budget_mb = 10240  # at least 100
 # min_free_mb = 1024  # warning only. Default 10% of the filesystem, up to 1024 MB

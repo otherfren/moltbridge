@@ -4,20 +4,19 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use super::SERVICE_AT;
 use crate::bridge::{decode, is_guid, Inbound, InboundOp, Incoming, Place};
 use crate::html;
 use crate::json::object_bytes;
 use crate::store::Private;
 
-/// The only host that is ever shown the bot's own token.
-const SERVICE: &str = "https://smba.trafficmanager.net";
 /// Bytes of text the DAO takes of one event.
 const TEXT_MAX: usize = 65_536;
 /// Stands before the second version of a text whose two versions differ.
 pub const DIFFERS: &str = "[Teams also sent this as plain text, and it differs:]";
 
 /// The bot's organisation and app, both in lower case.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Own {
     pub tenant: String,
     pub app: String,
@@ -28,6 +27,11 @@ impl Own {
     pub fn of(account: &str) -> Option<Own> {
         let (tenant, app) = account.split_once('/')?;
         (is_guid(tenant) && is_guid(app)).then(|| Own { tenant: tenant.into(), app: app.into() })
+    }
+
+    /// As the DAO votes it.
+    pub fn account(&self) -> String {
+        format!("{}/{}", self.tenant, self.app)
     }
 }
 
@@ -46,9 +50,9 @@ pub enum Refusal {
     Tenant,
 }
 
-/// The path under `SERVICE`, without a slash at its end. Nothing but plain characters, so that no parser reads another host.
+/// The path under `SERVICE_AT`, without a slash at its end. Nothing but plain characters, so that no parser reads another host.
 pub fn service(url: &str) -> Option<&str> {
-    let path = url.strip_prefix(SERVICE)?;
+    let path = url.strip_prefix(SERVICE_AT)?;
     let plain = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.');
     let fits = path.len() <= 200 && (path.is_empty() || path.starts_with('/')) && path.bytes().all(plain)
         && !path.contains("//") && !path.contains("..");

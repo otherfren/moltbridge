@@ -12,7 +12,7 @@ use crate::flow::unless;
 use crate::json::object_bytes;
 use crate::net::{Client, Limits, Outcome, Request};
 
-const PATH: &str = "/v1/.well-known/keys";
+pub const PATH: &str = "/v1/.well-known/keys";
 /// It has 776 KB today.
 const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(60), reply: 4 << 20 };
 

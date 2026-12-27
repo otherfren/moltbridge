@@ -71,6 +71,16 @@ pub(super) fn updates(e: &telegram::Event) -> Line {
     }
 }
 
+pub(super) fn teams(e: &crate::teams::Event) -> Line {
+    use crate::teams::Event::*;
+    match e {
+        Refused(r) => warn("calls_refused").with("token", r.token).with("tenant", r.tenant).with("guest", r.guest),
+        Keys { fetched: true } => info("teams_keys"),
+        Keys { fetched: false } => warn("teams_keys_failed"),
+        Unasked(fault) => warn("customer_not_checked").with("error", fault),
+    }
+}
+
 pub(super) fn submit(e: &submit::Event) -> Line {
     use submit::Event::*;
     match e {

@@ -10,6 +10,7 @@ mod log;
 mod mailkey;
 mod marker;
 mod mode;
+mod package;
 mod pgp;
 mod run;
 mod secret;
@@ -17,6 +18,7 @@ mod setup;
 mod show;
 mod socket;
 mod storage;
+mod teams;
 mod vault;
 mod waits;
 

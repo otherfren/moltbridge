@@ -27,7 +27,8 @@ bot.example.org {
 		request_body {
 			max_size 256KiB
 		}
-		reverse_proxy 127.0.0.1:3978 {
+		# or the port: 127.0.0.1:3978
+		reverse_proxy unix//run/molt-bridge/teams.sock {
 			request_buffers 256KiB
 			header_up -X-Forwarded-For
 			header_down -Server

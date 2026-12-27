@@ -256,6 +256,9 @@ conversation 7 a second and 1,800 an hour [doc]; one part after the other stays 
 | connection broke after the first byte | uncertain |
 | no connection, no token | not sent |
 
+A refused secret, or a second refused token, rests 15 minutes or until a new secret; then it is tried again. After a move to
+another machine a chat is known with the customer's next message; until then a reply is refused, and the members read why.
+
 `look_up` answers "unknown": no documented call lets a bot read its own messages. A person settles it, as today.
 
 ## 8. Files, secrets, privacy
@@ -294,30 +297,8 @@ A WebSocket crate is no longer needed.
 - Conversation id and `serviceUrl` stand sealed with the customer's record, and with a pending person's until then.
 - `net/` needs a TLS profile chosen by host.
 
-**Setup**
-
-1. Teams Developer Portal: new app, new bot. Note tenant id and app id, make a client secret, note its end date.
-2. Entra admin center: set the app to "My organization only".
-3. Set up the proxy with one of the examples; enter `https://bot.example.org/api/messages` as the bot's address.
-4. `molt-bridge setup teams`: ids, secret, end date. It writes the app package (manifest, two icons) as a zip: only personal
-   chats, no other rights.
-5. The administrator uploads the zip and sets it to **"Specific users or groups"**, never "Everyone".
-   The guide says why: "Accounts your company made itself and marked as guest look like colleagues to the bridge. Only this
-   setting keeps them out."
-6. The DAO votes on the bot (`teams`, `<tenant id>/<app id>`), then on an invitation.
-7. `molt-bridge doctor`, then a first message from an invited colleague.
-
-```toml
-[teams]
-tenant = "<guid>"
-app    = "<guid>"
-listen = "127.0.0.1:3978"                       # only loopback
-public = "https://bot.example.org/api/messages" # doctor asks here
-```
-
-`doctor`: ids; secret gets a token; end date; key list; TLS to the three hosts; account equals the DAO's; last genuine call;
-and probes at the public address: no token gives 403 with an empty body, `GET` and another path are not passed on, a body over
-the limit is refused, no version in the answers. It reminds of step 5, which it cannot see.
+**Setup:** [the guide](archive/setup_teams.md). `doctor` cannot see two things: whether the app is for "Specific users or groups"
+only, and whether an answer names the proxy's version. When the last genuine call came is not shown yet.
 
 ## 10. Tests
 
@@ -342,12 +323,12 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 | N | The node's part | released in v0.2.2 |
 | A | Common interface for messengers | built |
 | T0a | Trial **without any tenant** | done, results below; nginx not run |
-| T0b | Trial with the company's tenant | open, needs the list below |
+| T0b | Trial with the company's tenant | open, [run sheet](#t0b-the-run-sheet) |
 | T1 | Fake Microsoft, activities, text, guests, fuzz | built; each fuzz target ran 10 minutes without a find |
 | T2 | Token check and listener with its limits | built |
-| T3 | Proxy examples probed against the bridge, Unix socket | Caddy probed (an ignored test, `CADDY=<program>`); the listener takes a socket, its setting comes with T5; nginx not run |
-| T4 | Sending | open |
-| T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | open |
+| T3 | Proxy examples probed against the bridge, Unix socket | Caddy probed (an ignored test, `CADDY=<program>`); the listener takes a socket; nginx not run |
+| T4 | Sending | built |
+| T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; the run with real nodes is open |
 | T6 | Files from the customer | open, after T5 |
 | T7 | Admission by list (section 3.1) | open, not decided |
 
@@ -362,19 +343,38 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 5. `html2text` 0.17 builds a tree, whose cost grows with the square of the depth: 200 KB of open `<div>` took 75 s (debug build). So
    the bridge uses the tokenizer under it alone.
 
-**T0b answers:** does Teams repeat a call after 502, 503 and a timeout, how often and how long; what the member details
-hold for a colleague and for a guest; do guests stay out with "Specific users or groups"; real calls for edit,
-deletion, quote and file; how `replyToId` looks; does the registration work as "My organization only".
+### T0b: the run sheet
 
-**What the owner needs to provide for T0b**
+An ordinary build, `trial = true`, after [the guide](archive/setup_teams.md). `doctor` first: only `guests` may be skipped.
+
+**To have ready**
 
 1. A Teams account of the company, best one made for the DAO, that may create apps.
 2. An administrator who allows the app's upload, sets it to "Specific users or groups" and changes the app to "My organization
    only". About three clicks each, once.
-3. One colleague (or a second account) as the test customer.
-4. One guest: invite any private mail address as a guest, for the test that they stay out. Can be removed afterwards.
-5. A host name like `bot.example.org` and a small server with ports 80 and 443 open (80 only for the certificate).
-6. Consent that test messages pass through the company's Teams.
+3. One colleague, or a second account, as the test customer. One guest: any private mail address, invited as a guest.
+4. A host name like `bot.example.org` and a small server with ports 80 and 443 open (80 only for the certificate).
+5. Consent that test messages pass through the company's Teams.
+
+Never note a real name, address, text, id or secret, only what the last column asks.
+
+| Step | Do | Note down |
+|---|---|---|
+| 1 | Set the app to "My organization only", run `setup` and `doctor` | whether both work with that setting |
+| 2 | Upload the app package | accepted, or the words of the error |
+| 3 | The colleague opens the invitation link and sends the code | does the code stand in the text box; seconds until the DAO shows the redemption; are name and mail in the contact |
+| 4 | The guest looks for the app, then opens a new invitation's link | can they open or send at all; if so, does `status` count `guest 1` and does the DAO see nothing |
+| 5 | The colleague writes, edits it, quotes it in a second message, deletes the first, sends a file | for each: does the DAO show it, as an edit, as an answer to the first, as `deleted`, as a word for the file |
+| 6 | Vote a reply that says `one`, line break, `two`, an empty line, `*three*` and a web address | do both breaks show; do the stars stay; does it stand as an answer to the colleague's message |
+| 7 | Vote a reply of 45,000 characters | three messages, in order |
+| 8 | Stop the bridge (the proxy says 502). The colleague writes. Start it after 1 minute; again with 15 minutes | does the message arrive, after how long; what does the colleague see |
+| 9 | The same with `respond 503` in the proxy, then with the bridge halted by `kill -STOP` and `kill -CONT` | the same |
+| 10 | Delete the client secret at Microsoft, wait until the token ran out (up to an hour) or restart, vote a reply | what `status` says; make a new secret, `new-token`: does the reply leave at once; and without `new-token`, does it try again every 15 minutes and does Microsoft lock anything |
+| 11 | The colleague removes the app, a reply is voted; then they add it again and write | the reason the members read; does the next reply arrive |
+| 12 | The administrator blocks the app, a reply is voted | the reason, and the line in `status` |
+| 13 | Only if a developer is there: open the chat from our side with `POST /v3/conversations` for a colleague who has the app | does it give a conversation id without a message from them, and with which id of the person. It decides whether a moved bridge can write first; nothing is built for it |
+
+Afterwards remove the guest. The switch `trial` goes away once the answers are worked in.
 
 | Risk | Answer |
 |---|---|
