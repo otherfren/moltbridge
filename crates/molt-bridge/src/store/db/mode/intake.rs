@@ -14,6 +14,7 @@ impl Store {
     pub fn bridge_intake(&self, mark: Mark, steps: &[Inbound]) -> Result<(usize, usize)> {
         self.change_bridge(|tx, b| {
             let (mut taken, mut strangers) = (0, 0);
+            let before = (b.starts_seq, b.blocked_dropped);
             for step in steps {
                 let this = (step.id.clone(), step.at);
                 if b.seen.contains(&this) { continue; }
@@ -22,6 +23,8 @@ impl Store {
                 taken += kept;
                 strangers += all - kept;
             }
+            // whoever calls for nothing leaves no trace
+            if mark == Mark::Teams && !tx.has_news.get() && before == (b.starts_seq, b.blocked_dropped) { return Ok((taken, strangers)); }
             let extra = b.seen.len().saturating_sub(SEEN_MAX);
             b.seen.drain(..extra);
             b.mark = Some(mark);
@@ -116,6 +119,26 @@ impl Store {
         })
     }
 
+    /// What the messenger said of somebody `unchecked` gave: their name and address, or `None` for a guest, who
+    /// leaves nothing. The code stays good. False if they are not waiting any more.
+    pub fn checked(&self, context: &str, op: &str, who: Option<(Private, Private)>) -> Result<bool> {
+        self.change_bridge(|tx, b| {
+            let id = b::customer_id(&b.row.bot, &b.context(context)?);
+            let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?.filter(|p| p.unchecked && p.redemption.op == op);
+            let Some(mut p) = waits else { return Ok(false) };
+            let Some((name, username)) = who else {
+                tx.remove(Table::Pending, id.as_bytes())?;
+                return Ok(true);
+            };
+            if !name.expose().is_empty() { p.contact.name = name; }
+            p.contact.username = Some(username);
+            p.contact.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)?;
+            p.unchecked = false;
+            tx.put(Table::Pending, id.as_bytes(), &p)?;
+            Ok(true)
+        })
+    }
+
     pub fn redemption_answer(&self, context: &str, op: &str, state: A) -> Result<()> {
         self.change_bridge(|tx, b| {
             let cid = b.context(context)?;
@@ -141,6 +164,7 @@ impl Store {
             p.row.context_id = Some(cid);
             p.row.context = Some(Private::new(context));
             p.contact = Some(pending.contact);
+            p.place = pending.place;
             p.told = false;
             for m in pending.messages {
                 p.enqueue(tx, b, &m)?;
@@ -269,6 +293,7 @@ pub(super) fn operation(b: &Bridge, r: &Redemption, cid: &str, hash: &str, step:
     match b.row.provider.as_str() {
         // the update id as the number it is
         "telegram" => b::put(&mut bytes, step.parse::<i64>().ok()?.to_le_bytes()),
+        "teams" => b::put(&mut bytes, step),
         _ => return None,
     }
     Some(hex(&Sha256::digest(&bytes)))
@@ -286,8 +311,13 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
         InboundOp::Message(m) => Some(m),
         _ => None,
     });
+    let place = step.ops.iter().find_map(|op| match op {
+        InboundOp::Place(p) => Some(p),
+        _ => None,
+    });
     if let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? {
         update(&mut pending.contact, step, ms);
+        pending.place = place.cloned().or(pending.place);
         let before = pending.messages.len();
         for m in messages {
             let bytes = pending.messages.iter().map(|m| text_len(&m.text)).sum::<usize>();
@@ -305,6 +335,7 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
         if p.row.state == CustomerState::Active {
             p.row.context_id = Some(cid.clone());
             p.row.context = Some(Private::new(context));
+            p.place = place.cloned().or(p.place);
             // without a name yet, only a profile makes a contact: an empty name would replace the DAO's
             if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, InboundOp::Contact { .. })) {
                 let new = p.contact.is_none();
@@ -347,7 +378,7 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     if decode::<32>(code.expose()).is_none() { return Ok((0, all)); }
     let start = Start {
         seq: 0, customer: id, context: Private::new(context), code: code.clone(), name: name.clone(),
-        username: username.clone(), step: step.id.clone(), at, ms,
+        username: username.clone(), step: step.id.clone(), at, ms, place: place.cloned(),
     };
     // one start a sender, the newest
     b.starts.retain(|s| s.customer != start.customer);
@@ -391,6 +422,7 @@ fn pend(tx: &Tx, b: &Bridge, start: &Start, last: u32) -> Result<bool> {
     (c.name, c.username) = (start.name.clone(), start.username.clone());
     tx.put(Table::Pending, start.customer.as_bytes(), &Pending {
         redemption, step: start.step.clone(), submitted: false, contact: c, messages: Vec::new(),
+        place: start.place.clone(), unchecked: b.row.provider == "teams",
     })?;
     Ok(true)
 }
@@ -420,7 +452,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = settle(b, old.as_ref(), row)?;
     let Some(mut p) = old else {
-        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default() });
+        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None });
     };
     if row.generation < p.row.generation || (row.generation == p.row.generation && row.state == CustomerState::Active
         && matches!(p.row.state, CustomerState::Blocked | CustomerState::Ended))
@@ -437,6 +469,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     if row.state == CustomerState::Ended {
         p.contact = None;
         p.told = false;
+        p.place = None;
         next.context = None;
     }
     p.row = next;

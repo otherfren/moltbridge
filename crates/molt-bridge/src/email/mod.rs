@@ -13,6 +13,8 @@ mod wkd;
 #[cfg(test)]
 mod gpg;
 
+#[cfg(feature = "testing")]
+pub(crate) use backup::Os;
 pub use backup::{lock, unlock};
 pub use build::{build, subject, Attachment, Letter};
 pub use connector::{Connector, Settings};

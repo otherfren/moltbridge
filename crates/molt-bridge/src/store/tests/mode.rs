@@ -238,7 +238,7 @@ fn start(code: &str) -> IntakeStep {
 }
 
 fn offset(mark: b::Mark) -> i64 {
-    let b::Mark::Telegram { offset, .. } = mark;
+    let b::Mark::Telegram { offset, .. } = mark else { panic!("not Telegram's") };
     offset
 }
 

@@ -17,8 +17,8 @@ pub use dao::*;
 pub use http::{Api, PROTOCOL};
 pub(crate) use http::is_hex;
 pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id, message_id, whole_part};
-pub use inbound::{Carried, Inbound, InboundOp, Incoming, Mark, ReplyTo};
-pub use records::{is_address, Contact, Event, File, Redemption, Report, Step, Target, KINDS, OTHER_KINDS, WHYS};
+pub use inbound::{Carried, Inbound, InboundOp, Incoming, Mark, Place, ReplyTo};
+pub use records::{is_address, is_guid, is_guid_pair, Contact, Event, File, Redemption, Report, Step, Target, KINDS, OTHER_KINDS, WHYS};
 
 pub struct MachineKey(SigningKey);
 

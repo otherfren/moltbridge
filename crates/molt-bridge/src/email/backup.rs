@@ -53,7 +53,7 @@ pub fn unlock(text: &str, passphrase: &Private) -> Result<(Private, Private), Br
     Ok((main, revocation))
 }
 
-struct Os;
+pub(crate) struct Os;
 
 impl TryRng for Os {
     type Error = Infallible;

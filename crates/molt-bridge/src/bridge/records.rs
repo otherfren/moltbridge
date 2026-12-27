@@ -100,9 +100,13 @@ fn header(rid: &str, bot: &str) -> bool {
     valid_hex(rid, 64) && valid_hex(bot, 16)
 }
 
-fn guid_pair(v: &str) -> bool {
-    let guid = |v: &str| v.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && v.split('-').all(|s| valid_hex(s, s.len()));
-    v.split_once('/').is_some_and(|(a, b)| guid(a) && guid(b))
+/// In its one spelling, lower case.
+pub fn is_guid(v: &str) -> bool {
+    v.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && v.split('-').all(|s| valid_hex(s, s.len()))
+}
+
+pub fn is_guid_pair(v: &str) -> bool {
+    v.split_once('/').is_some_and(|(a, b)| is_guid(a) && is_guid(b))
 }
 
 /// As the node takes it for `email`.
@@ -115,7 +119,7 @@ pub fn is_address(v: &str) -> bool {
 fn context(provider: &str, id: &str) -> bool {
     match provider {
         "telegram" => id.len() <= 20 && id.parse::<i64>().is_ok_and(|n| n != 0 && n.to_string() == id),
-        "teams" => guid_pair(id),
+        "teams" => is_guid_pair(id),
         "email" => is_address(id),
         _ => false,
     }

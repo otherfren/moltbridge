@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 use intake::{contact, person};
 
 use crate::bridge::{
-    self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Incoming, Mark, Redemption, Report,
+    self as b, decode, BotRow, BotState, Contact, CustomerRow, CustomerState, Event, Incoming, Mark, Place, Redemption, Report,
 };
 use crate::store::operator::{FIRST_LINEAGE, LINEAGE};
 use crate::store::{Bot, Cursor, Lineage, Private};
@@ -97,6 +97,8 @@ pub(super) struct Start {
     pub(super) step: String,
     pub(super) at: u64,
     pub(super) ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) place: Option<Place>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +141,8 @@ struct Person {
     /// The files of waiting events that the messenger holds, by event.
     #[serde(default)]
     files: std::collections::BTreeMap<String, Held>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<Place>,
 }
 
 /// A customer's file on its way to the DAO.
@@ -173,6 +177,18 @@ struct Pending {
     submitted: bool,
     contact: Contact,
     messages: Vec<Incoming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<Place>,
+    /// Not known yet to belong to the organisation: nothing of it goes to the DAO.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unchecked: bool,
+}
+
+/// Who sent a fitting code and may still be a guest.
+pub struct Unchecked {
+    pub context: Private,
+    pub op: String,
+    pub place: Place,
 }
 
 #[derive(Default)]
@@ -235,6 +251,7 @@ impl Bridge {
         let account = match self.row.provider.as_str() {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
             "email" => b::is_address(&self.row.account),
+            "teams" => b::is_guid_pair(&self.row.account),
             _ => false,
         };
         account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
@@ -490,6 +507,32 @@ impl Store {
         Ok(p.and_then(|p| p.row.context))
     }
 
+    /// Where the customer is written to, if they wrote and their messenger needs more than the context.
+    pub fn place_of(&self, customer: &str) -> Result<Option<Place>> {
+        self.bridge_mode()?;
+        let p: Option<Person> = get(&self.db.begin_read()?, &self.sealer, Table::People, customer.as_bytes())?;
+        Ok(p.and_then(|p| p.place))
+    }
+
+    /// Whom to ask the messenger about at `now`. Those whose invitation is over are gone.
+    pub fn unchecked(&self, now: u64) -> Result<Vec<Unchecked>> {
+        let b = self.bridge()?;
+        let (mut open, mut over) = (Vec::new(), Vec::new());
+        each(&self.db.begin_read()?, &self.sealer, Table::Pending, |p: Pending, _| {
+            if !p.unchecked { return Ok(()); }
+            if !b.row.invites.iter().any(|i| i.invite == p.redemption.invite && i.until > now) {
+                over.push((p.redemption.context, p.redemption.op));
+            } else {
+                open.push(Unchecked { context: p.redemption.context, op: p.redemption.op, place: p.place.ok_or(Error::Inconsistent)? });
+            }
+            Ok(())
+        })?;
+        for (context, op) in &over {
+            self.checked(context.expose(), op, None)?;
+        }
+        Ok(open)
+    }
+
     /// A customer's messages rest until `until`; `None` ends it.
     pub fn rests(&self, customer: &str, rest: Option<(u64, &'static str)>) {
         let mut seen = self.seen_mut();
@@ -741,7 +784,7 @@ impl Store {
         })?;
         if b.row.state == BotState::On {
             each(&tx, s, Table::Pending, |p: Pending, _| {
-                due.redemptions.push(p.redemption);
+                if !p.unchecked { due.redemptions.push(p.redemption); }
                 Ok(())
             })?;
         }
@@ -851,7 +894,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let hash = b::code_hash(&decode(r.code.expose()).ok_or(Error::Inconsistent)?);
         if Some(&r.op) != intake::operation(&b, &r, &cid, &hash, &p.step).as_ref() { return Err(Error::Inconsistent); }
         if key != s.record_key(Table::Pending, p.contact.customer.as_bytes()) || r.bot != b.row.bot
-            || r.context != p.contact.context || r.signed_as(&b.row.provider, &b.rid).is_err() || p.messages.len() > 10
+            || (p.unchecked && (p.place.is_none() || p.submitted)) || r.context != p.contact.context || r.signed_as(&b.row.provider, &b.rid).is_err() || p.messages.len() > 10
             || p.messages.iter().map(|m| text_len(&m.text)).sum::<usize>() > 65536
         {
             return Err(Error::Inconsistent);

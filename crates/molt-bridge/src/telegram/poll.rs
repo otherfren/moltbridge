@@ -89,7 +89,11 @@ impl Poller {
             // read back every time: only what is committed can be confirmed
             let bridge = self.store.is_bridge();
             let cursor = if bridge {
-                self.store.mark()?.map(|Mark::Telegram { offset, received_at }| Cursor { offset, received_at })
+                match self.store.mark()? {
+                    Some(Mark::Telegram { offset, received_at }) => Some(Cursor { offset, received_at }),
+                    Some(Mark::Teams) => return Err(store::Error::Inconsistent),
+                    None => None,
+                }
             } else {
                 self.store.cursor()?
             };

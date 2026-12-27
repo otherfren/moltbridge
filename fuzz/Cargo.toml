@@ -1,0 +1,34 @@
+# Own workspace, nightly only - see README.md.
+[package]
+name = "molt-bridge-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+molt-bridge = { path = "../crates/molt-bridge" }
+
+[[bin]]
+name = "activity"
+path = "fuzz_targets/activity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

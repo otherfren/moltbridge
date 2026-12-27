@@ -18,12 +18,22 @@ pub struct Inbound {
 }
 
 pub enum InboundOp {
+    /// Where answers go from now on.
+    Place(Place),
     Contact { name: Private, username: Option<Private> },
     Left,
     Returned,
     /// The last of its step. The name is the redeemer's.
     Redeem { code: Private, name: Private, username: Option<Private> },
     Message(Incoming),
+}
+
+/// The chat as a messenger needs it to be written to, where the context alone does not say it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub conversation: Private,
+    /// The address its messenger is reached at.
+    pub service: Private,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -72,4 +82,6 @@ pub enum ReplyTo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mark {
     Telegram { offset: i64, received_at: i64 },
+    /// It calls by itself, so there is nothing to go on from.
+    Teams,
 }
