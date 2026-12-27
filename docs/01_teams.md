@@ -1,0 +1,512 @@
+# Microsoft Teams
+
+Status: OPEN, being built. Bridge mode only. The node's part is released in MoltRepublic v0.2.2; the common interface
+for messengers is built. What is left stands in [section 11](#11-steps-trial-risks).
+The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md`; the bridge around this is
+[the bridge mode](archive/06_bridge_mode.md).
+Marks: **[doc]** read in the maker's documentation (section 13), **[measured]** checked by a trial,
+**[inferred]** follows from the documents, not written there, **[open]** could not be verified.
+
+**Decided**
+
+| | |
+|---|---|
+| Way | A real Teams bot |
+| Customers | Only people of the own company: one Microsoft organisation (tenant), the bot's own. No guests, no other companies, no store |
+| Way in | A public address on the operator's reverse proxy, which passes one path to a listener of the bridge on `127.0.0.1`. No Azure subscription |
+| Later, not now | Azure Relay, an address without an open port (section 12) |
+| TLS 1.2 | Only for Microsoft's hosts |
+| `home` in `Contact` | Stays in the contract. Teams leaves it empty in the first version |
+
+**The weak points:** a public listener is new for the bridge (section 4). What Teams does with a message while the bridge
+is off is not documented; it may be lost. TLS is proven (section 5).
+
+## 1. Does the node's contract fit?
+
+Yes. The signed layouts are length-prefixed and name no messenger.
+
+| Part | Teams value | Fits? |
+|---|---|---|
+| provider | `teams` (decided) | yes |
+| account | `<tenant id>/<app id>`, lowercase, 73 characters | yes |
+| context | `<tenant id>/<user object id>`, lowercase, 73 characters | yes. Not the conversation id: Microsoft's example has 131 |
+| provider_event | `m:<message id>`, edit `e:<message id>:<time of edit in ms>` | yes. The ids are numbers in milliseconds, so `event_order` sorts them right |
+| edits, `answers`, reply_to, reference | id of `m:<message id>`, or the bare message id | yes |
+| invitation code | 64 hex, as the first message | yes |
+| name, parts, files, reachable | as for Telegram | yes |
+| username | mail address or sign-in name | yes, up to 320 bytes |
+
+The node knows `teams` since v0.2.2: the form of account, context and event id, `deleted` and `card` among the words for
+what is left out, and an optional `home` in a contact. `bridge_vectors_v1.json` holds an example.
+
+## 2. Why a bot
+
+| | Bot | Licensed account through Graph | Event Hubs, Event Grid, agent accounts |
+|---|---|---|---|
+| Way in | signed call to one address | polling more than once a day breaks Microsoft's terms [doc], so notifications, which need an address too | carry Graph notifications only; agent accounts are a preview [doc] |
+| Allowed | yes | terms say nothing clear about a program behind a user | preview terms |
+| Upkeep | a client secret with an end date | licence, a person's refresh token, right to read all that user's chats | more parts, Azure |
+
+With customers only from the own company, the one advantage of a user account (reaching outsiders) is gone.
+
+**Without Azure:** Microsoft offers a "Teams-managed" registration: made in the Teams Developer Portal, no Azure
+subscription, "equally appropriate" for production; it lacks only single sign-on, which we do not use [doc, 9 November 2026].
+It can be managed only by the Microsoft account that made it, so that should be an account of the DAO.
+The app registration is by default open to all organisations. The operator sets it to "My organization only"
+(`AzureADMyOrg`) in the Entra admin center; Microsoft says this does not replace the check in code [doc].
+
+**Cost:** nothing at Microsoft beyond the company's present Teams licences; a server with a domain for the proxy.
+
+## 3. Only the own people
+
+**Another company.** `channelData.tenant.id` and the tenant of the member details, if given, must be the home tenant.
+Anything else: 200, no trace, no answer.
+
+**A guest** has an account in the own tenant, so the tenant does not tell. What tells:
+
+| Sign | Where | Good for |
+|---|---|---|
+| Teams app set to "Specific users or groups" | Teams admin center. "Guests can't use the app if this option is selected and even if guests are assigned to the app" [doc] | **First barrier.** Microsoft keeps guests away; the bridge needs no right |
+| `#EXT#` in the sign-in name (`userPrincipalName`) | Member details of the chat, `GET {serviceUrl}/v3/conversations/{id}/members`, with the bot's own token, no extra right. The name's form is documented for every invited account [doc] | **Second barrier**, in the bridge |
+| `userRole` in the member details | same call | Not usable: documented only as `user` and `anonymous` |
+| `userType` = `Guest` | Graph `GET /users/{id}` | The exact answer, but needs `User.Read.All`: the full profile of every employee. **Not asked for** |
+| The incoming call itself | | Holds nothing about it |
+
+**The rule.** After a fitting code, and before anything goes to the DAO, the bridge reads the member details:
+
+- sign-in name present, without `#EXT#` in any case, object id equal: accepted.
+- `#EXT#`: refused. No answer to the person, nothing to the DAO, the code is **not** used up. The operator sees one counted
+  line without a name.
+- no sign-in name, or details that do not fit: **refused in the same way**. What cannot be recognised does not come in.
+- the call fails (network, 429, 5xx): the message waits sealed, without a customer, and is asked again until the
+  invitation ends. The message may be kept because the code fitted; it is no stranger's.
+
+**What remains:** an *internal guest*, an account the company made itself and marked as guest, has an ordinary sign-in name.
+The bridge cannot tell it apart without `User.Read.All`; the first barrier does stop it as a guest [inferred]. Decided:
+accepted, with a line in the guide (section 9, step 5). An invited
+account later turned into a member keeps `#EXT#` and stays out: safe, and rare. Checked once, at redemption; a person who
+leaves the company loses Teams with the account, and the DAO can block at any time.
+
+### 3.1 Many colleagues without an invitation each
+
+Not decided. The chain already has a vote on a whole list: `import_set` names the digest of up to 1,024 contexts, and
+the seats admit them by themselves in parts of 64. A list of `<tenant id>/<user object id>` fits it, and no signed layout
+changes. Whoever stands on it is a customer; their first message is taken as such.
+
+| Where | Today | Needed |
+|---|---|---|
+| Node, list format | takes `telegram` and `email`; a seat signs no other list | allow `teams`; enough seats with that build |
+| Node, command | `consulate_customers_add` takes mail addresses of an email bot | object ids for a Teams bot, with a name each, as nobody can vote on bare ids |
+| Bridge, first message | an imported customer is taken in, the chat becomes known with it | nothing |
+| Bridge, guest rule | asked at a redemption | asked also before the first message of a customer this bridge never checked: it waits, and goes on or is dropped and counted |
+| Way out | the conversation is known with the first message | nothing, as long as the colleague writes first |
+
+- The administrator's download of all users in the Entra admin center names object id and `userType` of each [doc], so
+  guests, internal ones too, can be left out of the list.
+- Who writes before the list is admitted leaves nothing and has to write again.
+- The limits: 1,024 customers a bot who have not ended, and a list with somebody the DAO knows already is void.
+- A list proves no more than a code does: the tenant's token names the person, the vote admits them.
+
+## 4. The public listener
+
+This is the main risk of the design. Microsoft names no addresses its calls come from and says that allow-listing them
+"isn't supported" [doc, January 2025]. So everyone can reach the path, and the token alone decides.
+
+### 4.1 What the proxy does
+
+| Pass | Block |
+|---|---|
+| `POST`, exactly `/api/messages`, this one host name, TLS 1.2 and 1.3, body to 256 KiB, headers to 16 KiB (nginx: 8 KiB each, 32 in all) | everything else, without content |
+
+It reads the whole body before it calls the bridge, so slow senders tie up the proxy and not the bridge. It never
+repeats a call. It writes no access log: method, address and time of customers' messages belong nowhere. Its own
+management port stays closed to the outside.
+
+A bridge at home behind a proxy on a rented server: join them by WireGuard or an SSH tunnel; the listener stays on loopback.
+
+**Caddy** (written for 2.11; it gets the certificate itself)
+
+```caddyfile
+{
+	# counts for every site of this Caddy
+	servers {
+		protocols h1 h2
+		max_header_size 16KiB
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 20s
+			idle 30s
+		}
+	}
+}
+
+bot.example.org {
+	header -Server
+
+	@teams {
+		method POST
+		path /api/messages
+	}
+	handle @teams {
+		request_body {
+			max_size 256KiB
+		}
+		reverse_proxy 127.0.0.1:3978 {
+			request_buffers 256KiB
+			header_up -X-Forwarded-For
+			header_down -Server
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 15s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+	handle_errors {
+		header -Server
+		respond "" {err.status_code}
+	}
+	# no `log` line: no access log
+}
+```
+
+Caddy has no rate limit of its own (only as an add-on); the bridge's limits do that work.
+
+**nginx** (1.25.1 or later; certificate from certbot or the like)
+
+```nginx
+# in the http { } block
+limit_req_zone  $binary_remote_addr zone=teams_req:2m rate=20r/s;
+limit_conn_zone $binary_remote_addr zone=teams_ip:2m;
+limit_conn_zone $server_name        zone=teams_all:1m;
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name bot.example.org;
+
+    ssl_certificate     /etc/letsencrypt/live/bot.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/bot.example.org/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    server_tokens off;
+    access_log    off;
+    error_log     /var/log/nginx/bot.error.log crit;
+
+    client_header_timeout   5s;
+    client_body_timeout     5s;
+    send_timeout            10s;
+    keepalive_timeout       30s;
+    client_max_body_size    256k;
+    client_body_buffer_size 256k;    # a body never touches the disk
+
+    location = /api/messages {
+        limit_except POST { deny all; }
+        limit_req  zone=teams_req burst=40 nodelay;
+        limit_req_status 503;
+        limit_conn teams_ip  32;
+        limit_conn teams_all 200;
+
+        proxy_pass http://127.0.0.1:3978;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 2s;
+        proxy_send_timeout    5s;
+        proxy_read_timeout    15s;
+        proxy_next_upstream   off;
+        proxy_hide_header     Server;
+    }
+    location / { return 404; }
+}
+```
+
+Both are written from the documentation and **not run yet** (state in section 11). nginx still
+says "nginx" without a version on its own error pages. Microsoft's calls come from few addresses, so the limit per
+address must stay above the whole company's traffic.
+
+### 4.2 What the bridge does
+
+It trusts nothing from the proxy: no `X-Forwarded-*`, and all limits again, as the proxy may be wrongly set up and other
+programs on the machine reach the listener too.
+
+| Before the token is checked | |
+|---|---|
+| Address | loopback only; anything else in the config is refused at start |
+| Connections | 32 at once, further ones closed. HTTP/1.1 only |
+| Time | headers 5 s, body 10 s, the whole call 15 s |
+| Size | headers 16 KiB and 64 lines, body 256 KiB, counted while reading, with or without `Content-Length` |
+| Rate | 50 calls a second in all, burst 100, then 503 |
+| Order | method, exact path, `Content-Type: application/json`, `Authorization` present and at most 8 KiB. Only then is the body read |
+| Unknown key id | Microsoft's key list is fetched again at most once in 5 minutes, by one task. A stranger can never cause more |
+
+**Check of the call, in this order:**
+
+1. RS256 and nothing else; key id in Microsoft's list (`login.botframework.com/v1/.well-known/keys`, kept 24 hours).
+2. Signature; issuer `https://api.botframework.com`; audience is our app id; time with 5 minutes of tolerance.
+3. The key is endorsed for `msteams`; `channelId` is `msteams`.
+4. The token's `serviceurl` equals the body's `serviceUrl`, https, host exactly `smba.trafficmanager.net`. Only there may our
+   own token ever go.
+5. `recipient.id` is `28:<app id>`.
+6. Home tenant, `conversationType` is `personal`, `from.aadObjectId` is a GUID.
+
+The body is parsed as JSON only after step 2. A miss in 1 to 5: 403. A miss in 6: 200, the call is genuine but not for us.
+The Emulator's tokens are never accepted. The token does not cover the body [inferred]: whoever ends TLS could change a
+text. So the proxy must be the operator's own; a third party's tunnel is advised against.
+
+| After the check | |
+|---|---|
+| 200 | only once the step is safely on disk, or if there is nothing to keep |
+| 503 | stopping, no room, over the rate |
+| Per customer | the present limits: 100 messages or 1 MiB waiting. Above that a message is dropped and counted, as for Telegram |
+| Strangers | no answer, no trace, no outgoing call. A code has 256 bits, so guessing needs no extra brake |
+
+**Every answer** has an empty body, no `Server` line, and the same 403 for every reason. The reason goes only into a counter
+(`status`: `refused calls: token 12, tenant 0, guest 1`). **Logs** never hold body, token, ids, names or a caller's address;
+at most one line a minute for refused calls.
+
+**When the bridge is off** the proxy answers 502. If Teams does not repeat the call, the message is lost; T0 measures it.
+A repeated call has the same message id and is dropped. While the bridge is off, another program on the same machine
+could take the port and read messages. On a machine with other users a Unix socket closes that; both proxies can do it. T3
+adds it as an option.
+
+## 5. TLS: proven, with a second profile
+
+Trial on 26 December 2026 with the versions of `Cargo.lock`: `rustls` 0.23.49, `rustls-rustcrypto` 0.0.2-alpha,
+`tokio-rustls` 0.26.6, `webpki-roots` 1.0.12. Certificates checked, one `GET` per host without any credential. All [measured]:
+
+| Host | Today's profile (1.3, X25519) | New profile (1.3 and 1.2, P-256 then X25519) | 1.3 only, X25519 then P-256 | Certificate |
+|---|---|---|---|---|
+| `smba.trafficmanager.net` (sending) | fails, connection reset | **works**: TLS 1.2, ECDHE-RSA AES-256-GCM, P-256; answer 404 | fails, host wants 1.2 | RSA 2048 |
+| `login.botframework.com` (key list) | fails, alert "protocol version" | **works**: TLS 1.3, AES-256-GCM, P-256; answer 200 | works, one more round trip | RSA 2048 |
+| `login.microsoftonline.com` | fails, connection reset | **works**: TLS 1.3, AES-256-GCM, P-256; answer 200 | works, one more round trip | RSA 2048 |
+
+- The new profile gives the same results through Tor (one run).
+- `tls12` is only a switch: no new package, no `ring`, no C code. `windows-sys` and `linux-raw-sys` were there before (Rust only).
+- **The profile:** P-256 first, then X25519; TLS 1.3 and 1.2; the library's 1.2 suites are ECDHE with AES-GCM or ChaCha20
+  only. For exactly these hosts, chosen by host name in one place. A test pins the groups, versions and suites, and that
+  Telegram's and the DAO's profile stays TLS 1.3 with X25519.
+- **The key list is large:** 776 KB with its headers today. Its own answer limit: 4 MB.
+- All three hosts close the line without TLS's closing message. So an answer counts as whole only by its length or its last
+  chunk, never by the end of the connection; a token or key list cut short is an error, a send cut short is `uncertain`.
+
+Not covered: the customers' SharePoint hosts for files (T6), other regions of the sending host, a real `POST`.
+
+## 6. Customer and messages
+
+**Who.** `<tenant id>/<aadObjectId>`, never the name. The bridge keeps conversation id and `serviceUrl` with the
+customer, sealed. If the store is lost, the conversation can be created again while the app is installed [doc].
+**Contact:** name from the member details, else `from.name`; mail, else sign-in name, into `username`; `home` empty.
+
+**Invitation.** The administrator makes the app available to the people meant. Then the link
+`https://teams.microsoft.com/l/chat/0/0?users=28:<app id>&message=<code>` puts the code into the text box, and the person
+presses Send [doc]. Pasting the code does the same. The first message must be the code and only blanks around it. All
+else from a stranger, the installation too, leaves nothing. The used code stays readable in Teams and is worthless.
+
+| Call | Becomes |
+|---|---|
+| `message` | `m:<id>`, time from `timestamp` |
+| `messageUpdate` (`editMessage`, `undeleteMessage`) | `e:<id>:<timestamp in ms>`, edits `m:<id>` |
+| `messageDelete` (`softDeleteMessage`) | an edit without text, word `deleted`. The first text stays with the DAO |
+| `installationUpdate` `remove` / `add` | Left / Returned, for known customers only |
+| reactions, typing, `invoke`, anything else | 200, nothing kept |
+
+Step id is the event id. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
+on as an edit; T1 checks against the node that it is shown. `reply_to` only if the quoted id is known; its field is read
+off a real call [open].
+
+**Text.** Teams sends `text` and mostly the formatted version as `text/html` [doc]. The bridge takes the HTML turned into plain
+text; without it, `text`.
+
+- Everything in the HTML comes along, hidden or not (white on white, `display:none`): the DAO's check for prompt
+  injection must see it. CSS is not interpreted; comments and scripts are dropped.
+- A link is written as `text (address)`, so a false link shows.
+- If HTML and `text` differ beyond blanks, both are given, the second under a fixed line.
+- A card or picture without text: word `card` or `photo`. Depth and size are capped.
+
+## 7. Sending
+
+`POST {serviceUrl}/v3/conversations/{id}/activities`, `textFormat: plain`. Unprompted messages are allowed while the app is
+installed [doc]. Teams takes about 100 KB counted as UTF-16, 80 KB advised [doc]; the bridge cuts at 20,000 UTF-16 units. Limit per
+conversation 7 a second and 1,800 an hour [doc]; one part after the other stays far below. `replyToId` on the first part.
+
+| Answer | Meaning for us |
+|---|---|
+| 200 or 201 with an id | accepted, id is the reference |
+| 2xx without an id | uncertain |
+| 429 | not sent; wait `Retry-After`, else 60 s |
+| 401 | not sent; new token once, then stop and tell the operator |
+| 403 `ConversationBlockedByUser`, `BotNotInConversationRoster`, `ForbiddenOperationException`, `MessageWritesBlocked`, `BotDisabledByAdmin` | refused, customer has left; the last one also as a line in `status` |
+| 400, 404, 413, other 403 | refused |
+| 412, 500, 502, 503, 504, other | **uncertain**. Microsoft advises repeating most of these; we do not, as no key against double sending is documented |
+| connection broke after the first byte | uncertain |
+| no connection, no token | not sent |
+
+`look_up` answers "unknown": no documented call lets a bot read its own messages. A person settles it, as today.
+
+## 8. Files, secrets, privacy
+
+**Files come later, from the customer only (T6).** From 1 March 2027 a bot reads files only with a token made with a
+certificate, not a client secret; from 15 January 2027 the app must also name `File.ReadSelected.User` [doc]. That is
+an RSA key in the bridge, which breaks the reason `deny.toml` gives for ignoring RUSTSEC-2023-0071. The advisory is fixed from
+`rsa` 0.10: the key is used only there, and the reason is rewritten. Files are fetched only from `*.sharepoint.com`, no redirect,
+size cut while reading. **To the customer** a bot must first ask with a card and wait for consent [doc]; that does not fit
+"sent and over", so such a part is `refused` with `files not supported` , as [files](archive/07_files.md) describe.
+
+**Secrets.** One: the client secret, with an end date. Asked for without echo, sealed like the bot token, never in
+config, log, `status` or errors. The operator enters the end date; `doctor` warns 30 days before. Access tokens (about
+an hour) stay in memory and are fetched from one fixed host for the home tenant.
+
+**For the privacy document.** Microsoft and the company's Teams administrators can read and export all messages, both ways,
+and keep them by the company's rules; the bridge can delete none of the customer's. The proxy's operator could read them too.
+Outgoing calls go through Tor if set; the way in cannot, so the public name and address of the proxy are known.
+
+## 9. Bridge: libraries and common interface
+
+| Need | Choice | Licence | Reason |
+|---|---|---|---|
+| Token check | `jsonwebtoken` 12, only `rust_crypto` | MIT | established; no `aws-lc`. Brings the fixed `rsa` 0.10. Key list is plain JSON with `serde` |
+| Listener | `hyper`, feature `server` | MIT | in the tree, today for tests only |
+| HTML to text | `html2text` 0.17 without `css` | MIT | on `html5ever`; does not hide what CSS hides. Shared with mail |
+| Bot protocol | own `serde` types | | Microsoft has SDKs for .NET, TypeScript and Python only; we use four calls |
+
+Not `josekit` (OpenSSL by default) nor `jwt-simple` (BoringSSL by default). All fit GPL-3.0-or-later; `tests/pure_rust.rs` guards.
+A WebSocket crate is no longer needed.
+
+**Interface:** `Runs` (`control/mode.rs`) and `Connector` (`flow/bridge/deliver.rs`), as for Telegram and email:
+
+- `intake` runs the listener; a step is on disk before it answers 200. `Mark` needs a variant without content for Teams.
+- `prepare` and `look_up` do nothing here. `cut` gives text parts, then files.
+- Conversation id and `serviceUrl` stand sealed with the customer's record, and with a pending person's until then.
+- `net/` needs a TLS profile chosen by host.
+
+**Setup**
+
+1. Teams Developer Portal: new app, new bot. Note tenant id and app id, make a client secret, note its end date.
+2. Entra admin center: set the app to "My organization only".
+3. Set up the proxy with one of the examples; enter `https://bot.example.org/api/messages` as the bot's address.
+4. `molt-bridge setup teams`: ids, secret, end date. It writes the app package (manifest, two icons) as a zip: only personal
+   chats, no other rights.
+5. The administrator uploads the zip and sets it to **"Specific users or groups"**, never "Everyone".
+   The guide says why: "Accounts your company made itself and marked as guest look like colleagues to the bridge. Only this
+   setting keeps them out."
+6. The DAO votes on the bot (`teams`, `<tenant id>/<app id>`), then on an invitation.
+7. `molt-bridge doctor`, then a first message from an invited colleague.
+
+```toml
+[teams]
+tenant = "<guid>"
+app    = "<guid>"
+listen = "127.0.0.1:3978"                       # only loopback
+public = "https://bot.example.org/api/messages" # doctor asks here
+```
+
+`doctor`: ids; secret gets a token; end date; key list; TLS to the three hosts; account equals the DAO's; last genuine call;
+and probes at the public address: no token gives 403 with an empty body, `GET` and another path are not passed on, a body over
+the limit is refused, no version in the answers. It reminds of step 5, which it cannot see.
+
+## 10. Tests
+
+A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA key, member details, connector calls.
+
+- **Forged calls**, each seen red with its check taken out: no token; `alg` none; HS256 with the public key; foreign key; unknown
+  key ids (one fetch); wrong issuer, audience, time; key not endorsed; other `serviceUrl`, host `smba.trafficmanager.net.evil`;
+  foreign tenant; group chat; missing object id; Emulator token.
+- **Guests:** `#EXT#` in upper and lower case, no sign-in name, other object id, failing call, then success. Code still usable after a refusal.
+- **Listener:** slow headers, slow body, endless body without length, 1,000 connections, broken JSON, deep JSON, wrong
+  length. A genuine call still gets through afterwards; every answer is empty.
+- **Both example configurations** started for real against the bridge with the same probes.
+- **Crash points:** before the store; after it and before 200 (same call again: one event); while waiting for member
+  details; before the send; after it and before the result (uncertain, never again).
+- **Strangers:** store byte for byte the same, no outgoing call. **Secrets:** marker values searched for in logs, `status`, errors.
+- **Fuzz:** `activity` (JSON to steps); HTML to text, shared with mail.
+
+## 11. Steps, trial, risks
+
+| Step | Content | State |
+|---|---|---|
+| N | The node's part | released in v0.2.2 |
+| A | Common interface for messengers | built |
+| T0a | Trial **without any tenant** | TLS done, the rest below |
+| T0b | Trial with the company's tenant | open, needs the list below |
+| T1 | Fake Microsoft, activities, text, guests, fuzz | open |
+| T2 | Token check and listener with its limits | open |
+| T3 | Proxy examples run and probed, Unix socket | open |
+| T4 | Sending | open |
+| T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | open |
+| T6 | Files from the customer | open, after T5 |
+| T7 | Admission by list (section 3.1) | open, not decided |
+
+**T0a, in this order:**
+
+1. **Done, passed** (section 5): TLS to the three hosts, direct and through Tor.
+2. `jsonwebtoken` 12 reads the real key list and checks a token of our own key; `pure_rust` and advisories stay green.
+3. Both proxy examples start and pass the probes with `curl`.
+4. The example calls of Microsoft's documentation as samples for the parser.
+
+**T0b answers:** does Teams repeat a call after 502, 503 and a timeout, how often and how long; what the member details
+hold for a colleague and for a guest; do guests stay out with "Specific users or groups"; real calls for edit,
+deletion, quote and file; how `replyToId` looks; does the registration work as "My organization only".
+
+**What the owner needs to provide for T0b**
+
+1. A Teams account of the company, best one made for the DAO, that may create apps.
+2. An administrator who allows the app's upload, sets it to "Specific users or groups" and changes the app to "My organization
+   only". About three clicks each, once.
+3. One colleague (or a second account) as the test customer.
+4. One guest: invite any private mail address as a guest, for the test that they stay out. Can be removed afterwards.
+5. A host name like `bot.example.org` and a small server with ports 80 and 443 open (80 only for the certificate).
+6. Consent that test messages pass through the company's Teams.
+
+| Risk | Answer |
+|---|---|
+| The listener is attacked | section 4; small code, fuzzed, probed by `doctor`. A flood that fills the line is only stopped by the host |
+| Messages lost while the bridge is off | T0b measures; else a clear line in the limits and in `status` how long it was off |
+| TLS library is an alpha, TLS 1.2 little used with it | works today (section 5); only for three hosts; `doctor` asks them |
+| A guest gets in because the administrator chose "Everyone" | the bridge's own check; only an internal guest is left |
+| Microsoft changes rules at short notice, as with files | few calls, `doctor`, a run with the real tenant before each release |
+
+## 12. Later
+
+- **Azure Relay:** Microsoft calls an address there, the bridge fetches over a WebSocket it opens itself. No open port, Tor
+  possible. Needs an Azure subscription, 0.0134 USD an hour, about 10 USD a month [measured, price list], a WebSocket crate
+  (`tokio-websockets`, MIT) and a small protocol of our own. The token check of section 4.2 stays the same.
+- **Guests or other companies:** a decision of its own. Then `home` must be filled.
+- **Files to the customer.**
+
+## 13. Sources
+
+Read 26 and 27 December 2026; the date is the page's own. All under `https://learn.microsoft.com/en-us/` unless given in full.
+
+| Topic | Page | Date |
+|---|---|---|
+| Check of incoming calls, tokens | `azure/bot-service/rest-api/bot-framework-rest-connector-authentication` | 2026-09-01 |
+| Registration without Azure | `microsoftteams/platform/agents-in-teams/choose-agent-registration-type` | 2026-11-09 |
+| One or many organisations | `microsoftteams/platform/agents-in-teams/agent-tenancy` | 2026-11-26 |
+| Start guide, local test tool | `microsoftteams/platform/agents-in-teams/quickstart-create-agent-teams-sdk` | 2026-09-01 |
+| No fixed caller addresses | `azure/bot-service/bot-service-resources-faq-security` | 2025-01-02 |
+| Guests and apps | `microsoftteams/apps-external-users` | 2026-12-09 |
+| "Specific users or groups" | `microsoftteams/app-centric-management` | 2026-04-14 |
+| `#EXT#`, `userType` | `entra/external-id/user-properties` | 2026-12-01 |
+| Member details (old page; shows the fields) | `microsoftteams/platform/resources/bot-v3/bots-context` | 2026-08-18 |
+| Rights in Graph | `graph/permissions-reference` | 2026-12-24 |
+| Messages, size, status codes | `microsoftteams/platform/bots/build-conversational-capability` | 2026-12-18 |
+| Events | `microsoftteams/platform/bots/agent-activity-handler-reference` | 2026-12-02 |
+| Unprompted messages, blocked | `microsoftteams/platform/bots/how-to/conversations/send-proactive-messages` | 2026-12-22 |
+| Limits per time | `microsoftteams/platform/bots/how-to/rate-limit` | 2026-12-11 |
+| Link with text | `microsoftteams/platform/concepts/build-and-test/deep-link-teams` | 2026-07-13 |
+| Files | `microsoftteams/platform/bots/how-to/bots-filesv4` | 2026-12-12 |
+| Polling once a day | `graph/api/resources/teams-api-overview` | 2024-11-21 |
+| Relay | `azure/azure-relay/relay-hybrid-connections-protocol`; `https://prices.azure.com/api/retail/prices` | 2026-01-25; today |
+| Caddy | `https://caddyserver.com/docs/caddyfile/options`, `.../directives/reverse_proxy`, `.../request_body` | today |
+| nginx | `https://nginx.org/en/docs/http/ngx_http_core_module.html`, `..._limit_req_module.html`, `..._proxy_module.html` | today |
+
+- List of users with object id: `entra/identity/users/users-bulk-download`.
+
+**Not verified:** repeats after a failed call; what the member details really hold for a guest; the "My organization only"
+setting together with a Teams-managed registration; fields for quotes and incoming files; a real call through Tor; the two proxy
+examples.
