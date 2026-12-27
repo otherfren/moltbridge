@@ -1,0 +1,119 @@
+//! The bridge's own calls to Microsoft, with a token it fetches for its secret.
+
+use std::fmt::Write;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::{service, Own};
+use crate::bridge::Place;
+use crate::json::object_bytes;
+use crate::net::{Client, Limits, Outcome, Request};
+use crate::store::Private;
+
+const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(45), reply: 256 << 10 };
+/// A token is not used in the last minutes of its life.
+const SPARE: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Microsoft does not take the secret: the operator's to put right.
+    Secret,
+    /// A status that is not a success, and how long to wait if it said.
+    Status(u16, Option<Duration>),
+    /// No whole answer.
+    Net,
+}
+
+#[derive(Deserialize)]
+struct Granted {
+    token_type: String,
+    access_token: Private,
+    expires_in: u64,
+}
+
+pub struct Api {
+    own: Own,
+    login: Client,
+    service: Client,
+    secret: Mutex<Private>,
+    held: Mutex<Option<(Private, Instant)>>,
+}
+
+impl Api {
+    /// `login` and `service` lead to Microsoft's two hosts.
+    pub fn new(own: Own, secret: Private, login: Client, service: Client) -> Api {
+        Api { own, login, service, secret: Mutex::new(secret), held: Mutex::default() }
+    }
+
+    pub fn renew_secret(&self, secret: Private) {
+        *self.secret.lock().unwrap_or_else(PoisonError::into_inner) = secret;
+        self.forget();
+    }
+
+    fn forget(&self) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    async fn token(&self) -> Result<Private, Fault> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some((token, _)) = held.filter(|(_, until)| *until > Instant::now()) { return Ok(token); }
+        let asked = Instant::now();
+        let form = {
+            let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
+            format!("grant_type=client_credentials&client_id={}&client_secret={}&scope=https%3A%2F%2Fapi.botframework.com%2F.default",
+                self.own.app, escaped(secret.expose()))
+        };
+        let path = format!("/{}/oauth2/v2.0/token", self.own.tenant);
+        let reply = match self.login.exchange(&Request::post_as(path, "application/x-www-form-urlencoded", form.into_bytes()), LIMITS).await {
+            Outcome::Reply(r) => r,
+            _ => return Err(Fault::Net),
+        };
+        match reply.status {
+            200 => {}
+            400 | 401 => return Err(Fault::Secret),
+            status => return Err(Fault::Status(status, reply.retry_after)),
+        }
+        let g = object_bytes::<Granted>(&reply.body).filter(|g| g.token_type.eq_ignore_ascii_case("bearer")).ok_or(Fault::Net)?;
+        let until = asked + Duration::from_secs(g.expires_in.min(86_400)).saturating_sub(SPARE);
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some((g.access_token.clone(), until));
+        Ok(g.access_token)
+    }
+
+    /// Who is in a chat, as Microsoft writes it. Asked once more with a new token if this one is not taken.
+    pub async fn members(&self, place: &Place) -> Result<Vec<u8>, Fault> {
+        let base = service(place.service.expose()).ok_or(Fault::Net)?;
+        let path = format!("{base}/v3/conversations/{}/members", escaped(place.conversation.expose()));
+        for last in [false, true] {
+            let request = Request::get(path.as_str()).bearer(self.token().await?.expose());
+            match self.service.exchange(&request, LIMITS).await {
+                Outcome::Reply(r) if r.status == 200 => return Ok(r.body),
+                Outcome::Reply(r) if r.status == 401 && !last => self.forget(),
+                Outcome::Reply(r) => return Err(Fault::Status(r.status, r.retry_after)),
+                _ => return Err(Fault::Net),
+            }
+        }
+        Err(Fault::Net)
+    }
+}
+
+/// For a form and for one piece of a path.
+fn escaped(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b.into());
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nothing_of_an_id_or_a_secret_reaches_the_syntax_around_it() {
+        assert_eq!(super::escaped("a:1/../b?c#d&e=f%2F \u{e4}~x_-."), "a%3A1%2F..%2Fb%3Fc%23d%26e%3Df%252F%20%C3%A4~x_-.");
+    }
+}
