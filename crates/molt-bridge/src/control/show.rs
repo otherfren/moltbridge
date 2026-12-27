@@ -136,6 +136,20 @@ pub(super) fn backup(
     text
 }
 
+fn storage(s: &Value) -> String {
+    let disk = &s["storage"];
+    let mb = |name: &str| disk[name].as_u64().map_or_else(|| "?".into(), |n| (n / MB).to_string());
+    let mut text = plain(&disk["state"]);
+    if let Some(reason) = disk["reason"].as_str() {
+        let _ = write!(text, " ({reason})");
+    }
+    let _ = write!(text, " - {} of {} MB used, {} MB free", mb("used"), mb("budget"), mb("disk_free"));
+    if disk["state"] == "paused" {
+        text.push_str(" - Telegram keeps updates for 24 hours");
+    }
+    text
+}
+
 fn bridge_status(s: &Value) -> String {
     let mut rows: Vec<(&str, String)> = Vec::new();
     rows.push(("up", age(s["up"].as_i64().unwrap_or_default())));
@@ -150,6 +164,7 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
     rows.push(("files", plain(&s["files"])));
+    if s["storage"].is_object() { rows.push(("storage", storage(s))); }
     rows.push(("dropped", s["dropped"].to_string()));
     let starts = (s["starts"]["waiting"].as_u64().unwrap_or(0), s["starts"]["dropped"].as_u64().unwrap_or(0));
     if starts != (0, 0) {
@@ -218,17 +233,7 @@ fn status(s: &Value) -> String {
     if let Some(seconds) = s["messages"]["oldest_waiting_s"].as_i64() {
         rows.push(("oldest", age(seconds)));
     }
-    let disk = &s["storage"];
-    let mb = |name: &str| disk[name].as_u64().map_or_else(|| "?".into(), |n| (n / MB).to_string());
-    let mut storage = plain(&disk["state"]);
-    if let Some(reason) = disk["reason"].as_str() {
-        let _ = write!(storage, " ({reason})");
-    }
-    let _ = write!(storage, " - {} of {} MB used, {} MB free", mb("used"), mb("budget"), mb("disk_free"));
-    if disk["state"] == "paused" {
-        storage.push_str(" - Telegram keeps updates for 24 hours");
-    }
-    rows.push(("storage", storage));
+    rows.push(("storage", storage(s)));
     rows.push(("requests", format!(
         "{} of {} open, {} of {} in the last hour", r["open"], r["open_limit"], r["last_hour"], r["hour_limit"],
     )));
@@ -318,10 +323,12 @@ mod tests {
             {"reply": "r2", "customer": "c2", "why": "paused", "seconds": null},
         ]);
         s["resting"] = json!([{"customer": "c3", "seconds": 40}]);
+        s["storage"] = json!({"state": "paused", "reason": "disk", "used": MB, "budget": 100 * MB, "disk_free": 63 * MB});
         let text = bridge_status(&s);
         for line in [
             "machine    another machine is named - nothing new is read or told here",
             "telegram   failing for 12 min - telegram: token refused",
+            "storage    paused (disk) - 1 of 100 MB used, 63 MB free - Telegram keeps updates for 24 hours",
             "waiting    r1 customer held, 14 min left - customer c1",
             "waiting    r2 bot paused - customer c2",
             "customer   c3 over the DAO's limit, messages wait 40 s",

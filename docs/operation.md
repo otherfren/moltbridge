@@ -169,6 +169,7 @@ A reply's files reach the customer as documents, each up to 20 MB, after the tex
 | `machine  API key refused` | The DAO takes this key no more: [`new-key`](#new-key-or-token-in-the-bridge-mode) |
 | `telegram  failing for 12 min - ...` | Telegram cannot be read: the reason follows. `token refused`: [`new-token`](#new-key-or-token-in-the-bridge-mode). `another poller`: a second program reads with the same token |
 | `dao  ...` | The last round ended early with this word; the bridge tries again by itself |
+| `storage  paused (disk) - ...` | Telegram is not read; replies and reports go on. See [Storage](#storage) |
 | `waiting  REPLY for seats, 1 of 2` | Too few nodes of the DAO are online for the next part. It goes on when they are back. To give it up: `settle REPLY` shows how many parts were sent, `settle REPLY --rest` ends it; the rest is not sent |
 | `waiting  REPLY customer held` or `bot paused` | The DAO keeps the reply back. Nothing to do here |
 | `customer  ID over the DAO's limit` | Their messages wait in the bridge for the time shown |
@@ -247,7 +248,7 @@ warning level. It clears below 75% with free space above 110% of that level.
 and resumes automatically below 85% with more than 80 MB free.
 
 **Telegram keeps updates for 24 hours from arrival.** Free disk space promptly. For a budget
-pause, remove customers whose data you no longer need with `remove ID`, or raise
+pause, remove customers whose data you no longer need with `remove ID` (API key mode only), or raise
 `[storage]` `budget_mb` and restart the bridge. Removing records frees room inside the
 database. The file may stay the same size.
 
