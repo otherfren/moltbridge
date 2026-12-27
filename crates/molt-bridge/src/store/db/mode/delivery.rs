@@ -271,17 +271,23 @@ impl Delivery {
         self.parts.iter().position(|p| p.mark == Mark::Uncertain).map(|i| i as u32)
     }
 
-    /// A doubt only copied from the door ends when the door names that part next to this machine: nobody had leave to
-    /// send it, so it is a part never touched. Called with a view of the door asked for just now, never the one copied from.
+    /// A doubt only copied from the door ends when the door names that part next to this machine, behind a part whose
+    /// result this store told itself: nobody had leave to send it, so it is a part never touched. The door's word alone
+    /// is not enough: after the loss of a store the same key may have sent it, and a node that is behind names it next.
+    /// Called with a view of the door asked for just now, never the one copied from.
     fn follow(&mut self, b: &Bridge, v: &ActionView) {
         let next = v.results.len();
         let named = v.machine.as_ref().is_some_and(|m| m.as_deref() == Some(b.row.pk.as_str()));
-        if !named || v.state != D::Begun || v.stop.is_some() || v.next != Some(next as u32)
+        let told = self.reports.iter().any(|r| match r.step {
+            Step::Accepted { part, .. } | Step::Refused { part, .. } => part as usize + 1 == next,
+            _ => false,
+        });
+        if !named || !told || v.state != D::Begun || v.stop.is_some() || v.next != Some(next as u32)
             || v.results.values().any(|r| matches!(r, PartResult::Uncertain { .. }))
         {
             return;
         }
-        for p in self.parts.iter_mut().skip(next).filter(|p| p.copied && p.mark == Mark::Uncertain) {
+        for p in self.parts.iter_mut().skip(next).filter(|p| p.copied) {
             (p.mark, p.copied) = (Mark::Waiting, false);
         }
     }
@@ -610,7 +616,10 @@ impl Store {
         self.bridge_mode()?;
         let tx = self.db.begin_read()?;
         let d: Option<Delivery> = get(&tx, &self.sealer, Table::Deliveries, action.as_bytes())?;
-        d.ok_or(ORDER)?.rest()
+        match d {
+            Some(d) if !d.ended => d.rest(),
+            _ => Err(Error::Illegal("nothing is left to settle")),
+        }
     }
 
     /// The operator's end of a reply at rest, whatever the DAO waits for: one `cancelled`, and nothing more is sent.
@@ -877,7 +886,8 @@ impl Delivery {
                     Step::Begun { parts } => i == 0 && parts.iter().eq(self.parts.iter().map(|p| &p.digest)),
                     Step::Accepted { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark == Mark::Accepted),
                     Step::Refused { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark.firm()),
-                    Step::Uncertain { part, .. } => (*part as usize) < self.parts.len(),
+                    // a doubt this store told is its own
+                    Step::Uncertain { part, .. } => self.parts.get(*part as usize).is_some_and(|p| !p.copied),
                     _ => self.ended && i+1 == self.reports.len(),
                 })
             && self.ended == self.reports.last().is_some_and(|r| matches!(r.step,

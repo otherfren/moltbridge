@@ -124,6 +124,8 @@ A bot that moves to a new machine with a new machine key needs a new API key too
 the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
 On the new machine a reply the old one went on with shows `uncertain REPLY part N`: look at the chat
 and `resolve` it. Parts after it that the old machine cannot have sent go on by themselves.
+A part resolved as `failed` is not sent again and the later parts go on: the members vote a new
+reply with what is missing.
 In `status`, `stopped REPLY not heard` on the old machine means the DAO takes that reply's
 reports from the new machine only: `settle REPLY`.
 `stopped REPLY said ended` means an earlier machine told the DAO the reply had ended. The bridge

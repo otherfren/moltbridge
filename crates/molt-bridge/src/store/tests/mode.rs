@@ -2038,7 +2038,9 @@ async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
     assert_eq!(due(&s).seats, [(id.clone(), 1, 2)]);
     s.end_rest(&id, 1204).expect("ended");
     assert!(matches!(head(&s).step, Step::Cancelled) && due(&s).seats.is_empty());
-    assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1205).is_err());
+    assert!(matches!(s.delivery_rest(&id), Err(crate::store::Error::Illegal("nothing is left to settle"))));
+    assert!(matches!(s.delivery_rest("none"), Err(crate::store::Error::Illegal("nothing is left to settle"))));
+    assert!(s.end_rest(&id, 1205).is_err());
     assert!(s.send_part(&a.action(&id).await.expect("waits"), 1, 1205).is_err());
     s.check_records().expect("valid");
     // the DAO takes the end while the seats are missing
@@ -2797,10 +2799,14 @@ struct Door {
 impl Door {
     /// Right after the change: the first two parts in doubt.
     fn copied(&self) -> ActionView {
+        self.doubts(2)
+    }
+
+    fn doubts(&self, n: u32) -> ActionView {
         let doubt = |part| (part, b::PartResult::Uncertain { reason: Private::new("") });
         ActionView {
             parts: Some(self.parts.clone()), state: D::Uncertain, stop: Some(Stop::Uncertain), next: None, text: None,
-            results: [doubt(0), doubt(1)].into(), begun: Some(b::BegunBy { machine: "ab".repeat(32), at: 7 }),
+            results: (0..n).map(doubt).collect(), begun: Some(b::BegunBy { machine: "ab".repeat(32), at: 7 }),
             machine: Some(Some(self.pk.clone())), ..view()
         }
     }
@@ -2849,9 +2855,12 @@ async fn a_doubt_only_copied_from_the_door_goes_when_the_door_names_that_part_ne
             let p = Place::new();
             let (s, door) = taken_over(&p).await;
             if door_first {
-                // settled elsewhere: the door names a result this bridge never told
-                s.delivery_results(&door.later(&[(0, arrived)], Some(1)), 1201).expect("view");
-                assert!(s.resolve_delivery(RID, found(0, arrived), 1202).is_err());
+                // settled elsewhere: the door names a result this bridge never told. Who told it may have gone on,
+                // and after the loss of a store that is this very key: the doubt behind it stays for the operator
+                let _ = s.delivery_results(&door.later(&[(0, arrived)], Some(1)), 1201);
+                assert_eq!(due(&s).uncertain.len(), 1);
+                assert!(s.send_part(&door.later(&[(0, arrived)], Some(1)), 1, 1202).is_err());
+                continue;
             } else {
                 s.resolve_delivery(RID, found(0, arrived), 1201).expect("operator");
                 // the door has not heard of it: its doubt changes nothing here
@@ -3008,13 +3017,13 @@ async fn in_any_order_of_two_machines_no_part_leaves_twice() {
         let mut machines = [Machine { p, s: Some(s), pk }, Machine { p: p2, s: Some(s2), pk: pk2 }];
         let mut sent = Vec::new();
         let mut by = [0, 0];
-        let mut changed = false;
+        let (mut named, mut changes) = (0, 0);
         for step in 0..80u64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let (op, pick) = ((seed >> 60) as u8, (seed >> 40) & 0xff);
             let at = 1300 + step;
-            // the first machine alone until the change, then mostly the second
-            let which = usize::from(changed && pick % 4 != 0);
+            // mostly the machine the members name, at times the other
+            let which = if pick % 4 == 0 { 1 - named } else { named };
             let m = &mut machines[which];
             match op {
                 0..=6 => {
@@ -3059,9 +3068,10 @@ async fn in_any_order_of_two_machines_no_part_leaves_twice() {
                     let Some((_, part)) = due(m.s()).uncertain.into_iter().next() else { continue };
                     let _ = m.s().resolve_delivery(&id, found(part, pick & 1 == 0), at);
                 }
-                14 if !changed => {
-                    a.machine(BOT, KEY, &machines[1].pk);
-                    changed = true;
+                14 if changes < 3 => {
+                    named = 1 - named;
+                    changes += 1;
+                    a.machine(BOT, KEY, &machines[named].pk);
                 }
                 _ => m.killed(),
             }
@@ -3071,4 +3081,48 @@ async fn in_any_order_of_two_machines_no_part_leaves_twice() {
         went_on += usize::from(by[1] > 1);
     }
     assert!(both >= 5 && went_on >= 5 && freed >= 5, "{both} {went_on} {freed}");
+}
+
+#[tokio::test]
+async fn every_copied_doubt_behind_the_part_told_here_goes_at_once() {
+    let p = Place::new();
+    let (s, door) = at_the_door(&p).await;
+    s.begin_delivery(&door.doubts(3), 1200).expect("taken over");
+    s.resolve_delivery(RID, found(0, true), 1201).expect("operator");
+    ack(&s);
+    s.delivery_results(&door.later(&[(0, true)], Some(1)), 1202).expect("view");
+    assert!(due(&s).uncertain.is_empty());
+    s.send_part(&door.later(&[(0, true)], Some(1)), 1, 1203).expect("second");
+    s.part_result(RID, accepted(1), 1204).expect("sent");
+    ack(&s);
+    s.send_part(&door.later(&[(0, true), (1, true)], Some(2)), 2, 1205).expect("third");
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn after_the_loss_of_its_store_a_machine_does_not_follow_a_node_that_is_behind() {
+    // this key sent the first part and told its doubt; then its store was lost
+    let p = Place::new();
+    let (s, door) = at_the_door(&p).await;
+    let own = Some(b::BegunBy { machine: door.pk.clone(), at: 7 });
+    // a node that heard of the doubt shows it; this store copies it, knowing no better
+    s.begin_delivery(&ActionView { begun: own.clone(), ..door.doubts(1) }, 1200).expect("taken");
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 0)]);
+    // a node that is behind knows the beginning only, and names the part next
+    let behind = || ActionView { begun: own.clone(), ..door.later(&[], Some(0)) };
+    let _ = s.delivery_results(&behind(), 1201);
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 0)]);
+    assert!(s.send_part(&behind(), 0, 1202).is_err());
+
+    // the same one part on: the lost store told the first part and sent the second
+    let p = Place::new();
+    let (s, door) = at_the_door(&p).await;
+    let mut shown = ActionView { begun: own.clone(), ..door.doubts(2) };
+    shown.results.insert(0, b::PartResult::Accepted { reference: "1".into() });
+    s.begin_delivery(&shown, 1200).expect("taken");
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    let behind = || ActionView { begun: own.clone(), ..door.later(&[(0, true)], Some(1)) };
+    let _ = s.delivery_results(&behind(), 1201);
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    assert!(s.send_part(&behind(), 1, 1202).is_err());
 }
