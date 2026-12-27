@@ -331,6 +331,30 @@ async fn a_customer_whose_chat_is_not_known_here_is_refused_by_word() {
     assert_eq!(connector.ready(stranger).err(), Some(NoSend::Refuse(NO_CHAT)));
 }
 
+/// Somebody a list of the DAO named: this bridge has never checked a chat of theirs.
+#[tokio::test]
+async fn a_reply_waits_while_the_chat_is_checked_and_leaves_or_is_refused_after() {
+    for theirs in [true, false] {
+        let mut d = Desk::new().await;
+        let context = format!("{TENANT}/{}", ms::person(2));
+        d.ada = d.dao.list(BOT, &context);
+        let connector = d.connector();
+        d.rounds(&connector, 2, 60).await;
+        let call = ms::activity(2, 7, json!({"text": "Where is my parcel?"})).to_string();
+        let Read::Step(step) = read(call.as_bytes(), SERVICE, &Own::of(&format!("{TENANT}/{APP}")).expect("own")) else { panic!("a step") };
+        d.store().bridge_intake(Mark::Teams, &[step]).expect("intake");
+        let id = d.reply("On its way.", &[]);
+        d.rounds(&connector, 4, 60).await;
+        assert_eq!((d.state(&id).await, d.waits(), d.posted().len()), (D::Waiting, None, 0));
+        let open = d.store().unchecked(d.now.get()).expect("open").remove(0);
+        let who = theirs.then(|| (Private::new("Bert Example"), Private::new("bert@example.org")));
+        assert!(d.store().checked(&context, &open.op, who, d.now.get()).expect("checked"));
+        d.rounds(&connector, 4, 60).await;
+        let refused = [Some(NO_CHAT.to_owned())];
+        assert_eq!((d.state(&id).await, d.posted().len(), d.reasons(&id).await == refused), (D::Done, usize::from(theirs), !theirs));
+    }
+}
+
 #[tokio::test]
 async fn a_stop_before_the_message_left_sends_none() {
     let d = Desk::new().await;

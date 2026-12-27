@@ -81,7 +81,11 @@ impl Connector {
             return Err(NoSend::Wait(t.why));
         }
         let place = self.store.place_at(context).map_err(|_| NoSend::Wait(STORE))?;
-        place.filter(|p| service(p.service.expose()).is_some()).ok_or(NoSend::Refuse(NO_CHAT))
+        match place.filter(|p| service(p.service.expose()).is_some()) {
+            Some(place) => Ok(place),
+            None if self.store.chat_in_check(context).map_err(|_| NoSend::Wait(STORE))? => Err(NoSend::Soon),
+            None => Err(NoSend::Refuse(NO_CHAT)),
+        }
     }
 
     fn judge(&self, reply: &Reply) -> Sent {
