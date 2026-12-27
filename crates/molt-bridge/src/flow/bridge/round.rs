@@ -52,6 +52,14 @@ fn contact_key(customer: &str) -> String {
     format!("contact {customer}")
 }
 
+fn events_key(customer: &str) -> String {
+    format!("events {customer}")
+}
+
+fn upload_key(customer: &str) -> String {
+    format!("upload {customer}")
+}
+
 fn report_key(action: &str) -> String {
     format!("report {action}")
 }
@@ -69,6 +77,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             self.bot(&here, report).await?;
         }
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
+        self.odd.retain(|_, (until, _)| *until + b::WAIT_MAX > now);
         // what the DAO takes of a customer is the key's, and the key may be another by now
         if self.store.files_max().is_none() { self.files_max = None; }
         let over: Vec<_> = self.resting.iter().filter(|(_, (until, _))| *until <= now).map(|(c, _)| c.clone()).collect();
@@ -95,6 +104,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             let from = due.bring.partition_point(|x| x.customer <= self.brought);
             due.bring.rotate_left(from);
             w.bring = due.bring.into_iter().take(1).collect();
+            self.wanted = !w.bring.is_empty();
             let waiting = due.redemptions.into_iter().filter(|r| !self.rests(&r.op, now)).collect();
             w.redemptions = self.in_turn(waiting, |r| r.op.as_str(), Kind::Admissions);
             let waiting = due.contacts.into_iter().filter(|c| !self.rests(&contact_key(&c.customer), now)).collect();
@@ -126,7 +136,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             // files come in beside the two rings, on their own budget
             if !w.bring.is_empty() && !self.stopping.get() && !self.former && self.kept.is_none() {
                 let (polls, files) = (calls.polls, calls.files);
+                if calls.files > 0 { self.replied = false; }
                 let done = self.bring(&mut w, now, calls, report).await;
+                self.wanted = !w.bring.is_empty();
                 went |= self.aside(done, &mut met, report)?;
                 called |= (polls, files) != (calls.polls, calls.files);
             }
@@ -135,10 +147,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     }
 
     /// One answer a round that does not read is that thing's own, which rests by now: the others still have their
-    /// turn, as the look at the DAO before the next round may take every call of a small budget. A second one, or
-    /// one that names a wait, ends the round.
+    /// turn, as the look at the DAO before the next round may take every call of a small budget. A second one, one
+    /// that names a wait, or a fault of the door itself ends the round.
     fn aside(&self, done: Result<bool, Halt>, met: &mut bool, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         match done {
+            Err(Halt::Dao(b::Error::Refused(No::Other { status: 500.. }))) => done,
             Err(Halt::Dao(e)) if unclear(&e) && self.dao.rest().is_none() && !std::mem::replace(met, true) => {
                 report(Event::Odd { what: "answer", why: "not understood, asked again later" });
                 Ok(false)
@@ -201,7 +214,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                         let file = b::File {
                             name: x.file.name.clone(), mime: x.file.mime.clone(), size: bytes.len() as u64, sha256: digest(&bytes),
                         };
-                        match self.dao.upload(bytes).await {
+                        let told = self.dao.upload(bytes).await;
+                        match self.heard(&upload_key(&x.customer), told, now) {
                             Ok(()) => {
                                 soft(self.store.event_file(&x.customer, &x.event, file, i), "file", report)?;
                                 w.bring.pop_front();
@@ -216,7 +230,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                             Err(e) => {
                                 let (customer, event) = (x.customer.clone(), x.event.clone());
                                 w.bring.pop_front();
-                                self.rest(&customer, now + REST, "wait");
+                                let until = self.odd.get(&upload_key(&customer)).map_or(now + REST, |(until, _)| *until);
+                                self.rest(&customer, until, "wait");
                                 item("file", &event, e, report)?;
                                 return Ok(false);
                             }
@@ -305,7 +320,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 
     async fn report(&mut self, rid: &str, r: b::Report, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         self.served.insert(Kind::Reports, r.action.clone());
-        match self.dao.report(self.signed(rid, r.clone())?).await {
+        let told = self.dao.report(self.signed(rid, r.clone())?).await;
+        match self.heard(&report_key(&r.action), told, now) {
             Ok(told) => {
                 let went = told.result != ReportResult::Unknown;
                 soft(self.store.report_answer(&r, told, now), "report", report)?;
@@ -320,18 +336,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                     report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
                     return Ok(true);
                 }
-                if whole(&no) {
-                    let e = b::Error::Refused(no);
-                    self.unread(&report_key(&r.action), &e, now);
-                    return Err(Halt::Dao(e));
-                }
+                if whole(&no) { return Err(Halt::Dao(b::Error::Refused(no))); }
                 report(Event::Stuck { what: "report", id: r.action.clone(), refusal: no });
                 Ok(went)
             }
-            Err(e) => {
-                self.unread(&report_key(&r.action), &e, now);
-                Err(Halt::Dao(e))
-            }
+            Err(e) => Err(Halt::Dao(e)),
         }
     }
 
@@ -344,14 +353,17 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             signed.push(self.signed(&w.rid, e)?);
         }
         let told = self.dao.events(signed).await;
-        let results = match told.and_then(|r| if r.len() == ids.len() { Ok(r) } else { Err(b::Error::MaybeSent) }) {
+        let mut told = told.and_then(|r| if r.len() == ids.len() { Ok(r) } else { Err(b::Error::MaybeSent) });
+        if let [(customer, _)] = &ids[..] { told = self.heard(&events_key(customer), told, now); }
+        let results = match told {
             Ok(results) => results,
             Err(e) => {
                 let alone = ids.len() == 1;
                 let theirs = unclear(&e) || matches!(&e, b::Error::Refused(no) if !whole(no));
                 if theirs && alone {
                     // one that is refused alone rests, so that it does not hold up the others
-                    self.rest(&ids[0].0, now + REST, "wait");
+                    let until = self.odd.get(&events_key(&ids[0].0)).map_or(now + REST, |(until, _)| *until);
+                    self.rest(&ids[0].0, until, "wait");
                     self.after.clone_from(&ids[0].0);
                     if w.events.is_empty() { self.single = false; }
                 } else if theirs {
@@ -368,6 +380,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let mut went = false;
         let mut answers = Vec::new();
         for ((customer, id), result) in ids.into_iter().zip(results) {
+            self.odd.remove(&events_key(&customer));
             let rest = match result {
                 E::Stored | E::Duplicate | E::Conflict | E::TooLarge | E::StaleGeneration => None,
                 E::Limit { retry_after } => Some((now.saturating_add(retry_after.min(b::WAIT_MAX)), "limit")),
@@ -389,7 +402,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let (context, op) = (r.context.clone(), r.op.clone());
         self.served.insert(Kind::Admissions, op.clone());
         let mut went = false;
-        let done = match self.dao.redeem(self.signed(rid, r)?).await {
+        let told = self.dao.redeem(self.signed(rid, r)?).await;
+        let done = match self.heard(&op, told, now) {
             Ok(state) => {
                 // one the members have not decided is asked about ever more rarely
                 self.looked(&op, state != AdmissionState::Pending, now);
@@ -399,7 +413,6 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             Err(b::Error::Refused(No::WrongGen { gen })) => self.store.wrong_gen(context.expose(), &op, gen),
             Err(b::Error::Refused(No::OpReused)) => self.store.op_reused(context.expose(), &op),
             Err(e) => {
-                self.unread(&op, &e, now);
                 item("redemption", &op, e, report)?;
                 self.looked(&op, false, now);
                 return Ok(false);
@@ -412,14 +425,14 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     async fn contact(&mut self, rid: &str, c: b::Contact, now: u64, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let (customer, at_ms) = (c.customer.clone(), c.at_ms);
         self.served.insert(Kind::Contacts, customer.clone());
-        match self.dao.contact(self.signed(rid, c)?).await {
+        let told = self.dao.contact(self.signed(rid, c)?).await;
+        match self.heard(&contact_key(&customer), told, now) {
             Ok(result) => {
                 let taken = soft(self.store.contact_answer(&customer, at_ms, result), "contact", report)?.is_some();
                 if !taken { self.looked(&contact_key(&customer), false, now); }
                 Ok(taken)
             }
             Err(e) => {
-                self.unread(&contact_key(&customer), &e, now);
                 item("contact", &customer, e, report)?;
                 self.looked(&contact_key(&customer), false, now);
                 Ok(false)
@@ -475,7 +488,6 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         if let Err(Halt::Dao(e)) = &went {
             // nor does the file kept for it hold up the files of others
             if unclear(e) { self.unkeep(&d.action); }
-            self.unread(&d.action, e, now);
         }
         went
     }
@@ -483,7 +495,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     async fn carry(
         &mut self, d: &Standing, w: &Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<bool, Halt> {
-        let v = match self.dao.action(&d.action).await {
+        let told = self.dao.action(&d.action).await;
+        let v = match self.heard(&d.action, told, now) {
             Ok(v) => v,
             Err(b::Error::Refused(No::NotFound)) => {
                 self.unkeep(&d.action);
@@ -512,10 +525,9 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let Some(i) = self.fresh.iter().position(|action| !self.rests(action, now)) else { return Ok(false) };
         let action = self.fresh[i].clone();
         let begun = self.first(&action, w, now, calls, report).await;
-        if let Err(Halt::Dao(e)) = &begun {
+        if let Err(Halt::Dao(_)) = &begun {
             self.fresh.retain(|a| *a != action);
-            self.fresh.push_back(action.clone());
-            self.unread(&action, e, now);
+            self.fresh.push_back(action);
         }
         begun
     }
@@ -523,7 +535,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     async fn first(
         &mut self, action: &str, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<bool, Halt> {
-        let v = match self.dao.action(action).await {
+        let told = self.dao.action(action).await;
+        let v = match self.heard(action, told, now) {
             Ok(v) => Some(v),
             Err(b::Error::Refused(No::NotFound)) => None,
             Err(e) => return Err(Halt::Dao(e)),
@@ -547,7 +560,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         if v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none() {
             let from = self.had.get(&v.action).copied().unwrap_or(0);
             for (i, f) in v.files.iter().enumerate().skip(from) {
-                if matches!(self.fetch(&v.action, f, calls, report).await?, deliver::Fetched::NotNow) {
+                if matches!(self.fetch(&v.action, f, now, calls, report).await?, deliver::Fetched::NotNow) {
                     self.fresh.push_back(v.action.clone());
                     self.looked(&v.action, i > from, now);
                     return Ok(i > from);

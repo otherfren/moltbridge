@@ -481,6 +481,10 @@ impl FakeDao {
         self.state().unreadable.insert(id.into());
     }
 
+    pub fn readable(&self, id: &str) {
+        self.state().unreadable.remove(id);
+    }
+
     /// Every call of this kind fails so from now on.
     pub fn fault_at(&self, call: Call, error: Error) {
         self.state().fault_at = Some((call, error));

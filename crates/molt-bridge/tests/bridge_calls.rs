@@ -403,7 +403,9 @@ async fn the_door_names_the_protocol_or_the_bridge_stops() {
 async fn a_wait_is_kept_though_the_refusal_does_not_read() {
     for (status, body) in [(503, "<html>"), (429, "")] {
         let (api, _) = door(status, Some(120), body.into()).await;
-        assert_eq!(api.bots().await.err(), Some(Error::MaybeSent));
+        // a fault of the door itself is told from an answer that does not read
+        let told = if status == 503 { Error::Refused(No::Other { status: 503 }) } else { Error::MaybeSent };
+        assert_eq!(api.bots().await.err(), Some(told));
         assert!(api.rest().is_some_and(|d| d.as_secs() > 100));
     }
 }

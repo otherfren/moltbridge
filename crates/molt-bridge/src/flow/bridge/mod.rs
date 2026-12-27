@@ -147,6 +147,11 @@ pub struct Rounds<'a, D, M> {
     former: bool,
     /// Another machine is named. A key that is not the bot's says nothing about the machine: with a new one it goes on.
     replaced: bool,
+    /// What was asked about and gave no answer that reads: until when it rests, and for how long.
+    odd: HashMap<String, (u64, u64)>,
+    /// A customer's file waits, and the last call for a file went to a reply: the next one is the customer's.
+    wanted: bool,
+    replied: bool,
     /// The customer whose file was brought last.
     brought: String,
     /// Whose turn it is among the kinds of calls, for checks and for polls.
@@ -179,7 +184,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
-            sync_cost: 2, former: false, replaced: false, brought: String::new(), turns: (0, 0), served: HashMap::new(), messenger_until: 0,
+            sync_cost: 2, former: false, replaced: false, brought: String::new(), odd: HashMap::new(), wanted: false, replied: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
         })
     }
@@ -294,7 +299,8 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 
     /// Whether `key` is not to be asked about yet.
     fn rests(&self, key: &str, now: u64) -> bool {
-        self.looks.get(key).is_some_and(|(until, _)| *until > now)
+        let later = |rest: Option<&(u64, u64)>| rest.is_some_and(|(until, _)| *until > now);
+        later(self.looks.get(key)) || later(self.odd.get(key)) || later(self.odd.get(&file_key(key)))
     }
 
     /// What did not move is looked at again after a pause that doubles.
@@ -309,10 +315,19 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         }
     }
 
-    /// An answer about one thing that does not read, or a word not known: that thing rests, or it would end
-    /// every round before the others have their turn.
-    fn unread(&mut self, key: &str, e: &b::Error, now: u64) {
-        if unclear(e) { self.looked(key, false, now); }
+    /// The answer about one thing. While it does not read, or is a word not known, the thing rests, each time
+    /// twice as long: a small budget has to leave a turn to the others between two of its failures.
+    fn heard<T>(&mut self, key: &str, told: Result<T, b::Error>, now: u64) -> Result<T, b::Error> {
+        match &told {
+            Err(e) if unclear(e) => {
+                let pause = self.odd.get(key).map_or(REST, |(_, pause)| (pause * 2).min(b::WAIT_MAX));
+                self.odd.insert(key.into(), (now + pause, pause));
+            }
+            Err(b::Error::NotSent) => {}
+            Err(b::Error::Refused(no)) if whole(no) => {}
+            _ => { self.odd.remove(key); }
+        }
+        told
     }
 
     /// What came in since the last call is counted just before the next one.
@@ -347,6 +362,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
 fn whole(no: &No) -> bool {
     matches!(no, No::InvalidKey | No::Forbidden | No::RateLimited | No::NoBridge | No::NotSynced | No::Busy
         | No::NotYourBot | No::Machine | No::Other { .. })
+}
+
+/// The files of a reply: a look at it that reads says nothing of them.
+fn file_key(action: &str) -> String {
+    format!("file {action}")
 }
 
 /// An answer that may be the fault of the one thing asked about, though it ends the round.

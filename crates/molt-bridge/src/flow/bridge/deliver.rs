@@ -81,7 +81,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 // this look came after the fetch
                 Some(k) => (v, now, k.bytes),
                 None => {
-                    let bytes = match self.fetch(&v.action, &file, calls, report).await? {
+                    let bytes = match self.fetch(&v.action, &file, now, calls, report).await? {
                         Fetched::Bytes(bytes) => bytes,
                         Fetched::Never(reason) => {
                             // told for each file, so the members read why it did not arrive
@@ -98,15 +98,17 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                         self.starved = true;
                         return Ok(false);
                     }
-                    later = match self.dao.action(&d.action).await {
+                    let told = self.dao.action(&d.action).await;
+                    later = match self.heard(&d.action, told, now) {
                         Ok(v) => v,
                         Err(b::Error::Refused(No::NotFound)) => return Ok(false),
                         Err(e) => return Err(Halt::Dao(e)),
                     };
+                    if self.other_machine(&later, report)? { return Ok(false); }
                     // a stop during that look: it was the call under way, and no part follows it
                     if self.stopping.get() { return Ok(false); }
                     let now = now.saturating_add(asked.elapsed().as_secs());
-                    if self.other_machine(&later, report)? || soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
+                    if soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
                         return Ok(false);
                     }
                     (&later, now, bytes)
@@ -156,15 +158,18 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 
     /// One file of a reply from the DAO, whole and checked. A call of the files' budget.
     pub(super) async fn fetch(
-        &mut self, action: &str, file: &File, calls: &mut Calls, report: &mut impl FnMut(Event),
+        &mut self, action: &str, file: &File, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<Fetched, Halt> {
         if file.size > FILE_OUT_MAX { return Ok(Fetched::Never("too large")); }
         // one file in memory: while one is kept for its look, no other is fetched
-        if self.kept.is_some() || !self.file(calls) {
+        let theirs = self.wanted && self.replied && calls.files < 2;
+        if self.kept.is_some() || theirs || !self.file(calls) {
             self.starved = true;
             return Ok(Fetched::NotNow);
         }
-        Ok(match self.dao.file(action, &file.sha256, file.size).await {
+        self.replied = true;
+        let told = self.dao.file(action, &file.sha256, file.size).await;
+        Ok(match self.heard(&file_key(action), told, now) {
             Ok(bytes) if file.holds(&bytes) => Fetched::Bytes(bytes),
             Ok(_) | Err(b::Error::Refused(No::TooLarge)) => Fetched::Never("not the file named"),
             Err(b::Error::Refused(No::NotFound)) => Fetched::Never("not found"),
