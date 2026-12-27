@@ -10,10 +10,19 @@ pub const PART_MAX: usize = 4096;
 /// a part. The whole run of white space at a cut belongs to no part; apart from that the
 /// parts joined are the text. What shows nothing gives no part.
 pub fn split(text: &str) -> Vec<&str> {
+    #[cfg(test)]
+    let limit = LIMIT.get();
+    #[cfg(not(test))]
+    let limit = PART_MAX;
+    split_to(text, limit)
+}
+
+/// The same with parts of `limit` units.
+pub fn split_to(text: &str, limit: usize) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut rest = text;
     while !rest.trim_start().is_empty() {
-        let fits = prefix(rest);
+        let fits = prefix(rest, limit);
         let (part, next) = if fits == rest.len() { (rest, "") } else { cut(rest, fits) };
         if !blank(part) {
             parts.push(part);
@@ -27,11 +36,7 @@ pub fn split(text: &str) -> Vec<&str> {
 thread_local!(pub(crate) static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(PART_MAX) });
 
 /// Bytes of the longest prefix of whole characters that is no longer than a part.
-fn prefix(text: &str) -> usize {
-    #[cfg(test)]
-    let limit = LIMIT.get();
-    #[cfg(not(test))]
-    let limit = PART_MAX;
+fn prefix(text: &str, limit: usize) -> usize {
     let mut units = 0;
     let over = text.char_indices().find(|(_, c)| {
         units += c.len_utf16();

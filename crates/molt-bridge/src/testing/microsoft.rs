@@ -96,11 +96,24 @@ pub fn guest(who: u8) -> Value {
 pub struct State {
     /// Status and body of the next member details; the last one stays.
     pub members: Vec<(u16, Value)>,
+    /// What becomes of the next messages to a chat, in this order; without one it is taken.
+    pub posts: std::collections::VecDeque<Post>,
+    /// The chat's path and the message, as often as it came with a token that counts.
+    pub posted: Vec<(String, Value)>,
+    /// Messages in the chats.
+    pub shown: usize,
     /// No key list.
     pub keyless: bool,
     /// Every line of a request it got, with the bearer or the form.
     pub seen: Vec<String>,
     tokens: usize,
+}
+
+pub enum Post {
+    /// Status, `Retry-After` and body. Shown in the chat with 200 and 201.
+    Say(u16, Option<u64>, String),
+    /// Shown in the chat, and the connection ends without an answer.
+    Cut,
 }
 
 pub struct Microsoft {
@@ -151,13 +164,28 @@ impl Microsoft {
     }
 }
 
-async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, std::io::Error> {
     let (head, body) = request.into_parts();
-    let body = String::from_utf8(body.collect().await?.to_bytes().to_vec()).unwrap_or_default();
+    let body = String::from_utf8(body.collect().await.map_err(std::io::Error::other)?.to_bytes().to_vec()).unwrap_or_default();
     let bearer = head.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
     let path = head.uri.path();
+    let counts = bearer == format!("Bearer access-{}", s.tokens);
+    if let Some(chat) = path.strip_prefix("/amer/v3/conversations/").and_then(|p| p.strip_suffix("/activities")).filter(|_| counts) {
+        s.posted.push((chat.to_owned(), serde_json::from_str(&body).expect("json")));
+        let next = s.posts.pop_front();
+        let shown = matches!(next, None | Some(Post::Cut | Post::Say(200 | 201, ..)));
+        s.shown += usize::from(shown);
+        let (status, wait, body) = match next {
+            Some(Post::Cut) => return Err(std::io::Error::other("cut")),
+            Some(Post::Say(status, wait, body)) => (status, wait, body),
+            None => (201, None, json!({"id": format!("16000000{:05}", s.posted.len())}).to_string()),
+        };
+        let mut r = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
+        if let Some(wait) = wait { r = r.header(header::RETRY_AFTER, wait); }
+        return Ok(r.body(Full::from(body)).expect("reply"));
+    }
     let (status, reply) = if path == "/v1/.well-known/keys" {
         let row = |i: usize, kid: &str, ends: &[&str]| json!({"kty": "RSA", "use": "sig", "kid": kid, "x5t": kid, "n": pairs()[i].n, "e": "AQAB", "endorsements": ends});
         if s.keyless { (503, json!({})) } else { (200, json!({"keys": [row(0, KEY, &["msteams"]), row(1, OTHER, &["telephony"])]})) }
@@ -166,7 +194,7 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
         s.tokens += 1;
         if body == form { (200, json!({"token_type": "Bearer", "expires_in": 3599, "access_token": format!("access-{}", s.tokens)})) } else { (401, json!({"error": "invalid_client"})) }
     } else if path.starts_with("/amer/v3/conversations/") && path.ends_with("/members") {
-        if bearer != format!("Bearer access-{}", s.tokens) {
+        if !counts {
             (401, json!({}))
         } else if s.members.len() > 1 {
             s.members.remove(0)
@@ -174,7 +202,8 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
             s.members.first().cloned().unwrap_or((500, json!({})))
         }
     } else {
-        (404, json!({}))
+        // a message without a token that counts, or nothing it knows
+        (if path.ends_with("/activities") { 401 } else { 404 }, json!({}))
     };
     let r = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
     Ok(r.body(Full::from(reply.to_string())).expect("reply"))

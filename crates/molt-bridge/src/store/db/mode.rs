@@ -274,9 +274,12 @@ impl Bridge {
     fn cut(&self, v: &b::ActionView) -> Result<Vec<delivery::Cut>> {
         use delivery::Cut;
         let text = v.text.as_ref().map(Private::expose);
+        let parts = |cut: fn(&str) -> Vec<&str>| {
+            Ok(text.map(cut).unwrap_or_default().into_iter().map(Cut::text).chain(v.files.iter().map(Cut::file)).collect())
+        };
         match self.row.provider.as_str() {
-            "telegram" => Ok(text.map(crate::telegram::split::split).unwrap_or_default().into_iter().map(Cut::text)
-                .chain(v.files.iter().map(Cut::file)).collect()),
+            "telegram" => parts(crate::telegram::split::split),
+            "teams" => parts(|text| crate::telegram::split::split_to(text, crate::teams::PART_MAX)),
             _ if self.whole() => Ok(vec![Cut::whole(text, &v.files)]),
             _ => Err(Error::Inconsistent),
         }
@@ -512,6 +515,12 @@ impl Store {
         self.bridge_mode()?;
         let p: Option<Person> = get(&self.db.begin_read()?, &self.sealer, Table::People, customer.as_bytes())?;
         Ok(p.and_then(|p| p.place))
+    }
+
+    /// As `place_of`, by the customer's id at the messenger.
+    pub fn place_at(&self, context: &str) -> Result<Option<Place>> {
+        let b = self.bridge()?;
+        self.place_of(&b::customer_id(&b.row.bot, &b.context(context)?))
     }
 
     /// Whom to ask the messenger about at `now`. Those whose invitation is over are gone.

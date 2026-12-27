@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::{service, Own};
 use crate::bridge::Place;
 use crate::json::object_bytes;
-use crate::net::{Client, Limits, Outcome, Request};
+use crate::net::{Client, Limits, Outcome, Reply, Request};
 use crate::store::Private;
 
 const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(45), reply: 256 << 10 };
@@ -24,6 +24,18 @@ pub enum Fault {
     Status(u16, Option<Duration>),
     /// No whole answer.
     Net,
+}
+
+/// What became of one message.
+pub(super) enum Posted {
+    /// Whatever it says, except that no token was taken.
+    Reply(Reply),
+    /// It may have arrived.
+    Lost,
+    /// Surely not sent. `Status(401)`: a new token was not taken either.
+    Not(Fault),
+    /// Surely not sent, because the bridge is to stop.
+    Stopped,
 }
 
 #[derive(Deserialize)]
@@ -49,11 +61,13 @@ impl Api {
 
     pub fn renew_secret(&self, secret: Private) {
         *self.secret.lock().unwrap_or_else(PoisonError::into_inner) = secret;
-        self.forget();
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn forget(&self) {
-        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    /// `token` was not taken. One fetched meanwhile stays.
+    fn forget(&self, token: &Private) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.as_ref().is_some_and(|(t, _)| t == token) { *held = None; }
     }
 
     async fn token(&self) -> Result<Private, Fault> {
@@ -86,15 +100,43 @@ impl Api {
         let base = service(place.service.expose()).ok_or(Fault::Net)?;
         let path = format!("{base}/v3/conversations/{}/members", escaped(place.conversation.expose()));
         for last in [false, true] {
-            let request = Request::get(path.as_str()).bearer(self.token().await?.expose());
+            let token = self.token().await?;
+            let request = Request::get(path.as_str()).bearer(token.expose());
             match self.service.exchange(&request, LIMITS).await {
                 Outcome::Reply(r) if r.status == 200 => return Ok(r.body),
-                Outcome::Reply(r) if r.status == 401 && !last => self.forget(),
+                Outcome::Reply(r) if r.status == 401 && !last => self.forget(&token),
                 Outcome::Reply(r) => return Err(Fault::Status(r.status, r.retry_after)),
                 _ => return Err(Fault::Net),
             }
         }
         Err(Fault::Net)
+    }
+
+    /// One message to a chat. A refused token sent nothing, so it goes once more with a new one.
+    pub(super) async fn post(&self, place: &Place, json: &[u8], stop: impl std::future::Future<Output = ()>) -> Posted {
+        let Some(base) = service(place.service.expose()) else { return Posted::Not(Fault::Net) };
+        let path = format!("{base}/v3/conversations/{}/activities", escaped(place.conversation.expose()));
+        let mut stop = std::pin::pin!(stop);
+        for last in [false, true] {
+            let token = tokio::select! {
+                biased;
+                () = &mut stop => return Posted::Stopped,
+                token = self.token() => match token {
+                    Ok(token) => token,
+                    Err(fault) => return Posted::Not(fault),
+                },
+            };
+            match self.service.exchange(&Request::post(path.as_str(), json).bearer(token.expose()), LIMITS).await {
+                Outcome::Reply(r) if r.status == 401 => {
+                    self.forget(&token);
+                    if last { return Posted::Not(Fault::Status(401, None)); }
+                }
+                Outcome::Reply(r) => return Posted::Reply(r),
+                Outcome::MaybeSent(_) => return Posted::Lost,
+                Outcome::NotSent(_) => return Posted::Not(Fault::Net),
+            }
+        }
+        Posted::Not(Fault::Net)
     }
 }
 
