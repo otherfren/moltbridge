@@ -256,8 +256,11 @@ impl Intake {
                         continue;
                     }
                     Ok(Some(Member::Stranger)) => {
-                        rests.insert(refused, Instant::now() + REFUSED);
-                        if self.store.checked(u.context.expose(), &u.op, None, now())? { self.count(2); }
+                        // else they moved to another chat meanwhile, which is asked about on its own
+                        if self.store.checked(u.context.expose(), &u.op, None, now())? {
+                            rests.insert(refused, Instant::now() + REFUSED);
+                            self.count(2);
+                        }
                         continue;
                     }
                     Ok(None) => Fault::Net,

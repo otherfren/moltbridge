@@ -64,7 +64,7 @@ impl Store {
                             if active && w.redemption.gen == p.row.generation {
                                 tx.remove(Table::Pending, row.customer.as_bytes())?;
                                 p.let_in(tx, b, w)?;
-                            } else if active || ended || p.row.state == CustomerState::Blocked {
+                            } else if w.redemption.gen < p.row.generation || ended || p.row.state == CustomerState::Blocked {
                                 tx.remove(Table::Pending, row.customer.as_bytes())?;
                                 p.dropped += w.dropped + w.messages.len() as u64;
                             }
@@ -623,8 +623,16 @@ impl Person {
         Ok(())
     }
 
+    /// Without what waited too long.
+    pub(super) fn drop_late(&mut self, now: u64) {
+        let (late, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.moved).into_iter().partition(|m| m.lapsed(now));
+        self.dropped += late.iter().map(|m| m.messages.len() as u64).sum::<u64>();
+        self.moved = open;
+    }
+
     /// How many of its messages were kept.
     fn wait_elsewhere(&mut self, step: &Inbound, place: &Place) -> usize {
+        self.drop_late(now());
         let known = self.moved.iter().position(|m| m.place.conversation.expose() == place.conversation.expose());
         let messages = step.ops.iter().filter_map(|op| if let InboundOp::Message(m) = op { Some(m) } else { None });
         if known.is_none() && self.moved.len() >= MOVED_MAX {
@@ -708,7 +716,19 @@ impl Person {
 
 #[cfg(test)]
 mod tests {
-    use super::next;
+    use super::*;
+
+    #[test]
+    fn a_chat_that_waited_a_day_takes_no_new_message_with_it() {
+        let place = Place { conversation: Private::new("a:1"), service: Private::new("s") };
+        let words = |event: &str| Incoming { event: event.into(), edits: None, reply_to: None, at: 1, text: Some(Private::new("x")), omitted: None, file: None };
+        let old = Moved { op: "old".into(), place: place.clone(), since: 1, messages: vec![words("m:1")], reachable: None };
+        let row = CustomerRow { customer: "c".into(), context_id: None, context: None, generation: 1, state: CustomerState::Active, held_until: None };
+        let mut p = Person { row, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None, moved: vec![old] };
+        let step = Inbound { id: "new".into(), context: Private::new("t/p"), at: 1, contact_ms: 1, ops: vec![InboundOp::Message(words("m:2"))] };
+        assert_eq!(p.wait_elsewhere(&step, &place), 1);
+        assert_eq!((p.moved.len(), p.moved[0].op.as_str(), p.moved[0].messages.len(), p.dropped), (1, "new", 1, 1));
+    }
 
     #[test]
     fn a_contacts_time_goes_on_from_the_last_and_leaves_one_far_ahead() {

@@ -997,7 +997,7 @@ async fn stale_redemption_answers_do_nothing() {
 
 #[tokio::test]
 async fn admission_preserves_the_page_that_arrived_first() {
-    for (gen, state) in [(1, C::Blocked), (1, C::Ended), (2, C::Blocked), (2, C::Ended), (2, C::Active), (1, C::Active)] {
+    for (gen, state) in [(1, C::Blocked), (1, C::Ended), (2, C::Blocked), (2, C::Ended), (2, C::Unknown), (2, C::Active), (1, C::Active)] {
         let p = Place::new();
         let (s, _) = setup(&p).await;
         intake(&s, &[start(CODE), message(CHAT, 2, TEXT)]);

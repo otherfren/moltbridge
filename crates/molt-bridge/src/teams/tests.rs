@@ -313,6 +313,18 @@ async fn a_customers_other_chat_is_asked_about() {
 }
 
 #[tokio::test]
+async fn an_answer_about_the_first_chat_does_not_hold_up_the_second() {
+    let w = world().await;
+    w.microsoft.members(&[(200, json!([])), (200, colleague(1))]);
+    w.microsoft.state().slow = ("a%3A1/members", Duration::from_secs(1));
+    w.genuine(&activity(1, 100, text(&code()))).await;
+    w.until(|w| w.microsoft.count("GET /amer") == 1).await;
+    let from = json!({"text": code(), "conversation": {"conversationType": "personal", "id": "a:new"}});
+    assert_eq!(w.genuine(&activity(1, 101, from)).await, 200);
+    w.until(|w| w.redemptions() == 1).await;
+}
+
+#[tokio::test]
 async fn without_a_key_list_the_call_is_to_come_again() {
     let w = world_with(|m| m.state().keyless = true, Pace { rest: Duration::from_millis(100), ..Pace::default() }).await;
     let call = activity(1, 100, text("x"));

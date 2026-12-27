@@ -591,9 +591,7 @@ impl Store {
             self.change_bridge(|tx, b| {
                 for id in &late {
                     let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { continue };
-                    let (gone, open): (Vec<_>, Vec<_>) = std::mem::take(&mut p.moved).into_iter().partition(|m| m.lapsed(now));
-                    p.dropped += gone.iter().map(|m| m.messages.len() as u64).sum::<u64>();
-                    p.moved = open;
+                    p.drop_late(now);
                     p.save(tx)?;
                 }
                 for id in &over {
