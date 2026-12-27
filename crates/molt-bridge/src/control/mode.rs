@@ -1,5 +1,6 @@
 //! The service in the bridge mode, what it does for its operator, and the switch to it.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,52 @@ use crate::flow::unless;
 use crate::store::{self, unix_now, Private, Store};
 use crate::telegram;
 
+/// Why a messenger does not say whose the credential is.
+pub(super) struct Away {
+    error: String,
+    /// What it asks for before the next question.
+    wait: Option<Duration>,
+}
+
+/// What a run needs of a messenger besides the way out.
+pub(super) trait Runs: Connector + Send + Sync + Sized + 'static {
+    /// The account the credential is for, compared with the voted one before anything is read or sent.
+    async fn account(&self) -> Result<String, Away>;
+    /// Reads what customers write, until `stop`. For a messenger that only sends the check of the account is all.
+    async fn intake(m: &Machine<Self>, mut stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+        m.known(&mut stop).await.map(|_| ())
+    }
+    /// Whether `new` is a credential of `account`.
+    fn check_credential(config: &Config, account: &str, new: &Private) -> impl Future<Output = Done<()>> + Send;
+    fn set_credential(&self, new: Private) -> Done<()>;
+}
+
+impl Runs for telegram::Api {
+    async fn account(&self) -> Result<String, Away> {
+        self.get_me().await.map(|me| me.id.0.to_string()).map_err(|error| Away {
+            wait: if let telegram::Error::RetryAfter(told) = error { Some(told) } else { None },
+            error: error.to_string(),
+        })
+    }
+
+    async fn intake(m: &Machine<Self>, stop: watch::Receiver<bool>) -> Result<(), store::Error> {
+        m.updates(stop, telegram::Pace::default()).await
+    }
+
+    async fn check_credential(config: &Config, account: &str, new: &Private) -> Done<()> {
+        token_checked(config, account, new).await
+    }
+
+    fn set_credential(&self, new: Private) -> Done<()> {
+        self.set_token(new).map_err(|e| Fail::new(e.to_string()))
+    }
+}
+
 /// All that runs in the bridge mode, over one store.
-pub(super) struct Machine {
+pub(super) struct Machine<M> {
     config: Config,
     store: Arc<Store>,
-    telegram: Arc<telegram::Api>,
+    messenger: Arc<M>,
     dao: bridge::Api,
     started: Instant,
     /// Why the last round ended early, while that still holds.
@@ -39,12 +81,24 @@ fn now() -> u64 {
     unix_now().max(0) as u64
 }
 
-pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
-    let access = store.bridge_access()?;
-    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
+/// Runs the bot with the messenger its row names, until the bridge is told to stop.
+pub(super) async fn start(config: Config, store: Store, marker: Marker, signals: &mut run::Signals) -> Done<()> {
+    let provider = store.bridge()?.row.provider;
+    match provider.as_str() {
+        "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
+        _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
+    }
+}
+
+fn on_telegram(config: Config, store: Store) -> Done<Machine<telegram::Api>> {
+    let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, store.bridge_access()?.credential);
+    machine(config, store, telegram.map_err(|e| Fail::new(e.to_string()))?)
+}
+
+fn machine<M>(config: Config, store: Store, messenger: M) -> Done<Machine<M>> {
     Ok(Machine {
-        telegram: Arc::new(telegram.map_err(|e| Fail::new(e.to_string()))?),
-        dao: bridge::Api::new(config.door_client().map_err(Fail::operator)?, access.key),
+        messenger: Arc::new(messenger),
+        dao: bridge::Api::new(config.door_client().map_err(Fail::operator)?, store.bridge_access()?.key),
         store: Arc::new(store),
         started: Instant::now(),
         halted: Default::default(),
@@ -57,7 +111,11 @@ pub(super) fn machine(config: Config, store: Store) -> Done<Machine> {
     })
 }
 
-pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Signals) -> Done<()> {
+async fn serve<M: Runs>(m: Arc<Machine<M>>, marker: Marker, signals: &mut run::Signals) -> Done<()> {
+    if signals.asked_by_now().await {
+        log::info("stopped").write();
+        return Ok(());
+    }
     let socket = socket::Socket::bind(&m.config.socket).await?;
     m.storage();
     log::info("ready").with("version", env!("CARGO_PKG_VERSION")).with("mode", "bridge").write();
@@ -67,7 +125,7 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Si
     let owner = rustix::process::geteuid().as_raw();
     let mut all = std::pin::pin!(async {
         tokio::try_join!(
-            async { m.updates(stopped.clone(), telegram::Pace::default()).await.map_err(Fail::from) },
+            async { M::intake(&m, stopped.clone()).await.map_err(Fail::from) },
             m.rounds(stopped.clone()),
             m.leftovers(stopped.clone()),
             async { marker.follow(&m.store, stopped.clone()).await.map_err(Fail::from) },
@@ -92,34 +150,11 @@ pub(super) async fn serve(m: Arc<Machine>, marker: Marker, signals: &mut run::Si
     Ok(())
 }
 
-impl Machine {
-    /// Nothing is read before the messenger has said that the credential is this bot's.
+impl Machine<telegram::Api> {
     async fn updates(&self, mut stop: watch::Receiver<bool>, pace: telegram::Pace) -> Result<(), store::Error> {
-        let account = self.store.bridge()?.row.account;
-        let mut pause = Duration::from_secs(1);
-        loop {
-            let Some(me) = unless(&mut stop, self.telegram.get_me()).await else { return Ok(()) };
-            match me {
-                Ok(me) if me.id.0.to_string() == account => break,
-                Ok(_) => return Err(store::Error::OtherBot),
-                Err(error) => {
-                    if let telegram::Error::RetryAfter(told) = error {
-                        pause = told.min(Duration::from_secs(3600));
-                    }
-                    log::warn("bot_not_checked").with("error", &error).with("retry_s", pause.as_secs()).write();
-                    self.read(Some(error.to_string()));
-                }
-            }
-            if unless(&mut stop, tokio::time::sleep(pause)).await.is_none() { return Ok(()); }
-            pause = (pause * 2).min(Duration::from_secs(60));
-        }
-        log::info("bot_checked").write();
-        self.read(None);
-        let mut cleared = self.cleared.subscribe();
-        if !matches!(unless(&mut stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
-        self.checked.send_replace(true);
+        if !self.known(&mut stop).await? { return Ok(()); }
         // who writes is judged by the DAO's list as this run read it, and only while this is the bot's machine
-        let poller = telegram::Poller::new(self.telegram.clone(), self.store.clone(), pace);
+        let poller = telegram::Poller::new(self.messenger.clone(), self.store.clone(), pace);
         poller.run(stop, || self.store.listed() && self.storage().reason.is_none(), |e| {
             log::updates(&e).write();
             match e {
@@ -128,6 +163,34 @@ impl Machine {
                 telegram::Event::Batch { .. } | telegram::Event::Back => self.read(None),
             }
         }).await
+    }
+}
+
+impl<M: Runs> Machine<M> {
+    /// Nothing is read or sent before the messenger has said that the credential is this bot's. False: told to stop.
+    async fn known(&self, stop: &mut watch::Receiver<bool>) -> Result<bool, store::Error> {
+        let account = self.store.bridge()?.row.account;
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let Some(told) = unless(stop, self.messenger.account()).await else { return Ok(false) };
+            match told {
+                Ok(told) if told == account => break,
+                Ok(_) => return Err(store::Error::OtherBot),
+                Err(Away { error, wait }) => {
+                    if let Some(told) = wait { pause = told.min(Duration::from_secs(3600)); }
+                    log::warn("bot_not_checked").with("error", &error).with("retry_s", pause.as_secs()).write();
+                    self.read(Some(error));
+                }
+            }
+            if unless(stop, tokio::time::sleep(pause)).await.is_none() { return Ok(false); }
+            pause = (pause * 2).min(Duration::from_secs(60));
+        }
+        log::info("bot_checked").write();
+        self.read(None);
+        let mut cleared = self.cleared.subscribe();
+        if !matches!(unless(stop, cleared.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(false); }
+        self.checked.send_replace(true);
+        Ok(true)
     }
 
     /// While it is paused nothing is read; what is owed to the DAO and its replies go on.
@@ -183,7 +246,7 @@ impl Machine {
         };
         let mut checked = self.checked.subscribe();
         if !matches!(unless(&mut stop, checked.wait_for(|c| *c)).await, Some(Ok(_))) { return Ok(()); }
-        let mut rounds = Rounds::new(&self.dao, &*self.telegram, &self.store).map_err(ended)?;
+        let mut rounds = Rounds::new(&self.dao, &*self.messenger, &self.store).map_err(ended)?;
         let report = |e: Event| {
             let mut halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match e {
@@ -296,9 +359,9 @@ impl Machine {
     }
 
     async fn new_token(&self, token: Private) -> Done<Value> {
-        token_checked(&self.config, &self.store.bridge()?.row.account, &token).await?;
+        M::check_credential(&self.config, &self.store.bridge()?.row.account, &token).await?;
         self.store.renew_credential(&token)?;
-        self.telegram.set_token(token).map_err(|e| Fail::new(e.to_string()))?;
+        self.messenger.set_credential(token)?;
         log::info("token_renewed").write();
         Ok(json!({"ok": true, "done": "Bot token checked and stored."}))
     }
@@ -346,7 +409,7 @@ impl Machine {
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
-            "sending": {"waits": seen.waits, "last_answer": self.telegram.last_answer().map(|d| d.as_secs())},
+            "sending": {"waits": seen.waits, "last_answer": self.messenger.last_answer().map(|d| d.as_secs())},
             "dropped": due.dropped,
             "starts": {"waiting": b.starts().0, "dropped": b.starts().1},
             "blocked": {"waiting": b.blocked().0, "dropped": b.blocked().1},
@@ -595,7 +658,7 @@ mod tests {
         dao.invite(BOT, "0000000000000001", &Private::new(&code), now() + 90_000);
         let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
         store.found_bridge(&rid, row, Access { key: Private::new(KEY), credential: Private::new(TOKEN) }).expect("bridge");
-        let mut m = machine(config, store).unwrap_or_else(|e| panic!("{}", e.text));
+        let mut m = on_telegram(config, store).unwrap_or_else(|e| panic!("{}", e.text));
         m.disk = |_| Some((FREE.load(Ordering::Relaxed), 1000 * MB));
 
         // from before: a customer with a reply that waits
@@ -603,7 +666,7 @@ mod tests {
             id: id.to_string(), context: Private::new(ANNA.to_string()), at: id, contact_ms: id * 1000, ops: vec![op],
         }]).expect("intake");
         let rounds = async || {
-            let mut r = Rounds::new(&*dao, &*m.telegram, &m.store).expect("rounds");
+            let mut r = Rounds::new(&*dao, &*m.messenger, &m.store).expect("rounds");
             let mut calls = Calls { polls: 100, checks: 100, files: 0 };
             r.sync(&mut calls, &mut |_| {}).await.expect("sync");
             for _ in 0..3 {
@@ -650,5 +713,75 @@ mod tests {
         let (updates, rounds, ()) = tokio::join!(m.updates(stopped.clone(), pace), m.rounds(stopped), test);
         updates.expect("updates");
         assert!(rounds.is_ok());
+    }
+
+    /// Sends whole replies and reads nothing.
+    #[derive(Default)]
+    struct Silent(std::sync::Mutex<Vec<String>>);
+
+    impl Connector for Silent {
+        type Ready = crate::flow::bridge::Attempt;
+
+        fn ready(&self, a: Self::Ready) -> Result<Self::Ready, crate::flow::bridge::NoSend> { Ok(a) }
+
+        async fn send(&self, a: Self::Ready, _: &crate::flow::bridge::Stopping) -> crate::flow::bridge::Sent {
+            self.0.lock().expect("sent").push(a.context.expose().into());
+            crate::flow::bridge::Sent::Accepted { reference: "<1@example.org>".into() }
+        }
+    }
+
+    impl Runs for Silent {
+        async fn account(&self) -> Result<String, Away> { Ok("office@example.org".into()) }
+        async fn check_credential(_: &Config, _: &str, _: &Private) -> Done<()> { Ok(()) }
+        fn set_credential(&self, _: Private) -> Done<()> { Ok(()) }
+    }
+
+    #[tokio::test]
+    async fn a_bot_without_intake_reads_nothing() {
+        use crate::bridge::DeliveryState;
+        use crate::store::{create_key_file, mode::Access, Lineage};
+        use crate::testing::{dao::FakeDao, dao_http::FakeDaoServer, telegram::FakeTelegram};
+        const BOT: &str = "00000000000000aa";
+        const KEY: &str = "mrk_0123456789abcdef_first";
+
+        let dir = tempfile::tempdir().expect("directory");
+        let rid = "a".repeat(64);
+        let (t, dao) = (FakeTelegram::start().await, Arc::new(FakeDao::new(&rid, KEY)));
+        dao.advance(now());
+        let server = FakeDaoServer::start(dao.clone()).await;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!(
+            "door = '{}'\ntelegram = '{}'\ntor = 'off'\ndata_dir = '{}/data'\nkey_file = '{}/key'",
+            server.origin(), t.origin(), dir.path().display(), dir.path().display(),
+        )).expect("config");
+        let config = Config::load(&path).expect("load");
+        create_key_file(&config.key_file).expect("key");
+        let mut store = Store::create(&config.data_dir, &config.key_file).expect("create");
+        store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+        dao.bot_of("email", BOT, "office@example.org", [3; 32], KEY, &store.ensure_machine_key().expect("identity").public());
+        let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
+        store.found_bridge(&rid, row, Access { key: Private::new(KEY), credential: Private::new("password") }).expect("bridge");
+        let anna = dao.list(BOT, "anna@example.net");
+        let id = dao.reply(&anna, "On its way.", now() + 50_000);
+        dao.advance(600);
+
+        let m = machine(config, store, Silent::default()).unwrap_or_else(|e| panic!("{}", e.text));
+        let (stop, stopped) = watch::channel(false);
+        let test = async {
+            for _ in 0..3000 {
+                if dao.action(&id).await.is_ok_and(|a| a.state == DeliveryState::Done) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stop.send_replace(true);
+        };
+        let (read, cleared, rounds, ()) = tokio::join!(
+            Silent::intake(&m, stopped.clone()), m.leftovers(stopped.clone()), m.rounds(stopped), test,
+        );
+        assert!(read.is_ok() && cleared.is_ok() && rounds.is_ok());
+        assert_eq!(dao.action(&id).await.expect("action").state, DeliveryState::Done);
+        assert_eq!(*m.messenger.0.lock().expect("sent"), ["anna@example.net"]);
+        assert!(t.polls().is_empty());
+        let status = m.status().expect("status");
+        assert_eq!(status["files"], "to customers up to 20 MB, text and files together");
     }
 }

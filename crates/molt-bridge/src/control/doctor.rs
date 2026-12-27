@@ -242,7 +242,7 @@ impl Report {
             self.skip("check dao");
             return Ok(());
         }
-        if b.whole() {
+        if !b.reads() {
             // no customer's file is ever read, so the DAO's limit for them says nothing
             self.add("files", "ok", &super::show::files_together());
             return Ok(());

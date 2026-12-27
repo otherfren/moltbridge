@@ -400,3 +400,11 @@ async fn a_mailbox_that_does_not_exist_ends_the_reply_and_is_told() {
     let c = w.dao.contact_of(&anna).expect("contact");
     assert!(!c.reachable && c.at_ms > 1);
 }
+
+#[tokio::test]
+async fn an_email_bot_asks_no_file_size() {
+    let (w, anna) = World::office().await;
+    let id = w.mail(&anna, "On its way.", &TWO);
+    w.settled(&mut w.rounds()).await;
+    assert_eq!((w.state(&id).await, w.calls(Call::FilesMax)), (D::Done, 0));
+}

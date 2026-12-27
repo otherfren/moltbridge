@@ -243,6 +243,7 @@ impl<'a, D: Dao, M: Connector> Rounds<'a, D, M> {
                 self.store.customers_whole_after(from)?;
             }
         }
+        if !here.reads() { return Ok(self.told); }
         // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old
         if self.store.files_max().is_none() { self.files_max = None; }
         if !self.former && self.files_max.is_none_or(|(_, at)| at.elapsed().as_secs() >= FILES_MAX_AGE) && self.poll(calls) {

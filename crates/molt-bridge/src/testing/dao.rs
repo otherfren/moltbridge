@@ -784,6 +784,7 @@ impl Dao for FakeDao {
     }
 
     async fn files_max(&self) -> Result<u64, Error> {
+        self.state().calls.push(Call::FilesMax);
         if let Some((Call::FilesMax, e)) = self.state().fault_at.clone() { return Err(e); }
         Ok(self.state().files_max.unwrap_or(65_536).min(50_000_000))
     }

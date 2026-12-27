@@ -610,7 +610,7 @@ impl Store {
             let mut d = Delivery::load(tx, action)?;
             d.result(b, Step::Refused { part, reason }, at, Mark::Sending)?;
             // no step of the messenger will say so where nothing is read
-            if b.whole() { intake::unreachable(tx, &d.customer, at)?; }
+            if !b.reads() { intake::unreachable(tx, &d.customer, at)?; }
             d.settle(tx, b, at)?;
             if d.stopped.is_none() && !d.ended && !d.closing {
                 d.ended = true;

@@ -249,6 +249,11 @@ impl Bridge {
         }
     }
 
+    /// Whether this version reads what the bot's customers write.
+    pub fn reads(&self) -> bool {
+        self.row.provider != "email"
+    }
+
     /// Whether the messenger takes a reply as one message, files included.
     pub fn whole(&self) -> bool {
         self.row.provider == "email"

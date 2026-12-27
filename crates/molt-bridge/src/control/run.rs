@@ -200,12 +200,7 @@ async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Sig
     }
 
     let Some(bot) = bot else {
-        let machine = Arc::new(super::mode::machine(config, store)?);
-        if signals.asked_by_now().await {
-            log::info("stopped").write();
-            return Ok(());
-        }
-        return super::mode::serve(machine, marker, signals).await;
+        return super::mode::start(config, store, marker, signals).await;
     };
     let bridge = Arc::new(bridge(config, store, bot)?);
     if signals.asked_by_now().await {
