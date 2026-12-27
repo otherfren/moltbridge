@@ -403,9 +403,7 @@ async fn the_door_names_the_protocol_or_the_bridge_stops() {
 async fn a_wait_is_kept_though_the_refusal_does_not_read() {
     for (status, body) in [(503, "<html>"), (429, "")] {
         let (api, _) = door(status, Some(120), body.into()).await;
-        // a fault of the door itself is told from an answer that does not read
-        let told = if status == 503 { Error::Refused(No::Other { status: 503 }) } else { Error::MaybeSent };
-        assert_eq!(api.bots().await.err(), Some(told));
+        assert_eq!(api.bots().await.err(), Some(Error::MaybeSent));
         assert!(api.rest().is_some_and(|d| d.as_secs() > 100));
     }
 }
@@ -430,5 +428,14 @@ async fn no_wait_the_door_names_is_longer_than_an_hour() {
             assert_eq!(api.bots().await.err(), Some(Error::Refused(No::Busy)));
             assert!(api.rest().is_some_and(|d| (3500..=3600).contains(&d.as_secs())), "{wait}: {:?}", api.rest());
         }
+    }
+}
+
+#[tokio::test]
+async fn a_fault_before_the_dao_asks_for_a_short_wait_and_an_answer_that_does_not_read_for_none() {
+    for (status, waits) in [(502, true), (500, true), (404, false), (200, false)] {
+        let (api, _) = door(status, None, "<html>".into()).await;
+        assert_eq!(api.bots().await.err(), Some(Error::MaybeSent));
+        assert_eq!(api.rest().is_some(), waits, "{status}");
     }
 }
