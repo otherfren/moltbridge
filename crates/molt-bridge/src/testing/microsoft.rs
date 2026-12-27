@@ -104,8 +104,8 @@ pub struct State {
     pub shown: usize,
     /// No key list.
     pub keyless: bool,
-    /// How long the key list takes.
-    pub slow: std::time::Duration,
+    /// Paths that end so are answered this late.
+    pub slow: (&'static str, std::time::Duration),
     /// Every line of a request it got, with the bearer or the form.
     pub seen: Vec<String>,
     tokens: usize,
@@ -176,7 +176,7 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
         s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
         s.slow
     };
-    if path == "/v1/.well-known/keys" { tokio::time::sleep(slow).await; }
+    if path.ends_with(slow.0) { tokio::time::sleep(slow.1).await; }
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     let counts = bearer == format!("Bearer access-{}", s.tokens);
     if let Some(chat) = path.strip_prefix("/amer/v3/conversations/").and_then(|p| p.strip_suffix("/activities")).filter(|_| counts) {

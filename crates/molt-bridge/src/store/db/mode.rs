@@ -525,19 +525,28 @@ impl Store {
 
     /// Whom to ask the messenger about at `now`. Those whose invitation is over are gone.
     pub fn unchecked(&self, now: u64) -> Result<Vec<Unchecked>> {
-        let b = self.bridge()?;
+        self.bridge_mode()?;
+        // both of one state of the store: a new invitation must not meet an old list
+        let tx = self.db.begin_read()?;
+        let b: Bridge = get(&tx, &self.sealer, Table::Bridge, ID)?.ok_or(Error::Inconsistent)?;
         let (mut open, mut over) = (Vec::new(), Vec::new());
-        each(&self.db.begin_read()?, &self.sealer, Table::Pending, |p: Pending, _| {
-            if !p.unchecked { return Ok(()); }
-            if !b.row.invites.iter().any(|i| i.invite == p.redemption.invite && i.until > now) {
-                over.push((p.redemption.context, p.redemption.op));
-            } else {
+        each(&tx, &self.sealer, Table::Pending, |p: Pending, _| {
+            if intake::lapsed(&b, &p, now) {
+                over.push(p.contact.customer);
+            } else if p.unchecked {
                 open.push(Unchecked { context: p.redemption.context, op: p.redemption.op, place: p.place.ok_or(Error::Inconsistent)? });
             }
             Ok(())
         })?;
-        for (context, op) in &over {
-            self.checked(context.expose(), op, None)?;
+        if !over.is_empty() {
+            self.change_bridge(|tx, b| {
+                for id in &over {
+                    if tx.get::<Pending>(Table::Pending, id.as_bytes())?.is_some_and(|p| intake::lapsed(b, &p, now)) {
+                        tx.remove(Table::Pending, id.as_bytes())?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(open)
     }

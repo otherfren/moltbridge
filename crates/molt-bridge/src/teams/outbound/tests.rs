@@ -65,7 +65,7 @@ impl Desk {
         assert_eq!(guests.len(), 1, "the code fitted");
         for who in guests {
             let colleague = Some((Private::new("Ada Example"), Private::new("ada@example.org")));
-            assert!(desk.store().checked(who.context.expose(), &who.op, colleague).expect("checked"));
+            assert!(desk.store().checked(who.context.expose(), &who.op, colleague, desk.now.get()).expect("checked"));
         }
         desk.rounds(&connector, 2, 60).await;
         assert_eq!(desk.dao.pending(BOT).len(), 1, "the DAO heard of it");

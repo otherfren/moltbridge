@@ -1,6 +1,7 @@
 //! One call of Microsoft as a step for the store.
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -8,7 +9,7 @@ use super::SERVICE_AT;
 use crate::bridge::{decode, is_guid, Inbound, InboundOp, Incoming, Place};
 use crate::html;
 use crate::json::object_bytes;
-use crate::store::Private;
+use crate::store::{hex, Private};
 
 /// Bytes of text the DAO takes of one event.
 const TEXT_MAX: usize = 65_536;
@@ -80,27 +81,27 @@ pub fn read(body: &[u8], vouched: &str, own: &Own) -> Read {
     let Some(conversation) = conversation else { return Read::Nothing };
     let ms = s("/timestamp").and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok()).filter(|ms| *ms > 0);
-    let Some((event, ms, op)) = op(&v, ms) else { return Read::Nothing };
+    let Some((event, ms, what)) = ops(&v, ms) else { return Read::Nothing };
     let place = Place { conversation: Private::new(conversation), service: Private::new(url) };
     Read::Step(Inbound {
-        // two people's messages can have the same number
-        id: format!("{person}/{event}"),
+        // two people's messages can have the same number; hashed, as it is kept of those who are refused too
+        id: hex(&Sha256::digest(format!("{person}/{event}"))),
         context: Private::new(format!("{}/{person}", own.tenant)),
         at: ms / 1000,
         contact_ms: ms,
-        ops: vec![InboundOp::Place(place), op],
+        ops: std::iter::once(InboundOp::Place(place)).chain(what).collect(),
     })
 }
 
 /// Its id among those of its person, its time, and what it is.
-fn op(v: &Value, ms: Option<u64>) -> Option<(String, u64, InboundOp)> {
+fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
     let s = |path: &str| v.pointer(path).and_then(Value::as_str);
     let kind = s("/type")?;
     if kind == "installationUpdate" {
         let ms = ms?;
         return match s("/action")? {
-            "remove" => Some((format!("remove:{ms}"), ms, InboundOp::Left)),
-            "add" => Some((format!("add:{ms}"), ms, InboundOp::Returned)),
+            "remove" => Some((format!("remove:{ms}"), ms, vec![InboundOp::Left])),
+            "add" => Some((format!("add:{ms}"), ms, vec![InboundOp::Returned])),
             _ => None,
         };
     }
@@ -115,18 +116,19 @@ fn op(v: &Value, ms: Option<u64>) -> Option<(String, u64, InboundOp)> {
     match (kind, s("/channelData/eventType")) {
         ("message", _) => {
             let (text, omitted) = content(v);
-            if let Some(code) = text.as_deref().map(str::trim).filter(|t| decode::<32>(t).is_some()) {
-                let name = Private::new(cut(s("/from/name").unwrap_or_default(), 1024));
-                return Some((first, ms, InboundOp::Redeem { code: Private::new(code), name, username: None }));
-            }
-            Some((first.clone(), ms, incoming(&first, None, text, omitted)))
+            let code = text.as_deref().map(str::trim).filter(|t| decode::<32>(t).is_some()).map(Private::new);
+            let name = || Private::new(cut(s("/from/name").unwrap_or_default(), 1024));
+            // from a customer it is a message like any other
+            let mut ops = vec![incoming(&first, None, text, omitted)];
+            ops.extend(code.map(|code| InboundOp::Redeem { code, name: name(), username: None }));
+            Some((first, ms, ops))
         }
         ("messageUpdate", Some("editMessage" | "undeleteMessage")) => {
             let (text, omitted) = content(v);
-            Some((edit.clone(), ms, incoming(&edit, Some(first), text, omitted)))
+            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), text, omitted)]))
         }
         ("messageDelete", Some("softDeleteMessage")) => {
-            Some((edit.clone(), ms, incoming(&edit, Some(first), None, Some("deleted"))))
+            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), None, Some("deleted"))]))
         }
         _ => None,
     }
@@ -163,7 +165,7 @@ fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
     } else {
         format!("{shown}\n{DIFFERS}\n{sent}")
     };
-    if text.len() > TEXT_MAX { omitted = omitted.or(Some("other")); }
+    if text.len() > TEXT_MAX { omitted = Some("other"); }
     let text = Some(cut(&text, TEXT_MAX)).filter(|t| !t.is_empty()).map(str::to_owned);
     let omitted = omitted.or(text.is_none().then_some("other"));
     (text, omitted)
@@ -234,7 +236,7 @@ mod tests {
         assert_eq!(text, format!("Hello Bot. Sending bold-italic rich text.\n{DIFFERS}\nHello Bot.Sending bold-italic rich text"));
         v["text"] = json!("Hello Bot.Sending bold-italic rich text.");
         let s = step(&v);
-        assert_eq!((s.id.as_str(), s.context.expose()), (&*format!("{PERSON}/m:1485983408511"), &*format!("{TENANT}/{PERSON}")));
+        assert_eq!((s.id.len(), s.context.expose()), (64, &*format!("{TENANT}/{PERSON}")));
         assert_eq!((s.at, s.contact_ms), (1_666_977_579, 1_666_977_579_461));
         assert!(matches!(&s.ops[0], InboundOp::Place(p) if p.conversation.expose() == "a:17I0kl9" && p.service.expose() == URL));
         let m = message(&v);
@@ -290,7 +292,7 @@ mod tests {
         let mut v = call("message");
         v["text"] = json!(format!("\u{a0} {code}\r\n"));
         v["attachments"] = json!([{"contentType": "text/html", "content": format!("<p>{code}&nbsp;</p>")}]);
-        assert!(matches!(step(&v).ops.as_slice(), [InboundOp::Place(_), InboundOp::Redeem { code: c, name, username: None }]
+        assert!(matches!(step(&v).ops.as_slice(), [InboundOp::Place(_), InboundOp::Message(_), InboundOp::Redeem { code: c, name, username: None }]
             if c.expose() == code && name.expose() == "Ada Example"));
         for text in [format!("code {code}"), format!("{code} {code}"), code.to_uppercase(), code[1..].into()] {
             let mut v = call("message");
@@ -310,6 +312,9 @@ mod tests {
         v["attachments"][0]["content"] = json!("\u{e4}".repeat(40_000));
         let (text, word) = said(&v);
         assert_eq!((text.len(), word.as_deref()), (TEXT_MAX, Some("other")));
+        // the missing text counts for more than the picture
+        v["attachments"] = json!([{"contentType": "image/png"}, v["attachments"][0]]);
+        assert_eq!(said(&v).1.as_deref(), Some("other"));
     }
 
     #[test]
