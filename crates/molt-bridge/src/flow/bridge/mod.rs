@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, Signed};
 use crate::store::{self, mode::Bridge, Store};
 
-pub use deliver::{Got, Messenger, Sent};
+pub use deliver::{Attempt, Connector, Got, NoSend, Piece, Sent, Stop as Stopping};
 pub use run::Pace;
 use run::Saved;
 
@@ -124,6 +124,8 @@ pub struct Rounds<'a, D, M> {
     key: MachineKey,
     /// The messenger's word in the bot's row, which never changes.
     provider: String,
+    /// The messenger takes a reply as one message.
+    whole: bool,
     /// The customer served last, so the next batch of events begins behind them.
     after: String,
     /// One event a call, after the DAO refused a batch.
@@ -175,17 +177,17 @@ pub struct Rounds<'a, D, M> {
     /// A file fetched for a part that waits for its look.
     kept: Option<deliver::Kept>,
     /// No further call and no further part: the bridge is to stop.
-    stopping: std::rc::Rc<std::cell::Cell<bool>>,
+    stopping: deliver::Stop,
 }
 
-impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
+impl<'a, D: Dao, M: Connector> Rounds<'a, D, M> {
     pub fn new(dao: &'a D, messenger: &'a M, store: &'a Store) -> Result<Self, Halt> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
         // a bridge that starts again counts by what the DAO said last
         let here = store.bridge()?;
         let told = here.budgets.map(|(polls_per_min, checks_per_min)| Budgets { polls_per_min, checks_per_min });
         Ok(Rounds {
-            dao, messenger, store, key, provider: here.row.provider.clone(), after: String::new(), single: false, resting: HashMap::new(),
+            dao, messenger, store, key, whole: here.whole(), provider: here.row.provider.clone(), after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, replaced: false, brought: String::new(), odd: HashMap::new(), wanted: false, replied: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),

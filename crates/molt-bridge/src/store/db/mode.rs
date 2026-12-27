@@ -234,12 +234,22 @@ impl Bridge {
         self.row.secret.as_ref().and_then(|s| decode(s.expose())).map(Zeroizing::new).ok_or(Error::Inconsistent)
     }
 
-    /// A reply's text cut the way this bridge's messenger takes it.
-    fn parts<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+    /// A reply cut the way this bridge's messenger takes it: the text's parts and then the files in their order, or
+    /// one part of all.
+    fn cut(&self, v: &b::ActionView) -> Result<Vec<delivery::Cut>> {
+        use delivery::Cut;
+        let text = v.text.as_ref().map(Private::expose);
         match self.row.provider.as_str() {
-            "telegram" => Ok(crate::telegram::split::split(text)),
+            "telegram" => Ok(text.map(crate::telegram::split::split).unwrap_or_default().into_iter().map(Cut::text)
+                .chain(v.files.iter().map(Cut::file)).collect()),
+            _ if self.whole() => Ok(vec![Cut::whole(text, &v.files)]),
             _ => Err(Error::Inconsistent),
         }
+    }
+
+    /// Whether the messenger takes a reply as one message, files included.
+    pub fn whole(&self) -> bool {
+        self.row.provider == "email"
     }
 
     fn takes(&self, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {

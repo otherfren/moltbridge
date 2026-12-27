@@ -59,7 +59,7 @@ pub enum Target {
     Message { reference: String },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub name: Private,

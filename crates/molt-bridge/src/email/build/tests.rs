@@ -4,6 +4,7 @@ use mail_parser::{Encoding, Message as Read, MessageParser, MimeHeaders, PartTyp
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::bridge::whole_part;
 use crate::email::{accept, certify, main, request, Cert};
 
 const TO: &str = "ada@example.net";

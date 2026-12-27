@@ -64,7 +64,7 @@ fn report_key(action: &str) -> String {
     format!("report {action}")
 }
 
-impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
+impl<D: Dao, M: Connector> Rounds<'_, D, M> {
     /// Tells the DAO what the store owes it and carries every reply one step on. True if something went.
     pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         if self.replaced { self.store.drop_waiting()?; }
@@ -557,10 +557,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             return Ok(false);
         }
         // nothing begins whose files cannot be had: each is fetched once and dropped, and fetched again at its turn
-        if v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none() {
+        if v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none() && !(self.whole && deliver::too_large(&v)) {
             let from = self.had.get(&v.action).copied().unwrap_or(0);
             for (i, f) in v.files.iter().enumerate().skip(from) {
-                if matches!(self.fetch(&v.action, f, now, calls, report).await?, deliver::Fetched::NotNow) {
+                if matches!(self.fetch(&v.action, f, now, calls, report).await?, deliver::Fetched::NotNow | deliver::Fetched::NoCall) {
                     self.fresh.push_back(v.action.clone());
                     self.looked(&v.action, i > from, now);
                     return Ok(i > from);

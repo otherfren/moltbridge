@@ -95,6 +95,34 @@ impl Mark {
     }
 }
 
+/// One part of a reply as the DAO's word of now gives it.
+pub(super) struct Cut {
+    digest: String,
+    text: Option<Private>,
+    file: Option<Attached>,
+}
+
+impl Cut {
+    pub(super) fn text(text: &str) -> Cut {
+        Cut { digest: digest(text), text: Some(Private::new(text)), file: None }
+    }
+
+    pub(super) fn file(f: &File) -> Cut {
+        Cut { digest: f.sha256.clone(), text: None, file: Some(Attached::of(f)) }
+    }
+
+    /// Nothing of it is kept here: text and files are taken from the look it leaves on.
+    pub(super) fn whole(text: Option<&str>, files: &[File]) -> Cut {
+        let files: Vec<_> = files.iter().map(|f| f.sha256.as_str()).collect();
+        Cut { digest: crate::bridge::whole_part(text, &files), text: None, file: None }
+    }
+
+    /// Of a reply taken over whose text the DAO does not tell.
+    fn bare(digest: &str) -> Cut {
+        Cut { digest: digest.into(), text: None, file: None }
+    }
+}
+
 /// The most parts a `begun` may name at the DAO.
 const PARTS_MAX: usize = 63;
 
@@ -311,20 +339,15 @@ impl Delivery {
         Ok(())
     }
 
-    /// Texts and files of a reply taken over without them, from the DAO's word of now.
+    /// Texts and files that are not kept here, from the DAO's word of now, which must be the reply that was begun.
     fn fill(&mut self, b: &Bridge, v: &ActionView) -> Result<()> {
         if self.parts.iter().all(|p| p.text.is_some() || p.file.is_some()) { return Ok(()); }
-        let texts = v.text.as_ref().map(|t| b.parts(t.expose())).transpose()?.unwrap_or_default();
-        let digests = texts.iter().map(|t| digest(t)).chain(v.files.iter().map(|f| f.sha256.clone()));
-        if !digests.eq(self.parts.iter().map(|p| p.digest.clone())) {
+        let cut = b.cut(v)?;
+        if !cut.iter().map(|c| &c.digest).eq(self.parts.iter().map(|p| &p.digest)) {
             return Err(Error::Illegal("parts differ - check delivery"));
         }
-        let (of_text, of_files) = self.parts.split_at_mut(texts.len());
-        for (p, text) in of_text.iter_mut().zip(texts) {
-            p.text = Some(Private::new(text));
-        }
-        for (p, f) in of_files.iter_mut().zip(&v.files) {
-            p.file = Some(Attached::of(f));
+        for (p, c) in self.parts.iter_mut().zip(cut) {
+            (p.text, p.file) = (c.text, c.file);
         }
         Ok(())
     }
@@ -351,14 +374,12 @@ impl Store {
             let over = lasting(v.stop) && v.parts.is_some();
             if doubt && !conflict && !over && v.stop != Some(Stop::Uncertain) { return Err(ORDER); }
             if !doubt && !over { ready(tx, b, v, at)?; }
-            let texts = v.text.as_ref().map(|t| b.parts(t.expose())).transpose()?.unwrap_or_default();
-            // the text's parts first, then one a file in their order
-            let mut digests: Vec<_> = texts.iter().map(|t| digest(t)).chain(v.files.iter().map(|f| f.sha256.clone())).collect();
-            let mut files = texts.len();
+            let mut cut = b.cut(v)?;
+            let mut digests: Vec<_> = cut.iter().map(|c| c.digest.clone()).collect();
             if let Some(parts) = &v.parts {
                 if (doubt || over) && v.text.is_none() && parts != &digests {
                     digests.clone_from(parts);
-                    files = usize::MAX;
+                    cut = parts.iter().map(|d| Cut::bare(d)).collect();
                 } else if parts != &digests {
                     return Err(Error::Illegal("parts differ - check delivery"));
                 }
@@ -381,11 +402,10 @@ impl Store {
                 parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None,
                 stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false, closing: false,
             };
-            for (i, digest) in digests.iter().enumerate() {
+            for (i, c) in cut.into_iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
-                let file = i.checked_sub(files).and_then(|n| v.files.get(n)).map(Attached::of);
                 let copied = mark == Mark::Uncertain;
-                d.parts.push(Part { digest: digest.clone(), text: texts.get(i).map(|t| Private::new(*t)), mark, file, copied });
+                d.parts.push(Part { digest: c.digest, text: c.text, mark, file: c.file, copied });
             }
             if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
@@ -518,6 +538,14 @@ impl Store {
         })
     }
 
+    /// Whether the part, one of a whole reply, may leave now: the customer's context at the messenger. Nothing is marked.
+    pub fn whole_ready(&self, v: &ActionView, part: u32, now: u64) -> Result<Private> {
+        self.change_bridge(|tx, b| {
+            if !b.whole() { return Err(ORDER); }
+            Ok(turn(tx, b, v, part, now)?.0)
+        })
+    }
+
     /// The file the part is that may leave now; `None` for a text.
     pub fn part_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Option<File>> {
         self.change_bridge(|tx, b| {
@@ -529,11 +557,11 @@ impl Store {
         })
     }
 
-    /// The customer's context at the messenger, for a file part that leaves now.
+    /// The customer's context at the messenger, for a file part or a whole reply that leaves now.
     pub fn send_file(&self, v: &ActionView, part: u32, now: u64) -> Result<Private> {
         self.change_bridge(|tx, b| {
             let (chat, mut d) = turn(tx, b, v, part, now)?;
-            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_some()).ok_or(ORDER)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.file.is_some() || b.whole()).ok_or(ORDER)?;
             p.mark = Mark::Sending;
             d.seats = None;
             d.save(tx)?;
@@ -541,11 +569,11 @@ impl Store {
         })
     }
 
-    /// A file part that does not go: told as refused with `reason`, under the rules a part is sent by.
+    /// A file part or a whole reply that does not go: told as refused with `reason`, under the rules a part is sent by.
     pub fn refuse_file(&self, v: &ActionView, part: u32, reason: &str, now: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let (_, mut d) = turn(tx, b, v, part, now)?;
-            if d.parts.get(part as usize).is_none_or(|p| p.file.is_none()) { return Err(ORDER); }
+            if d.parts.get(part as usize).is_none_or(|p| p.file.is_none() && !b.whole()) { return Err(ORDER); }
             d.result(b, Step::Refused { part, reason: Private::new(reason) }, now, Mark::Waiting)?;
             d.seats = None;
             d.save(tx)

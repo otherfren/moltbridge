@@ -68,7 +68,7 @@ impl Saved {
     }
 }
 
-impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
+impl<D: Dao, M: Connector> Rounds<'_, D, M> {
     /// Runs until `stop` is true or its sender is gone. The store ends it with an error, and another DAO.
     pub async fn run(
         &mut self, mut stop: watch::Receiver<bool>, pace: Pace, clock: impl Fn() -> u64, mut report: impl FnMut(Event),

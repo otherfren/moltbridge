@@ -16,11 +16,17 @@ const CHATS: [&str; 4] = ["7314159265", "7314159266", "7314159267", "7314159268"
 /// Context, name, type, bytes, and the message answered.
 type SentFile = (String, String, String, Vec<u8>, Option<String>);
 
+/// Context, text, and each file's name and bytes.
+type SentWhole = (String, Option<String>, Vec<(String, Vec<u8>)>);
+
 /// A messenger that takes what it is told to, and everything else.
 #[derive(Default)]
 struct Out {
     sent: Mutex<Vec<(String, String, Option<String>)>>,
     files: Mutex<Vec<SentFile>>,
+    mails: Mutex<Vec<SentWhole>>,
+    /// Why nothing can go, or not this reply.
+    fault: Mutex<Option<NoSend>>,
     /// What the messenger holds for customers, by its reference; and each reference asked for.
     holds: Mutex<std::collections::HashMap<String, Got>>,
     fetched: Mutex<Vec<String>>,
@@ -35,27 +41,45 @@ struct Out {
     at_fetch: Mutex<Option<Box<dyn FnOnce()>>>,
 }
 
-impl Messenger for Out {
-    async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent {
-        if let Some(commits) = &*self.commits.lock().expect("commits") {
-            self.at_send.lock().expect("at").push(*commits.borrow());
-        }
-        let reference = {
-            let mut sent = self.sent.lock().expect("sent");
-            sent.push((context.into(), text.into(), answers.map(Into::into)));
-            sent.len().to_string()
-        };
-        if self.slow.get() {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference })
+impl Connector for Out {
+    type Ready = Attempt;
+
+    fn check(&self, _: &str, _: &b::ActionView) -> Result<(), NoSend> {
+        self.fault.lock().expect("fault").map_or(Ok(()), Err)
     }
 
-    async fn send_file(&self, context: &str, file: &b::File, bytes: Vec<u8>, answers: Option<&str>) -> Sent {
-        let reference = {
-            let mut files = self.files.lock().expect("files");
-            files.push((context.into(), file.name.expose().into(), file.mime.expose().into(), bytes, answers.map(Into::into)));
-            format!("f{}", files.len())
+    fn ready(&self, attempt: Attempt) -> Result<Attempt, NoSend> {
+        self.fault.lock().expect("fault").map_or(Ok(attempt), Err)
+    }
+
+    async fn send(&self, a: Attempt, _: &Stopping) -> Sent {
+        let (context, answers) = (a.context.expose().to_owned(), a.answers);
+        let reference = match a.piece {
+            Piece::Text(text) => {
+                if let Some(commits) = &*self.commits.lock().expect("commits") {
+                    self.at_send.lock().expect("at").push(*commits.borrow());
+                }
+                let reference = {
+                    let mut sent = self.sent.lock().expect("sent");
+                    sent.push((context, text.expose().into(), answers));
+                    sent.len().to_string()
+                };
+                if self.slow.get() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                reference
+            }
+            Piece::File { file, bytes } => {
+                let mut files = self.files.lock().expect("files");
+                files.push((context, file.name.expose().into(), file.mime.expose().into(), bytes, answers));
+                format!("f{}", files.len())
+            }
+            Piece::Whole { text, files } => {
+                let files = files.into_iter().map(|(f, bytes)| (f.name.expose().to_owned(), bytes)).collect();
+                let mut mails = self.mails.lock().expect("mails");
+                mails.push((context, text.map(|t| t.expose().to_owned()), files));
+                format!("<{}@example.org>", mails.len())
+            }
         };
         self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference })
     }
@@ -626,7 +650,7 @@ async fn a_file_kept_for_its_look_is_dropped_when_that_look_says_no() {
     let other = b::File { name: Private::new("b.txt"), mime: Private::new("text/plain"), size: 3, sha256: sha(b"two") };
     let mut calls = Calls { polls: 100, checks: 100, files: 100 };
     let files = w.calls(Call::File);
-    assert!(matches!(r.fetch(&id, &other, w.now.get(), &mut calls, &mut |_| {}).await, Ok(deliver::Fetched::NotNow)));
+    assert!(matches!(r.fetch(&id, &other, w.now.get(), &mut calls, &mut |_| {}).await, Ok(deliver::Fetched::NoCall)));
     w.holds("f1", Got::Bytes(b"one".to_vec()));
     w.sends(0, None, &[("f1", Some(3))]);
     let mut none = Calls { polls: 100, checks: 0, files: 100 };
@@ -2459,11 +2483,12 @@ async fn starts_bring_one_look_at_the_list_in_ten_seconds() {
 
 #[test]
 fn a_kept_file_is_handed_out_for_its_reply_part_and_digest_only() {
-    let kept = || deliver::Kept { action: "a".into(), part: 1, sha256: sha(b"one"), bytes: b"one".to_vec() };
-    assert_eq!(kept().of("a", 1, &sha(b"one")).map(|k| k.bytes), Some(b"one".to_vec()));
-    assert!(kept().of("b", 1, &sha(b"one")).is_none());
-    assert!(kept().of("a", 2, &sha(b"one")).is_none());
-    assert!(kept().of("a", 1, &sha(b"two")).is_none());
+    let kept = || deliver::Kept { action: "a".into(), part: 1, files: vec![(sha(b"one"), b"one".to_vec())] };
+    let one = |bytes: &[u8]| [sha(bytes)];
+    assert_eq!(kept().of("a", 1, one(b"one").iter().map(String::as_str)), Some(vec![(sha(b"one"), b"one".to_vec())]));
+    assert!(kept().of("b", 1, one(b"one").iter().map(String::as_str)).is_none());
+    assert!(kept().of("a", 2, one(b"one").iter().map(String::as_str)).is_none());
+    assert!(kept().of("a", 1, one(b"two").iter().map(String::as_str)).is_none());
 }
 
 #[tokio::test]

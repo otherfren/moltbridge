@@ -8,11 +8,9 @@ use lettre::message::header::{
 use lettre::message::{
     Attachment as Part, Body, Mailbox, Mailboxes, Message, MessageBuilder, MultiPart, MultiPartBuilder, SinglePart, SinglePartBuilder,
 };
-use sha2::{Digest, Sha256};
 
 use super::key::seconds;
 use super::{address, line, Broken, Signer};
-use crate::bridge::{fields, put};
 use crate::store::hex;
 
 pub struct Letter<'a> {
@@ -31,7 +29,7 @@ pub struct Letter<'a> {
     pub refers: &'a [&'a str],
     /// As voted, its subject line included.
     pub text: Option<&'a str>,
-    /// Says where to object. The operator's words, not the DAO's: no part of `whole_part`.
+    /// Says where to object. The operator's words, not the DAO's: not in the part's digest.
     pub closing: &'a str,
     pub files: &'a [Attachment<'a>],
 }
@@ -40,16 +38,6 @@ pub struct Attachment<'a> {
     pub name: &'a str,
     pub mime: &'a str,
     pub bytes: &'a [u8],
-}
-
-/// The digest of a reply that leaves as one message; `files` are their SHA-256 in hex.
-pub fn whole_part(text: Option<&str>, files: &[&str]) -> String {
-    let mut out = fields(&["molt-bridge-whole-part-v1", text.unwrap_or_default()]);
-    put(&mut out, (files.len() as u32).to_le_bytes());
-    for file in files {
-        put(&mut out, file);
-    }
-    hex(&Sha256::digest(&out))
 }
 
 /// The subject a voted text names in its first line, and the text without it. What looks like such a

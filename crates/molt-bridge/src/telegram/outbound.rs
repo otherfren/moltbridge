@@ -1,23 +1,31 @@
 //! Telegram as the way out of the bridge mode.
 
 use super::api::{Api, Download, Error};
-use crate::bridge::File;
-use crate::flow::bridge::{Got, Messenger, Sent};
+use crate::flow::bridge::{Attempt, Connector, Got, NoSend, Piece, Sent, Stopping};
 use crate::store::TelegramId;
 
 /// Seconds before the next try after a failure that names none.
 const AGAIN: u64 = 5;
 
-impl Messenger for Api {
-    async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent {
-        let Ok(chat) = context.parse::<i64>() else { return Sent::Refused { reason: "no chat", left: false } };
-        sent(self.send_reply(TelegramId(chat), text, answers.and_then(message)).await)
+impl Connector for Api {
+    type Ready = Attempt;
+
+    fn ready(&self, attempt: Attempt) -> Result<Attempt, NoSend> {
+        if attempt.context.expose().parse::<i64>().is_err() { return Err(NoSend::Refuse("no chat")); }
+        match attempt.piece {
+            Piece::Whole { .. } => Err(NoSend::Refuse("not one message")),
+            _ => Ok(attempt),
+        }
     }
 
-    async fn send_file(&self, context: &str, file: &File, bytes: Vec<u8>, answers: Option<&str>) -> Sent {
-        let Ok(chat) = context.parse::<i64>() else { return Sent::Refused { reason: "no chat", left: false } };
-        let to = answers.and_then(message);
-        sent(self.send_document(TelegramId(chat), file.name.expose(), file.mime.expose(), bytes, to).await)
+    async fn send(&self, a: Attempt, _: &Stopping) -> Sent {
+        let Ok(chat) = a.context.expose().parse::<i64>().map(TelegramId) else { return Sent::Refused { reason: "no chat", left: false } };
+        let to = a.answers.as_deref().and_then(message);
+        match a.piece {
+            Piece::Text(text) => sent(self.send_reply(chat, text.expose(), to).await),
+            Piece::File { file, bytes } => sent(self.send_document(chat, file.name.expose(), file.mime.expose(), bytes, to).await),
+            Piece::Whole { .. } => Sent::Refused { reason: "not one message", left: false },
+        }
     }
 
     async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got {
