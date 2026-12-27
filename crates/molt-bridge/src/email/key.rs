@@ -91,10 +91,8 @@ pub fn main(display_name: &str, account: &str, now: SystemTime, random: &Zeroizi
     let public = PublicKey::new(KeyVersion::V4, PublicKeyAlgorithm::EdDSALegacy, Timestamp::from_secs(at), None, public).map_err(bad)?;
     let key = SecretKey::new(public, secret).map_err(bad)?;
 
-    let mut flags = KeyFlags::default();
-    flags.set_certify(true);
     let id = UserId::from_str(PacketHeaderVersion::New, format!("{display_name} <{account}>")).map_err(bad)?;
-    let own = config(&key, SignatureType::CertPositive, at, vec![SubpacketData::KeyFlags(flags), SubpacketData::IsPrimary(true)])?
+    let own = config(&key, SignatureType::CertPositive, at, vec![SubpacketData::KeyFlags(flags(true)), SubpacketData::IsPrimary(true)])?
         .sign_certification(&key, key.public_key(), &Password::empty(), Tag::UserId, &id)
         .map_err(bad)?;
     let details = SignedKeyDetails::new(vec![], vec![], vec![SignedUser::new(id, vec![own])], vec![]);
@@ -119,7 +117,7 @@ impl MainKey {
         let key = one(SignedSecretKey::from_packets(packets(text.expose(), BlockType::PrivateKey)?.into_iter().map(Ok).peekable()))?;
         key.verify_bindings().map_err(bad)?;
         // a locked one would fail at its first use
-        if !ours(&key.primary_key) || !matches!(key.primary_key.secret_params(), SecretParams::Plain(_)) {
+        if !as_we_make_it(&key.to_public_key()) || !matches!(key.primary_key.secret_params(), SecretParams::Plain(_)) {
             return Err(Broken::Key);
         }
         Ok(Self(key))
@@ -237,13 +235,14 @@ pub fn certify(main: &MainKey, request: &Request, now: SystemTime) -> Result<Cer
         return Err(Broken::Key);
     }
     let (now, made) = (seconds(now)?, request.subkey.created_at().as_secs());
-    if made > now.saturating_add(DAY) {
+    if made > now.saturating_add(DAY) || made < key.created_at().as_secs() {
         return Err(Broken::Clock);
     }
-    let mut flags = KeyFlags::default();
-    flags.set_sign(true);
+    if now >= made.saturating_add(SUBKEY_LIFE.get()) {
+        return Err(Broken::RunOut);
+    }
     let binding = vec![
-        SubpacketData::KeyFlags(flags),
+        SubpacketData::KeyFlags(flags(false)),
         SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(SUBKEY_LIFE)),
         SubpacketData::EmbeddedSignature(Box::new(request.consent.clone())),
     ];
@@ -317,9 +316,6 @@ fn window(subkey: &SignedPublicSubKey) -> Option<Window> {
         return None;
     }
     let newest = subkey.signatures.iter().max_by_key(|s| s.created())?;
-    if !newest.key_flags().sign() {
-        return None;
-    }
     let made = subkey.key.created_at().as_secs();
     let life = newest.key_expiration_time().and_then(ExpirationDuration::as_secs);
     Some(Window { from: newest.created()?.as_secs().max(made), until: life.map_or(u32::MAX, |l| made.saturating_add(l)) })
@@ -340,14 +336,51 @@ fn ed25519(random: &Zeroizing<[u8; 32]>) -> Result<(PublicParams, SecretParams),
     Ok((public, SecretParams::Plain(PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed25519(secret)))))
 }
 
+/// Either the main key's or a subkey's; none has both.
+fn flags(certifies: bool) -> KeyFlags {
+    let mut flags = KeyFlags::default();
+    flags.set_certify(certifies);
+    flags.set_sign(!certifies);
+    flags
+}
+
+/// The library checks signatures, not what they say. Everything but the form made here is refused, so
+/// nothing else, like a name taken back or a binding that runs out, needs a rule.
+fn as_we_make_it(key: &SignedPublicKey) -> bool {
+    let details = &key.details;
+    let lasts = |s: &Signature| s.signature_expiration_time().is_none();
+    let [user] = &details.users[..] else { return false };
+    let [named] = &user.signatures[..] else { return false };
+    let main = ours(&key.primary_key)
+        && details.direct_signatures.is_empty()
+        && details.user_attributes.is_empty()
+        && named.typ() == Some(SignatureType::CertPositive)
+        && (named.key_flags(), named.key_expiration_time()) == (flags(true), None)
+        && lasts(named);
+    let mut seen = Vec::new();
+    main && key.public_subkeys.iter().all(|subkey| {
+        let (bound, other): (Vec<_>, Vec<_>) = subkey.signatures.iter().partition(|s| s.typ() == Some(SignatureType::SubkeyBinding));
+        let [bound] = bound[..] else { return false };
+        let new = !seen.contains(&subkey.key.fingerprint());
+        seen.push(subkey.key.fingerprint());
+        new && ours(&subkey.key)
+            && (bound.key_flags(), bound.key_expiration_time()) == (flags(false), Some(ExpirationDuration::from_secs(SUBKEY_LIFE)))
+            && lasts(bound)
+            && other.iter().all(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+    })
+}
+
 fn ours(key: &impl KeyDetails) -> bool {
     key.version() == KeyVersion::V4 && key.algorithm() == PublicKeyAlgorithm::EdDSALegacy
 }
 
 fn cert(packets: Vec<Packet>) -> Result<SignedPublicKey, Broken> {
+    let given = packets.len();
     let key = one(SignedPublicKey::from_packets(packets.into_iter().map(Ok).peekable()))?;
     key.verify_bindings().map_err(bad)?;
-    if ours(&key) { Ok(key) } else { Err(Broken::Key) }
+    // a packet the library cannot place is dropped without a word, and a subkey with it
+    let read = 3 + key.details.revocation_signatures.len() + key.public_subkeys.iter().map(|s| 1 + s.signatures.len()).sum::<usize>();
+    if as_we_make_it(&key) && read == given { Ok(key) } else { Err(Broken::Key) }
 }
 
 fn one<T>(mut found: impl Iterator<Item = pgp::errors::Result<T>>) -> Result<T, Broken> {

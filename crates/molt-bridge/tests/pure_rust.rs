@@ -93,6 +93,10 @@ fn check_graph(target: Option<&str>) {
     for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen", "lettre", "pgp"] {
         assert!(names.contains(expected), "cargo tree does not show {expected}");
     }
+    // `pgp` writes user ids to `log`, which goes nowhere as long as nobody listens
+    for listener in ["env_logger", "tracing-subscriber"] {
+        assert!(!names.contains(listener), "{listener}");
+    }
     assert_eq!(names.into_iter().filter(|n| banned(n)).collect::<Vec<_>>(), Vec::<&str>::new(), "{target:?}");
 }
 

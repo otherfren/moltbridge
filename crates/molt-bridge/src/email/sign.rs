@@ -8,7 +8,8 @@ use pgp::types::{KeyDetails, Password};
 use super::key::{config, seconds, Window};
 use super::Broken;
 
-/// The signing subkey, with the time in which the main key lets it sign.
+/// The signing subkey, with the time in which the main key lets it sign. It hears of no later revocation:
+/// make it anew with `accept` from the stored public key, not once for good.
 pub struct Signer {
     key: SecretSubkey,
     account: String,

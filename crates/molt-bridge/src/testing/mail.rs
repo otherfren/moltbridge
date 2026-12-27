@@ -28,6 +28,7 @@ pub enum When {
     Data,
     /// The final dot was read.
     End,
+    Quit,
 }
 
 #[derive(Clone, Debug)]
@@ -170,7 +171,7 @@ impl Host {
                     self.answer(&mut s, When::End, "250 2.0.0 queued as 1\r\n").await?;
                 }
                 "QUIT" => {
-                    s.write_all(b"221 2.0.0 bye\r\n").await?;
+                    self.answer(&mut s, When::Quit, "221 2.0.0 bye\r\n").await?;
                     return Ok(());
                 }
                 _ => s.write_all(b"500 5.5.1 what?\r\n").await?,

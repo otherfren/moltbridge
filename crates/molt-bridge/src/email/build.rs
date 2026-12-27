@@ -1,7 +1,9 @@
 use std::time::SystemTime;
 
+use email_encoding::headers::rfc2047;
+use email_encoding::headers::writer::EmailWriter;
 use lettre::message::header::{
-    ContentTransferEncoding, ContentType, Date, From, Header, InReplyTo, MessageId, References, ReplyTo, Subject, To,
+    ContentTransferEncoding, ContentType, Date, From, Header, HeaderName, HeaderValue, InReplyTo, MessageId, References, ReplyTo, To,
 };
 use lettre::message::{
     Attachment as Part, Body, Mailbox, Mailboxes, Message, MessageBuilder, MultiPart, MultiPartBuilder, SinglePart, SinglePartBuilder,
@@ -68,7 +70,8 @@ pub fn subject(text: &str) -> Result<(Option<&str>, &str), Broken> {
     Ok((Some(named), rest))
 }
 
-/// The mail as it goes on the wire, signed, and checked against these very bytes.
+/// The mail as it goes on the wire, signed, and checked against these very bytes. It is held in memory
+/// several times over: the caller bounds text and files.
 pub fn build(letter: &Letter, signer: &Signer, random: &[u8; 32]) -> Result<Vec<u8>, Broken> {
     let (named, text) = subject(letter.text.unwrap_or_default())?;
     if text.is_empty() && letter.files.is_empty() {
@@ -77,7 +80,7 @@ pub fn build(letter: &Letter, signer: &Signer, random: &[u8; 32]) -> Result<Vec<
     if !line(letter.closing, 300) || letter.closing.chars().count() < 10 {
         return Err(Broken::Closing);
     }
-    let text = if text.is_empty() { letter.closing.to_owned() } else { format!("{text}\n\n{}", letter.closing) };
+    let text = if text.is_empty() { letter.closing.to_owned() } else { format!("{text}\r\n\r\n{}", letter.closing) };
     let head = Head::of(letter, named.unwrap_or(letter.subject))?;
     if letter.from != signer.account() {
         return Err(Broken::OtherKey);
@@ -116,6 +119,31 @@ pub fn build(letter: &Letter, signer: &Signer, random: &[u8; 32]) -> Result<Vec<
     Ok(bytes)
 }
 
+/// lettre's own encodes word by word, and blanks between two encoded words are lost.
+#[derive(Clone)]
+struct Subject(String);
+
+impl Header for Subject {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("Subject")
+    }
+
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Subject(s.to_owned()))
+    }
+
+    fn display(&self) -> HeaderValue {
+        let plain = HeaderValue::new(Self::name(), self.0.clone());
+        if self.0.is_ascii() && !self.0.contains("  ") {
+            return plain;
+        }
+        let mut encoded = String::new();
+        let written = rfc2047::encode(&self.0, &mut EmailWriter::new(&mut encoded, "Subject: ".len(), 0, false));
+        // writing to a string does not fail
+        if written.is_err() { plain } else { HeaderValue::dangerous_new_pre_encoded(Self::name(), self.0.clone(), encoded) }
+    }
+}
+
 struct Head {
     from: From,
     to: To,
@@ -139,7 +167,7 @@ impl Head {
             from: From::from(one(Some(letter.display_name), letter.from)?),
             to: To::from(one(None, letter.to)?),
             reply_to: letter.reply_to.map(|at| one(None, at).map(ReplyTo::from)).transpose()?,
-            subject: Subject::from(subject.to_owned()),
+            subject: Subject(subject.to_owned()),
             date: Date::new(letter.date),
             id: MessageId::from(letter.message_id.to_owned()),
             refers: letter.refers.last().map(|last| (InReplyTo::from((*last).to_owned()), References::from(letter.refers.join(" ")))),
@@ -177,8 +205,9 @@ headed!(MessageBuilder, MultiPartBuilder, SinglePartBuilder);
 
 fn message_id(id: &str) -> bool {
     let Some(id) = id.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else { return false };
-    let halves = id.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'));
-    halves && id.len() <= 248 && !id.contains("=?") && id.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'))
+    let atom = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b));
+    let halves = id.split_once('@').is_some_and(|(a, b)| a.split('.').chain(b.split('.')).all(atom));
+    halves && id.len() <= 248 && !id.contains("=?")
 }
 
 enum Signed {

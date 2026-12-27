@@ -12,7 +12,7 @@ use std::{fmt, io};
 
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, AsyncTokioStream};
-use lettre::transport::smtp::commands::{Data, Mail, Quit, Rcpt};
+use lettre::transport::smtp::commands::{Auth, Data, Mail, Quit, Rcpt};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::response::Response;
 use lettre::transport::smtp::Error;
@@ -61,8 +61,10 @@ pub struct Post<'a> {
 impl<'a> Post<'a> {
     /// `sender` is where failure reports go.
     pub fn new(sender: &str, to: &str, mail: &'a [u8]) -> Result<Post<'a>, Broken> {
-        // `build` makes no other; anything else would need a server that takes eight bits
-        if mail.is_empty() || !mail.is_ascii() {
+        // `build` makes no other, and anything else would not arrive as it was signed
+        let mut last = 0;
+        let lines = mail.iter().all(|b| (std::mem::replace(&mut last, *b) == b'\r') == (*b == b'\n'));
+        if !mail.is_ascii() || !lines || !mail.ends_with(b"\r\n") {
             return Err(Broken::Changed);
         }
         Ok(Post { sender: address(sender)?, to: address(to)?, mail })
@@ -179,8 +181,8 @@ impl Mailer {
         let mut run = std::pin::pin!(async { self.converse(wire.await.map_err(Why::Net)?, post, &mark).await });
         let ended = tokio::select! {
             biased;
-            ended = &mut run => ended,
             () = stop => if mark.step() == Step::Verdict { run.await } else { Err(Why::Stopped) },
+            ended = &mut run => ended,
         };
         match ended {
             Ok(()) => Sent::Accepted,
@@ -190,7 +192,7 @@ impl Mailer {
 
     async fn converse<S: Wire>(&self, wire: S, post: &Post<'_>, mark: &Arc<Mark>) -> Result<(), Why> {
         mark.at(Step::Greeting);
-        let lines = Lines { wire, ahead: Vec::new(), mark: mark.clone() };
+        let lines = Lines { wire, ahead: Vec::new(), last: 0, mark: mark.clone() };
         // the real name of this machine is nobody's business
         let hello = ClientId::Ipv4(Ipv4Addr::LOCALHOST);
         let mut c = within(self.limits.answer, AsyncSmtpConnection::connect_with_transport(Box::new(lines), &hello)).await?;
@@ -205,9 +207,16 @@ impl Mailer {
     async fn hand_over(&self, c: &mut AsyncSmtpConnection, post: &Post<'_>, mark: &Mark) -> Result<(), Why> {
         let answer = self.limits.answer;
         mark.at(Step::Login);
-        c.server_info().get_auth_mechanism(LOGINS).ok_or(Why::NoLogin)?;
-        let login = Credentials::new(self.user.expose().to_owned(), self.password.expose().to_owned());
-        expect(within(answer, c.auth(LOGINS, &login)).await?, &[235])?;
+        let how = c.server_info().get_auth_mechanism(LOGINS).ok_or(Why::NoLogin)?;
+        let login = || Credentials::new(self.user.expose().to_owned(), self.password.expose().to_owned());
+        // step by step: lettre's `auth` says goodbye before it hands out a refusal, and may wait there for good
+        let mut said = within(answer, c.command(Auth::new(how, login(), None).map_err(|e| why(&e))?)).await?;
+        for _user_then_password in 0..2 {
+            if said.has_code(334) {
+                said = within(answer, c.command(Auth::new_from_response(how, login(), &said).map_err(|e| why(&e))?)).await?;
+            }
+        }
+        expect(said, &[235])?;
         mark.at(Step::Sender);
         expect(within(answer, c.command(Mail::new(Some(post.sender.clone()), Vec::new()))).await?, &[250])?;
         mark.at(Step::Recipient);
@@ -300,9 +309,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static> Wire for S {}
 
 /// Hands lettre one line at a time and writes nothing while an unread one waits: an answer that came
 /// before its question would be taken for the answer to the next one, at worst for the last `250`.
+/// One that is still under way when the last byte leaves cannot be told from a true one.
 struct Lines<S> {
     wire: S,
     ahead: Vec<u8>,
+    last: u8,
     mark: Arc<Mark>,
 }
 
@@ -317,6 +328,13 @@ impl<S: Wire> Lines<S> {
         }
         Poll::Ready(Ok(()))
     }
+
+    fn unasked(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        match self.fill(cx) {
+            Poll::Pending => Ok(()),
+            Poll::Ready(read) => Err(read.err().unwrap_or_else(|| io::ErrorKind::InvalidData.into())),
+        }
+    }
 }
 
 impl<S: Wire> AsyncRead for Lines<S> {
@@ -324,6 +342,13 @@ impl<S: Wire> AsyncRead for Lines<S> {
         ready!(self.fill(cx))?;
         let line = self.ahead.iter().position(|b| *b == b'\n').map_or(self.ahead.len(), |at| at + 1);
         let n = line.min(buf.remaining());
+        // lettre reads on over a lone line feed and takes the first code for all of it
+        for at in 0..n {
+            let byte = self.ahead[at];
+            if (std::mem::replace(&mut self.last, byte) == b'\r') != (byte == b'\n') {
+                return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+            }
+        }
         buf.put_slice(&self.ahead[..n]);
         self.ahead.drain(..n);
         Poll::Ready(Ok(()))
@@ -332,9 +357,7 @@ impl<S: Wire> AsyncRead for Lines<S> {
 
 impl<S: Wire> AsyncWrite for Lines<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(read) = self.fill(cx) {
-            return Poll::Ready(Err(read.err().unwrap_or_else(|| io::ErrorKind::InvalidData.into())));
-        }
+        self.unasked(cx)?;
         if self.mark.ended.load(Ordering::SeqCst) && self.mark.step() == Step::Content {
             self.mark.at(Step::Verdict);
             self.mark.dot.notify_one();
@@ -343,7 +366,11 @@ impl<S: Wire> AsyncWrite for Lines<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.wire).poll_flush(cx)
+        // what is not out yet cannot have been answered
+        match Pin::new(&mut self.wire).poll_flush(cx) {
+            Poll::Pending => self.unasked(cx).map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
+            done => done,
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

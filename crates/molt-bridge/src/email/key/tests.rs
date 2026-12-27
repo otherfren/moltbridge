@@ -169,11 +169,83 @@ fn a_changed_public_file_is_refused() {
         let packets = PacketParser::new(&raw[..]).collect::<Result<Vec<_>, _>>();
         if let Some(read) = packets.ok().and_then(|p| super::cert(p).ok()) {
             assert_eq!(read.fingerprint(), cert.0.fingerprint());
-            let known = |c: &SignedPublicKey| c.public_subkeys.iter().all(|s| s.key == cert.0.public_subkeys[0].key);
-            assert!(known(&read), "byte {i}");
+            let keys = |c: &SignedPublicKey| c.public_subkeys.iter().map(|s| s.key.fingerprint()).collect::<Vec<_>>();
+            assert_eq!(keys(&read), keys(&cert.0), "byte {i}");
         }
         raw[i] ^= 1;
     }
+}
+
+/// What only the maker of the key could sign, and never does.
+#[test]
+fn a_key_of_another_form_is_refused() {
+    let main = main_key(1);
+    let (_, good) = first(&main);
+    let key = &main.0.primary_key;
+    let time = |years| seconds(at(years)).expect("time");
+    let checked = |c: &SignedPublicKey| {
+        let packets = PacketParser::new(&c.to_bytes().expect("bytes")[..]).collect::<Result<_, _>>().expect("packets");
+        super::cert(packets).err()
+    };
+    let life = |secs| SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(NonZeroU32::new(secs).expect("not zero")));
+    let flags = |certify, sign| {
+        let mut flags = KeyFlags::default();
+        flags.set_certify(certify);
+        flags.set_sign(sign);
+        SubpacketData::KeyFlags(flags)
+    };
+    let user = &good.0.details.users[0];
+    let named = |typ, more| {
+        let config = config(key, typ, time(0.1), more).expect("config");
+        config.sign_certification(key, key.public_key(), &Password::empty(), Tag::UserId, &user.id).expect("sign")
+    };
+    let with_name = |signatures| {
+        let mut other = good.0.clone();
+        other.details.users[0].signatures = signatures;
+        other
+    };
+    let subkey = &good.0.public_subkeys[0];
+    let bound = |more: Vec<SubpacketData>| {
+        let consent = SubpacketData::EmbeddedSignature(Box::new(first_consent(&good)));
+        let all = [flags(false, true), consent].into_iter().chain(more).collect();
+        let config = config(key, SignatureType::SubkeyBinding, time(0.2), all).expect("config");
+        let mut other = good.0.clone();
+        other.public_subkeys[0].signatures =
+            vec![config.sign_subkey_binding(key, key.public_key(), &Password::empty(), &subkey.key).expect("sign")];
+        other
+    };
+    let two_years = SUBKEY_LIFE.get();
+    for as_we_make_it in [good.0.clone(), with_name(vec![named(SignatureType::CertPositive, vec![flags(true, false)])]), bound(vec![life(two_years)])] {
+        assert_eq!(checked(&as_we_make_it), None);
+    }
+
+    let mut two_names = good.0.clone();
+    two_names.details.users.push(user.clone());
+    let mut twice = good.0.clone();
+    twice.public_subkeys.push(subkey.clone());
+    let short = SubpacketData::SignatureExpirationTime(ExpirationDuration::from_secs(NonZeroU32::new(DAY).expect("not zero")));
+    for (what, other) in [
+        ("name taken back", with_name(vec![user.signatures[0].clone(), named(SignatureType::CertRevocation, vec![])])),
+        ("main key runs out", with_name(vec![named(SignatureType::CertPositive, vec![flags(true, false), life(DAY)])])),
+        ("main key signs", with_name(vec![named(SignatureType::CertPositive, vec![flags(true, true)])])),
+        ("two names", two_names),
+        ("subkey for ever", bound(vec![])),
+        ("subkey for longer", bound(vec![life(two_years + 1)])),
+        ("binding runs out", bound(vec![life(two_years), short])),
+        ("subkey twice", twice),
+    ] {
+        assert_eq!(checked(&other), Some(Broken::Key), "{what}");
+    }
+}
+
+#[test]
+fn a_request_out_of_its_time_is_refused() {
+    let main = main_key(1);
+    let (_, asked) = request(&main.cert(), at(0.1), &seed(4)).expect("request");
+    assert_eq!(certify(&main, &asked, at(2.1)).err(), Some(Broken::RunOut));
+    assert!(certify(&main, &asked, at(2.0)).is_ok());
+    let (_, early) = request(&main.cert(), at(0.0) - Duration::from_secs(1), &seed(4)).expect("request");
+    assert_eq!(certify(&main, &early, at(0.1)).err(), Some(Broken::Clock));
 }
 
 #[test]
@@ -219,9 +291,12 @@ fn every_signature_is_sha512_with_time_and_maker() {
     let main = main_key(1);
     let (_, cert) = first(&main);
     let bound = &cert.0.public_subkeys[0].signatures[0];
-    for s in [&cert.0.details.users[0].signatures[0], bound, bound.embedded_signature().expect("the consent")] {
+    let (first, second) = (cert.0.fingerprint(), cert.0.public_subkeys[0].key.fingerprint());
+    let consent = bound.embedded_signature().expect("the consent");
+    for (s, maker, years) in [(&cert.0.details.users[0].signatures[0], &first, 0.0), (bound, &first, 0.2), (consent, &second, 0.1)] {
         assert_eq!(s.hash_alg(), Some(HashAlgorithm::Sha512));
-        assert!(s.created().is_some() && s.issuer_fingerprint().len() == 1);
+        assert_eq!(s.issuer_fingerprint(), [maker]);
+        assert_eq!(s.created().map(|t| t.as_secs()), Some(seconds(at(years)).expect("time")));
     }
     assert_eq!(bound.typ(), Some(SignatureType::SubkeyBinding));
 }

@@ -254,6 +254,7 @@ fn a_hostile_text_arrives_as_it_is_and_only_as_text() {
         "\u{0}\u{1b}[31m\u{7f}\u{feff}\u{202e}abc\u{200b}".to_owned(),
         "Grüße 👋🏽 \u{2028} 日本語".to_owned(),
         "a lone \r in a line".to_owned(),
+        "one at the end\r".to_owned(),
         "x".repeat(64 * 1024),
         "ü".repeat(5000),
         "\n".repeat(3000),
@@ -317,7 +318,7 @@ fn what_a_header_cannot_carry_is_refused() {
         let files = [Attachment { name: bad, mime: "text/plain", bytes: b"x" }];
         assert_eq!(refused(&letter(None, &files)), Some(Broken::File), "{bad:?}");
     }
-    for id in ["", "<>", "a@b", "<a>", "<a@b", "<a@b>\r\nX: y", "<a b@c>", "<a@b><c@d>", "<@b>", "<a@>", "<ü@b>"] {
+    for id in ["", "<>", "a@b", "<a>", "<a@b", "<a@b>\r\nX: y", "<a b@c>", "<a@b><c@d>", "<@b>", "<a@>", "<ü@b>", "<a..b@c>", "<.a@b>", "<a@.b>", "<a@b.>", "<a(b)@c>", "<\"a\"@b>"] {
         assert_eq!(refused(&Letter { message_id: id, ..letter(Some("x"), &[]) }), Some(Broken::Header), "{id:?}");
     }
     for bad in ["", "Ada@example.net", "a@b@example.net", "ada@example.net\r\nBcc: x@y", "ada", "ada@example.net, eve@example.net", "<ada@example.net>"] {
@@ -353,13 +354,14 @@ fn a_mail_as_a_file_leaves_as_plain_bytes() {
 fn no_subject_breaks_the_signature() {
     let (signer, _) = signer();
     for n in 1..90 {
-        for subject in ["x".repeat(n), format!("{}  y", "x".repeat(n)), format!("{}   ü  y", "x ".repeat(n)), "ü ".repeat(n).trim().to_owned()] {
+        for subject in ["x".repeat(n), format!("{}  y", "x".repeat(n)), format!("{}   ü  y", "x ".repeat(n)), "ü ".repeat(n).trim().to_owned(),
+            format!("Grüße  Österreich {}", "x".repeat(n)), format!("{}ü  ü   ü", "x".repeat(n))] {
             let letter = Letter { subject: &subject, ..letter(Some("x"), &[]) };
             let mail = build(&letter, &signer, &[7; 32]).unwrap_or_else(|e| panic!("{subject:?}: {e}"));
             let read = parsed(&mail);
             let (content, signature) = cut(&mail, &read);
             signer.verify(content, signature).expect("good signature");
-            assert_eq!(read.subject().map(|s| s.replace(' ', "")), Some(subject.replace(' ', "")));
+            assert_eq!(read.subject(), Some(subject.as_str()));
         }
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::AtomicUsize;
 
@@ -33,6 +34,10 @@ fn post(mail: &[u8]) -> Post<'_> {
 /// A test that waits for good says so.
 async fn soon<T>(what: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(120), what).await.expect("it never ends")
+}
+
+fn long(n: usize) -> Vec<u8> {
+    [vec![b'a'; n], b"\r\n".to_vec()].concat()
 }
 
 fn never() -> std::future::Pending<()> {
@@ -210,6 +215,11 @@ async fn a_wrong_password_and_a_server_without_passwords() {
     let fault = Fault { step: Step::Login, why: answer(535, Some((5, 7, 8))) };
     assert_eq!(soon(wrong.send(&post(MAIL), never())).await, Sent::LoginRefused(fault));
 
+    // refused only after the password, by a server that says no goodbye
+    let refused = Do::say("535 5.7.8 no");
+    let plan = Plan { at: HashMap::from([(When::Login, refused), (When::Quit, Do::Silence)]), logins: Some("LOGIN"), ..Plan::default() };
+    assert_eq!(sent(plan, Limits { answer: Duration::from_millis(500), ..short() }).await.0, Sent::LoginRefused(fault));
+
     let (out, host) = sent(Plan { logins: Some("GSSAPI XOAUTH2"), ..Plan::default() }, short()).await;
     assert_eq!(not_sent(out, Step::Login), Why::NoLogin);
     assert_eq!(host.seen().commands.len(), 1);
@@ -222,6 +232,11 @@ async fn after_the_final_dot_only_a_clear_answer_is_certain() {
         let (out, host) = sent(Plan::at(When::End, what.clone()), short()).await;
         assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Lost }), "{what:?}");
         assert_eq!(host.seen().mails.len(), 1);
+    }
+    // to lettre each of these is one line, with the first code
+    for line in ["250 queued\n550 rejected", "550 rejected\n250 queued", "250 queued\r550 rejected", "250 a\n"] {
+        let fault = Fault { step: Step::Verdict, why: Why::Lost };
+        assert_eq!(answered(When::End, Do::say(line)).await, Sent::Uncertain(fault), "{line:?}");
     }
     for (line, code) in [("251 x", 251), ("354 x", 354), ("221 x", 221)] {
         let fault = Fault { step: Step::Verdict, why: answer(code, None) };
@@ -284,7 +299,7 @@ async fn a_server_that_does_not_read_the_content_ends_it() {
         std::future::pending::<()>().await
     });
     let limits = Limits { content: Duration::from_millis(100), ..short() };
-    let out = soon(anywhere().limits(limits).over(async { Ok(ours) }, &post(&[b'a'; 10_000]), never())).await;
+    let out = soon(anywhere().limits(limits).over(async { Ok(ours) }, &post(&long(10_000)), never())).await;
     assert_eq!(not_sent(out, Step::Content), Why::Deadline);
     served.abort();
 }
@@ -426,10 +441,62 @@ async fn an_answer_before_the_end_of_the_content_is_not_the_answer_to_it() {
     let host = Host::new(Plan { early: Some(b"250 taken\r\n".to_vec()), ..Plan::default() });
     let server = host.clone();
     let served = tokio::spawn(async move { server.serve(theirs).await });
-    let out = soon(anywhere().over(async { Ok(ours) }, &post(&[b'a'; 100_000]), never())).await;
+    let out = soon(anywhere().over(async { Ok(ours) }, &post(&long(100_000)), never())).await;
     assert_eq!(not_sent(out, Step::Content), Why::Lost);
     let _ = soon(served).await.expect("server");
     assert!(host.seen().mails.is_empty());
+}
+
+/// Takes the final dot, and while it is still flushed an answer can be read.
+struct Held<S> {
+    wire: S,
+    dot: bool,
+    flushed: bool,
+    said: &'static [u8],
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Held<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if !self.dot {
+            return Pin::new(&mut self.wire).poll_read(cx, buf);
+        }
+        buf.put_slice(std::mem::take(&mut self.said));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Held<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf == b".\r\n" {
+            self.dot = true;
+            return Poll::Ready(Ok(buf.len()));
+        }
+        Pin::new(&mut self.wire).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.dot && !std::mem::replace(&mut self.flushed, true) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.wire).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn an_answer_while_the_dot_is_still_flushed_is_not_the_answer_to_it() {
+    for said in [b"250 taken\r\n".as_slice(), b"451 later\r\n", b"550 never\r\n"] {
+        let (ours, theirs) = duplex(64 * 1024);
+        let served = tokio::spawn(async move { Host::default().serve(theirs).await });
+        let wire = Held { wire: ours, dot: false, flushed: false, said };
+        let out = soon(anywhere().over(async { Ok(wire) }, &post(MAIL), never())).await;
+        assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Lost }));
+        served.abort();
+    }
 }
 
 // --- content ---
@@ -456,7 +523,10 @@ fn what_cannot_be_an_envelope_is_refused() {
         assert_eq!(Post::new(bad, TO, MAIL).err(), Some(Broken::Address), "{bad:?}");
     }
     assert_eq!(Post::new(USER, TO, "ü".as_bytes()).err(), Some(Broken::Changed));
-    assert_eq!(Post::new(USER, TO, b"").err(), Some(Broken::Changed));
+    // lettre would end the line itself, and the mail would no longer be what was signed
+    for bad in ["", "abc", "abc\n", "a\nb\r\n", "a\rb\r\n", "a\r"] {
+        assert_eq!(Post::new(USER, TO, bad.as_bytes()).err(), Some(Broken::Changed), "{bad:?}");
+    }
 }
 
 // --- stop ---
@@ -479,11 +549,43 @@ async fn a_stop_before_the_dot_ends_it_and_after_it_waits() {
     assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Deadline }));
 }
 
+/// Both can go on at the same moment: the server says 354, and the stop comes.
+#[tokio::test]
+async fn a_stop_goes_before_the_content() {
+    let (ours, theirs) = duplex(64 * 1024);
+    let host = Host::default();
+    let server = host.clone();
+    let served = tokio::spawn(async move { server.serve(theirs).await });
+    let asked = std::future::poll_fn(|_| if host.seen().commands.last().is_some_and(|c| c == "DATA") { Poll::Ready(()) } else { Poll::Pending });
+    let out = soon(anywhere().over(async { Ok(ours) }, &post(MAIL), asked)).await;
+    assert_eq!(not_sent(out, Step::Content), Why::Stopped);
+    let _ = soon(served).await.expect("server");
+    assert!(host.seen().mails.is_empty());
+}
+
 // --- secrets ---
+
+struct Listener;
+
+impl log::Log for Listener {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        eprintln!("LOG {} {}", record.target(), record.args());
+    }
+    fn flush(&self) {}
+}
 
 /// A server that repeats what it was told, in every way a sending can end.
 #[tokio::test]
 async fn every_way_it_ends_printed() {
+    // in the process of the test below only
+    if std::env::var_os("LISTEN").is_some() {
+        log::set_logger(&Listener).expect("the only one");
+        log::set_max_level(log::LevelFilter::Trace);
+        log::trace!("listening");
+    }
     let echo = format!("{USER} {TO} {PASSWORD} {PASSWORD_64} {PLAIN}");
     let mut plans = Vec::new();
     for when in BEFORE.map(|b| b.0).into_iter().chain([When::End]) {
@@ -511,11 +613,12 @@ async fn every_way_it_ends_printed() {
 fn neither_password_nor_address_is_in_any_output() {
     let out = Command::new(std::env::current_exe().expect("this program"))
         .args(["--exact", "email::smtp::tests::every_way_it_ends_printed", "--nocapture"])
-        .env("RUST_LOG", "trace")
+        .env("LISTEN", "1")
         .env("RUST_BACKTRACE", "full")
         .output()
         .expect("run");
     assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LOG molt_bridge::email::smtp::tests listening"));
     for all in [out.stdout, out.stderr] {
         let all = String::from_utf8_lossy(&all);
         assert_eq!(all.matches("ENDED").count(), 36);

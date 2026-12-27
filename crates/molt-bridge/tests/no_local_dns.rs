@@ -30,7 +30,7 @@ async fn failure(dialer: Dialer) -> Kind {
 
 async fn mail_failure(dialer: Dialer) -> Kind {
     let server = Secure::mail("mail.invalid:465", dialer).expect("server");
-    let post = Post::new("noreply@example.org", "ada@example.net", b"x").expect("post");
+    let post = Post::new("noreply@example.org", "ada@example.net", b"x\r\n").expect("post");
     match Mailer::new(server, Private::new("a"), Private::new("b")).send(&post, std::future::pending()).await {
         Sent::NotSent(f) => match f.why {
             Why::Net(kind) => kind,
