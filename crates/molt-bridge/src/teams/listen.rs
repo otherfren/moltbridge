@@ -40,6 +40,8 @@ const RATE: (f64, f64) = (50.0, 100.0);
 const ASK_TIME: Duration = Duration::from_secs(15);
 /// Between two rounds of asking about people Microsoft gave no answer on.
 const AGAIN: Duration = Duration::from_secs(60);
+/// Before somebody refused is asked about again.
+const REFUSED: Duration = Duration::from_secs(300);
 const SAID: Duration = Duration::from_secs(60);
 
 /// Loopback only, or a socket file whose rights and folder keep others out.
@@ -97,7 +99,7 @@ pub struct Intake {
     refused: [AtomicU64; 3],
     said: Mutex<Option<Instant>>,
     bucket: Mutex<(f64, Instant)>,
-    /// Somebody sent a fitting code.
+    /// Somebody is to be asked about.
     came: Notify,
     fault: Mutex<Option<store::Error>>,
     failed: Notify,
@@ -143,13 +145,13 @@ impl Intake {
         let mut open = JoinSet::new();
         loop {
             while open.try_join_next().is_some() {}
+            // the kernel keeps the others in line
+            if open.len() >= CONNECTIONS { open.join_next().await; }
             let Ok(wire) = listener.accept().await else {
                 // out of file handles, which others may give back
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            while open.try_join_next().is_some() {}
-            if open.len() >= CONNECTIONS { continue; }
             let this = self.clone();
             open.spawn(async move {
                 let service = service_fn(|request: http::Request<hyper::body::Incoming>| async {
@@ -183,18 +185,24 @@ impl Intake {
         // before the DAO named its customers, a customer would look like a stranger
         if !self.within_rate() || !(self.room)(()) || !self.store.listed() { return StatusCode::SERVICE_UNAVAILABLE; }
         let Ok(Ok(body)) = timeout(BODY_TIME, Limited::new(body, BODY_MAX).collect()).await else { return self.refuse(Refusal::Token) };
-        let step = match read(&body.to_bytes(), &vouched, &self.own) {
+        let own = self.own.clone();
+        // the worst page takes long enough to hold up all others
+        let what = tokio::task::spawn_blocking(move || read(&body.to_bytes(), &vouched, &own)).await;
+        let step = match what.unwrap_or(Read::Refused(Refusal::Token)) {
             Read::Step(step) => step,
             Read::Nothing => return StatusCode::OK,
             Read::Refused(why) => return self.refuse(why),
         };
+        // the DAO may have named another machine while the call was read
+        if !self.store.listed() { return StatusCode::SERVICE_UNAVAILABLE; }
         let code = matches!(step.ops.last(), Some(InboundOp::Redeem { .. }));
+        let context = step.context.expose().to_owned();
         if let Err(e) = self.store.bridge_intake(Mark::Teams, &[step]) {
             *held(&self.fault) = Some(e);
             self.failed.notify_one();
             return StatusCode::SERVICE_UNAVAILABLE;
         }
-        if code { self.came.notify_one(); }
+        if code || matches!(self.store.chat_in_check(&context), Ok(true)) { self.came.notify_one(); }
         StatusCode::OK
     }
 
@@ -231,16 +239,23 @@ impl Intake {
         loop {
             rests.retain(|_, until| *until > Instant::now());
             for u in self.store.unchecked(now())? {
-                if rests.contains_key(&u.op) { continue; }
+                let chat = format!("{} {}", u.context.expose(), u.place.conversation.expose());
+                if rests.contains_key(&chat) { continue; }
                 let Some(reply) = unless(stop, timeout(ASK_TIME, self.api.members(&u.place))).await else { return Ok(()) };
                 let reply = reply.unwrap_or(Err(Fault::Net));
                 let person = u.context.expose().rsplit_once('/').map_or("", |(_, id)| id);
-                let fault = match reply.map(|body| member(&body, person, &self.own)) {
+                let who = match reply.map(|body| member(&body, person, &self.own)) {
+                    // for a customer's chat the same as a list without them
+                    Err(Fault::Status(403 | 404, _)) if u.known => Ok(Some(Member::Stranger)),
+                    who => who,
+                };
+                let fault = match who {
                     Ok(Some(Member::Own { name, username })) => {
                         self.store.checked(u.context.expose(), &u.op, Some((name, username)), now())?;
                         continue;
                     }
                     Ok(Some(Member::Stranger)) => {
+                        rests.insert(chat, Instant::now() + REFUSED);
                         if self.store.checked(u.context.expose(), &u.op, None, now())? { self.count(2); }
                         continue;
                     }
@@ -248,7 +263,7 @@ impl Intake {
                     Err(fault) => fault,
                 };
                 let told = if let Fault::Status(_, Some(wait)) = fault { wait } else { Duration::ZERO };
-                rests.insert(u.op, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
+                rests.insert(chat, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
                 (self.report)(Event::Unasked(fault));
             }
             // a code that came before its invitation wakes nobody when the list brings that

@@ -13,7 +13,7 @@ use crate::json::object_bytes;
 use crate::net::{Client, Limits, Outcome, Request};
 
 /// Callers that may wait for a fetch at once: fewer than the listener has connections.
-const WAITERS: usize = 8;
+const WAITERS: usize = 4;
 const PATH: &str = "/v1/.well-known/keys";
 /// It has 776 KB today.
 const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(60), reply: 4 << 20 };
@@ -140,9 +140,10 @@ impl Keys {
             self.news.send_replace(());
             report(worked);
             // the fetches a stranger can cause keep to `rest`; this one is the bridge's own wish
-            let pause = if worked { self.pace.rest } else { self.pace.rest / 5 };
-            // from the same moment as in `find`, or a wish could come while this still sleeps
-            if unless(stop, tokio::time::sleep(pause.saturating_sub(asked.elapsed()))).await.is_none() { return; }
+            // after a good one from the same moment as in `find`, or a wish could come while this still sleeps;
+            // after a failed one from its end, or a host that hangs would be asked all the time
+            let pause = if worked { self.pace.rest.saturating_sub(asked.elapsed()) } else { self.pace.rest / 5 };
+            if unless(stop, tokio::time::sleep(pause)).await.is_none() { return; }
             if !worked { continue; }
             let renewed = tokio::time::sleep(self.pace.renewed.saturating_sub(self.pace.rest));
             let next = async { tokio::select! { () = renewed => {}, () = self.wanted.notified() => {} } };

@@ -143,12 +143,12 @@ programs on the machine reach the listener too.
 | Before the token is checked | |
 |---|---|
 | Address | loopback only; anything else in the config is refused at start |
-| Connections | 32 at once, further ones closed. HTTP/1.1 only |
+| Connections | 32 at once, further ones wait in line. HTTP/1.1 only |
 | Time | headers 5 s, body 10 s, the whole call 15 s |
 | Size | headers 16 KiB and 64 lines, body 256 KiB, counted while reading, with or without `Content-Length` |
-| Rate | 50 calls a second in all, burst 100, then 503. Only calls that pass the line "Order" count |
-| Order | method, exact path, `Content-Type: application/json`, `Authorization` present and at most 8 KiB. Only then is the body read |
-| Unknown key id | Microsoft's key list is fetched again at most once in 5 minutes, by one task. A stranger can never cause more |
+| Order | method, exact path, `Content-Type: application/json`, `Authorization` present and at most 8 KiB; then steps 1 and 2 below; then the rate; only then is the body read |
+| Rate | 50 genuine calls a second in all, burst 100, then 503. A call with a worthless token counts for nothing and costs one check of a signature |
+| Unknown key id | Microsoft's key list is fetched again at most once in 5 minutes, by one task; after a failed fetch a minute after its end. At most 4 calls wait for a fetch, others get 503 at once |
 
 **Check of the call, in this order:**
 
@@ -161,18 +161,20 @@ programs on the machine reach the listener too.
 6. Home tenant, `conversationType` is `personal`, `from.aadObjectId` is a GUID.
 
 The body is parsed as JSON only after step 2. A miss in 1 to 5: 403. A miss in 6: 200, the call is genuine but not for us.
-The Emulator's tokens are never accepted. The token does not cover the body [inferred]: whoever ends TLS could change a
-text. So the proxy must be the operator's own; a third party's tunnel is advised against.
+The Emulator's tokens are never accepted. The token does not cover the body [inferred]. **Whoever ends TLS is trusted:** they
+read every message, and with a genuine token, good until it runs out, they could write in a customer's name. So the proxy must be the
+operator's own; a third party's tunnel is advised against. A customer's chat is changed only after a check (section 6).
 
 | After the check | |
 |---|---|
 | 200 | only once the step is safely on disk, or if there is nothing to keep |
-| 503 | no room, over the rate, no key list, or the DAO's list of customers not read in this run: a customer would look like a stranger |
+| 503 | no room, over the rate, no key list, or the DAO's list of customers not read in this run, looked at again right before the store: a customer would look like a stranger |
 | Per customer | the present limits: 100 messages or 1 MiB waiting. Above that a message is dropped and counted, as for Telegram |
-| Strangers | no answer, no trace, no outgoing call. A code has 256 bits, so guessing needs no extra brake |
+| Strangers | no answer, no outgoing call, no trace, with one exception: 64 hex characters may be a code whose invitation is not listed yet. They are kept, sealed, with name and object id until the bot's next row comes, one a person and 256 in all. A code has 256 bits, so guessing needs no extra brake |
+| Refused guests | not asked about again for 5 minutes |
 
-A stranger who sends calls in the right form with worthless tokens, 50 a second, keeps genuine calls out as long as they go
-on. The limit per address at nginx slows them; Caddy has none.
+Measured with worthless tokens under a known key id beside genuine calls, on loopback: at 500 a second the slowest genuine call took 16 ms, at
+9,400 a second 53 ms, and none was refused. So refused calls have no limit of their own.
 
 **Every answer** has an empty body, no `Server` line, and the same 403 for every reason. The reason goes only into a counter
 (`status`: `refused calls: token 12, tenant 0, guest 1`). **Logs** never hold body, token, ids, names or a caller's address;
@@ -180,7 +182,7 @@ at most one line a minute for refused calls.
 
 **When the bridge is off** the proxy answers 502. If Teams does not repeat the call, the message is lost; T0 measures it.
 A repeated call has the same message id and is dropped. While the bridge is off, another program on the same machine
-could take the port and read messages. On a machine with other users a Unix socket closes that; both proxies can do it
+could take the port. It would read the messages and hold genuine tokens as the proxy does. A Unix socket closes that and is the recommended way; both proxies can do it
 (Caddy: `reverse_proxy unix//run/molt-bridge/teams.sock`). The file has mode 0660, and the proxy's user is in the bridge's group.
 
 ## 5. TLS: proven, with a second profile
@@ -224,17 +226,23 @@ else from a stranger, the installation too, leaves nothing. The used code stays 
 | `installationUpdate` `remove` / `add` | Left / Returned, for known customers only |
 | reactions, typing, `invoke`, anything else | 200, nothing kept |
 
-Step id is the event id behind the person's object id: two people can write in the same millisecond. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
+Step id is the SHA-256 of the person's object id and the event id: two people can write in the same millisecond, and it names nobody.
+The last 200 are remembered; a call repeated later than that is kept once by the DAO, which knows the event id. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
 on as an edit; T1 checks against the node that it is shown. `reply_to` only if the quoted id is known; its field is read
 off a real call [open].
+
+**The chat.** Replies go only to a conversation for which Microsoft named the customer's object id. A known customer's message from
+another conversation, or the first one of a customer this bridge never checked, waits as section 3 says for a new person, "left"
+and "returned" too; the old chat stays until then. It goes, counted, if the person is not in that conversation, or after a day
+without an answer. At most 3 such conversations a customer, 10 messages each.
 
 **Text.** Teams sends `text` and mostly the formatted version as `text/html` [doc]. The bridge takes the HTML turned into plain
 text; without it, `text`.
 
 - Everything in the HTML comes along, hidden or not (white on white, `display:none`): the DAO's check for prompt
-  injection must see it. CSS is not interpreted; comments and scripts are dropped.
+  injection must see it. CSS is not interpreted; comments are dropped, scripts and styles too, and the word `other` says so.
 - A link is written as `text (address)`, so a false link shows.
-- If HTML and `text` differ beyond blanks, both are given, the second under a fixed line.
+- If HTML and `text` differ beyond blanks, both are given, the second under a fixed line. The same line in a customer's own text is marked as theirs.
 - A card or picture: word `card` or `photo`, beside the text if there is one. HTML over 128 KiB is left out, and a text is cut at the
   64 KiB the DAO takes; the word `other` then says that something is missing.
 
@@ -362,7 +370,8 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 5. `html2text` 0.17 builds a tree, whose cost grows with the square of the depth: 200 KB of open `<div>` took 75 s (debug build). So
    the bridge uses the tokenizer under it alone.
 
-**T0b answers:** does Teams repeat a call after 502, 503 and a timeout, how often and how long; what the member details
+**T0b answers:** is `tenantId` always in the call's `conversation` and in the member details (then it is required, today it may be
+missing); does Teams repeat a call after 502, 503 and a timeout, how often and how long; what the member details
 hold for a colleague and for a guest; do guests stay out with "Specific users or groups"; real calls for edit,
 deletion, quote and file; how `replyToId` looks; does the registration work as "My organization only".
 

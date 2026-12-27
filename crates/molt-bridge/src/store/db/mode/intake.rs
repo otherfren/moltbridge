@@ -59,6 +59,17 @@ impl Store {
                             p.row.context = Some(first.context.clone());
                         }
                         if active {
+                            // the list can say so before the answer to the code does
+                            let waits = tx.get::<Pending>(Table::Pending, row.customer.as_bytes())?;
+                            if let Some(w) = waits.filter(|w| w.redemption.gen <= p.row.generation) {
+                                tx.remove(Table::Pending, row.customer.as_bytes())?;
+                                // written before the customer began anew, it is not of this time
+                                if w.redemption.gen < p.row.generation {
+                                    p.dropped += w.dropped + w.messages.len() as u64;
+                                } else {
+                                    p.let_in(tx, b, w)?;
+                                }
+                            }
                             for w in &theirs {
                                 p.enqueue(tx, b, &w.message)?;
                             }
@@ -120,12 +131,20 @@ impl Store {
     }
 
     /// What the messenger said of somebody `unchecked` gave: their name and address, or `None` for a guest, who
-    /// leaves nothing. The code stays good. False if they are not waiting any more, or the invitation is over at `now`.
+    /// leaves nothing, and for a chat that is not the customer's. The code stays good. False if they are not waiting
+    /// any more, or the invitation is over at `now`.
     pub fn checked(&self, context: &str, op: &str, who: Option<(Private, Private)>, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
             let id = b::customer_id(&b.row.bot, &b.context(context)?);
             let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?.filter(|p| p.unchecked && p.redemption.op == op);
-            let Some(mut p) = waits else { return Ok(false) };
+            let Some(mut p) = waits else {
+                let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { return Ok(false) };
+                let Some(at) = p.moved.iter().position(|m| m.op == op) else { return Ok(false) };
+                let m = p.moved.remove(at);
+                if who.is_some() { p.move_to(tx, b, m)?; } else { p.dropped += m.messages.len() as u64; }
+                p.save(tx)?;
+                return Ok(true);
+            };
             if who.is_some() && lapsed(b, &p, now) {
                 tx.remove(Table::Pending, id.as_bytes())?;
                 return Ok(false);
@@ -165,7 +184,7 @@ impl Store {
                     state: CustomerState::Active, held_until: None,
                 })?,
             };
-            p.let_in(tx, b, pending, cid)?;
+            p.let_in(tx, b, pending)?;
             p.save(tx)
         })
     }
@@ -315,34 +334,41 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     let known = tx.get::<Person>(Table::People, id.as_bytes())?;
     let mut waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?;
     let over = waits.take_if(|w| lapsed(b, w, at)).is_some();
-    // the DAO's list can say so before its answer to the code does
-    let let_in = waits.take_if(|w| known.as_ref().is_some_and(|p| {
-        p.row.state == CustomerState::Active && p.row.generation >= w.redemption.gen
-    }));
+    let elsewhere = |old: &Option<Place>| place.is_some_and(|new| {
+        old.as_ref().is_none_or(|old| old.conversation.expose() != new.conversation.expose())
+    });
     if let Some(mut pending) = waits {
+        let same = matches!(step.ops.last(), Some(InboundOp::Redeem { code, .. }) if code.expose() == pending.redemption.code.expose());
+        // whoever has the code may say where they write from
+        if elsewhere(&pending.place) && !(same && pending.unchecked) {
+            pending.dropped += all as u64;
+            tx.put(Table::Pending, id.as_bytes(), &pending)?;
+            return Ok((0, all));
+        }
         update(&mut pending.contact, step, ms);
         pending.place = place.cloned().or(pending.place);
         let before = pending.messages.len();
         // the same code once more is no message
         let again = matches!(step.ops.last(), Some(InboundOp::Redeem { .. }));
         for m in messages.filter(|_| !again) {
-            let bytes = pending.messages.iter().map(|m| text_len(&m.text)).sum::<usize>();
-            if pending.messages.len() < 10 && bytes + text_len(&m.text) <= 65536 {
-                pending.messages.push(m.clone());
-            }
+            if !keep_early(&mut pending.messages, m) { pending.dropped += 1; }
         }
         tx.put(Table::Pending, id.as_bytes(), &pending)?;
         return Ok((pending.messages.len() - before, all));
     }
-    if over || let_in.is_some() { tx.remove(Table::Pending, id.as_bytes())?; }
+    if over { tx.remove(Table::Pending, id.as_bytes())?; }
     let mut last = 0;
     if let Some(mut p) = known {
         // found by the customer id, which is made of the context id: a row that names another is not this chat's
         if p.row.context_id.as_ref().is_some_and(|known| *known != cid) { return Err(Error::Inconsistent); }
         if p.row.state == CustomerState::Active {
-            if let Some(pending) = let_in { p.let_in(tx, b, pending, cid.clone())?; }
             p.row.context_id = Some(cid.clone());
             p.row.context = Some(Private::new(context));
+            if let Some(new) = place.filter(|_| elsewhere(&p.place)) {
+                let kept = p.wait_elsewhere(step, new);
+                p.save(tx)?;
+                return Ok((kept, all));
+            }
             p.place = place.cloned().or(p.place);
             // without a name yet, only a profile makes a contact: an empty name would replace the DAO's
             if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, InboundOp::Contact { .. })) {
@@ -363,6 +389,10 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
             // the block may be lifted and the list older than that: a list begun after this decides
             let mut kept = 0;
             for m in messages {
+                if elsewhere(&p.place) {
+                    b.blocked_dropped += 1;
+                    continue;
+                }
                 let (n, bytes) = b.blocked.iter().filter(|w| w.customer == id)
                     .fold((0, 0), |(n, bytes), w| (n + 1, bytes + text_len(&w.message.text)));
                 if n >= BLOCKED_ONE.0 || bytes + text_len(&m.text) > BLOCKED_ONE.1 {
@@ -402,6 +432,12 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     Ok((0, all))
 }
 
+fn keep_early(kept: &mut Vec<Incoming>, m: &Incoming) -> bool {
+    let room = kept.len() < EARLY.0 && early(kept) + text_len(&m.text) <= EARLY.1;
+    if room { kept.push(m.clone()); }
+    room
+}
+
 /// Whether they were still to be checked when their invitation ended or left the list.
 pub(super) fn lapsed(b: &Bridge, p: &Pending, now: u64) -> bool {
     p.unchecked && !b.row.invites.iter().any(|i| i.invite == p.redemption.invite && i.until > now)
@@ -435,7 +471,7 @@ fn pend(tx: &Tx, b: &Bridge, start: &Start, last: u32) -> Result<bool> {
     (c.name, c.username) = (start.name.clone(), start.username.clone());
     tx.put(Table::Pending, start.customer.as_bytes(), &Pending {
         redemption, step: start.step.clone(), submitted: false, contact: c, messages: Vec::new(),
-        place: start.place.clone(), unchecked: b.row.provider == "teams",
+        place: start.place.clone(), unchecked: b.row.provider == "teams", dropped: 0,
     })?;
     Ok(true)
 }
@@ -465,7 +501,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     let old: Option<Person> = tx.get(Table::People, row.customer.as_bytes())?;
     let mut next = settle(b, old.as_ref(), row)?;
     let Some(mut p) = old else {
-        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None });
+        return Ok(Person { row: next, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None, moved: Vec::new() });
     };
     if row.generation < p.row.generation || (row.generation == p.row.generation && row.state == CustomerState::Active
         && matches!(p.row.state, CustomerState::Blocked | CustomerState::Ended))
@@ -475,6 +511,7 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     if row.generation != p.row.generation || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
         p.dropped += p.waiting.len() as u64;
         p.files.clear();
+        p.dropped += p.moved.drain(..).map(|m| m.messages.len() as u64).sum::<u64>();
         for (id, _) in p.waiting.drain(..) {
             tx.remove(Table::Events, id.as_bytes())?;
         }
@@ -545,14 +582,62 @@ impl Person {
     }
 
     /// What waited for the DAO's answer to the code.
-    fn let_in(&mut self, tx: &Tx, b: &Bridge, pending: Pending, cid: String) -> Result<()> {
-        self.row.context_id = Some(cid);
-        self.row.context = Some(pending.redemption.context);
-        self.contact = Some(pending.contact);
-        self.place = pending.place;
+    fn let_in(&mut self, tx: &Tx, b: &Bridge, w: Pending) -> Result<()> {
+        self.row.context_id = Some(b.context(w.redemption.context.expose())?);
+        self.row.context = Some(w.redemption.context);
+        self.dropped += w.dropped;
+        if let (true, Some(place)) = (w.unchecked, w.place.clone()) {
+            self.moved.push(Moved { op: w.redemption.op, place, since: crate::store::unix_now().max(0) as u64, messages: w.messages, reachable: None });
+            return Ok(());
+        }
+        self.contact = Some(w.contact);
+        self.place = w.place;
         self.told = false;
-        for m in pending.messages {
-            self.enqueue(tx, b, &m)?;
+        for m in &w.messages {
+            self.enqueue(tx, b, m)?;
+        }
+        Ok(())
+    }
+
+    /// How many of its messages were kept.
+    fn wait_elsewhere(&mut self, step: &Inbound, place: &Place) -> usize {
+        let known = self.moved.iter().position(|m| m.place.conversation.expose() == place.conversation.expose());
+        let messages = step.ops.iter().filter_map(|op| if let InboundOp::Message(m) = op { Some(m) } else { None });
+        if known.is_none() && self.moved.len() >= MOVED_MAX {
+            self.dropped += messages.count() as u64;
+            return 0;
+        }
+        let at = known.unwrap_or(self.moved.len());
+        if known.is_none() {
+            self.moved.push(Moved { op: step.id.clone(), place: place.clone(), since: crate::store::unix_now().max(0) as u64, messages: Vec::new(), reachable: None });
+        }
+        let moved = &mut self.moved[at];
+        moved.place = place.clone();
+        let mut kept = 0;
+        for m in messages {
+            if keep_early(&mut moved.messages, m) { kept += 1; } else { self.dropped += 1; }
+        }
+        for op in &step.ops {
+            match op {
+                InboundOp::Left => moved.reachable = Some((false, step.contact_ms)),
+                InboundOp::Returned => moved.reachable = Some((true, step.contact_ms)),
+                _ => {}
+            }
+        }
+        kept
+    }
+
+    /// The messenger said the chat is theirs.
+    fn move_to(&mut self, tx: &Tx, b: &Bridge, m: Moved) -> Result<()> {
+        self.place = Some(m.place);
+        if let (Some(c), Some((reachable, ms))) = (self.contact.as_mut(), m.reachable) {
+            if c.reachable != reachable {
+                (c.reachable, c.at_ms) = (reachable, next(c.at_ms, ms));
+                self.told = false;
+            }
+        }
+        for m in &m.messages {
+            self.enqueue(tx, b, m)?;
         }
         Ok(())
     }

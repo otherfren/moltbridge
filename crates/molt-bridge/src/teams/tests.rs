@@ -254,6 +254,64 @@ async fn one_chat_microsoft_is_slow_with_does_not_keep_the_others_waiting() {
 }
 
 #[tokio::test]
+async fn a_failing_key_host_is_left_alone_for_a_while() {
+    let failing = |m: &Microsoft| {
+        m.state().keyless = true;
+        m.state().slow = ("/keys", Duration::from_secs(1));
+    };
+    let w = world_with(failing, Pace { rest: Duration::from_secs(5), ..Pace::default() }).await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    let fetched = w.microsoft.count("GET /v1");
+    assert!((2..=3).contains(&fetched), "{fetched}");
+}
+
+#[tokio::test]
+async fn a_list_lost_while_a_call_is_read_lets_no_customer_look_like_a_stranger() {
+    let w = world().await;
+    let call = request(&token(), &activity(1, 1, text("x")).to_string());
+    let mut s = TcpStream::connect(w.at).await.expect("connect");
+    s.write_all(&call[..call.len() - 1]).await.expect("begun");
+    // the listener is past its first look at the list
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.store.unlisted("test");
+    s.write_all(&call[call.len() - 1..]).await.expect("ended");
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.expect("answer");
+    assert_eq!(status(&out), 503);
+}
+
+#[tokio::test]
+async fn a_refused_guest_is_not_asked_about_at_once_again() {
+    let w = world().await;
+    w.microsoft.members(&[(200, guest(1))]);
+    for n in 0..5 {
+        assert_eq!(w.genuine(&activity(1, 100 + n, text(&code()))).await, 200);
+        w.until(|w| w.intake.refused().guest == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(w.microsoft.count("GET /amer/v3"), 1);
+}
+
+#[tokio::test]
+async fn a_customers_other_chat_is_asked_about() {
+    let w = world().await;
+    w.microsoft.members(&[(200, colleague(1)), (404, json!({})), (200, colleague(1))]);
+    w.genuine(&activity(1, 100, text(&code()))).await;
+    w.until(|w| w.redemptions() == 1).await;
+    let r = w.store.due(21, "").expect("due").redemptions.remove(0);
+    w.store.redemption_answer(r.context.expose(), &r.op, crate::bridge::AdmissionState::Admitted { generation: 1 }).expect("admitted");
+    let chat = |w: &World| w.store.place_of(&w.store.due(21, "").expect("due").contacts[0].customer).expect("store").expect("chat").conversation.expose().to_owned();
+    for (n, id, after) in [(101, "a:false", "a:1"), (102, "a:new", "a:new")] {
+        let from = json!({"text": "words", "conversation": {"conversationType": "personal", "id": id}});
+        assert_eq!(w.genuine(&activity(1, n, from)).await, 200);
+        w.until(|w| !w.store.chat_in_check(r.context.expose()).expect("store")).await;
+        assert_eq!(chat(&w), after);
+    }
+    let due = w.store.due(21, "").expect("due");
+    assert_eq!((due.dropped, due.events.len()), (1, 1));
+}
+
+#[tokio::test]
 async fn without_a_key_list_the_call_is_to_come_again() {
     let w = world_with(|m| m.state().keyless = true, Pace { rest: Duration::from_millis(100), ..Pace::default() }).await;
     let call = activity(1, 100, text("x"));
@@ -359,23 +417,20 @@ async fn a_body_is_counted_while_it_is_read() {
     }
 }
 
-/// How long 1,000 connections that begin with `first` and then fall silent keep a genuine call out.
+/// How long as many connections as are taken at once, which begin with `first` and fall silent, keep a genuine call waiting.
 async fn kept_out(first: &[u8]) -> Duration {
     let w = world().await;
+    let call = activity(1, 1, text("x")).to_string();
+    assert_eq!(w.post(&token(), &call).await, 200);
     let begun = Instant::now();
     let mut slow = Vec::new();
-    for _ in 0..1000 {
+    for _ in 0..32 {
         let mut s = TcpStream::connect(w.at).await.expect("connect");
         let _ = s.write_all(first).await;
         slow.push(s);
     }
-    let call = activity(1, 1, text("x")).to_string();
-    // the cap: one more is closed without a word
-    assert_eq!(w.raw(&request(&token(), &call)).await, "");
-    while begun.elapsed() < Duration::from_secs(25) {
-        if w.raw(&request(&token(), &call)).await.starts_with("HTTP/1.1 200") { break; }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // it waits its turn, it is not turned away
+    assert_eq!(w.post(&token(), &call).await, 200);
     begun.elapsed()
 }
 

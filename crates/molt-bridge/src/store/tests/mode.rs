@@ -1008,6 +1008,7 @@ async fn admission_preserves_the_page_that_arrived_first() {
         let kept = usize::from(gen == 1 && state == C::Active);
         assert_eq!(s.due(31, "").expect("after hold").events.len(), kept);
         assert_eq!(due(&s).contacts.len(), kept);
+        if gen == 2 { assert_eq!(due(&s).dropped, 1); }
     }
 }
 
