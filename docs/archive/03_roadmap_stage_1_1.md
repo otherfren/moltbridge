@@ -6,7 +6,7 @@ Status: BUILT 2026-12-26, taken out of the [roadmap](../03_roadmap.md). Design: 
 
 ### 1.1-A · Make the test environment reproducible
 
-See the [development guide](../development.md), [test setup](../../crates/molt-bridge/tests/real_door/lab.rs) and [integration tests](../../crates/molt-bridge/tests/real_door.rs).
+See the [development guide](development.md), [test setup](../../crates/molt-bridge/tests/real_door/lab.rs) and [integration tests](../../crates/molt-bridge/tests/real_door.rs).
 
 - [x] Document prerequisites for each of the eight long-running tests. All need `MOLTD` and `DEV_RELAY`. Five also need `MOLT_CHECK` pointing to `molt-check.py`.
 - [x] Check the programs before starting. Set a deadline for the relay address even if the process never writes a line. Stop and reap child processes on failure.
@@ -30,7 +30,7 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 [setup.rs](../../crates/molt-bridge/src/control/setup.rs) checks the bot and API key. The [key check](../../crates/molt-bridge/src/control/check.rs) reads the queue. This tells the operator little about the release of customer text or the state of other nodes.
 
 - [x] Agree with MoltRepublic on what a local node can reliably report. Distinguish support for the check, enforcement of withholding and current availability of the checker.
-- [x] Show the scope of each result. A successful local check cannot speak for every agent in the DAO. Until a DAO-wide report exists, document verification on each reading node in the [setup guide](../setup_telegram.md).
+- [x] Show the scope of each result. A successful local check cannot speak for every agent in the DAO. Until a DAO-wide report exists, document verification on each reading node in the [setup guide](setup_telegram.md).
 - [x] Design `molt-bridge doctor` to check configuration, file permissions, paths, transport, bot identity, Consulate and text checks. Allow offline local checks. Never send a test message to a customer.
 - [x] Announce the effect on existing installations before upgrade. Distinguish a missing feature, an unreachable DAO and an unavailable model.
 
@@ -57,7 +57,7 @@ cargo test --locked -p molt-bridge --test real_door -- --ignored --nocapture --t
 
 ### 1.1-D · Separate backup verification from recovery
 
-Today the operator stops the service to back up the store. The [marker](../../crates/molt-bridge/src/control/marker.rs) detects many older states but cannot detect a matching marker restored with the data. See the [operating guide](../operation.md).
+Today the operator stops the service to back up the store. The [marker](../../crates/molt-bridge/src/control/marker.rs) detects many older states but cannot detect a matching marker restored with the data. See the [operating guide](operation.md).
 
 - [x] Initially support `backup` with the service stopped. Take an exclusive lock, write to a new destination and mark the archive complete only after verification. Exclude the key and marker.
 - [x] Run `restore --verify` on an isolated copy. Check format, readability with a separately supplied key, related records and pending deliveries. Leave live files and the marker untouched.

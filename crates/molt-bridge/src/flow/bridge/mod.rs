@@ -13,6 +13,7 @@ use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, 
 use crate::store::{self, mode::Bridge, Store};
 
 pub use deliver::{Attempt, Connector, Got, NoSend, Piece, Sent, Stop as Stopping};
+pub(crate) use round::resting;
 pub use run::Pace;
 use run::Saved;
 

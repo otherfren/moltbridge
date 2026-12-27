@@ -111,7 +111,8 @@ pub(super) async fn start(config: Config, store: Store, marker: Marker, signals:
     let store = Arc::new(store);
     match provider.as_str() {
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
-        "email" => serve(Arc::new(on_email(config, store)?), marker, signals).await,
+        // built, but not offered: the setup is missing
+        "email" if cfg!(feature = "testing") => serve(Arc::new(on_email(config, store)?), marker, signals).await,
         _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
     }
 }
@@ -452,6 +453,9 @@ impl<M: Runs> Machine<M> {
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
+            "later": self.store.deliveries()?.iter().filter(|d| d.next.is_some() && crate::flow::bridge::resting(d, now())).map(|d| {
+                json!({"reply": d.action, "seconds": left(d.later), "tries": d.tries})
+            }).collect::<Vec<_>>(),
             "sending": {"waits": seen.waits, "last_answer": self.messenger.last_answer().map(|d| d.as_secs()),
                 "trouble": self.messenger.trouble().map(|(since, error)| json!({"failing": since.as_secs(), "error": error})),
             },

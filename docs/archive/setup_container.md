@@ -1,9 +1,9 @@
 # MoltBridge in a container
 
-For Linux on x86_64 and ARM64, with Podman or Docker. Steps 1 and 2 of [the setup guide](../setup_telegram.md),
+For Linux on x86_64 and ARM64, with Podman or Docker. Steps 1 and 2 of [the setup guide](setup_telegram.md),
 the bot and the DAO, are the same.
 
-**Not tried with an engine yet.** What was tried: [Platforms](../development.md#platforms).
+**Not tried with an engine yet.** What was tried: [Platforms](development.md#platforms).
 
 ## 1. Build the image
 
@@ -22,7 +22,7 @@ config into the image or into `-e`.
 ## 2. Config
 
 `~/.config/molt-bridge/config.toml`, from `scripts/molt-bridge.example.toml`. Leave the paths as they are and fill in door,
-Tor and limits as in [step 3](../setup_telegram.md#3-install). The file needs mode 0644, as it is read by the user 65532 of the container.
+Tor and limits as in [step 3](setup_telegram.md#3-install). The file needs mode 0644, as it is read by the user 65532 of the container.
 It holds no secret.
 
 | Volume | Holds | Backup |
@@ -70,7 +70,7 @@ port of the machine.
 podman exec molt-bridge molt-bridge status
 ```
 
-All commands of [Operation](../operation.md) work like this while it runs. `backup` needs it stopped, and a place for the file:
+All commands of [Operation](operation.md) work like this while it runs. `backup` needs it stopped, and a place for the file:
 the `run` line of step 3 with `-v /absolute/DIR:/backup` before `molt-bridge` and `backup /backup/FILE` in place of `setup`. With Docker:
 
 ```sh

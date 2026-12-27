@@ -148,6 +148,28 @@ async fn a_file_that_does_not_come_frees_the_others() {
 }
 
 #[tokio::test]
+async fn two_replies_that_collect_files_do_not_drop_each_others() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    let bert = w.dao.list(BOT, "bert@example.net");
+    w.turn(&mut r).await;
+    let ids = [w.mail(&anna, "On its way.", &TWO), w.mail(&bert, "Yours too.", &TWO)];
+    // both have begun, and their recipients had to rest
+    for _ in 0..2 { w.out.then(Sent::Later { wait: 60 }); }
+    while w.mails().len() < 2 {
+        w.turn(&mut r).await;
+        w.pass(5);
+    }
+    w.pass(120);
+    for _ in 0..60 {
+        let mut calls = Calls { polls: 100, checks: 100, files: 1 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+        w.pass(30);
+    }
+    assert_eq!((w.state(&ids[0]).await, w.state(&ids[1]).await, w.mails().len()), (D::Done, D::Done, 4));
+}
+
+#[tokio::test]
 async fn a_look_that_says_no_drops_all_files() {
     let (w, anna) = World::office().await;
     let mut r = w.rounds();

@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,10 +55,6 @@ pub struct Connector {
     store: Arc<Store>,
     settings: Settings,
     mailer: Mailer,
-    /// The number of the password the server refused: nothing is tried with it again, or the account gets locked.
-    refused: AtomicU64,
-    /// Counts them: the word about an earlier one says nothing about the one in use.
-    passwords: AtomicU64,
     /// Tries in a row that did not get through to the server, since when, and the last fault.
     trouble: Mutex<Option<(u32, Instant, Fault)>>,
     clock: fn() -> SystemTime,
@@ -74,7 +69,7 @@ pub struct Mail {
 
 impl Connector {
     pub fn new(store: Arc<Store>, settings: Settings, mailer: Mailer) -> Connector {
-        Connector { store, settings, mailer, refused: 0.into(), passwords: 1.into(), trouble: Mutex::new(None), clock: SystemTime::now }
+        Connector { store, settings, mailer, trouble: Mutex::new(None), clock: SystemTime::now }
     }
 
     pub fn address(&self) -> &str {
@@ -84,7 +79,6 @@ impl Connector {
     /// Another password, which the server took.
     pub fn set_password(&self, new: Private) {
         self.mailer.set_password(new);
-        self.passwords.fetch_add(1, Ordering::Relaxed);
         self.reached();
     }
 
@@ -107,7 +101,7 @@ impl Connector {
     }
 
     fn mail(&self, to: &str, message_id: &str, text: Option<&str>, files: &[Attachment]) -> Result<Vec<u8>, NoSend> {
-        if self.refused.load(Ordering::Relaxed) == self.passwords.load(Ordering::Relaxed) { return Err(NoSend::Wait(LOGIN)); }
+        if self.mailer.refused() { return Err(NoSend::Wait(LOGIN)); }
         let signer = self.signer().map_err(NoSend::Wait)?;
         let made = |to, text, files| {
             let mut random = [0; 32];
@@ -180,9 +174,8 @@ impl flow::Connector for Connector {
         let Ok(post) = Post::new(sender, &mail.to, &mail.bytes) else {
             return flow::Sent::Refused { reason: "cannot be sent as it is", left: false };
         };
-        let password = self.passwords.load(Ordering::Relaxed);
         let sent = self.mailer.send(&post, stop.asked()).await;
-        self.judge(sent, mail.message_id, password)
+        self.judge(sent, mail.message_id)
     }
 
     fn last_answer(&self) -> Option<Duration> {
@@ -191,25 +184,21 @@ impl flow::Connector for Connector {
 }
 
 impl Connector {
-    /// `password` is the number of the one that was tried.
-    fn judge(&self, sent: super::Sent, message_id: String, password: u64) -> flow::Sent {
+    fn judge(&self, sent: super::Sent, message_id: String) -> flow::Sent {
         use super::Sent;
         let said = match sent {
             Sent::Accepted => flow::Sent::Accepted { reference: message_id },
             Sent::Uncertain(_) => flow::Sent::Uncertain { reason: "no clear answer from the mail server" },
             Sent::Refused(fault) if fault.no_such_mailbox() => flow::Sent::Refused { reason: "no such mailbox", left: true },
             Sent::Refused(fault) => flow::Sent::Refused { left: false, reason: match fault.step {
-                Step::Sender => "the mail server refused the sender",
                 Step::Recipient => "the mail server refused the address",
                 _ => "the mail server refused the mail",
             } },
-            Sent::LoginRefused(_) => {
-                self.refused.store(password, Ordering::Relaxed);
-                flow::Sent::NotSent { wait: 0 }
-            }
+            // `check` says so from now on
+            Sent::LoginRefused(_) => flow::Sent::NotSent { wait: 0 },
             Sent::NotSent(Fault { why: Why::Stopped, .. }) => return flow::Sent::NotSent { wait: 0 },
             Sent::NotSent(Fault { step: Step::Content, .. }) => flow::Sent::Broken { reason: BROKE },
-            Sent::NotSent(Fault { step: Step::Recipient | Step::Verdict, why: Why::Answer(_) }) => flow::Sent::Later { wait: LATER },
+            Sent::NotSent(Fault { step: Step::Recipient | Step::Data | Step::Verdict, why: Why::Answer(_) }) => flow::Sent::Later { wait: LATER },
             Sent::NotSent(fault) => return self.unreached(fault),
         };
         self.reached();

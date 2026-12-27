@@ -340,7 +340,6 @@ async fn a_refused_login_is_tried_once_until_there_is_another_password() {
 async fn what_the_server_says_decides_who_waits_and_who_is_told() {
     // for good, with the word the members read
     for (when, line, why) in [
-        (When::Sender, "550 5.7.1 no", "the mail server refused the sender"),
         (When::Recipient, "550 5.7.1 no", "the mail server refused the address"),
         (When::Recipient, "550 5.1.1 unknown", "no such mailbox"),
         (When::End, "554 5.7.1 spam", "the mail server refused the mail"),
@@ -353,9 +352,15 @@ async fn what_the_server_says_decides_who_waits_and_who_is_told() {
         assert_eq!(o.dao.contact_of(&o.anna).expect("contact").reachable, why != "no such mailbox");
     }
     // for now: one recipient, or the server as a whole, whose trouble is seen until it is over
-    for (when, all) in [(When::Recipient, false), (When::Sender, true), (When::Greeting, true)] {
+    for (when, line, all) in [
+        (When::Recipient, "451 4.3.0 later", false),
+        (When::Data, "452 4.3.1 later", false),
+        (When::Sender, "451 4.3.0 later", true),
+        (When::Sender, "550 5.7.1 no", true),
+        (When::Greeting, "451 4.3.0 later", true),
+    ] {
         let o = Office::new().await;
-        let server = o.server(Plan::at(when, Do::say("451 4.3.0 later"))).await;
+        let server = o.server(Plan::at(when, Do::say(line))).await;
         let connector = o.connector(&server);
         let (one, bert) = (o.reply("On its way.", &[]), o.dao.list(BOT, "bert@example.net"));
         o.rounds(&connector, 2, 1).await;
@@ -485,37 +490,32 @@ async fn in_any_order_of_faults_and_kills_no_mail_is_taken_twice() {
 }
 
 #[tokio::test]
-async fn the_word_about_an_old_password_does_not_lock_the_new_one() {
-    let o = Office::new().await;
-    let server = o.server(Plan::default()).await;
-    let connector = o.connector(&server);
-    let refused = || crate::email::Sent::LoginRefused(Fault { step: Step::Login, why: Why::NoLogin });
-    let tried = connector.passwords.load(Ordering::Relaxed);
-    connector.set_password(Private::new(PASSWORD));
-    // a mail that was under way comes back only now
-    connector.judge(refused(), "<1@example.org>".into(), tried);
-    let id = o.reply("On its way.", &[]);
-    o.rounds(&connector, 4, 60).await;
-    assert_eq!((o.state(&id).await, o.waits()), (D::Done, None));
-    connector.judge(refused(), "<1@example.org>".into(), tried + 1);
-    o.reply("Once more.", &[]);
-    o.rounds(&connector, 4, 60).await;
-    assert_eq!((o.waits(), server.host.seen().mails.len()), (Some(LOGIN), 1));
-}
-
-#[tokio::test]
 async fn trouble_with_the_server_is_over_once_it_talks_about_a_recipient() {
     let o = Office::new().await;
     let server = o.server(Plan::at(When::Recipient, Do::say("451 4.3.0 later"))).await;
     let connector = o.connector(&server);
     let lost = |step| crate::email::Sent::NotSent(Fault { step, why: Why::Lost });
-    connector.judge(lost(Step::Connect), String::new(), 1);
+    connector.judge(lost(Step::Connect), String::new());
     assert!(connector.trouble().is_some());
-    connector.judge(lost(Step::Content), String::new(), 1);
+    connector.judge(lost(Step::Content), String::new());
     assert!(connector.trouble().is_none());
-    connector.judge(lost(Step::Recipient), String::new(), 1);
+    connector.judge(lost(Step::Recipient), String::new());
     assert!(connector.trouble().is_some());
     o.reply("On its way.", &[]);
     o.rounds(&connector, 4, 60).await;
     assert!(server.host.seen().mails.is_empty() && connector.trouble().is_none());
+}
+
+/// An hour of a full disk over there is no broken line.
+#[tokio::test]
+async fn a_server_that_takes_no_content_now_costs_no_try() {
+    let o = Office::new().await;
+    let full = o.server(Plan::at(When::Data, Do::say("452 4.3.1 full"))).await;
+    let id = o.reply("On its way.", &[]);
+    o.rounds(&o.connector(&full), 12, 900).await;
+    assert!(full.host.seen().commands.iter().filter(|c| *c == "DATA").count() > 6);
+    assert_eq!(o.state(&id).await, D::Begun);
+    let server = o.server(Plan::default()).await;
+    o.rounds(&o.connector(&server), 4, 900).await;
+    assert_eq!((o.state(&id).await, server.host.seen().mails.len()), (D::Done, 1));
 }

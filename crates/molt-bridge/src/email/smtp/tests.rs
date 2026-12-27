@@ -77,7 +77,7 @@ const BEFORE: [(When, Step); 6] = [
     (When::Login, Step::Login),
     (When::Sender, Step::Sender),
     (When::Recipient, Step::Recipient),
-    (When::Data, Step::Content),
+    (When::Data, Step::Data),
 ];
 
 // --- the table of what is certain ---
@@ -166,7 +166,8 @@ async fn a_refusal_for_now_and_one_for_good_are_told_apart() {
         assert_eq!(not_sent(now, step), answer(451, Some((4, 3, 0))), "{when:?}");
         let good = Fault { step, why: answer(554, Some((5, 7, 1))) };
         let expected = match step {
-            Step::Greeting => Sent::NotSent(good),
+            // the sender is the bridge's own address: no other mail would fare better
+            Step::Greeting | Step::Sender => Sent::NotSent(good),
             Step::Login => Sent::LoginRefused(good),
             _ => Sent::Refused(good),
         };
@@ -180,7 +181,7 @@ async fn a_good_answer_to_another_question_goes_no_further() {
         (When::Login, Step::Login, "250 ok"),
         (When::Sender, Step::Sender, "354 go on"),
         (When::Recipient, Step::Recipient, "221 bye"),
-        (When::Data, Step::Content, "250 ok"),
+        (When::Data, Step::Data, "250 ok"),
     ] {
         let (out, host) = sent(Plan::at(when, Do::say(line)), short()).await;
         let code = line[..3].parse().expect("code");
@@ -202,7 +203,6 @@ async fn only_a_missing_mailbox_is_a_missing_mailbox() {
         (When::Recipient, "550 +5.1.1 x", false),
         (When::Recipient, "550 5.+1.1 x", false),
         (When::Recipient, "550 5.0001.1 x", false),
-        (When::Sender, "550 5.1.1 x", false),
     ] {
         let Sent::Refused(fault) = answered(when, Do::say(line)).await else { panic!("{line}: not refused") };
         assert_eq!(fault.no_such_mailbox(), missing, "{when:?} {line}");
@@ -428,7 +428,7 @@ async fn two_answers_in_one_packet_never_accept_a_mail() {
         (When::Hello, Step::Login, "250 AUTH PLAIN\r\n235 x"),
         (When::Login, Step::Sender, "235 x\r\n250 x"),
         (When::Sender, Step::Recipient, "250 x\r\n250 x"),
-        (When::Recipient, Step::Content, "250 x\r\n354 x"),
+        (When::Recipient, Step::Data, "250 x\r\n354 x"),
         (When::Data, Step::Content, "354 x\r\n250 taken"),
         (When::Data, Step::Content, "354 x\r\n2"),
     ] {
@@ -586,7 +586,7 @@ async fn a_stop_goes_before_the_content() {
     let served = tokio::spawn(async move { server.serve(theirs).await });
     let asked = std::future::poll_fn(|_| if host.seen().commands.last().is_some_and(|c| c == "DATA") { Poll::Ready(()) } else { Poll::Pending });
     let out = soon(anywhere().over(async { Ok(ours) }, &post(MAIL), asked)).await;
-    assert_eq!(not_sent(out, Step::Content), Why::Stopped);
+    assert_eq!(not_sent(out, Step::Data), Why::Stopped);
     let _ = soon(served).await.expect("server");
     assert!(host.seen().mails.is_empty());
 }
@@ -671,4 +671,16 @@ fn neither_password_nor_address_is_in_any_output() {
             assert!(!all.contains(secret), "{secret} was printed");
         }
     }
+}
+
+#[test]
+fn a_refusal_counts_for_the_password_it_was_said_of() {
+    let mailer = anywhere();
+    mailer.set_password(Private::new("the second"));
+    mailer.refuse(1);
+    assert!(!mailer.refused());
+    mailer.refuse(2);
+    assert!(mailer.refused());
+    mailer.set_password(Private::new("the third"));
+    assert!(!mailer.refused());
 }

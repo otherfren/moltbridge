@@ -336,7 +336,7 @@ machine could listen there. So run the bridge only where you trust every account
 
 ## In a container
 
-[Setting up a container](archive/setup_container.md) with Podman or Docker. Not tried with an engine yet.
+[Setting up a container](setup_container.md) with Podman or Docker. Not tried with an engine yet.
 
 ## Key file as a systemd credential
 

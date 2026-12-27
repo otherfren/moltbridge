@@ -45,6 +45,8 @@ pub struct Standing {
     pub idle: bool,
     /// No try before this time.
     pub later: u64,
+    /// Tries that broke off.
+    pub tries: u64,
     /// The part to send next, once every part before has a firm result.
     pub next: Option<u32>,
     /// That part is a file, or not known to be a text.
@@ -900,6 +902,7 @@ impl Store {
                 stopped: d.stopped.is_some(),
                 idle: d.closing || d.ended || d.over,
                 later: d.parts.get(firm).map_or(0, |p| p.later),
+                tries: d.parts.get(firm).map_or(0, |p| p.tries),
                 next: d.parts.get(firm).filter(|p| p.mark == Mark::Waiting).map(|_| firm as u32),
                 file: d.parts.get(firm).is_some_and(|p| p.text.is_none()),
                 complete: firm == d.parts.len(),

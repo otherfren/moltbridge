@@ -190,7 +190,12 @@ async fn the_signing_key_is_asked_for_taken_and_published() {
             assert_eq!(made.len(), 2);
         }
     }
-    // the end of the main key reaches the bridge
+    // the end of the signing key reaches the bridge with no other one ready
+    let now = Cert::from_armored(&fs::read_to_string(b.work("now.pub")).expect("now")).expect("cert");
+    let used = now.signing(SystemTime::now()).expect("keys").pop().expect("a key");
+    b.public("now.pub", &email::revoke(&main, &now, &used, SystemTime::now()).expect("revoked"));
+    assert!(b.good(&["pgp", "accept", "now.pub"]).await.contains("Nothing is sent until there is another"));
+    // the end of the main key too
     let end = email::revocation(&main, SystemTime::now()).expect("revocation");
     let now = Cert::from_armored(&fs::read_to_string(b.work("now.pub")).expect("now")).expect("cert");
     b.public("ended.pub", &email::end(&now, &end).expect("ended"));
