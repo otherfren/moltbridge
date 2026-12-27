@@ -1,6 +1,6 @@
 # MoltBridge development roadmap after Stage 1
 
-Updated 27 December 2026 · Open work only. What is done is in the [archive](archive/).
+Updated 27 December 2026 · Open work only. What is done is in the [archive](archive/), with the guides.
 
 **Built and waiting for their release:** stage 1.1, the reliable operation of one Telegram bot, and of stage 2 the bridge mode for a new bot. **Next:** email and Microsoft Teams, private chats only.
 
@@ -16,7 +16,7 @@ Updated 27 December 2026 · Open work only. What is done is in the [archive](arc
 | 4 | More messengers | Common interface tested with Telegram and Matrix |
 | 5 | Platforms and distribution | Installation, upgrade and load tests for each supported platform |
 
-Today one instance connects one bot to a local Consulate door with one API key, in the API key mode or the bridge mode. It supports private chats, in the bridge mode with files, single-use invitations, customer management, encrypted storage, Tor, delivery reports and manual resolution of uncertain sends. The service and CLI are available. The [operating limits](limits.md) apply until the relevant changes ship.
+Today one instance connects one bot to a local Consulate door with one API key, in the API key mode or the bridge mode. It supports private chats, in the bridge mode with files, single-use invitations, customer management, encrypted storage, Tor, delivery reports and manual resolution of uncertain sends. The service and CLI are available. The [operating limits](archive/limits.md) apply until the relevant changes ship.
 
 ### Rules for every stage
 
@@ -30,13 +30,13 @@ Today one instance connects one bot to a local Consulate door with one API key, 
 
 Built: [design](archive/04_stage_1_1.md), [work list](archive/03_roadmap_stage_1_1.md).
 
-- [ ] Load-test 10 GB per instance. Done so far: [Load](development.md#load-runs).
-- [ ] Before each release and after changes to the Consulate contract, run the [real-node tests](development.md#real-nodes) and record them.
+- [ ] Load-test 10 GB per instance. Done so far: [Load](archive/development.md#load-runs).
+- [ ] Before each release and after changes to the Consulate contract, run the [real-node tests](archive/development.md#real-nodes) and record them.
 - [ ] Release it. [Rehearsed](archive/release_1_1.md); left for the owner:
 
   1. A test bot of its own at @BotFather and a test DAO: invitation, message, vote, answer, edit, block, key renewal over
      the real Telegram. Nothing here has spoken to Telegram.
-  2. An installation as root on a fresh Linux by [the setup guide](setup_telegram.md), with the service file as it is.
+  2. An installation as root on a fresh Linux by [the setup guide](archive/setup_telegram.md), with the service file as it is.
   3. `scripts/check-advisories.sh` with a fresh database on the day of the release.
   4. Version number, build, checksums, signature and publication.
 
@@ -46,7 +46,7 @@ Built as the [bridge mode](archive/06_bridge_mode.md) with [files](archive/07_fi
 admits and blocks its customers and holds every reply; both projects run against the same examples
 (`crates/molt-bridge/tests/bridge_vectors_v1.json`, `bridge_calls_v1.json`). API keys stay for existing clients.
 
-Left: [what is open](06_bridge_mode_open.md), first the move of a bot from the API key mode and a second bot.
+Left: [what is open](02_bridge_mode_open.md), first the move of a bot from the API key mode and a second bot.
 
 ## 4. Stage 3 · Availability and Vault
 
@@ -95,12 +95,15 @@ Enable automatic takeover for a bot only after demonstrating when the former bri
 | Discord | Distinguish server, channel and thread, show missing permissions |
 | Email over IMAP/SMTP | Repeated fetch without duplicate requests, preserve reply references, handle uncertain SMTP acceptance |
 
+**Email is not offered yet.** The sending side, voted replies as signed mail, is in the program, but a released bridge refuses
+to start for an email bot. Left: the setup, the guide, and a run against a real mail server and a real node.
+
 Telegram files are built in the bridge mode. Release buttons, groups and reactions separately.
 
 ## 6. Stage 5 · Distribution and load tests
 
 - [ ] Run the ARM64 program, which so far only builds: the suite, then a Raspberry Pi with systemd.
-- [ ] Run the [container](archive/setup_container.md) with Podman and Docker: `scripts/test-container.sh`, then the guide. So far only its [places](development.md#platforms) were tried.
+- [ ] Run the [container](archive/setup_container.md) with Podman and Docker: `scripts/test-container.sh`, then the guide. So far only its [places](archive/development.md#platforms) were tried.
 - [ ] Review portability of Unix sockets, permissions, file locks and signal handling for Windows x86_64 and macOS on Intel and Apple Silicon. Verify Windows service operation and launchd separately.
 - [ ] Test clean installation, upgrade, interrupted upgrade, backup and restart on each platform.
 - [ ] Define workloads for ordinary use, one flooding customer, many simultaneous customers and draining an outage backlog. Measure Tor and direct connections separately.

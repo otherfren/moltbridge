@@ -8,7 +8,7 @@ back.
 
 You need MoltRepublic v0.2.2 at every seat, a node of the DAO on this machine with its Consulate door
 open, a bot token from @BotFather, and Tor. The members vote the bot and its key; the
-[setup guide](docs/setup_telegram.md) has every step.
+[setup guide](docs/archive/setup_telegram.md) has every step.
 
 ```sh
 cargo build --release
@@ -19,21 +19,21 @@ molt-bridge --config config.toml setup --bridge --token-file TOKENFILE --api-key
 molt-bridge --config config.toml run
 ```
 
-A bot set up before v0.2.2 runs in the [API key mode](docs/setup_telegram.md#a-bot-in-the-api-key-mode)
+A bot set up before v0.2.2 runs in the [API key mode](docs/archive/setup_telegram.md#a-bot-in-the-api-key-mode)
 and goes on as it is.
 
 **Before real customers**, set up the check of their text on every node whose agents read
-requests: [step 7](docs/setup_telegram.md#7-the-check-of-customers-text).
+requests: [step 7](docs/archive/setup_telegram.md#7-the-check-of-customers-text).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Setup](docs/setup_telegram.md) | Step by step as a service, the DAO's side included |
-| [Operation](docs/operation.md) | Commands, what `status` asks for, renewing keys, backup |
-| [For the members](docs/members.md) | Answering, writing first, discarding |
-| [Customers' data](docs/privacy.md) | What is stored where, for your privacy policy |
-| [Known limits](docs/limits.md) | |
-| [Development](docs/development.md) | Architecture, tests |
+| [Setup](docs/archive/setup_telegram.md) | Step by step as a service, the DAO's side included |
+| [Operation](docs/archive/operation.md) | Commands, what `status` asks for, renewing keys, backup |
+| [For the members](docs/archive/members.md) | Answering, writing first, discarding |
+| [Customers' data](docs/archive/privacy.md) | What is stored where, for your privacy policy |
+| [Known limits](docs/archive/limits.md) | |
+| [Development](docs/archive/development.md) | Architecture, tests |
 
 Licensed under [GPL-3.0-or-later](COPYING).

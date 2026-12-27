@@ -33,7 +33,7 @@ aus der zentralen `CLAUDE.md` von MoltRepublic auf die eigenständige Rust-Bridg
   einschließlich Tests ohne Warnungen halten. In Tests aussagekräftiges
   `.expect("…")` verwenden und `.unwrap()` vermeiden.
 - Tests mit externen Diensten separat kennzeichnen. Für den Consulate-Vertrag die
-  Anleitung in [docs/development.md](docs/development.md) und die Voraussetzungen
+  Anleitung in [docs/archive/development.md](docs/archive/development.md) und die Voraussetzungen
   in [real_door.rs](crates/molt-bridge/tests/real_door.rs) beachten. Ausgelassene
   Tests benennen. Vor Releases `scripts/check-advisories.sh` ausführen.
 - Jeden abgeschlossenen Änderungssatz im Diff prüfen, Befunde beheben und erneut

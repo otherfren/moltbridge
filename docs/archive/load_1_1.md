@@ -2,7 +2,7 @@
 
 Status: RECORDED 26 December 2026. 10 GB per instance is still open, see the [roadmap](../03_roadmap.md).
 
-How to run it and all other sizes: [Load runs](../development.md#load-runs).
+How to run it and all other sizes: [Load runs](development.md#load-runs).
 
 ## 1 GB of closed messages
 

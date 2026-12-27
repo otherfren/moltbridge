@@ -111,7 +111,8 @@ pub(super) async fn start(config: Config, store: Store, marker: Marker, signals:
     let store = Arc::new(store);
     match provider.as_str() {
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
-        "email" => serve(Arc::new(on_email(config, store)?), marker, signals).await,
+        // built, but not offered: the setup is missing
+        "email" if cfg!(feature = "testing") => serve(Arc::new(on_email(config, store)?), marker, signals).await,
         _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
     }
 }

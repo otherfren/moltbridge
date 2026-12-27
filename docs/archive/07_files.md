@@ -1,6 +1,6 @@
 # Files in the bridge mode
 
-Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../06_bridge_mode_open.md).
+Status: BUILT 2026-12-27, not yet released: the description of what runs. What is open: [the rest](../02_bridge_mode_open.md).
 A customer's file reaches the DAO with their message,
 and a reply's files reach the customer.
 The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md` (`docs/17_bots_and_customers.md` at `ea4549c3`) ("Members' files", "Files") and
