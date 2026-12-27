@@ -212,19 +212,25 @@ impl Machine {
                 };
                 self.store.resolve_delivery(&answer, step, now()).map(|()| json!({"done": "Noted."}))
             }
-            Request::Settle { answer, rest } => match self.store.said_ended_report(&answer) {
+            // the second word ends a reply at rest and nothing else, whatever became of it meanwhile
+            Request::Settle { answer, rest: true } => match self.store.delivery_rest(&answer) {
+                Ok((sent, refused, all)) if sent + refused == all => {
+                    return json!({"ok": false, "operator": true, "error": rest_line(&answer, sent, refused, all)});
+                }
+                Ok(_) => self.store.end_rest(&answer, now()).map(|()| {
+                    log::info("reply_ended").with("reply", &answer).write();
+                    json!({"done": "Ended."})
+                }),
+                Err(e) => Err(e),
+            },
+            Request::Settle { answer, rest: false } => match self.store.said_ended_report(&answer) {
                 Ok(Some(report)) => return self.end(report).await,
-                // the second word ends a reply at rest and nothing else, whatever became of it meanwhile
-                Ok(None) => match if rest { Err(store::Error::Illegal("")) } else { self.store.drop_delivery(&answer) } {
+                Ok(None) => match self.store.drop_delivery(&answer) {
                     // not stopped for the operator: it may be one that waits
                     Err(store::Error::Illegal(_)) => match self.store.delivery_rest(&answer) {
-                        Ok((sent, refused, all)) if !rest || sent + refused == all => {
+                        Ok((sent, refused, all)) => {
                             return json!({"ok": false, "operator": true, "error": rest_line(&answer, sent, refused, all)});
                         }
-                        Ok(_) => self.store.end_rest(&answer, now()).map(|()| {
-                            log::info("reply_ended").with("reply", &answer).write();
-                            json!({"done": "Ended."})
-                        }),
                         Err(e) => Err(e),
                     },
                     done => done.map(|()| json!({"done": "Ended."})),
@@ -433,7 +439,9 @@ pub(super) async fn asked(
 pub(super) fn refused(e: bridge::Error) -> Fail {
     use bridge::BridgeRefusal as No;
     match e {
-        bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NoBridge | No::NotSynced | No::RateLimited) => {
+        // nothing to wait for: the members have to vote the bot first
+        bridge::Error::Refused(No::NoBridge) => Fail::operator("The DAO names no bot for this key."),
+        bridge::Error::Refused(no) if !matches!(no, No::Busy | No::NotSynced | No::RateLimited) => {
             Fail::operator(format!("DAO: {no}"))
         }
         e => Fail::new(e.to_string()),

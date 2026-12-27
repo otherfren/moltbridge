@@ -240,7 +240,9 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old
         if self.store.files_max().is_none() { self.files_max = None; }
         if !self.former && self.files_max.is_none_or(|(_, at)| at.elapsed().as_secs() >= FILES_MAX_AGE) && self.poll(calls) {
+            let key = self.store.key_count();
             match self.dao.files_max().await {
+                Ok(_) if key != self.store.key_count() => {}
                 Ok(max) => { self.heard_files_max(max); }
                 Err(b::Error::Refused(no)) if whole(&no) => return Err(Halt::Dao(b::Error::Refused(no))),
                 Err(_) => {}

@@ -20,8 +20,8 @@ impl Messenger for Api {
         sent(self.send_document(TelegramId(chat), file.name.expose(), file.mime.expose(), bytes, to).await)
     }
 
-    async fn fetch(&self, reference: &str, max: u64) -> Got {
-        match self.download(reference, max).await {
+    async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got {
+        match self.download(reference, max, stopped).await {
             Download::Bytes(bytes) => Got::Bytes(bytes),
             Download::TooLarge => Got::Never("too large"),
             Download::Gone => Got::Never("gone"),

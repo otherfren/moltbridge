@@ -447,10 +447,13 @@ mod tests {
     async fn switch_dao_failures() {
         use CallError::*;
         let d = node();
-        for e in [NotSent, MaybeSent, Refused(No::Busy), Refused(No::NoBridge), Refused(No::NotSynced)] {
+        for e in [NotSent, MaybeSent, Refused(No::Busy), Refused(No::NotSynced)] {
             d.fault(e);
             assert_eq!(check(&d, "machine", &[]).await.code, FAILED);
         }
+        // no bot voted for the key yet: nothing a later try would change
+        d.fault(Refused(No::NoBridge));
+        assert_eq!(check(&d, "machine", &[]).await.code, OPERATOR);
         for e in [No::Machine, No::Malformed { why: Private::new("fictional") }] {
             d.fault(Refused(e));
             let r = check(&d, "machine", &[]).await;

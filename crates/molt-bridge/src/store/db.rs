@@ -92,6 +92,8 @@ pub struct Store {
     listed: AtomicBool,
     /// The most bytes of a customer's file the bridge brings, as last heard in this run; `u64::MAX` before.
     files_max: std::sync::atomic::AtomicU64,
+    /// Counts the API keys of this run, so that an answer for an older one is told apart.
+    keys: std::sync::atomic::AtomicU64,
     /// Replies with no delivery here that an earlier machine called ended, by the DAO's list of this run.
     said: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     seen: std::sync::Mutex<mode::Seen>,
@@ -200,6 +202,7 @@ impl Store {
             counting: AtomicBool::new(false),
             listed: AtomicBool::new(false),
             files_max: std::sync::atomic::AtomicU64::new(u64::MAX),
+            keys: Default::default(),
             said: Default::default(),
             seen: Default::default(),
             #[cfg(feature = "testing")]

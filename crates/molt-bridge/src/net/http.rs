@@ -296,7 +296,10 @@ where
 /// `max`: the most bytes of a body, and of the body of a 200 where that differs.
 async fn read_reply(reply: http::Response<Incoming>, max: (usize, Option<usize>)) -> Result<Reply, Kind> {
     let (head, mut incoming) = reply.into_parts();
-    let max = max.1.filter(|_| head.status == http::StatusCode::OK).unwrap_or(max.0);
+    let file = max.1.filter(|_| head.status == http::StatusCode::OK);
+    // a refusal too long to read is no word about the file's size
+    let over = if max.1.is_some() && file.is_none() { Kind::Malformed } else { Kind::TooLarge };
+    let max = file.unwrap_or(max.0);
     if head.status.is_informational() {
         return Err(Kind::Malformed);
     }
@@ -308,13 +311,13 @@ async fn read_reply(reply: http::Response<Incoming>, max: (usize, Option<usize>)
         return Err(Kind::Unframed);
     }
     if length.is_some_and(|n| n > max as u64) {
-        return Err(Kind::TooLarge);
+        return Err(over);
     }
     let mut body = Vec::new();
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(|_| Kind::Lost)?.into_data() {
             if data.len() > max - body.len() {
-                return Err(Kind::TooLarge);
+                return Err(over);
             }
             body.extend_from_slice(&data);
         }

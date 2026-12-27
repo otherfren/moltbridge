@@ -109,7 +109,8 @@ Open: a second bot, the second test with real nodes.
   reply ends `customer_left` in the same commit; else the next part goes), surely not sent (nothing more goes out
   before the wait it names is over, counted from its answer), or in doubt. Only the first part is shown as a reply to
   the customer's message.
-- **A stop** lets the call under way end, a part included, and makes no further one.
+- **A stop** lets the call under way end, a part included, and makes no further one: no look and no part after a
+  file was fetched, no upload after a download, and of a download's two calls not the second.
 - **The DAO out of reach or refusing the bridge as a whole** ends the round; the next comes after 1 second, doubling
   to 60, and not before a wait the DAO named. It begins with the look at the bot's row. Nothing is dropped.
 - **Another DAO at the door** ends the service.

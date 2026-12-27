@@ -522,6 +522,10 @@ async fn call(shared: Shared, request: Request<Incoming>) -> Reply {
             return error(401, "Unauthorized");
         }
         s.downloads.push(file.to_owned());
+        // a fault queued for `download` breaks the file's own call
+        if let Some(Fault::Before(b) | Fault::After(b)) = s.faults.get_mut("download").and_then(VecDeque::pop_front) {
+            return broken(b);
+        }
         if let Some(to) = s.redirect.take() {
             return Ok(Response::builder().status(302).header("location", to).body(Full::default()).expect("reply"));
         }

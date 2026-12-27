@@ -629,16 +629,26 @@ async fn a_customers_file_comes_whole_or_not_at_all() {
     let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
     t.hold_file("d1", Some(&bytes));
     t.hold_file("big", None);
-    assert!(api.download("d1", 70_000).await == Download::Bytes(bytes.clone()));
+    assert!(api.download("d1", 70_000, &|| false).await == Download::Bytes(bytes.clone()));
     // cut off while reading, whatever was said before
-    assert_eq!(api.download("d1", 69_999).await, Download::TooLarge);
-    assert_eq!(api.download("big", 70_000).await, Download::TooLarge);
-    assert_eq!(api.download("none", 70_000).await, Download::Gone);
+    assert_eq!(api.download("d1", 69_999, &|| false).await, Download::TooLarge);
+    assert_eq!(api.download("big", 70_000, &|| false).await, Download::TooLarge);
+    assert_eq!(api.download("none", 70_000, &|| false).await, Download::Gone);
     assert_eq!(t.downloads(), ["documents/d1", "documents/d1"]);
     t.fault("getFile", Fault::retry_after(7));
-    assert_eq!(api.download("d1", 70_000).await, Download::Failed(Some(Duration::from_secs(7))));
+    assert_eq!(api.download("d1", 70_000, &|| false).await, Download::Failed(Some(Duration::from_secs(7))));
     t.fault("getFile", Fault::Before(Break::Cut));
-    assert_eq!(api.download("d1", 70_000).await, Download::Failed(None));
+    assert_eq!(api.download("d1", 70_000, &|| false).await, Download::Failed(None));
+    // the file's own call breaks off, and a refusal too long to read is no word about its size
+    let before = t.downloads().len();
+    t.fault("download", Fault::After(Break::Cut));
+    assert_eq!(api.download("d1", 70_000, &|| false).await, Download::Failed(None));
+    t.fault("download", Fault::error(500, &"x".repeat(2 << 20)));
+    assert_eq!(api.download("d1", 70_000, &|| false).await, Download::Failed(None));
+    assert_eq!(t.downloads().len(), before + 2);
+    // stopped between the two calls: the second does not begin
+    assert_eq!(api.download("d1", 70_000, &|| true).await, Download::Failed(None));
+    assert_eq!(t.downloads().len(), before + 2);
 }
 
 #[tokio::test]
@@ -648,13 +658,13 @@ async fn a_download_goes_nowhere_but_below_the_file_root() {
     // a path that leads elsewhere is not asked for at all
     for id in ["../x", "a/../b", "/abs", "x?y=1", "http://example.org/x", "a b", "%2e%2e", "a//b", ""] {
         t.hold_file(id, Some(b"x"));
-        assert_eq!(api.download(id, 9).await, Download::Gone, "{id}");
+        assert_eq!(api.download(id, 9, &|| false).await, Download::Gone, "{id}");
     }
     assert!(t.downloads().is_empty());
     // and a redirect is not followed
     t.hold_file("d1", Some(b"x"));
     t.redirect("http://127.0.0.1:9/elsewhere");
-    assert_eq!(api.download("d1", 9).await, Download::Gone);
+    assert_eq!(api.download("d1", 9, &|| false).await, Download::Gone);
     assert_eq!(t.downloads(), ["documents/d1"]);
 }
 

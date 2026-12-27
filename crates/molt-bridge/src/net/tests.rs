@@ -247,7 +247,9 @@ async fn a_file_is_cut_off_at_its_own_size_and_a_refusal_is_read_whole() {
             out => panic!("{out:?}"),
         }
     }
-    assert_eq!(maybe_sent(answered_to(request().whole(2000), reply("404 Not Found", 1001)).await), Kind::TooLarge);
+    // a refusal too long to read says nothing of the file's size
+    assert_eq!(maybe_sent(answered_to(request().whole(2000), reply("404 Not Found", 1001)).await), Kind::Malformed);
+    assert_eq!(maybe_sent(answered_to(request(), reply("404 Not Found", 1001)).await), Kind::TooLarge);
 }
 
 #[tokio::test]

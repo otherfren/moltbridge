@@ -388,6 +388,11 @@ impl Store {
         Some(self.files_max.load(std::sync::atomic::Ordering::Relaxed)).filter(|max| *max != u64::MAX)
     }
 
+    /// Counts the API keys this run had.
+    pub fn key_count(&self) -> u64 {
+        self.keys.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_files_max(&self, bytes: u64) {
         self.files_max.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
@@ -495,7 +500,8 @@ impl Store {
             b.access.key = key.clone();
             tx.put(Table::Bridge, ID, b)
         })?;
-        // what the DAO takes of a customer is the key's: asked anew
+        // what the DAO takes of a customer is the key's: asked anew, and an answer under way is not taken
+        self.keys.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.set_files_max(u64::MAX);
         Ok(())
     }

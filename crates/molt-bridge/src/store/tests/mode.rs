@@ -2361,10 +2361,8 @@ async fn a_refused_part_is_not_counted_as_sent_and_a_reply_with_no_part_left_is_
     s.refuse_file(&v, 1, "not found", 1203).expect("refused");
     a.seats(1, 2);
     tell(&s, &a).await;
-    if let Ok(rest) = s.delivery_rest(&id) {
-        assert_eq!(rest, (1, 1, 2));
-        assert!(matches!(s.end_rest(&id, 1204), Err(crate::store::Error::Illegal(why)) if why.contains("no part")));
-    }
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 1, 2));
+    assert!(matches!(s.end_rest(&id, 1204), Err(crate::store::Error::Illegal(why)) if why.contains("no part")));
     s.check_records().expect("valid");
 }
 

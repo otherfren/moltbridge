@@ -205,7 +205,8 @@ impl Api {
     }
 
     /// A customer's file by Telegram's id of it, cut off at `max` bytes whatever Telegram said of its size.
-    pub async fn download(&self, file_id: &str, max: u64) -> Download {
+    /// It takes two calls: the second does not begin once `stopped` says so.
+    pub async fn download(&self, file_id: &str, max: u64, stopped: &dyn Fn() -> bool) -> Download {
         let read = |raw: &RawValue| object::<FileTold>(raw.get());
         let told = self.call("getFile", Some(json!({"file_id": file_id})), limits(Duration::ZERO, SMALL_REPLY), read).await;
         let path = match told {
@@ -216,6 +217,7 @@ impl Api {
             Err(Error::RetryAfter(wait)) => return Download::Failed(Some(wait)),
             Err(_) => return Download::Failed(None),
         };
+        if stopped() { return Download::Failed(None); }
         // the address holds the token: it is built here and shown nowhere
         let path = format!("/file/bot{}/{}", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose(), path.expose());
         let max = usize::try_from(max).unwrap_or(usize::MAX);

@@ -12,7 +12,7 @@ use molt_bridge::bridge::{context_id, customer_id, Dao, DeliveryState};
 use molt_bridge::store::Private;
 use molt_bridge::testing::dao::{Call, FakeDao};
 use molt_bridge::testing::dao_http::FakeDaoServer;
-use molt_bridge::testing::telegram::{FakeTelegram, Person, BOT_ID, TOKEN};
+use molt_bridge::testing::telegram::{Break, FakeTelegram, Fault, Person, BOT_ID, TOKEN};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::json;
 
@@ -323,7 +323,17 @@ async fn files_go_both_ways_through_a_running_bridge() {
     b.pass(600);
     b.telegram.hold_file("InventedFileId", Some(b"turquoise bytes"));
     let document = json!({"file_id": "InventedFileId", "file_name": "parcel.pdf", "mime_type": "application/pdf", "file_size": 15});
+    // the first download breaks off in the middle: its address, which holds the token, is shown nowhere
+    b.telegram.fault("download", Fault::After(Break::Cut));
     let message = b.telegram.post(&b.anna(), json!({"caption": QUESTION, "document": document}));
+    until("download", || b.telegram.downloads().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let shown = format!("{}{}", b.good(&["status"]).await, b.good(&["status", "--json"]).await);
+    assert!(b.dao.files_of(&customer()).is_empty());
+    for secret in ["InventedFileId", "/file/bot", &TOKEN[..9], &TOKEN[10..]] {
+        assert!(!shown.contains(secret), "{secret} in status:\n{shown}");
+    }
+    b.pass(600);
     until("file", || !b.dao.files_of(&customer()).is_empty()).await;
     assert_eq!(b.dao.files_of(&customer()), [("parcel.pdf".to_owned(), b"turquoise bytes".to_vec())]);
     assert_eq!(b.dao.told(&customer()), [(Some(QUESTION.to_owned()), None, 1)]);
@@ -334,7 +344,7 @@ async fn files_go_both_ways_through_a_running_bridge() {
     until("edit", || b.dao.told(&customer()).len() == 2).await;
     assert_eq!(b.dao.told(&customer())[1], (Some("Edited.".to_owned()), Some("document".to_owned()), 0));
     assert_eq!(b.dao.files_of(&customer()).len(), 1);
-    assert_eq!(b.telegram.downloads().len(), 1);
+    assert_eq!(b.telegram.downloads().len(), 2);
 
     let id = b.dao.reply_files(&customer(), ANSWER, &[("hall.txt", "text/plain", b"vermilion bytes")], b.now.get() + 5000);
     b.pass(600);
@@ -352,7 +362,7 @@ async fn files_go_both_ways_through_a_running_bridge() {
 
     let log = run.stop().await;
     assert!(!b.dao.broken(), "{log}");
-    for secret in [QUESTION, ANSWER, "InventedSecret", "InventedFileId", "parcel", "hall.txt", &ANNA.to_string(), &TOKEN[10..]] {
+    for secret in [QUESTION, ANSWER, "InventedSecret", "InventedFileId", "parcel", "hall.txt", &ANNA.to_string(), &TOKEN[10..], "/file/bot"] {
         assert!(!log.contains(secret), "{secret} in the log:\n{log}");
     }
 }
@@ -362,6 +372,9 @@ async fn a_new_bridge_takes_a_customer_in_and_carries_a_reply_out() {
     let b = Bench::new().await;
     b.bad(&["setup", "--bridge", "--token-file", "/dev/null", "--api-key-file", "/dev/null"], 2, "Run identity first").await;
     let pk = b.good(&["identity"]).await.trim().to_owned();
+    // before the members voted the bot: nothing to wait for
+    let (token, key) = (b.path("token").to_string_lossy().into_owned(), b.path("api-key").to_string_lossy().into_owned());
+    b.bad(&["setup", "--bridge", "--token-file", &token, "--api-key-file", &key], 2, "The DAO names no bot for this key.").await;
     b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
     b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
     assert!(b.setup().await.contains("Bridge mode"));

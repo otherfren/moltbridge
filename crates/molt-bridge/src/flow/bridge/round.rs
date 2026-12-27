@@ -64,6 +64,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             self.resting.remove(&customer);
             self.store.rests(&customer, None);
         }
+        // a kept file waits for one part of one reply the store still has
+        if let Some(k) = &self.kept {
+            if !self.store.deliveries()?.iter().any(|d| d.action == k.action && d.next == Some(k.part)) { self.kept = None; }
+        }
         let due = self.store.due_without(now, &self.after, |customer| self.resting.contains_key(customer))?;
         let mut w = Work {
             rid: here.rid, bot: here.row.bot, events: Vec::new(),
@@ -101,7 +105,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 went |= self.one(ring[i], &mut w, now, calls, report).await?;
             }
             // files come in beside the two rings, on their own budget
-            if !w.bring.is_empty() && !self.stopping.get() && !self.former {
+            if !w.bring.is_empty() && !self.stopping.get() && !self.former && self.kept.is_none() {
                 let (polls, files) = (calls.polls, calls.files);
                 went |= self.bring(&mut w, now, calls, report).await?;
                 called |= (polls, files) != (calls.polls, calls.files);
@@ -116,8 +120,15 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             return Ok(Some(max));
         }
         if !self.poll(calls) { return Ok(None); }
-        let max = self.dao.files_max().await.map_err(Halt::Dao)?;
-        Ok(Some(self.heard_files_max(max)))
+        let key = self.store.key_count();
+        match self.dao.files_max().await {
+            // an answer for a key that was replaced meanwhile says nothing of the new one
+            Ok(_) if key != self.store.key_count() => Ok(None),
+            Ok(max) => Ok(Some(self.heard_files_max(max))),
+            // a node that does not know the call: no file is brought, and all else goes on
+            Err(b::Error::Refused(no)) if !whole(&no) => Ok(None),
+            Err(e) => Err(Halt::Dao(e)),
+        }
     }
 
     pub(super) fn heard_files_max(&mut self, max: u64) -> u64 {
@@ -139,7 +150,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             None => Some("too large"),
             Some((i, (reference, _))) => {
                 if !self.file(calls) { return Ok(false); }
-                let got = self.messenger.fetch(reference.expose(), max).await;
+                let stopping = self.stopping.clone();
+                let got = self.messenger.fetch(reference.expose(), max, &|| stopping.get()).await;
                 // only the call under way ends after a stop
                 if self.stopping.get() { return Ok(false); }
                 let now = now.saturating_add(w.started.elapsed().as_secs());
@@ -226,7 +238,12 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             let waits = (d.owes && !d.stopped) || (d.next.is_some() && self.messenger_until > now);
             !waits && !w.seen.contains(&d.action) && !self.rests(&d.action, now)
         });
-        Ok(self.in_turn(local.collect(), |d| d.action.as_str(), Kind::UnderWay).pop_front())
+        let mut local: Vec<_> = local.collect();
+        // a file kept for its look has that look first, or two replies would take it from each other for ever
+        if let Some(i) = self.kept.as_ref().and_then(|k| local.iter().position(|d| d.action == k.action)) {
+            return Ok(Some(local.swap_remove(i)));
+        }
+        Ok(self.in_turn(local, |d| d.action.as_str(), Kind::UnderWay).pop_front())
     }
 
     async fn one(
@@ -408,6 +425,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let v = match self.dao.action(&d.action).await {
             Ok(v) => v,
             Err(b::Error::Refused(No::NotFound)) => {
+                self.unkeep(&d.action);
                 self.looked(&d.action, false, now);
                 return Ok(false);
             }
@@ -417,7 +435,10 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
         let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
             Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), calls, report).await?,
-            Some(_) => false,
+            Some(_) => {
+                self.unkeep(&v.action);
+                false
+            }
             None => true,
         };
         self.looked(&v.action, moved, now);

@@ -32,8 +32,9 @@ pub trait Messenger {
     async fn send(&self, context: &str, text: &str, answers: Option<&str>) -> Sent;
     /// A file under its name, without a caption.
     async fn send_file(&self, context: &str, file: &File, bytes: Vec<u8>, answers: Option<&str>) -> Sent;
-    /// The bytes of a customer's file by the messenger's reference, cut off at `max`.
-    async fn fetch(&self, reference: &str, max: u64) -> Got;
+    /// The bytes of a customer's file by the messenger's reference, cut off at `max`. Where it takes more
+    /// than one call, none begins once `stopped` says so.
+    async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got;
 }
 
 impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
@@ -42,6 +43,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let own = self.key.public();
         if v.machine.as_ref().is_some_and(|named| named.as_deref() != Some(own.as_str())) {
             self.former = true;
+            self.kept = None;
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });
         }
@@ -53,14 +55,19 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         &mut self, d: &Standing, v: &ActionView, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<bool, Halt> {
         // a view without the beginning is no leave, for an end either
-        if d.owes || d.stopped || d.idle || v.state != S::Begun || v.parts.is_none() { return Ok(false); }
+        if d.owes || d.stopped || d.idle || v.state != S::Begun || v.parts.is_none() {
+            self.unkeep(&d.action);
+            return Ok(false);
+        }
         if d.complete {
             return Ok(soft(self.store.end_delivery(&d.action, Step::Done, now), "end", report)?.is_some());
         }
-        let Some(part) = d.next.filter(|n| v.stop.is_none() && v.next == Some(*n) && self.messenger_until <= now
-            && !self.stopping.get()) else {
+        let Some(part) = d.next.filter(|n| v.stop.is_none() && v.next == Some(*n)) else {
+            // the look says no: a file kept for it is dropped, and fetched again when its part may leave
+            self.unkeep(&d.action);
             return Ok(false);
         };
+        if self.messenger_until > now || self.stopping.get() { return Ok(false); }
         let file = if d.file { soft(self.store.part_file(v, part, now), "part", report)?.flatten() } else { None };
         let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
         let asked = std::time::Instant::now();
@@ -81,10 +88,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                         }
                         Fetched::NotNow => return Ok(false),
                     };
-                    // only the call under way ends after a stop
-                    if self.stopping.get() { return Ok(false); }
-                    // the fetch may have taken long, and no part leaves on an older word: without a look left
-                    // the file waits for the next one
+                    // the fetch may have taken long, and no part leaves on an older word: without a look left,
+                    // as after a stop, the file waits for the next one
                     if !self.check(calls) {
                         self.kept = Some(Kept { action: v.action.clone(), part, sha256: file.sha256.clone(), bytes });
                         self.starved = true;
@@ -102,7 +107,6 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                     (&later, now, bytes)
                 }
             };
-            if self.stopping.get() { return Ok(false); }
             let Some(context) = soft(self.store.send_file(v, part, now), "part", report)? else { return Ok(false) };
             let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
             self.messenger.send_file(context.expose(), &file, bytes, answers).await
@@ -140,12 +144,18 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         Ok(result != "not_sent")
     }
 
+    /// A file kept for this reply is no longer waited for.
+    pub(super) fn unkeep(&mut self, action: &str) {
+        if self.kept.as_ref().is_some_and(|k| k.action == action) { self.kept = None; }
+    }
+
     /// One file of a reply from the DAO, whole and checked. A call of the files' budget.
     pub(super) async fn fetch(
         &mut self, action: &str, file: &File, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<Fetched, Halt> {
         if file.size > FILE_OUT_MAX { return Ok(Fetched::Never("too large")); }
-        if !self.file(calls) {
+        // one file in memory: while one is kept for its look, no other is fetched
+        if self.kept.is_some() || !self.file(calls) {
             self.starved = true;
             return Ok(Fetched::NotNow);
         }
@@ -166,7 +176,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 /// The one file of a reply fetched before a look was left for it.
 pub(super) struct Kept {
     pub(super) action: String,
-    part: u32,
+    pub(super) part: u32,
     sha256: String,
     bytes: Vec<u8>,
 }

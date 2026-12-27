@@ -45,7 +45,8 @@ F1 lands alone: it frees the customer's later replies and is the path every late
   reply's files together, and nothing of a file is written to the bridge's disk.
 - **No file leaves on an older word.** A fetch may take minutes. After it the reply is looked at again, and the file is
   dropped if that look says stop. Where the budget has no look left, the one file is kept and goes with the next
-  look at its reply, so a budget of one look a minute still delivers.
+  look at its reply, so a budget of one look a minute still delivers. While a file is kept, its reply has the next
+  look first and no other file is fetched or brought; a look that says stop, not found or another machine drops it.
 - **What cannot be sent is refused, not held.** A file the DAO does not give (`not_found`), one whose bytes do not match,
   one over the size the messenger takes, one the messenger refuses: `refused` with a short reason (`not found`,
   `not the file named`, `too large`, or the messenger's), and the next part goes. `stopped` and `not_synced` are no refusal: the part waits as a text part does under a stop.
@@ -104,3 +105,6 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 
 1. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
 2. Second bot, the second run with real nodes: `06_bridge_mode.md`.
+3. Tests still missing: a false digest or size in the DAO's answer to an upload; the rest after `limit` counted
+   from the answer; the size of files asked again after ten minutes; an answer about the size that arrives after
+   the key was replaced; `settle --rest` on a reply the bridge stopped meanwhile.
