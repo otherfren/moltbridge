@@ -1,5 +1,7 @@
 //! A bot that only sends, and whose replies go whole.
 
+use std::future::Future as _;
+
 use super::*;
 
 const OFFICE: &str = "office@example.org";
@@ -407,4 +409,170 @@ async fn an_email_bot_asks_no_file_size() {
     let id = w.mail(&anna, "On its way.", &TWO);
     w.settled(&mut w.rounds()).await;
     assert_eq!((w.state(&id).await, w.calls(Call::FilesMax)), (D::Done, 0));
+}
+
+/// A machine of the office's bot, with a store that outlives its kills.
+struct Machine {
+    tmp: tempfile::TempDir,
+    store: Option<Store>,
+    pk: String,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        create_key_file(&tmp.path().join("bridge.key")).expect("key file");
+        let store = Store::create(&tmp.path().join("data"), &tmp.path().join("bridge.key")).expect("create");
+        store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+        let pk = store.ensure_machine_key().expect("identity").public();
+        Machine { tmp, store: Some(store), pk }
+    }
+
+    async fn founded(mut self, dao: &FakeDao) -> Machine {
+        dao.machine(BOT, KEY, &self.pk);
+        // a fault meant for a round is none of the setup's
+        while dao.bots().await.is_err() {}
+        let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
+        let access = Access { key: Private::new(KEY), credential: Private::new("password") };
+        self.store.as_mut().expect("open").found_bridge(RID, row, access).expect("bridge");
+        self
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().expect("open")
+    }
+
+    /// Rounds until they are done, or the program dies at a commit. Whether it died.
+    async fn works(&mut self, dao: &FakeDao, out: &Out, now: u64, rounds: u64, budget: u32) -> bool {
+        let store = self.store.as_ref().expect("open");
+        let killed = {
+            let work = async {
+                let mut r = Rounds::new(dao, out, store).expect("rounds");
+                for n in 0..rounds {
+                    let mut calls = Calls { polls: 100, checks: budget, files: budget };
+                    for halt in [r.sync(&mut calls, &mut |_| {}).await.err(), r.round(now + n * 40, &mut calls, &mut |_| {}).await.err()] {
+                        assert!(!matches!(halt, Some(Halt::Store(_))), "{halt:?}");
+                    }
+                }
+            };
+            let mut work = std::pin::pin!(work);
+            std::future::poll_fn(|cx| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+                    Ok(polled) => polled.map(|()| false),
+                    Err(e) if e.is::<crate::store::Killed>() => std::task::Poll::Ready(true),
+                    Err(e) => std::panic::resume_unwind(e),
+                }
+            }).await
+        };
+        store.spare();
+        if killed {
+            drop(self.store.take());
+            self.store = Some(Store::open(&self.tmp.path().join("data"), &self.tmp.path().join("bridge.key")).expect("open"));
+            self.store().check_records().expect("after a kill");
+        }
+        killed
+    }
+}
+
+/// Kills at any commit, changes of machine, lost stores, a mail server and a DAO that fail: a mail that arrived, or
+/// may have, never leaves again.
+#[tokio::test]
+async fn in_any_order_of_machines_and_kills_no_mail_leaves_twice() {
+    let (mut in_flight, mut killed, mut doubts, mut broke, mut changed_with_mail, mut done) = (0, 0, 0, 0, 0, 0);
+    for mut seed in 1..=20u64 {
+        let mut dice = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 33
+        };
+        let (dao, out, mut now) = (FakeDao::new(RID, KEY), Out::default(), 0);
+        let mut machines = [Machine::new(), Machine::new()];
+        dao.bot_of("email", BOT, OFFICE, [3; 32], KEY, &machines[1].pk);
+        for m in [1, 0] {
+            let new = std::mem::replace(&mut machines[m], Machine::new());
+            machines[m] = new.founded(&dao).await;
+        }
+        let (mut named, mut ids) = (0, Vec::new());
+        let customers = [ANNA, "bert@example.net"].map(|address| dao.list(BOT, address));
+        for step in 0..60 {
+            let (op, pick) = (dice() % 16, dice());
+            match op {
+                0 | 1 if ids.len() < 6 => {
+                    let files = &TWO[..(pick % 3) as usize];
+                    ids.push(dao.reply_files(&customers[(pick / 3 % 2) as usize], &format!("Mail {step}."), files, now + 200_000));
+                }
+                2 => {
+                    named = 1 - named;
+                    if pick % 3 == 0 { machines[named] = Machine::new().founded(&dao).await; }
+                    dao.machine(BOT, KEY, &machines[named].pk);
+                    changed_with_mail += usize::from(!out.went.lock().expect("went").is_empty());
+                }
+                3 => {
+                    let s = machines[named].store();
+                    if let Some((id, part)) = s.due(now, "").expect("due").uncertain.into_iter().next() {
+                        let step = if pick % 2 == 0 {
+                            b::Step::Accepted { part, reference: "operator".into() }
+                        } else {
+                            b::Step::Refused { part, reason: Private::new("operator") }
+                        };
+                        let _ = s.resolve_delivery(&id, step, now);
+                    }
+                }
+                4 => dao.fault(if pick % 2 == 0 { b::Error::MaybeSent } else { b::Error::NotSent }),
+                _ => {
+                    if pick % 3 == 0 {
+                        let sent = match pick / 3 % 5 {
+                            0 => Sent::Uncertain { reason: "no answer" },
+                            1 => Sent::Later { wait: 600 },
+                            2 => Sent::NotSent { wait: 60 },
+                            _ => BROKE,
+                        };
+                        doubts += usize::from(matches!(sent, Sent::Uncertain { .. }));
+                        broke += usize::from(sent == BROKE);
+                        out.then(sent);
+                    }
+                    // at times the other machine is still running
+                    let m = &mut machines[if pick % 5 == 0 { 1 - named } else { named }];
+                    if pick % 2 == 0 { m.store().kill_at(1 + pick / 7 % 9, pick % 4 == 0); }
+                    // or right after the server took a mail, before anybody noted it
+                    let aimed = pick / 11 % 3 == 0;
+                    out.dies.set(aimed);
+                    killed += usize::from(m.works(&dao, &out, now, 1 + pick % 6, 1 + (pick % 4) as u32).await);
+                    in_flight += usize::from(aimed && !out.dies.replace(false));
+                }
+            }
+            let secs = dice() % 1500;
+            dao.advance(secs);
+            now += secs;
+            let mut went = out.went.lock().expect("went").clone();
+            went.sort();
+            assert!(went.windows(2).all(|two| two[0] != two[1]), "seed {seed}, step {step}: {went:?}");
+        }
+        // left alone but for the operator, who settles what is in doubt, every reply comes to its end
+        while dao.bots().await.is_err() {}
+        out.next.lock().expect("next").clear();
+        for _ in 0..40 {
+            assert!(!machines[named].works(&dao, &out, now, 3, 100).await);
+            let s = machines[named].store();
+            let due = s.due(now, "").expect("due");
+            for (id, _) in due.stopped {
+                let _ = s.drop_delivery(&id);
+            }
+            for (id, part) in due.uncertain {
+                let _ = s.resolve_delivery(&id, b::Step::Accepted { part, reference: "operator".into() }, now);
+            }
+            dao.advance(1000);
+            now += 1000;
+        }
+        for id in ids {
+            let v = dao.action(&id).await.expect("action");
+            // one that two machines began ends by the operator's word
+            assert!(matches!(v.state, D::Done | D::Cancelled), "seed {seed}: {:?} {:?} {:?}", v.state, v.stop, v.results);
+            done += usize::from(v.state == D::Done);
+        }
+        let mut went = out.went.lock().expect("went").clone();
+        went.sort();
+        assert!(went.windows(2).all(|two| two[0] != two[1]), "seed {seed}, at the end: {went:?}");
+    }
+    let all = (in_flight, killed, doubts, broke, changed_with_mail, done);
+    assert!(killed >= 100 && in_flight >= 10 && doubts >= 20 && broke >= 40 && changed_with_mail >= 20 && done >= 50, "{all:?}");
 }

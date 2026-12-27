@@ -25,6 +25,10 @@ struct Out {
     sent: Mutex<Vec<(String, String, Option<String>)>>,
     files: Mutex<Vec<SentFile>>,
     mails: Mutex<Vec<SentWhole>>,
+    /// The texts of those that arrived, or may have.
+    went: Mutex<Vec<String>>,
+    /// The program dies right after the next of them, before anything of it is on disk.
+    dies: Cell<bool>,
     /// Why nothing can go, or not this reply.
     fault: Mutex<Option<NoSend>>,
     /// The next login is refused, and from then on nothing is tried.
@@ -58,6 +62,7 @@ impl Connector for Out {
 
     async fn send(&self, a: Attempt, stop: &Stopping) -> Sent {
         let (context, answers) = (a.context.expose().to_owned(), a.answers);
+        let whole = if let Piece::Whole { text, .. } = &a.piece { text.as_ref().map(|t| t.expose().to_owned()) } else { None };
         let reference = match a.piece {
             Piece::Text(text) => {
                 if let Some(commits) = &*self.commits.lock().expect("commits") {
@@ -93,7 +98,12 @@ impl Connector for Out {
             *self.fault.lock().expect("fault") = Some(NoSend::Wait("login refused"));
             return Sent::NotSent { wait: 0 };
         }
-        self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference })
+        let sent = self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference });
+        if let (Some(text), Sent::Accepted { .. } | Sent::Uncertain { .. }) = (whole, &sent) {
+            self.went.lock().expect("went").push(text);
+            if self.dies.replace(false) { std::panic::resume_unwind(Box::new(crate::store::Killed)); }
+        }
+        sent
     }
 
     async fn fetch(&self, reference: &str, max: u64, _: &dyn Fn() -> bool) -> Got {
