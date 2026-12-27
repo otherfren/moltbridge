@@ -219,9 +219,7 @@ impl Api {
         // the address holds the token: it is built here and shown nowhere
         let path = format!("/file/bot{}/{}", self.token.lock().unwrap_or_else(PoisonError::into_inner).expose(), path.expose());
         let max = usize::try_from(max).unwrap_or(usize::MAX);
-        // an error's body is longer than a small file
-        match self.http.exchange(&Request::get(path), limits(FILE, max.max(SMALL_REPLY))).await {
-            Outcome::Reply(reply) if reply.status == 200 && reply.body.len() > max => Download::TooLarge,
+        match self.http.exchange(&Request::get(path).whole(max), limits(FILE, SMALL_REPLY)).await {
             Outcome::Reply(reply) if reply.status == 200 => Download::Bytes(reply.body),
             // a redirect is not followed
             Outcome::Reply(reply) if matches!(reply.status, 300..=399 | 400 | 404 | 410) => Download::Gone,

@@ -62,7 +62,7 @@ fn incoming(m: &NewMessage, ours: bool, under: Option<&Under>) -> Incoming {
         at: m.edit_date.unwrap_or(m.date).max(0) as u64,
         text: m.text.clone(),
         omitted: m.omitted.as_deref().map(|kind| if KINDS.contains(&kind) { kind.into() } else { "other".into() }),
-        // an edit changes the caption: the file came with the first version
+        // an edit brings no file, also where it exchanged the file: the word for its kind says so
         file: under.map(|(_, file)| file.clone()).filter(|_| m.edit_date.is_none()),
     }
 }

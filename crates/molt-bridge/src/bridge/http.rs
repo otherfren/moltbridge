@@ -472,16 +472,14 @@ impl Dao for Api {
 
     async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error> {
         if !is_hex(action, 64) || !is_hex(sha256, 64) { return Err(Error::Refused(No::NotFound)); }
-        let request = Request::get(format!("/v1/bridge/actions/{action}/files/{sha256}")).bearer(self.key().expose());
         let max = usize::try_from(max).unwrap_or(usize::MAX);
-        // a refusal is longer than a small file
-        let limits = Limits { reply: max.max(OTHER_BYTES), ..FILE };
+        let request = Request::get(format!("/v1/bridge/actions/{action}/files/{sha256}")).bearer(self.key().expose()).whole(max);
+        let limits = Limits { reply: OTHER_BYTES, ..FILE };
         match self.http.exchange(&request, limits).await {
             Outcome::NotSent(_) => Err(Error::NotSent),
             Outcome::MaybeSent(e) if e.kind == crate::net::Kind::TooLarge => Err(Error::Refused(No::TooLarge)),
             Outcome::MaybeSent(_) => Err(Error::MaybeSent),
             Outcome::Reply(reply) if reply.status >= 400 => Err(self.refused(&reply)),
-            Outcome::Reply(reply) if reply.status == 200 && reply.body.len() > max => Err(Error::Refused(No::TooLarge)),
             Outcome::Reply(reply) if reply.status == 200 => Ok(reply.body),
             Outcome::Reply(_) => Err(Error::MaybeSent),
         }

@@ -46,6 +46,8 @@ pub struct Request {
     bearer: Option<String>,
     /// Content type and bytes.
     body: Option<(String, Bytes)>,
+    /// The most bytes of a reply with status 200, where that is not `Limits::reply`.
+    whole: Option<usize>,
 }
 
 #[must_use]
@@ -68,7 +70,7 @@ pub struct Reply {
 
 impl Request {
     pub fn get(path: impl Into<String>) -> Request {
-        Request { path: path.into(), bearer: None, body: None }
+        Request { path: path.into(), bearer: None, body: None, whole: None }
     }
 
     pub fn post(path: impl Into<String>, json: impl Into<Vec<u8>>) -> Request {
@@ -77,11 +79,17 @@ impl Request {
 
     /// A body that is not JSON; its type must fit into a header.
     pub fn post_as(path: impl Into<String>, content_type: &str, body: Vec<u8>) -> Request {
-        Request { path: path.into(), bearer: None, body: Some((content_type.into(), body.into())) }
+        Request { path: path.into(), bearer: None, body: Some((content_type.into(), body.into())), whole: None }
     }
 
     pub fn bearer(mut self, key: impl Into<String>) -> Request {
         self.bearer = Some(key.into());
+        self
+    }
+
+    /// A reply with status 200 is read up to `max` bytes; every other up to `Limits::reply`.
+    pub fn whole(mut self, max: usize) -> Request {
+        self.whole = Some(max);
         self
     }
 }
@@ -187,6 +195,7 @@ impl Client {
     }
 
     async fn run(&self, request: &Request, limits: Limits, touched: Arc<AtomicBool>) -> Result<Reply, Kind> {
+        let max = (limits.reply, request.whole);
         let request = request.build(&self.authority)?;
         let connect = async {
             let tcp = self.dialer.dial(&self.host, self.port).await?;
@@ -197,8 +206,8 @@ impl Client {
         };
         let stream = tokio::time::timeout(limits.connect, connect).await.map_err(|_| Kind::ConnectDeadline)??;
         match stream {
-            Stream::Plain(stream) => converse(Marked { stream, touched }, request, limits.reply).await,
-            Stream::Tls(stream) => converse(Marked { stream, touched }, request, limits.reply).await,
+            Stream::Plain(stream) => converse(Marked { stream, touched }, request, max).await,
+            Stream::Tls(stream) => converse(Marked { stream, touched }, request, max).await,
         }
     }
 }
@@ -263,7 +272,9 @@ impl Request {
     }
 }
 
-pub(super) async fn converse<S>(stream: Marked<S>, request: http::Request<Full<Bytes>>, max: usize) -> Result<Reply, Kind>
+pub(super) async fn converse<S>(
+    stream: Marked<S>, request: http::Request<Full<Bytes>>, max: (usize, Option<usize>),
+) -> Result<Reply, Kind>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -282,8 +293,10 @@ where
     reply.await
 }
 
-async fn read_reply(reply: http::Response<Incoming>, max: usize) -> Result<Reply, Kind> {
+/// `max`: the most bytes of a body, and of the body of a 200 where that differs.
+async fn read_reply(reply: http::Response<Incoming>, max: (usize, Option<usize>)) -> Result<Reply, Kind> {
     let (head, mut incoming) = reply.into_parts();
+    let max = max.1.filter(|_| head.status == http::StatusCode::OK).unwrap_or(max.0);
     if head.status.is_informational() {
         return Err(Kind::Malformed);
     }

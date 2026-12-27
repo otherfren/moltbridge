@@ -65,32 +65,45 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
         let asked = std::time::Instant::now();
         let sent = if let Some(file) = file {
-            // the look after the fetch is kept back first, so that no file is fetched for nothing
-            if !self.check(calls) {
-                self.starved = true;
-                return Ok(false);
-            }
-            let bytes = match self.fetch(&v.action, &file, calls, report).await? {
-                Fetched::Bytes(bytes) => bytes,
-                Fetched::Never(reason) => {
-                    // told for each file, so the members read why it did not arrive
-                    if soft(self.store.refuse_file(v, part, reason, now), "part", report)?.is_none() { return Ok(false); }
-                    report(Event::Part { action: d.action.clone(), part, result: "refused" });
-                    return Ok(true);
+            let kept = self.kept.take().filter(|k| k.action == v.action && k.part == part && k.sha256 == file.sha256);
+            let later;
+            let (v, now, bytes) = match kept {
+                // this look came after the fetch
+                Some(k) => (v, now, k.bytes),
+                None => {
+                    let bytes = match self.fetch(&v.action, &file, calls, report).await? {
+                        Fetched::Bytes(bytes) => bytes,
+                        Fetched::Never(reason) => {
+                            // told for each file, so the members read why it did not arrive
+                            if soft(self.store.refuse_file(v, part, reason, now), "part", report)?.is_none() { return Ok(false); }
+                            report(Event::Part { action: d.action.clone(), part, result: "refused" });
+                            return Ok(true);
+                        }
+                        Fetched::NotNow => return Ok(false),
+                    };
+                    // only the call under way ends after a stop
+                    if self.stopping.get() { return Ok(false); }
+                    // the fetch may have taken long, and no part leaves on an older word: without a look left
+                    // the file waits for the next one
+                    if !self.check(calls) {
+                        self.kept = Some(Kept { action: v.action.clone(), part, sha256: file.sha256.clone(), bytes });
+                        self.starved = true;
+                        return Ok(false);
+                    }
+                    later = match self.dao.action(&d.action).await {
+                        Ok(v) => v,
+                        Err(b::Error::Refused(No::NotFound)) => return Ok(false),
+                        Err(e) => return Err(Halt::Dao(e)),
+                    };
+                    let now = now.saturating_add(asked.elapsed().as_secs());
+                    if self.other_machine(&later, report) || soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
+                        return Ok(false);
+                    }
+                    (&later, now, bytes)
                 }
-                Fetched::NotNow => return Ok(false),
             };
-            // the fetch may have taken long, and no part leaves on an older word: the file is dropped if this one says so
-            let v = match self.dao.action(&d.action).await {
-                Ok(v) => v,
-                Err(b::Error::Refused(No::NotFound)) => return Ok(false),
-                Err(e) => return Err(Halt::Dao(e)),
-            };
-            let now = now.saturating_add(asked.elapsed().as_secs());
-            if self.other_machine(&v, report) || soft(self.store.delivery_results(&v, now), "action", report)?.is_none() {
-                return Ok(false);
-            }
-            let Some(context) = soft(self.store.send_file(&v, part, now), "part", report)? else { return Ok(false) };
+            if self.stopping.get() { return Ok(false); }
+            let Some(context) = soft(self.store.send_file(v, part, now), "part", report)? else { return Ok(false) };
             let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
             self.messenger.send_file(context.expose(), &file, bytes, answers).await
         } else {
@@ -148,6 +161,14 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
         })
     }
+}
+
+/// The one file of a reply fetched before a look was left for it.
+pub(super) struct Kept {
+    pub(super) action: String,
+    part: u32,
+    sha256: String,
+    bytes: Vec<u8>,
 }
 
 /// What came of asking the DAO for a file.

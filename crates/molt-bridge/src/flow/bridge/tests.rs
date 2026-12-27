@@ -29,6 +29,10 @@ struct Out {
     commits: Mutex<Option<tokio::sync::watch::Receiver<u64>>>,
     at_send: Mutex<Vec<u64>>,
     slow: Cell<bool>,
+    /// Gives a file whole, whatever size was asked for.
+    uncut: Cell<bool>,
+    /// Done once, while the next file of a customer is on its way.
+    at_fetch: Mutex<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Messenger for Out {
@@ -58,8 +62,9 @@ impl Messenger for Out {
 
     async fn fetch(&self, reference: &str, max: u64) -> Got {
         self.fetched.lock().expect("fetched").push(reference.into());
+        if let Some(then) = self.at_fetch.lock().expect("at fetch").take() { then(); }
         match self.holds.lock().expect("holds").get(reference).cloned() {
-            Some(Got::Bytes(bytes)) if bytes.len() as u64 > max => Got::Never("too large"),
+            Some(Got::Bytes(bytes)) if bytes.len() as u64 > max && !self.uncut.get() => Got::Never("too large"),
             Some(got) => got,
             None => Got::Never("gone"),
         }
@@ -407,6 +412,17 @@ impl World {
         id
     }
 
+    /// Rounds of one look each, until `done`.
+    async fn one_look_a_round(&self, r: &mut R<'_>, done: impl Fn(&R<'_>) -> bool) {
+        for _ in 0..12 {
+            if done(r) { return; }
+            let mut calls = Calls { polls: 100, checks: 1, files: 100 };
+            r.round(self.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+            self.pass(60);
+        }
+        panic!("rounds without end");
+    }
+
     fn names(&self) -> Vec<String> {
         self.out.files.lock().expect("files").iter().map(|f| f.1.clone()).collect()
     }
@@ -577,19 +593,103 @@ async fn a_customer_blocked_while_a_file_is_fetched_gets_nothing_of_it() {
 }
 
 #[tokio::test]
-async fn a_file_is_not_fetched_without_a_look_left_for_after_it() {
+async fn a_file_fetched_without_a_look_left_goes_with_the_next_look_and_is_fetched_once() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    let id = w.with_files(&mut r, "", &FILES[..1]).await;
+    // one look a round: the one that fetches has none left for after it
+    w.one_look_a_round(&mut r, |r| r.kept.is_some()).await;
+    assert!(w.names().is_empty() && w.calls(Call::File) == 2);
+    w.one_look_a_round(&mut r, |r| r.kept.is_none()).await;
+    assert_eq!(w.names(), ["a.pdf"]);
+    // once before the beginning and once at its turn
+    assert_eq!(w.calls(Call::File), 2);
+    w.turn(&mut r).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    assert!(r.kept.is_none() && !w.dao.broken());
+}
+
+#[tokio::test]
+async fn a_file_kept_for_its_look_is_dropped_when_that_look_says_no() {
     let w = World::new().await;
     let mut r = w.rounds();
     w.with_files(&mut r, "", &FILES[..1]).await;
-    // the look at the reply takes the one check: the fetch waits for a second
-    for _ in 0..4 {
-        let mut calls = Calls { polls: 100, checks: 1, files: 100 };
-        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
-        w.pass(60);
+    w.one_look_a_round(&mut r, |r| r.kept.is_some()).await;
+    assert!(w.names().is_empty());
+    w.dao.block(&customer(0));
+    for _ in 0..3 {
+        w.turn(&mut r).await;
+        w.pass(600);
     }
-    assert!(w.calls(Call::File) == 1 && w.names().is_empty());
-    w.turn(&mut r).await;
-    assert_eq!(w.names(), ["a.pdf"]);
+    assert!(w.names().is_empty() && r.kept.is_none() && !w.dao.broken());
+}
+
+#[tokio::test]
+async fn another_machine_named_while_a_file_is_fetched_gets_nothing_sent() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.with_files(&mut r, "On its way.", &FILES).await;
+    let mut calls = Calls { polls: 100, checks: 100, files: 2 };
+    for _ in 0..6 {
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert!(w.out.count() == 1 && w.names().is_empty() && w.calls(Call::File) == 2);
+    w.dao.machine_at_file(&"c".repeat(64));
+    w.pass(600);
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    let looks = w.calls(Call::Action);
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    // noticed by the look after the fetch, not by a later one
+    assert_eq!((w.calls(Call::File), w.calls(Call::Action) - looks), (3, 2));
+    assert!(w.names().is_empty() && r.former);
+    assert!(w.store.deliveries().expect("rows").iter().all(|d| d.next == Some(1)));
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_stop_while_a_file_is_on_its_way_sends_it_no_more() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.with_files(&mut r, "On its way.", &FILES).await;
+    let mut calls = Calls { polls: 100, checks: 100, files: 2 };
+    for _ in 0..6 {
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert!(w.out.count() == 1 && w.names().is_empty() && w.calls(Call::File) == 2);
+    w.dao.slow_file(true);
+    // the reply rests after looks that moved nothing, and the run's clock stands
+    w.pass(600);
+    let looks = w.calls(Call::Action);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = r.run(stopped, quick(), || w.now.get(), |_| {});
+    let watch = async {
+        for _ in 0..5000 {
+            if w.calls(Call::File) > 2 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let looks = w.calls(Call::Action);
+        stop.send_replace(true);
+        looks
+    };
+    let (ended, at_fetch) = tokio::join!(run, watch);
+    ended.expect("run");
+    // the fetch under way ended, and no look and no part came after it
+    assert_eq!((w.calls(Call::File), w.calls(Call::Action)), (3, at_fetch));
+    assert!(w.names().is_empty() && at_fetch > looks);
+    w.store.check_records().expect("valid");
+
+    // a customer's file likewise: fetched, and not brought
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, Some("See this."), &[("f1", Some(3))]);
+    let stopping = r.stopping.clone();
+    *w.out.at_fetch.lock().expect("at fetch") = Some(Box::new(move || stopping.set(true)));
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert_eq!((w.fetched().len(), w.calls(Call::Upload)), (1, 0));
+    assert_eq!(w.store.due(w.now.get(), "").expect("due").bring.len(), 1);
 }
 
 #[tokio::test]
@@ -750,6 +850,211 @@ async fn a_former_machine_brings_no_file() {
     assert!(w.fetched().is_empty() && w.calls(Call::Upload) == 0 && w.dao.told(&customer(0)).is_empty());
     // it stays the event's, for the day this machine is named again
     assert_eq!(w.store.due(w.now.get(), "").expect("due").bring.len(), 1);
+}
+
+#[tokio::test]
+async fn a_machine_replaced_in_the_middle_of_a_round_brings_no_file() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.says(0, "Where is my parcel?");
+    w.turn(&mut r).await;
+    w.dao.reply(&customer(0), "On its way.", w.now.get() + 5000);
+    w.pass(600);
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, Some("See this."), &[("f1", Some(3))]);
+    // the list names the reply; no look yet, and no file
+    let mut calls = Calls { polls: 100, checks: 0, files: 0 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert!(!r.fresh.is_empty() && w.fetched().is_empty());
+    w.dao.machine(BOT, KEY, &"c".repeat(64));
+    // the look at the reply says so, in the round that would bring the file
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert!(r.former && w.fetched().is_empty() && w.calls(Call::Upload) == 0);
+}
+
+#[tokio::test]
+async fn a_key_refused_when_the_size_of_files_is_asked_ends_the_round() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.dao.fault_at(Call::FilesMax, b::Error::Refused(No::InvalidKey));
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    let ended = r.sync(&mut calls, &mut |_| {}).await;
+    assert!(matches!(ended, Err(Halt::Dao(b::Error::Refused(No::InvalidKey)))), "{ended:?}");
+    // a call that only failed is no word of the DAO
+    w.dao.fault_at(Call::FilesMax, b::Error::NotSent);
+    r.sync(&mut calls, &mut |_| {}).await.expect("sync");
+}
+
+#[tokio::test]
+async fn a_file_brought_again_comes_from_the_same_source_with_the_same_bytes() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    for n in 0..2 {
+        w.holds(&format!("m{n}"), Got::Bytes(vec![7; 60_000]));
+        w.holds(&format!("l{n}"), Got::Bytes(vec![7; 200_000]));
+    }
+    w.sends(0, None, &[("m0", Some(60_000)), ("l0", Some(200_000))]);
+    w.sends(1, None, &[("m1", Some(60_000)), ("l1", Some(200_000))]);
+    w.dao.fault_at(Call::Events, b::Error::NotSent);
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+    let mut first = w.fetched();
+    first.sort();
+    assert_eq!(first, ["m0", "m1"]);
+    // the hour passes, the DAO takes larger files by now, and one customer's file is another at the messenger
+    w.dao.no_fault();
+    w.dao.set_files_max(6_000_000);
+    for n in 0..2 {
+        w.dao.limits(&customer(n), Limits { open: 9, bytes: 300_000, per_min: 9, per_hour: 20 });
+    }
+    w.holds("m1", Got::Bytes(vec![8; 60_000]));
+    w.pass(3600);
+    let mut r = w.rounds();
+    for _ in 0..8 {
+        w.turn(&mut r).await;
+        w.pass(60);
+    }
+    assert!(w.fetched().iter().all(|f| f.starts_with('m')), "{:?}", w.fetched());
+    assert_eq!(w.dao.told(&customer(0)), [told(None, None, 1)]);
+    assert_eq!(w.dao.told(&customer(1)), [told(None, Some("document: gone"), 0)]);
+    assert_eq!(w.dao.files_of(&customer(0)), [("a.pdf".to_owned(), vec![7; 60_000])]);
+    assert!(w.dao.files_of(&customer(1)).is_empty());
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_file_the_dao_does_not_take_goes_as_refused_and_one_too_large_asks_the_size_anew() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, Some("See this."), &[("f1", Some(3))]);
+    w.dao.fault_at(Call::Upload, b::Error::Refused(No::Malformed { why: Private::new("no") }));
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.told(&customer(0)), [told(Some("See this."), Some("document: refused"), 0)]);
+    w.dao.no_fault();
+    // the DAO takes less than it said: one upload for nothing, and the next file is not even fetched
+    w.dao.set_files_max(1000);
+    w.dao.limits(&customer(0), Limits { open: 9, bytes: 65_536, per_min: 9, per_hour: 20 });
+    w.holds("f2", Got::Bytes(vec![7; 2000]));
+    w.sends(0, None, &[("f2", Some(2000))]);
+    w.sends(0, None, &[("f2", Some(2000))]);
+    let uploads = w.calls(Call::Upload);
+    w.turn(&mut r).await;
+    assert_eq!((w.calls(Call::Upload) - uploads, w.fetched()), (1, vec!["f1".to_owned(), "f2".to_owned()]));
+    assert_eq!(w.dao.told(&customer(0))[1..], [told(None, Some("document: too_large"), 0), told(None, Some("document: too_large"), 0)]);
+
+    // a messenger that gives more than it was asked for: nothing of it goes to the DAO
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.out.uncut.set(true);
+    w.holds("f1", Got::Bytes(vec![7; 65_537]));
+    w.sends(0, None, &[("f1", None)]);
+    w.turn(&mut r).await;
+    assert_eq!(w.calls(Call::Upload), 0);
+    assert_eq!(w.dao.told(&customer(0)), [told(None, Some("document: too_large"), 0)]);
+}
+
+#[tokio::test]
+async fn a_new_key_asks_anew_how_large_a_file_may_be() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.dao.set_files_max(6_000_000);
+    w.dao.limits(&customer(0), Limits { open: 9, bytes: 900_000, per_min: 9, per_hour: 20 });
+    for (reference, size) in [("m", 60_000), ("l", 200_000)] {
+        w.holds(reference, Got::Bytes(vec![7; size]));
+    }
+    let sizes = [("m", Some(60_000)), ("l", Some(200_000))];
+    let mut r = w.rounds();
+    w.sends(0, None, &sizes);
+    w.turn(&mut r).await;
+    assert_eq!(w.fetched(), ["l"]);
+    w.dao.set_files_max(65_536);
+    w.store.renew_key(&Private::new(KEY)).expect("key");
+    assert_eq!(w.store.files_max(), None);
+    w.sends(0, None, &sizes);
+    w.turn(&mut r).await;
+    assert_eq!(w.fetched(), ["l", "m"]);
+    assert_eq!(w.store.files_max(), Some(65_536));
+}
+
+#[tokio::test]
+async fn one_poll_a_round_still_brings_a_file() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, None, &[("f1", Some(3))]);
+    // a run that never heard how large a file may be
+    let mut r = w.rounds();
+    w.store.set_files_max(u64::MAX);
+    for _ in 0..3 {
+        let mut calls = Calls { polls: 1, checks: 100, files: 100 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert_eq!(w.calls(Call::Upload), 1);
+}
+
+#[tokio::test]
+async fn the_fifth_failure_is_the_files_end_by_the_same_commit() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.sends(0, Some("See this."), &[("f1", Some(3))]);
+    let event = w.store.due(w.now.get(), "").expect("due").bring.remove(0).event;
+    for n in 1..=5 {
+        assert_eq!(w.store.event_file_failed(&customer(0), &event).expect("failed"), n == 5);
+    }
+    let due = w.store.due(w.now.get(), "").expect("due");
+    assert!(due.bring.is_empty());
+    assert_eq!((due.events[0].omitted.as_deref(), due.events[0].omitted_why.as_deref()), (Some("document"), Some("gone")));
+    w.store.check_records().expect("valid");
+}
+
+#[test]
+fn of_a_files_sizes_the_largest_known_to_fit_is_chosen() {
+    let sources = |sizes: &[Option<u64>]| sizes.iter().map(|s| (Private::new("f"), *s)).collect::<Vec<_>>();
+    let chosen = |sizes: &[Option<u64>]| round::choose(&sources(sizes), 100).map(|(i, _)| i);
+    assert_eq!(chosen(&[Some(10), Some(100), Some(101)]), Some(1));
+    // one that names no size does not push aside one that fits
+    assert_eq!(chosen(&[Some(10), Some(60), None]), Some(1));
+    assert_eq!(chosen(&[Some(101), None, None]), Some(2));
+    assert_eq!(chosen(&[Some(101), Some(200)]), None);
+}
+
+#[tokio::test]
+async fn what_is_over_is_forgotten() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.dao.limits(&customer(0), Limits { open: 9, bytes: 65_536, per_min: 1, per_hour: 20 });
+    w.says(0, "One.");
+    w.says(0, "Two.");
+    w.turn(&mut r).await;
+    assert_eq!(w.store.seen(0).resting.len(), 1);
+    w.pass(120);
+    w.turn(&mut r).await;
+    // read at a time before every rest: nothing is kept that the round let go
+    assert!(w.store.seen(0).resting.is_empty() && r.resting.is_empty());
+    assert_eq!(w.dao.told(&customer(0)).len(), 2);
+
+    // a reply whose files were had in part, and which the list names no more
+    let id = w.dao.reply_files(&customer(0), "", &FILES, w.now.get() + 5000);
+    w.pass(600);
+    let mut calls = Calls { polls: 100, checks: 100, files: 1 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert_eq!(r.had.get(&id), Some(&1));
+    w.pass(6000);
+    let mut calls = Calls { polls: 100, checks: 0, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert!(r.had.is_empty() && r.fresh.is_empty());
 }
 
 #[tokio::test]

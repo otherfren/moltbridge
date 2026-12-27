@@ -89,6 +89,9 @@ struct Held {
     brought: bool,
     /// Times the messenger did not give it.
     tries: u8,
+    /// Which of the sources was brought, and its digest: the event's bytes are fixed from then on.
+    #[serde(default)]
+    was: Option<(usize, String)>,
 }
 
 /// A file to bring before its event goes.
@@ -96,6 +99,8 @@ pub struct Bring {
     pub customer: String,
     pub event: String,
     pub file: b::Carried,
+    /// Brought before: only this source, and only with this digest.
+    pub was: Option<(usize, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -489,7 +494,10 @@ impl Store {
         self.change_bridge(|tx, b| {
             b.access.key = key.clone();
             tx.put(Table::Bridge, ID, b)
-        })
+        })?;
+        // what the DAO takes of a customer is the key's: asked anew
+        self.set_files_max(u64::MAX);
+        Ok(())
     }
 
     /// How far the messenger was read.
@@ -547,7 +555,7 @@ impl Store {
                 if p.active(now) && !rests(&p.row.customer) {
                     if let Some((id, _)) = p.waiting.into_iter().next() {
                         let held = p.files.remove(&id).filter(|h| !h.brought);
-                        heads.push((p.row.customer, id, held.map(|h| h.file)));
+                        heads.push((p.row.customer, id, held.map(|h| (h.file, h.was))));
                     }
                 }
                 if !p.told && matches!(p.row.state, CustomerState::Active | CustomerState::Blocked) {
@@ -561,7 +569,7 @@ impl Store {
         heads.rotate_left(turn);
         for (customer, event, file) in heads {
             match file {
-                Some(file) => due.bring.push(Bring { customer, event, file }),
+                Some((file, was)) => due.bring.push(Bring { customer, event, file, was }),
                 None if due.events.len() < b::EVENTS_MAX => {
                     due.events.push(get(&tx, s, Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?);
                 }

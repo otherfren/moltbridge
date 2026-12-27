@@ -121,10 +121,15 @@ impl Store {
     }
 
     /// The DAO has the file of a waiting event: the event names it from now on, in place of the word for its kind.
-    pub fn event_file(&self, customer: &str, event: &str, file: b::File) -> Result<()> {
+    /// `source`: which of the messenger's sources it is.
+    pub fn event_file(&self, customer: &str, event: &str, file: b::File, source: usize) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
             let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
+            if held.was.as_ref().is_some_and(|was| *was != (source, file.sha256.clone())) {
+                return Err(Error::Illegal("not the bytes brought before"));
+            }
+            held.was = Some((source, file.sha256.clone()));
             held.brought = true;
             let mut e: Event = tx.get(Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?;
             (e.omitted, e.files) = (None, vec![file]);
@@ -145,13 +150,18 @@ impl Store {
         })
     }
 
-    /// The messenger did not give the file this time. True once it was asked often enough.
+    /// The messenger did not give the file this time. True once it was asked often enough: the event then
+    /// goes without it as `gone`, by the same commit.
     pub fn event_file_failed(&self, customer: &str, event: &str) -> Result<bool> {
-        self.change_bridge(|tx, _| {
+        self.change_bridge(|tx, b| {
             let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
             let held = p.files.get_mut(event).filter(|h| !h.brought).ok_or(ORDER)?;
-            held.tries += 1;
+            held.tries = held.tries.saturating_add(1);
             let enough = held.tries >= FILE_TRIES;
+            if enough {
+                let kind = p.files.remove(event).ok_or(Error::Inconsistent)?.kind;
+                if without_file(tx, event, &kind, Some("gone"))?.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            }
             p.save(tx)?;
             Ok(enough)
         })
@@ -388,7 +398,7 @@ impl Person {
         }
         tx.put(Table::Events, id.as_bytes(), &e)?;
         if let (Some(file), Some(kind)) = (m.file.clone().filter(b::Carried::valid), m.omitted.clone()) {
-            self.files.insert(id.clone(), Held { file, kind, brought: false, tries: 0 });
+            self.files.insert(id.clone(), Held { file, kind, brought: false, tries: 0, was: None });
         }
         self.waiting.push((id, bytes));
         Ok(())

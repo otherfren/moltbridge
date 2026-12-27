@@ -40,7 +40,13 @@ fn age(secs: i64) -> String {
 /// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
 pub(super) fn files(from: Option<u64>) -> String {
     use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
-    let size = |n: u64| if n < 1_000_000 { format!("{} KB", n / 1024) } else { format!("{} MB", n / 1_000_000) };
+    // rounded down, so that a file of the size shown fits
+    let size = |n: u64| match n {
+        0..1024 => format!("{n} bytes"),
+        1024..1_000_000 => format!("{} KB", n / 1024),
+        _ if n % 1_000_000 < 100_000 => format!("{} MB", n / 1_000_000),
+        _ => format!("{}.{} MB", n / 1_000_000, n % 1_000_000 / 100_000),
+    };
     let from = match from {
         None => "from customers not asked yet".into(),
         Some(0) => "none from customers - the DAO takes none".into(),
@@ -314,6 +320,16 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
+    }
+
+    #[test]
+    fn a_size_is_never_shown_larger_than_it_is() {
+        let from = |n| files(Some(n));
+        assert!(from(65_536).starts_with("from customers up to 64 KB - the DAO"));
+        assert!(from(100).starts_with("from customers up to 100 bytes - "));
+        assert!(from(1_999_999).starts_with("from customers up to 1.9 MB - "));
+        assert!(from(4_000_000).starts_with("from customers up to 4 MB - "));
+        assert!(from(5_000_000).ends_with("from customers up to 5 MB, to customers up to 20 MB"));
     }
 
     #[test]

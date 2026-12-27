@@ -193,7 +193,12 @@ impl Drop for FakeTelegram {
 
 impl FakeTelegram {
     pub async fn start() -> FakeTelegram {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        Self::start_at(0).await
+    }
+
+    /// At a port of this machine; 0 takes a free one.
+    pub async fn start_at(port: u16) -> FakeTelegram {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let state = State {
             connections: 0,

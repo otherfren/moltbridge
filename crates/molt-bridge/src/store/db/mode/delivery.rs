@@ -202,13 +202,14 @@ impl Delivery {
         self.report(b, step, at)
     }
 
-    /// Nothing on its way, nothing owed and nothing in doubt.
-    fn rest(&self) -> Result<(usize, usize)> {
+    /// Nothing on its way, nothing owed and nothing in doubt: the parts that arrived, the refused ones, and all.
+    fn rest(&self) -> Result<(usize, usize, usize)> {
         if self.stopped.is_some() || self.ended || self.closing || self.sending() || self.head().is_some() || !self.known() {
             return Err(ORDER);
         }
         if self.uncertain().is_some() { return Err(Error::Illegal("a part is uncertain - resolve it first")); }
-        Ok((self.parts.iter().filter(|p| p.mark.firm()).count(), self.parts.len()))
+        let count = |mark| self.parts.iter().filter(|p| p.mark == mark).count();
+        Ok((count(Mark::Accepted), count(Mark::Refused), self.parts.len()))
     }
 
     /// The DAO holds a `begun` of this reply.
@@ -582,7 +583,7 @@ impl Store {
     }
 
     /// A reply at rest, for the operator who ends it: how many of its parts have a result, and how many it has.
-    pub fn delivery_rest(&self, action: &str) -> Result<(usize, usize)> {
+    pub fn delivery_rest(&self, action: &str) -> Result<(usize, usize, usize)> {
         self.bridge_mode()?;
         let tx = self.db.begin_read()?;
         let d: Option<Delivery> = get(&tx, &self.sealer, Table::Deliveries, action.as_bytes())?;
@@ -593,7 +594,9 @@ impl Store {
     pub fn end_rest(&self, action: &str, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
-            d.rest()?;
+            let (sent, refused, all) = d.rest()?;
+            // every part has its end: the reply ends by itself once the DAO answers
+            if sent + refused == all { return Err(Error::Illegal("no part is left to send")); }
             (d.ended, d.seats) = (true, None);
             d.report(b, Step::Cancelled, at)?;
             d.save(tx)

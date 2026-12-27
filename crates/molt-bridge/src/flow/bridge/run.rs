@@ -146,7 +146,7 @@ mod tests {
             let start = Instant::now();
             let mut saved = Saved::new(start, Duration::from_secs(60));
             let mut calls = Calls { polls: 0, checks: 0, files: 0 };
-            let mut at = Vec::new();
+            let (mut at, mut files) = (Vec::new(), 0);
             // every call is made as soon as it may be, but for two minutes of rest
             for tick in 0..6000u64 {
                 if (2400..3600).contains(&tick) { continue; }
@@ -154,7 +154,12 @@ mod tests {
                 while calls.poll() {
                     at.push(tick);
                 }
+                while calls.file() {
+                    files += 1;
+                }
             }
+            // files come in as the polls do, beside them
+            assert_eq!(files, at.len(), "{n}");
             let most = (0..at.len()).map(|i| at[i..].iter().take_while(|t| **t < at[i] + 600).count()).max();
             assert!(most.expect("calls") <= n as usize, "{n}: {most:?}");
             assert!(at.len() >= 5 * n as usize, "{n}: {}", at.len());

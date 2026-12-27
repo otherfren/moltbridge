@@ -83,6 +83,10 @@ fn door(addr: SocketAddr) -> Client {
 
 /// The outcome when the server reads the request, answers `reply` and closes.
 async fn answered(reply: impl Into<Vec<u8>>) -> Outcome {
+    answered_to(request(), reply).await
+}
+
+async fn answered_to(request: Request, reply: impl Into<Vec<u8>>) -> Outcome {
     let reply = reply.into();
     let (addr, server) = serve(|mut s| async move {
         read_request(&mut s).await;
@@ -90,7 +94,7 @@ async fn answered(reply: impl Into<Vec<u8>>) -> Outcome {
         let _ = s.write_all(&reply).await;
     })
     .await;
-    let out = door(addr).exchange(&request(), limits()).await;
+    let out = door(addr).exchange(&request, limits()).await;
     server.await.expect("server");
     out
 }
@@ -229,6 +233,21 @@ async fn an_oversized_reply_is_maybe_sent() {
     assert_eq!(maybe_sent(chunked), Kind::TooLarge);
     let head = answered(format!("HTTP/1.1 200 OK\r\nX: {}\r\nContent-Length: 0\r\n\r\n", "x".repeat(1 << 20))).await;
     assert_eq!(maybe_sent(head), Kind::Malformed);
+}
+
+#[tokio::test]
+async fn a_file_is_cut_off_at_its_own_size_and_a_refusal_is_read_whole() {
+    let reply = |status: &str, n: usize| format!("HTTP/1.1 {status}\r\nContent-Length: {n}\r\n\r\n{}", "x".repeat(n));
+    let chunked = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{}\r\n0\r\n\r\n", "x".repeat(11));
+    assert_eq!(maybe_sent(answered_to(request().whole(10), reply("200 OK", 11)).await), Kind::TooLarge);
+    assert_eq!(maybe_sent(answered_to(request().whole(10), chunked).await), Kind::TooLarge);
+    for (request, status, n) in [(request().whole(10), "200 OK", 10), (request().whole(10), "404 Not Found", 1000), (request().whole(2000), "200 OK", 2000)] {
+        match answered_to(request, reply(status, n)).await {
+            Outcome::Reply(reply) => assert_eq!(reply.body.len(), n),
+            out => panic!("{out:?}"),
+        }
+    }
+    assert_eq!(maybe_sent(answered_to(request().whole(2000), reply("404 Not Found", 1001)).await), Kind::TooLarge);
 }
 
 #[tokio::test]
@@ -393,7 +412,7 @@ impl AsyncWrite for Scripted {
 async fn scripted(reads: Option<io::Result<Vec<u8>>>, write: Option<io::ErrorKind>) -> (Option<Kind>, bool, bool) {
     let (touched, offered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let stream = Marked { stream: Scripted { reads, write, offered: offered.clone() }, touched: touched.clone() };
-    let talk = converse(stream, request().build("host").expect("request"), 1000);
+    let talk = converse(stream, request().build("host").expect("request"), (1000, None));
     let kind = match tokio::time::timeout(Duration::from_millis(100), talk).await {
         Ok(r) => Some(r.expect_err("no reply was scripted")),
         Err(_) => None,

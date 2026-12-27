@@ -4,6 +4,11 @@
   the DAO sees only that there was one, and its caption. In the bridge mode files go both ways: a
   customer's up to 5 MB and what the DAO voted, a reply's up to 20 MB each. An album arrives as
   single messages.
+- A customer can exchange a photo or file by editing the message. The bridge brings no file of an
+  edit: the members see the new caption and the word for the kind, and the file they have is the
+  first one.
+- A slow file, up to 180 seconds, holds up the whole round: other customers' messages and replies
+  wait that long.
 - Two open requests and a quarter of the hourly limit per customer. More waits, up to 100
   messages or 1 MiB; what comes on top is dropped and counted in `status`.
 - [Storage pressure](operation.md#storage) pauses intake at 90% of the budget or below

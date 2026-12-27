@@ -214,12 +214,12 @@ impl Machine {
             }
             Request::Settle { answer, rest } => match self.store.said_ended_report(&answer) {
                 Ok(Some(report)) => return self.end(report).await,
-                Ok(None) => match self.store.drop_delivery(&answer) {
-                    // not stopped for the operator: it may be one that waits, to be ended on a second word
+                // the second word ends a reply at rest and nothing else, whatever became of it meanwhile
+                Ok(None) => match if rest { Err(store::Error::Illegal("")) } else { self.store.drop_delivery(&answer) } {
+                    // not stopped for the operator: it may be one that waits
                     Err(store::Error::Illegal(_)) => match self.store.delivery_rest(&answer) {
-                        Ok((sent, all)) if !rest => {
-                            let error = format!("{sent} of {all} parts sent - the rest will not be. To end it: settle {answer} --rest");
-                            return json!({"ok": false, "operator": true, "error": error});
+                        Ok((sent, refused, all)) if !rest || sent + refused == all => {
+                            return json!({"ok": false, "operator": true, "error": rest_line(&answer, sent, refused, all)});
                         }
                         Ok(_) => self.store.end_rest(&answer, now()).map(|()| {
                             log::info("reply_ended").with("reply", &answer).write();
@@ -331,6 +331,16 @@ impl Machine {
             "old_key": b.old_key,
             "api_mode": b.leftovers.map(|l| if l.kept { "kept" } else { "there" }),
         }))
+    }
+}
+
+/// What `settle` says of a reply at rest.
+fn rest_line(answer: &str, sent: usize, refused: usize, all: usize) -> String {
+    let refused_too = if refused > 0 { format!(", {refused} refused") } else { String::new() };
+    if sent + refused == all {
+        format!("{sent} of {all} parts sent{refused_too} - only the DAO's answer is missing")
+    } else {
+        format!("{sent} of {all} parts sent{refused_too} - the rest waits. To end it: settle {answer} --rest")
     }
 }
 
@@ -510,6 +520,13 @@ pub(super) fn switch(config: &Config, key_file: Option<&std::path::Path>) -> Don
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_counts_what_arrived_and_offers_an_end_only_where_a_part_is_left() {
+        assert_eq!(rest_line("r1", 1, 1, 3), "1 of 3 parts sent, 1 refused - the rest waits. To end it: settle r1 --rest");
+        assert_eq!(rest_line("r1", 0, 0, 1), "0 of 1 parts sent - the rest waits. To end it: settle r1 --rest");
+        assert_eq!(rest_line("r1", 1, 1, 2), "1 of 2 parts sent, 1 refused - only the DAO's answer is missing");
+    }
 
     #[test]
     fn the_old_key_is_refused_by_name() {

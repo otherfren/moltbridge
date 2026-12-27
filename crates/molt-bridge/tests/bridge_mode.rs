@@ -195,7 +195,7 @@ async fn a_reply_that_waits_for_seats_is_ended_on_the_operators_word() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     // shown first, ended only on the second word
-    b.bad(&["settle", &id], 2, "0 of 1 parts sent - the rest will not be").await;
+    b.bad(&["settle", &id], 2, "0 of 1 parts sent - the rest waits. To end it: settle").await;
     assert_eq!(b.state(&id).await, DeliveryState::Begun);
     assert!(b.good(&["settle", &id, "--rest"]).await.contains("Ended."));
     let start = Instant::now();
@@ -249,6 +249,10 @@ async fn a_new_token_and_a_new_key_are_taken_for_this_bot_and_this_machine_only(
     b.dao.machine(BOT, KEY_2, &"c".repeat(64));
     b.bad(&["new-key", "--api-key-file", &key], 2, "does not name this machine").await;
     b.dao.machine(BOT, KEY_2, &pk);
+    // another DAO at the door, with the same bot, machine and key
+    b.dao.set_rid(&"e".repeat(64));
+    b.bad(&["new-key", "--api-key-file", &key], 2, "Another DAO answers").await;
+    b.dao.set_rid(RID);
     assert!(b.good(&["new-key", "--api-key-file", &key]).await.contains("API key checked and stored."));
     let doctor = b.good(&["doctor"]).await;
     assert!(doctor.contains("ok telegram") && doctor.contains("ok dao bot on"), "{doctor}");
@@ -319,10 +323,18 @@ async fn files_go_both_ways_through_a_running_bridge() {
     b.pass(600);
     b.telegram.hold_file("InventedFileId", Some(b"turquoise bytes"));
     let document = json!({"file_id": "InventedFileId", "file_name": "parcel.pdf", "mime_type": "application/pdf", "file_size": 15});
-    b.telegram.post(&b.anna(), json!({"caption": QUESTION, "document": document}));
+    let message = b.telegram.post(&b.anna(), json!({"caption": QUESTION, "document": document}));
     until("file", || !b.dao.files_of(&customer()).is_empty()).await;
     assert_eq!(b.dao.files_of(&customer()), [("parcel.pdf".to_owned(), b"turquoise bytes".to_vec())]);
     assert_eq!(b.dao.told(&customer()), [(Some(QUESTION.to_owned()), None, 1)]);
+    // the customer exchanges the file by an edit: its word says a file is not shown, and none is brought
+    b.telegram.hold_file("InventedOtherId", Some(b"other bytes"));
+    let other = json!({"file_id": "InventedOtherId", "file_name": "other.pdf", "mime_type": "application/pdf", "file_size": 11});
+    b.telegram.edit(&b.anna(), message, json!({"caption": "Edited.", "document": other}));
+    until("edit", || b.dao.told(&customer()).len() == 2).await;
+    assert_eq!(b.dao.told(&customer())[1], (Some("Edited.".to_owned()), Some("document".to_owned()), 0));
+    assert_eq!(b.dao.files_of(&customer()).len(), 1);
+    assert_eq!(b.telegram.downloads().len(), 1);
 
     let id = b.dao.reply_files(&customer(), ANSWER, &[("hall.txt", "text/plain", b"vermilion bytes")], b.now.get() + 5000);
     b.pass(600);

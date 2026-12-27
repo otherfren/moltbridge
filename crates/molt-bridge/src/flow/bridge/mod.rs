@@ -155,6 +155,8 @@ pub struct Rounds<'a, D, M> {
     starved: bool,
     /// Files of a reply not begun that the DAO gave whole, by action: how many from the first.
     had: HashMap<String, usize>,
+    /// A file fetched for a part that waits for its look.
+    kept: Option<deliver::Kept>,
     /// No further call and no further part: the bridge is to stop.
     stopping: std::rc::Rc<std::cell::Cell<bool>>,
 }
@@ -168,7 +170,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
-            files_max: None, starved: false, had: HashMap::new(), stopping: Default::default(),
+            files_max: None, starved: false, had: HashMap::new(), kept: None, stopping: Default::default(),
         })
     }
 
@@ -236,8 +238,13 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             }
         }
         // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old
-        if !self.former && self.files_max.is_none() && self.poll(calls) {
-            if let Ok(max) = self.dao.files_max().await { self.heard_files_max(max); }
+        if self.store.files_max().is_none() { self.files_max = None; }
+        if !self.former && self.files_max.is_none_or(|(_, at)| at.elapsed().as_secs() >= FILES_MAX_AGE) && self.poll(calls) {
+            match self.dao.files_max().await {
+                Ok(max) => { self.heard_files_max(max); }
+                Err(b::Error::Refused(no)) if whole(&no) => return Err(Halt::Dao(b::Error::Refused(no))),
+                Err(_) => {}
+            }
         }
         Ok(self.told)
     }

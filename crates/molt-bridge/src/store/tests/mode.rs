@@ -2018,7 +2018,7 @@ async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
     assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1200).is_err());
     a.seats(1, 2);
     tell(&s, &a).await;
-    assert_eq!(s.delivery_rest(&id).expect("at rest"), (0, 3));
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (0, 0, 3));
     a.seats(2, 2);
     s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
     // a part is on its way
@@ -2028,7 +2028,7 @@ async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
     assert!(s.delivery_rest(&id).is_err() && s.end_rest(&id, 1203).is_err());
     a.seats(1, 2);
     tell(&s, &a).await;
-    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 3));
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 3));
     assert_eq!(due(&s).seats, [(id.clone(), 1, 2)]);
     s.end_rest(&id, 1204).expect("ended");
     assert!(matches!(head(&s).step, Step::Cancelled) && due(&s).seats.is_empty());
@@ -2070,6 +2070,10 @@ async fn a_new_token_or_key_is_one_commit_and_leaves_what_is_in_doubt() {
         }
         let now = s.bridge_access().expect("access");
         assert!(now.credential == token && now.key == key);
+        // what the DAO takes of a customer was the old key's
+        s.set_files_max(5);
+        s.renew_key(&key).expect("key");
+        assert_eq!(s.files_max(), None);
         assert!(before == (s.mark().expect("mark"), due(&s).uncertain, s.deliveries().expect("rows").len(), s.backlog().expect("backlog")));
         assert_eq!(due(&s).uncertain, [(id.clone(), 0)]);
     }
@@ -2087,7 +2091,7 @@ async fn a_part_in_doubt_is_resolved_before_the_rest_is_ended() {
     assert!(s.end_rest(&id, 1204).is_err());
     s.resolve_delivery(&id, accepted(0), 1205).expect("resolved");
     tell(&s, &a).await;
-    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 3));
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 3));
 }
 
 #[tokio::test]
@@ -2299,12 +2303,69 @@ async fn a_file_part_is_refused_in_its_turn_and_never_sent_as_a_text() {
     // a store that comes back knows the file as one
     drop(s);
     let s = p.open();
+    assert!(due(&s).uncertain.is_empty());
     s.refuse_file(&v, 1, "files not supported", 1203).expect("refused");
     assert!(s.refuse_file(&v, 1, "files not supported", 1203).is_err());
     assert!(matches!(&head(&s).step, Step::Refused { part: 1, reason } if reason.expose() == "files not supported"));
     s.check_records().expect("valid");
     tell(&s, &a).await;
     assert!(s.deliveries().expect("rows")[0].complete && !a.broken());
+}
+
+#[tokio::test]
+async fn a_file_on_its_way_when_the_bridge_died_is_in_doubt() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "", &[("a.pdf", "application/pdf", b"one"), ("b.pdf", "application/pdf", b"two")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_file(&v, 0, 1201).expect("on its way");
+    drop(s);
+    let s = p.open();
+    assert_eq!(due(&s).uncertain, [(id.clone(), 0)]);
+    assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }));
+    assert!(s.send_file(&v, 0, 1202).is_err() && s.send_file(&v, 1, 1202).is_err());
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_refused_part_is_not_counted_as_sent_and_a_reply_with_no_part_left_is_not_ended_by_word() {
+    let p = Place::new();
+    let (s, a) = setup(&p).await;
+    intake(&s, &[start(CODE)]);
+    let r = due(&s).redemptions.remove(0);
+    let op = r.op.clone();
+    a.redeem(signed(&s, r)).await.expect("redeem");
+    a.admit(BOT, &op);
+    a.advance(600);
+    s.redemption_answer(&CHAT.to_string(), &op, A::Admitted { generation: 1 }).expect("customer");
+    let id = a.reply_files(&row(CHAT).customer, "x", &[("a.pdf", "application/pdf", b"one")], 9000);
+    a.advance(600);
+    s.begin_delivery(&a.action(&id).await.expect("action"), 1200).expect("begin");
+    tell(&s, &a).await;
+    let v = a.action(&id).await.expect("begun");
+    s.send_part(&v, 0, 1201).expect("text");
+    s.part_result(&id, accepted(0), 1202).expect("sent");
+    tell(&s, &a).await;
+    assert_eq!(s.delivery_rest(&id).expect("at rest"), (1, 0, 2));
+    let v = a.action(&id).await.expect("one part told");
+    s.refuse_file(&v, 1, "not found", 1203).expect("refused");
+    a.seats(1, 2);
+    tell(&s, &a).await;
+    if let Ok(rest) = s.delivery_rest(&id) {
+        assert_eq!(rest, (1, 1, 2));
+        assert!(matches!(s.end_rest(&id, 1204), Err(crate::store::Error::Illegal(why)) if why.contains("no part")));
+    }
+    s.check_records().expect("valid");
 }
 
 #[tokio::test]

@@ -37,6 +37,17 @@ struct Work {
     started: std::time::Instant,
 }
 
+fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    crate::store::hex(&sha2::Sha256::digest(bytes))
+}
+
+/// The largest source the messenger says is within `max`; where it says so of none, the largest it gave no size of.
+pub(super) fn choose(sources: &[(crate::store::Private, Option<u64>)], max: u64) -> Option<(usize, &(crate::store::Private, Option<u64>))> {
+    let all = || sources.iter().enumerate().rev();
+    all().find(|(_, (_, size))| size.is_some_and(|n| n <= max)).or_else(|| all().find(|(_, (_, size))| size.is_none()))
+}
+
 fn contact_key(customer: &str) -> String {
     format!("contact {customer}")
 }
@@ -46,7 +57,13 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let here = self.store.bridge()?;
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
-        self.resting.retain(|_, (until, _)| *until > now);
+        // what the DAO takes of a customer is the key's, and the key may be another by now
+        if self.store.files_max().is_none() { self.files_max = None; }
+        let over: Vec<_> = self.resting.iter().filter(|(_, (until, _))| *until <= now).map(|(c, _)| c.clone()).collect();
+        for customer in over {
+            self.resting.remove(&customer);
+            self.store.rests(&customer, None);
+        }
         let due = self.store.due_without(now, &self.after, |customer| self.resting.contains_key(customer))?;
         let mut w = Work {
             rid: here.rid, bot: here.row.bot, events: Vec::new(),
@@ -63,6 +80,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             w.contacts = self.in_turn(waiting, |c| c.customer.as_str(), Kind::Contacts);
         }
         let mut went = false;
+        // asked before the list takes the poll, or a small budget never comes to it
+        if !w.bring.is_empty() { self.files_max(calls).await?; }
         loop {
             let mut called = false;
             for checks in [true, false] {
@@ -82,7 +101,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                 went |= self.one(ring[i], &mut w, now, calls, report).await?;
             }
             // files come in beside the two rings, on their own budget
-            if !w.bring.is_empty() && !self.stopping.get() {
+            if !w.bring.is_empty() && !self.stopping.get() && !self.former {
                 let (polls, files) = (calls.polls, calls.files);
                 went |= self.bring(&mut w, now, calls, report).await?;
                 called |= (polls, files) != (calls.polls, calls.files);
@@ -112,24 +131,33 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     async fn bring(&mut self, w: &mut Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let Some(max) = self.files_max(calls).await? else { return Ok(false) };
         let Some(x) = w.bring.front() else { return Ok(false) };
-        // the best the messenger has within the size, by what it said of each
-        let source = x.file.sources.iter().rev().find(|(_, size)| size.is_none_or(|n| n <= max));
+        let source = match &x.was {
+            Some((i, _)) => x.file.sources.get(*i).map(|s| (*i, s)),
+            None => choose(&x.file.sources, max),
+        };
         let never = match source {
             None => Some("too large"),
-            Some((reference, _)) => {
+            Some((i, (reference, _))) => {
                 if !self.file(calls) { return Ok(false); }
-                match self.messenger.fetch(reference.expose(), max).await {
+                let got = self.messenger.fetch(reference.expose(), max).await;
+                // only the call under way ends after a stop
+                if self.stopping.get() { return Ok(false); }
+                let now = now.saturating_add(w.started.elapsed().as_secs());
+                let got = match got {
+                    // the event's bytes were fixed when the file was first brought
+                    Got::Bytes(bytes) if x.was.as_ref().is_some_and(|(_, was)| *was != digest(&bytes)) => Got::NotNow { wait: REST },
+                    got => got,
+                };
+                match got {
                     Got::Bytes(bytes) if bytes.is_empty() => Some("refused"),
                     Got::Bytes(bytes) if bytes.len() as u64 > max => Some("too large"),
                     Got::Bytes(bytes) => {
-                        use sha2::Digest;
                         let file = b::File {
-                            name: x.file.name.clone(), mime: x.file.mime.clone(), size: bytes.len() as u64,
-                            sha256: crate::store::hex(&sha2::Sha256::digest(&bytes)),
+                            name: x.file.name.clone(), mime: x.file.mime.clone(), size: bytes.len() as u64, sha256: digest(&bytes),
                         };
                         match self.dao.upload(bytes).await {
                             Ok(()) => {
-                                soft(self.store.event_file(&x.customer, &x.event, file), "file", report)?;
+                                soft(self.store.event_file(&x.customer, &x.event, file, i), "file", report)?;
                                 w.bring.pop_front();
                                 return Ok(true);
                             }
@@ -150,13 +178,13 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                     }
                     Got::Never(why) => Some(why),
                     Got::NotNow { wait } => {
+                        let Some(x) = w.bring.pop_front() else { return Ok(false) };
                         if soft(self.store.event_file_failed(&x.customer, &x.event), "file", report)? == Some(true) {
-                            Some("gone")
-                        } else {
-                            let customer = x.customer.clone();
-                            self.rest(&customer, now.saturating_add(wait.max(1)), "wait");
-                            None
+                            report(Event::Odd { what: "file", why: "gone" });
+                            return Ok(true);
                         }
+                        self.rest(&x.customer, now.saturating_add(wait.max(1)), "wait");
+                        return Ok(false);
                     }
                 }
             }
@@ -275,6 +303,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             }
         };
         if w.events.is_empty() { self.single = false; }
+        // a file before this call may have taken long
+        let now = now.saturating_add(w.started.elapsed().as_secs());
         let mut went = false;
         let mut answers = Vec::new();
         for ((customer, id), result) in ids.into_iter().zip(results) {
@@ -358,6 +388,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
             // what the whole list no longer names waits for no look
             if whole {
                 self.fresh.retain(|action| self.listed.contains(action));
+                self.had.retain(|action, _| self.listed.contains(action));
+                self.kept = self.kept.take().filter(|k| self.listed.contains(&k.action));
                 self.store.said_ended_listed(&self.listed);
                 self.store.held_listed(&self.listed);
             }
@@ -404,6 +436,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         self.fresh.remove(i);
         w.seen.insert(action.clone());
         let Some(v) = v else {
+            self.had.remove(&action);
             self.looked(&action, false, now);
             return Ok(false);
         };

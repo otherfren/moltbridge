@@ -17,6 +17,8 @@ use EventResult as E;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     Bots, Customers, Contact, Redeem, Events, Actions, Action, Report, File, Upload,
+    /// Not counted among the calls; a fault can be set at it.
+    FilesMax,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +55,10 @@ struct State {
     files_max: Option<u64>,
     /// The customer who is blocked while the next file of a reply is on its way to the bridge.
     block_at_file: Option<String>,
+    /// The machine named for every bot right after the DAO gave the next file.
+    machine_at_file: Option<String>,
+    /// A file is a tenth of a second on its way.
+    slow_file: bool,
     /// Uploads by digest, and when they came.
     uploads: BTreeMap<String, (Vec<u8>, u64)>,
     /// Files of events taken: customer, name, bytes.
@@ -203,6 +209,11 @@ impl FakeDao {
     }
 
     /// The caller's key has another secret or is another key: the old one is refused, its bots are the new one's.
+    /// The door answers for another DAO from now on.
+    pub fn set_rid(&self, rid: &str) {
+        self.state().rid = rid.into();
+    }
+
     pub fn rekey(&self, key: &str) {
         let mut s = self.state();
         let old = std::mem::replace(&mut s.key, key.into());
@@ -400,6 +411,15 @@ impl FakeDao {
     /// `customer` is blocked right after the DAO gave the next file.
     pub fn block_at_file(&self, customer: &str) {
         self.state().block_at_file = Some(customer.into());
+    }
+
+    /// Another machine is named for every bot right after the DAO gave the next file.
+    pub fn machine_at_file(&self, pk: &str) {
+        self.state().machine_at_file = Some(pk.into());
+    }
+
+    pub fn slow_file(&self, on: bool) {
+        self.state().slow_file = on;
     }
 
     /// The most bytes of a file the key may bring.
@@ -674,7 +694,8 @@ impl Dao for FakeDao {
     }
 
     async fn file(&self, action: &str, sha256: &str, max: u64) -> Result<Vec<u8>, Error> {
-        self.call(Call::File, |s| {
+        let slow = self.state().slow_file;
+        let file = self.call(Call::File, |s| {
             let r = s.replies.iter().find(|r| r.id == action && r.visible(s.gate)).ok_or(No::NotFound)?;
             let v = s.delivery(r, s.now);
             s.own(&v.bot).map_err(|_| No::NotFound)?;
@@ -687,8 +708,13 @@ impl Dao for FakeDao {
                 c.events.values_mut().for_each(|e| e.open = false);
                 (c.state, c.hold) = (C::Blocked, None);
             }
+            if let Some(pk) = s.machine_at_file.take() {
+                s.bots.values_mut().for_each(|b| b.pk.clone_from(&pk));
+            }
             Ok(bytes)
-        })
+        });
+        if slow { tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
+        file
     }
 
     async fn upload(&self, bytes: Vec<u8>) -> Result<(), Error> {
@@ -703,6 +729,7 @@ impl Dao for FakeDao {
     }
 
     async fn files_max(&self) -> Result<u64, Error> {
+        if let Some((Call::FilesMax, e)) = self.state().fault_at.clone() { return Err(e); }
         Ok(self.state().files_max.unwrap_or(65_536).min(50_000_000))
     }
 

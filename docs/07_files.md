@@ -44,7 +44,8 @@ F1 lands alone: it frees the customer's later replies and is the path every late
   nothing begins that cannot be had. At the part's turn it is fetched again. One file is in memory at a time, never a
   reply's files together, and nothing of a file is written to the bridge's disk.
 - **No file leaves on an older word.** A fetch may take minutes. After it the reply is looked at again, and the file is
-  dropped if that look says stop. The look is kept back from the budget before the fetch begins.
+  dropped if that look says stop. Where the budget has no look left, the one file is kept and goes with the next
+  look at its reply, so a budget of one look a minute still delivers.
 - **What cannot be sent is refused, not held.** A file the DAO does not give (`not_found`), one whose bytes do not match,
   one over the size the messenger takes, one the messenger refuses: `refused` with a short reason (`not found`,
   `not the file named`, `too large`, or the messenger's), and the next part goes. `stopped` and `not_synced` are no refusal: the part waits as a text part does under a stop.
@@ -61,9 +62,10 @@ F1 lands alone: it frees the customer's later replies and is the path every late
 - **When it is fetched.** At intake the store keeps Telegram's file id, name, mime and size with the waiting message,
   sealed, no bytes. When the event has its turn the bridge fetches the bytes, brings them to the DAO, and stores the
   digest with the message; from then on the event's bytes are fixed. `file_missing` (the hour passed) brings the
-  same bytes again.
+  same bytes again, from the same source; if the messenger no longer gives them, the event goes as `gone`.
 - **A file without a name** gets one from the message id, as the contract says; a missing mime is
-  `application/octet-stream`.
+  the one of its kind (`image/jpeg` for a photo, `audio/ogg` for a voice message, `video/mp4` for a video, a video
+  note and an animation), else `application/octet-stream`.
 - **What cannot be brought** (over the limit, gone at Telegram, refused by the DAO for good): the event goes without
   it, with the word for its kind in `omitted` and the why in `omitted_why` (`too_large`, `gone`, `refused`). The why
   is decided once and stays with the event, so a repeat carries the same bytes. A caption never goes alone: text and
