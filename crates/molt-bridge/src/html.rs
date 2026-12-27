@@ -108,9 +108,7 @@ impl TokenSink for Page {
                 }
             }
             "img" | "emoji" if start => self.characters(attribute(&tag, "alt").unwrap_or_default()),
-            "td" | "th" if start => {
-                if !self.text.borrow().is_empty() && !self.text.borrow().ends_with('\n') { self.write(" | "); }
-            }
+            "td" | "th" if start && !self.text.borrow().is_empty() && !self.text.borrow().ends_with('\n') => self.write(" | "),
             "br" => {
                 let mut text = self.text.borrow_mut();
                 // one empty line at most, so that a text cannot be pushed out of sight

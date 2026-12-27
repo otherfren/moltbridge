@@ -98,6 +98,8 @@ pub struct State {
     pub members: Vec<(u16, Value)>,
     /// No key list.
     pub keyless: bool,
+    /// How long the key list takes.
+    pub slow: std::time::Duration,
     /// Every line of a request it got, with the bearer or the form.
     pub seen: Vec<String>,
     tokens: usize,
@@ -155,9 +157,14 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
     let (head, body) = request.into_parts();
     let body = String::from_utf8(body.collect().await?.to_bytes().to_vec()).unwrap_or_default();
     let bearer = head.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-    s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
     let path = head.uri.path();
+    let slow = {
+        let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
+        s.slow
+    };
+    if path == "/v1/.well-known/keys" { tokio::time::sleep(slow).await; }
+    let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     let (status, reply) = if path == "/v1/.well-known/keys" {
         let row = |i: usize, kid: &str, ends: &[&str]| json!({"kty": "RSA", "use": "sig", "kid": kid, "x5t": kid, "n": pairs()[i].n, "e": "AQAB", "endorsements": ends});
         if s.keyless { (503, json!({})) } else { (200, json!({"keys": [row(0, KEY, &["msteams"]), row(1, OTHER, &["telephony"])]})) }
