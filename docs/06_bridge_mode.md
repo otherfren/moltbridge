@@ -202,7 +202,8 @@ the DAO has stored is deleted here in the commit that notes its answer.
 - **After the loss of the store** under the same machine key the DAO sees no change. So a delivery that has begun there and is not
   known here gets its first part without a result reported as `uncertain`, and is not sent.
   Which part that is the node says: a result the lost store told seconds before, which that node does not hold yet, puts the
-  doubt one part too early, and the part behind it may leave twice. Nothing but the door's comparison with enough seats bounds that.
+  doubt one part too early, and the part behind it may leave twice. A result the operator gives a second time counts as told here
+  too, though the lost store sent the part behind it. Nothing but the door's comparison with enough seats bounds either.
 - **Results count by content:** `accepted` wins over everything, a refusal settles a doubt.
 - **A stop hinders sending, never the storing of what is told.** The DAO stores a `begun` that is in time by its own clock
   under any stop, and every answer to a report names the stop of now.
