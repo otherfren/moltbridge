@@ -171,8 +171,9 @@ the DAO has stored is deleted here in the commit that notes its answer.
   the polls. The person hears nothing either way. What they write before the code proved valid is not kept.
 - **A blocked customer's message** may come after the block was lifted and before the bridge knows, so it waits the same
   way for one list of customers begun after it: at most 10 messages or 64 KiB of one customer, 64 messages of all, the
-  oldest goes. Active in that list: the messages become events of the new generation. Otherwise they are dropped in that
-  commit and `status` counts them. No look is brought forward for them. Strangers and ended customers get nothing kept.
+  oldest goes. A list that names the customer active lets all of them in, in their order, as events of the new
+  generation, also an older list: the DAO judges each event. Only a list begun after a message drops it, in that commit,
+  and `status` counts it. No look is brought forward for them. Strangers and ended customers get nothing kept.
 - **Caps** are today's: 100 waiting messages or 1 MiB per customer; what is over is counted, not stored.
 - **Answers to events:** `stored`, `duplicate` and `conflict` end an event here. `limit`, `held`, `paused`, `after_earlier`,
   `unknown_customer` and an unknown word leave it. `too_large` and `stale_generation` end it and are counted, as they never pass.

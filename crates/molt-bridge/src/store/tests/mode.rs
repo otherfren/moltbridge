@@ -597,6 +597,8 @@ async fn random_orders_match_a_queue_model() {
         let (mut gen, mut active, mut held, mut dropped) = (1, true, false, 0);
         let mut ended = false;
         let mut model = std::collections::VecDeque::new();
+        // what they wrote while blocked: let in with them, gone with their end
+        let mut behind = Vec::new();
         s.take_customers(&[row(CHAT)]).expect("page");
         for id in 1..=80 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -604,6 +606,7 @@ async fn random_orders_match_a_queue_model() {
                 0..=2 => {
                     intake(&s, &[message(CHAT, id, TEXT)]);
                     if active { model.push_back(format!("m:{id}")); }
+                    else if !ended && behind.len() < 10 { behind.push(format!("m:{id}")); }
                 }
                 3 | 4 => {
                     if let Some(e) = due(&s).events.pop() {
@@ -617,6 +620,7 @@ async fn random_orders_match_a_queue_model() {
                         model.clear();
                         active = false;
                         ended |= seed & 1 == 0;
+                        if ended { behind.clear(); }
                     } else if op == 6 {
                         if ended {
                             intake(&s, &[IntakeStep { update_id: id, ..start(CODE) }]);
@@ -628,6 +632,7 @@ async fn random_orders_match_a_queue_model() {
                         gen += u32::from(!active);
                         active = true;
                         held = false;
+                        model.extend(behind.drain(..));
                     } else {
                         held = !held;
                     }
@@ -644,6 +649,7 @@ async fn random_orders_match_a_queue_model() {
             assert_eq!(batch.dropped, dropped);
             assert_eq!(batch.events.first().map(|e| &e.provider_event), model.front().filter(|_| !held));
             assert_eq!(raw_get(&s, Table::Events).len(), model.len());
+            assert_eq!(s.bridge().expect("bridge").blocked().0, behind.len());
             counted(&s);
         }
     }
@@ -2709,18 +2715,28 @@ async fn what_a_blocked_customer_writes_waits_for_one_list_and_leaves_nothing() 
     assert_eq!(s.bridge().expect("bridge").blocked(), (0, 1));
     assert!(!held(&s));
     assert!(due(&s).events.is_empty());
-    // ten of one, and no more than the bound of all together
+    // 64 KiB of one, and not a byte more
+    intake(&s, &[message(CHAT, 4, &"x".repeat(65536))]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 1));
+    intake(&s, &[message(CHAT, 5, "y")]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 2));
+    s.take_customers_after(&[blocked(CHAT)], s.bridge().expect("bridge").starts_mark()).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 3));
+    // ten of one, and no more than the bound of all together: the oldest go
     for id in 0..12 { intake(&s, &[message(CHAT, 10 + id, "x")]); }
-    assert_eq!(s.bridge().expect("bridge").blocked(), (10, 3));
+    assert_eq!(s.bridge().expect("bridge").blocked(), (10, 5));
     let many: Vec<_> = (0..8).map(|n| blocked(CHAT + 10 + n)).collect();
     s.take_customers(&many).expect("page");
     for n in 0..8 {
-        for id in 0..10 { intake(&s, &[message(CHAT + 10 + n, 100 + n * 10 + id, "x")]); }
+        for id in 0..10 { intake(&s, &[message(CHAT + 10 + n, 100 + n * 10 + id, &format!("{n}-{id}"))]); }
     }
-    assert_eq!(s.bridge().expect("bridge").blocked(), (64, 3 + 26));
+    assert_eq!(s.bridge().expect("bridge").blocked(), (64, 5 + 26));
+    s.take_customers(&[b::CustomerRow { state: C::Active, generation: 2, ..blocked(CHAT + 11) }]).expect("let in");
+    let texts = waiting_texts(&s);
+    assert_eq!(texts, ["1-6", "1-7", "1-8", "1-9"]);
     // a customer no list names any more
     s.customers_whole_after(s.bridge().expect("bridge").starts_mark()).expect("whole");
-    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 3 + 26 + 64));
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 5 + 26 + 60));
     s.check_records().expect("valid");
 }
 
@@ -2739,4 +2755,35 @@ async fn a_list_asked_for_before_a_start_does_not_judge_it() {
     assert_eq!(s.bridge().expect("bridge").starts(), (0, 0));
     assert!(due(&s).redemptions.is_empty());
     s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_customer_let_back_in_gets_all_they_wrote_in_its_order() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    // imported and blocked: their chat is not known before they write
+    let imported = b::CustomerRow { state: C::Blocked, context_id: None, ..row(CHAT) };
+    s.take_customers(std::slice::from_ref(&imported)).expect("page");
+    intake(&s, &[message(CHAT, 1, "first")]);
+    let mark = s.bridge().expect("bridge").starts_mark();
+    intake(&s, &[message(CHAT, 2, "second")]);
+    // a list begun between the two names them active: nothing stays behind to come after a later message
+    s.take_customers_after(&[b::CustomerRow { state: C::Active, generation: 2, ..imported }], mark).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 0));
+    intake(&s, &[message(CHAT, 3, "third")]);
+    let texts = waiting_texts(&s);
+    assert_eq!(texts, ["first", "second", "third"]);
+    s.check_records().expect("valid");
+}
+
+/// The texts of the events that wait, in the order they go to the DAO; each is answered as stored.
+fn waiting_texts(s: &Store) -> Vec<String> {
+    let mut texts = Vec::new();
+    loop {
+        let events = due(s).events;
+        if events.is_empty() { return texts; }
+        texts.extend(events.iter().map(|e| e.text.as_ref().expect("text").expose().to_owned()));
+        let batch = events.into_iter().map(|e| (e.customer.clone(), e.id(), E::Stored)).collect::<Vec<_>>();
+        s.event_answers(&batch).expect("answers");
+    }
 }

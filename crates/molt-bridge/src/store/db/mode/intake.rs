@@ -43,11 +43,19 @@ impl Store {
             for row in rows {
                 match person(tx, b, row) {
                     Ok(mut p) => {
-                        let (theirs, others) = std::mem::take(&mut b.blocked).into_iter()
-                            .partition(|w| w.customer == row.customer && w.seq <= mark);
+                        // let in, all they wrote goes on in its order, and the DAO judges each event anyway;
+                        // still blocked, only what this list can know of goes; ended, nothing of theirs is kept
+                        let active = p.row.state == CustomerState::Active;
+                        let ended = p.row.state == CustomerState::Ended;
+                        let (theirs, others): (Vec<_>, Vec<_>) = std::mem::take(&mut b.blocked).into_iter()
+                            .partition(|w| w.customer == row.customer && (active || ended || w.seq <= mark));
                         b.blocked = others;
                         judged |= !theirs.is_empty();
-                        if p.row.state == CustomerState::Active && p.row.context_id.is_some() {
+                        if let (true, Some(first)) = (active && p.row.context_id.is_none(), theirs.first()) {
+                            p.row.context_id = Some(b.context(first.context.expose())?);
+                            p.row.context = Some(first.context.clone());
+                        }
+                        if active {
                             for w in &theirs {
                                 p.enqueue(tx, b, &w.message)?;
                             }
@@ -309,7 +317,7 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
                     b.blocked_dropped += 1;
                 }
                 b.starts_seq += 1;
-                b.blocked.push(Wait { seq: b.starts_seq, customer: id.clone(), message: m.clone() });
+                b.blocked.push(Wait { seq: b.starts_seq, customer: id.clone(), context: Private::new(context), message: m.clone() });
                 kept += 1;
             }
             return Ok((kept, all));

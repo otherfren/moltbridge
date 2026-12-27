@@ -154,7 +154,7 @@ pub struct Rounds<'a, D, M> {
     /// The most bytes of a customer's file the DAO takes, and when it said so.
     files_max: Option<(u64, std::time::Instant)>,
     /// What the store had taken in when the list of customers was begun: the list judges nothing newer.
-    listed_from: u64,
+    listed_from: Option<u64>,
     /// Not before this is the list fetched early for a start that waits.
     early: u64,
     /// The files' budget ran out under the last step: it is tried again soon, not ever more rarely.
@@ -176,7 +176,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
-            files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: 0, early: 0, stopping: Default::default(),
+            files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
         })
     }
 
@@ -188,7 +188,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             self.sync_cost = 1;
             if let Some(end) = self.bot(&here, report).await? { return Ok(end); }
             self.customers = Some(Paging::default());
-            self.listed_from = here.starts_mark();
+            self.listed_from = None;
         }
         // a call that fails begins the list anew
         while let Some(mut paging) = self.customers.take() {
@@ -197,6 +197,11 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                 return Ok(None);
             }
             self.sync_cost += 1;
+            // read before the first page is asked for, and the same for every page of this list
+            let from = match self.listed_from {
+                Some(from) => from,
+                None => *self.listed_from.insert(self.store.bridge()?.starts_mark()),
+            };
             let page = self.dao.customers(&here.row.bot, paging.after.as_deref().unwrap_or_default()).await.map_err(Halt::Dao)?;
             for row in &page.rows {
                 // a hold that was lifted or shortened ends the rest it brought
@@ -211,14 +216,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                     }
                 }
             }
-            if soft(self.store.take_customers_after(&page.rows, self.listed_from), "customers", report)?.is_some_and(|left| left > 0) {
+            if soft(self.store.take_customers_after(&page.rows, from), "customers", report)?.is_some_and(|left| left > 0) {
                 report(Event::Odd { what: "customers", why: "rows not taken" });
             }
             let last = page.next.is_none();
             if paging.on(page.next, "customers", report) {
                 self.customers = Some(paging);
             } else if last {
-                self.store.customers_whole_after(self.listed_from)?;
+                self.store.customers_whole_after(from)?;
             }
         }
         // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old

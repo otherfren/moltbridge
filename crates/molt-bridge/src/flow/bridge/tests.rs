@@ -2400,19 +2400,53 @@ async fn what_a_blocked_customer_writes_while_the_dao_is_away_is_judged_when_it_
 }
 
 #[tokio::test]
-async fn a_list_begun_before_the_message_does_not_judge_it() {
+async fn a_message_that_comes_before_the_first_page_is_asked_for_is_judged_by_that_list() {
     let w = World::new().await;
     let mut r = blocked(&w).await;
-    // the bot's row is asked for, then the budget is out: the list of customers is begun and not read
+    // the bot's row is asked for, then the budget is out: no page of customers is asked for yet
     let mut calls = Calls { polls: 1, checks: 0, files: 0 };
     assert!(r.sync(&mut calls, &mut |_| {}).await.expect("sync").is_none());
     w.says(1, "Where is my parcel?");
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (1, 0));
     let mut calls = Calls { polls: 100, checks: 100, files: 100 };
     r.sync(&mut calls, &mut |_| {}).await.expect("sync");
-    assert_eq!(w.store.bridge().expect("bridge").blocked(), (1, 0));
-    w.turn(&mut r).await;
     assert_eq!(w.store.bridge().expect("bridge").blocked(), (0, 1));
     assert!(w.dao.told(&customer(1)).is_empty());
+}
+
+#[tokio::test]
+async fn of_two_starts_of_one_sender_the_newer_counts() {
+    let w = World::new().await;
+    w.turn(&mut w.rounds()).await;
+    start(&w, 0, &format!("{:064x}", 0xf0));
+    start(&w, 0, &format!("{:064x}", 0xf1));
+    fresh(&w, 0);
+    fresh(&w, 1);
+    let b = w.store.bridge().expect("bridge");
+    assert_eq!(b.starts(), (1, 0));
+    let row = w.dao.bots().await.expect("bots").bots.pop().expect("bot");
+    w.store.set_bridge_after(RID, row, b.starts_mark()).expect("list");
+    let due = w.store.due(w.now.get(), "").expect("due").redemptions;
+    assert_eq!(due.iter().map(|r| r.invite.clone()).collect::<Vec<_>>(), [format!("{:016x}", 0xa1)]);
+}
+
+#[tokio::test]
+async fn starts_bring_one_look_at_the_list_in_ten_seconds() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.turn(&mut r).await;
+    let mut n = 0;
+    for (wait, looks) in [(0, 1), (9, 0), (1, 1), (9, 0), (1, 1)] {
+        n += 1;
+        garbage(&w, n, n + 1, None);
+        w.pass(wait);
+        let before = w.calls(Call::Bots);
+        for _ in 0..2 {
+            let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+            r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+        }
+        assert_eq!(w.calls(Call::Bots) - before, looks, "after {wait}");
+    }
 }
 
 #[test]
@@ -2443,4 +2477,27 @@ async fn a_start_that_cannot_be_judged_goes_and_keeps_no_list_from_being_stored(
     assert_eq!(w.store.bridge().expect("bridge").starts(), (0, 1));
     w.turn(&mut r).await;
     assert_eq!(w.dao.pending(BOT).len(), 1);
+}
+
+#[tokio::test]
+async fn a_kill_between_release_and_report_keeps_the_order_and_tells_each_once() {
+    let w = World::new().await;
+    drop(blocked(&w).await);
+    w.dao.bring_back(&customer(1));
+    w.says(1, "one");
+    w.pass(600);
+    let mark = w.store.bridge().expect("bridge").starts_mark();
+    let page = w.dao.customers(BOT, "").await.expect("page");
+    assert_eq!(w.store.take_customers_after(&page.rows, mark).expect("released"), 0);
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (0, 0));
+    w.says(1, "two");
+    w.says(1, "three");
+    // killed before anything was told
+    let World { _tmp, store, dao, out, now, step } = w;
+    drop(store);
+    let store = Store::open(&_tmp.path().join("data"), &_tmp.path().join("bridge.key")).expect("open");
+    let w = World { _tmp, store, dao, out, now, step };
+    w.turn(&mut w.rounds()).await;
+    assert_eq!(w.dao.told(&customer(1)), ["one", "two", "three"].map(|text| told(Some(text), None, 0)));
+    w.store.check_records().expect("valid");
 }

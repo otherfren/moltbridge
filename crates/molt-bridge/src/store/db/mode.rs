@@ -70,6 +70,8 @@ pub(super) const BLOCKED_ONE: (usize, usize) = (10, 65536);
 pub(super) struct Wait {
     pub(super) seq: u64,
     pub(super) customer: String,
+    /// The chat it came from: an imported customer's is not known before they write.
+    pub(super) context: Private,
     pub(super) message: Incoming,
 }
 
