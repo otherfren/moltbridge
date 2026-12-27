@@ -171,7 +171,7 @@ operator's own; a third party's tunnel is advised against. A customer's chat is 
 | 503 | no room, over the rate, no key list, or the DAO's list of customers not read in this run, looked at again right before the store: a customer would look like a stranger |
 | Per customer | the present limits: 100 messages or 1 MiB waiting. Above that a message is dropped and counted, as for Telegram |
 | Strangers | no answer, no outgoing call, no trace, with one exception: 64 hex characters may be a code whose invitation is not listed yet. They are kept, sealed, with name and object id until the bot's next row comes, one a person and 256 in all. A code has 256 bits, so guessing needs no extra brake |
-| Questions to Microsoft | a chat that was refused rests 5 minutes, one without an answer at least a minute. At most 3 questions a person in 5 minutes. After a 429 nobody is asked about for as long as Microsoft says, at most an hour, else a minute |
+| Questions to Microsoft | a chat that was refused rests 5 minutes, one without an answer at least a minute. At most 3 questions a person in 5 minutes. After a 429 nobody is asked about for as long as Microsoft says, at most an hour, else a minute; the chat asked about then rests a minute longer |
 
 Measured with worthless tokens under a known key id beside genuine calls, on loopback: at 500 a second the slowest genuine call took 16 ms, at
 9,400 a second 53 ms, and none was refused. So refused calls have no limit of their own.

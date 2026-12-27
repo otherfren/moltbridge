@@ -276,15 +276,16 @@ impl Intake {
                     Ok(None) => Fault::Net,
                     Err(fault) => fault,
                 };
-                if let Fault::Status(429, wait) = fault {
-                    // it was no answer about this person
-                    questions.pop();
-                    pause = Some(Instant::now() + wait.unwrap_or(AGAIN).clamp(Duration::from_secs(1), 60 * AGAIN));
-                } else {
-                    let told = if let Fault::Status(_, Some(wait)) = fault { wait } else { Duration::ZERO };
-                    rests.insert(chat, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
-                    self.store.no_answer(&u)?;
+                let told = if let Fault::Status(_, wait) = fault { wait } else { None };
+                let mut rest = told.unwrap_or(AGAIN).clamp(AGAIN, 60 * AGAIN);
+                if matches!(fault, Fault::Status(429, _)) {
+                    let all = told.unwrap_or(AGAIN).clamp(Duration::from_secs(1), 60 * AGAIN);
+                    pause = Some(Instant::now() + all);
+                    // the others come first then
+                    rest = all + AGAIN;
                 }
+                rests.insert(chat, Instant::now() + rest);
+                self.store.no_answer(&u)?;
                 (self.report)(Event::Unasked(fault));
             }
             // a code that came before its invitation wakes nobody when the list brings that

@@ -351,6 +351,45 @@ async fn when_microsoft_wants_a_pause_nobody_is_asked_about() {
 }
 
 #[tokio::test]
+async fn whom_microsoft_wants_a_pause_for_does_not_stand_before_the_others() {
+    // two people, in either order of the store
+    for (first, second) in [(1, 2), (2, 1)] {
+        let w = world().await;
+        w.microsoft.members(&[(429, json!({})), (200, colleague(second))]);
+        w.microsoft.state().wait = Some(1);
+        w.genuine(&activity(first, 100, text(&code()))).await;
+        w.until(|w| w.microsoft.count("GET /amer") == 1).await;
+        w.genuine(&activity(second, 101, text(&code()))).await;
+        w.until(|w| w.redemptions() == 1).await;
+        assert_eq!((w.waiting(), w.microsoft.count("GET /amer")), (1, 2));
+    }
+    // two chats of one customer
+    let w = world().await;
+    let (_, customer) = listed(&w);
+    w.microsoft.members(&[(429, json!({})), (200, colleague(1))]);
+    w.microsoft.state().wait = Some(1);
+    w.genuine(&from(1, 1, "a:x", "words")).await;
+    w.until(|w| w.microsoft.count("GET /amer") == 1).await;
+    w.genuine(&from(1, 2, "a:1", "words")).await;
+    w.until(|w| w.store.place_of(&customer).expect("store").is_some()).await;
+    assert_eq!(w.store.place_of(&customer).expect("store").expect("chat").conversation.expose(), "a:1");
+}
+
+#[tokio::test]
+async fn a_chat_that_brought_a_pause_makes_room_too() {
+    let w = world().await;
+    listed(&w);
+    w.microsoft.members(&[(429, json!({}))]);
+    w.microsoft.state().wait = Some(60);
+    for (n, id) in [(1, "a:x1"), (2, "a:x2"), (3, "a:x3"), (4, "a:1")] {
+        w.genuine(&from(1, n, id, "words")).await;
+        w.until(|w| w.said.lock().expect("lock").iter().any(|e| matches!(e, Event::Unasked(_)))).await;
+    }
+    let open: Vec<_> = w.store.unchecked(0).expect("open").iter().map(|u| u.place.conversation.expose().to_owned()).collect();
+    assert_eq!(open, ["a:x2", "a:x3", "a:1"]);
+}
+
+#[tokio::test]
 async fn chats_that_are_not_theirs_leave_room_for_the_real_one() {
     for status in [400, 403, 404, 500] {
         let w = world().await;
