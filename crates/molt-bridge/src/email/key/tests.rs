@@ -240,6 +240,20 @@ fn a_key_of_another_form_is_refused() {
     }
 }
 
+/// Each binding is good by itself: with two of them it is the reader's choice which one counts.
+#[test]
+fn a_subkey_bound_twice_is_no_key() {
+    let (_, good) = first(&main_key(1));
+    let mut twice = good.0.clone();
+    let bound = twice.public_subkeys[0].signatures[0].clone();
+    twice.public_subkeys[0].signatures.push(bound);
+    let checked = |c: &SignedPublicKey| {
+        let packets = PacketParser::new(&c.to_bytes().expect("bytes")[..]).collect::<Result<_, _>>().expect("packets");
+        super::cert(packets).err()
+    };
+    assert_eq!((checked(&good.0), checked(&twice)), (None, Some(Broken::Key)));
+}
+
 #[test]
 fn a_request_out_of_its_time_is_refused() {
     let main = main_key(1);
