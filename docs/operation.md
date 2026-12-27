@@ -96,10 +96,13 @@ Only the machine the DAO names for the bot reads Telegram and sends. To move the
 2. On the new machine: `identity`, a new API key, then the members vote the new machine key into the
    bot (`consulate_bot_edit`) and revoke the old API key (`consulate_key_revoke`).
 3. `setup --bridge` on the new machine, as above.
+4. Once `settle` and `resolve` have nothing left on the old machine, delete its data folder: it still
+   holds customers' data.
 
 What the old machine had begun and could not report is a gap the DAO shows as uncertain: the members
 decide it there. Messages Telegram delivered to the old machine in its last seconds and the DAO did
-not get are lost; ask customers who wrote during the move.
+not get are lost; ask customers who wrote during the move. Who tapped an invitation link just before
+the move taps it again.
 
 A bot that moves to a new machine with a new machine key needs a new API key too; the DAO refuses
 the old one for it. A bridge restored from its own backup keeps its machine key and needs neither.
