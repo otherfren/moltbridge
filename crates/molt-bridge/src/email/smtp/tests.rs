@@ -543,19 +543,20 @@ fn what_cannot_be_an_envelope_is_refused() {
 
 #[tokio::test]
 async fn a_stop_before_the_dot_ends_it_and_after_it_waits() {
-    let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     for (when, step) in BEFORE {
         let ours = Authority::new();
-        let (at, _served) = Host::new(Plan::at(when, Do::Silence)).listen(ours.server(&["127.0.0.1"], 2100)).await;
-        let out = soon(mailer(at, ours.roots()).send(&post(MAIL), after(300))).await;
+        let host = Host::new(Plan::at(when, Do::Silence));
+        let (at, _served) = host.clone().listen(ours.server(&["127.0.0.1"], 2100)).await;
+        let out = soon(mailer(at, ours.roots()).send(&post(MAIL), host.silent())).await;
         assert_eq!(not_sent(out, step), Why::Stopped);
     }
     assert_eq!(not_sent(soon(anywhere().send(&post(MAIL), std::future::ready(()))).await, Step::Connect), Why::Stopped);
 
     let ours = Authority::new();
-    let (at, _served) = Host::new(Plan::at(When::End, Do::Silence)).listen(ours.server(&["127.0.0.1"], 2100)).await;
+    let host = Host::new(Plan::at(When::End, Do::Silence));
+    let (at, _served) = host.clone().listen(ours.server(&["127.0.0.1"], 2100)).await;
     let limits = Limits { verdict: Duration::from_millis(900), ..short() };
-    let out = soon(mailer(at, ours.roots()).limits(limits).send(&post(MAIL), after(300))).await;
+    let out = soon(mailer(at, ours.roots()).limits(limits).send(&post(MAIL), host.silent())).await;
     assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Deadline }));
 }
 

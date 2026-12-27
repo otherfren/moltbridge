@@ -94,11 +94,17 @@ pub struct Seen {
 pub struct Host {
     plan: Arc<Plan>,
     seen: Arc<Mutex<Seen>>,
+    silent: Arc<tokio::sync::Notify>,
 }
 
 impl Host {
     pub fn new(plan: Plan) -> Host {
-        Host { plan: Arc::new(plan), seen: Arc::default() }
+        Host { plan: Arc::new(plan), seen: Arc::default(), silent: Arc::default() }
+    }
+
+    /// Ends once it says nothing where the plan has it so.
+    pub async fn silent(&self) {
+        self.silent.notified().await;
     }
 
     /// A copy: two guards in one statement would wait for each other.
@@ -195,7 +201,10 @@ impl Host {
             None => s.write_all(good.as_bytes()).await?,
             Some(Do::Say(other)) => s.write_all(other).await?,
             Some(Do::Cut) => return Err(io::ErrorKind::ConnectionAborted.into()),
-            Some(Do::Silence) => std::future::pending().await,
+            Some(Do::Silence) => {
+                self.silent.notify_one();
+                std::future::pending().await
+            }
             Some(Do::Drip) => loop {
                 s.write_all(b"2").await?;
                 s.flush().await?;
