@@ -310,12 +310,12 @@ impl Api {
     fn refused(&self, reply: &Reply) -> Error {
         let r = object_bytes::<Refusal>(&reply.body);
         let told = r.as_ref().and_then(|r| r.retry_after_seconds).map(Duration::from_secs);
-        if let Some(wait) = told.or(reply.retry_after) {
+        // what stands before the DAO speaks, not the DAO: nothing else is to be asked right behind it
+        let fault = (r.is_none() && reply.status >= 500).then_some(Duration::from_secs(1));
+        if let Some(wait) = told.or(reply.retry_after).or(fault) {
             *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + wait.min(Duration::from_secs(WAIT_MAX)));
         }
-        let Some(r) = r else {
-            return if reply.status >= 500 { Error::Refused(No::Other { status: reply.status }) } else { Error::MaybeSent };
-        };
+        let Some(r) = r else { return Error::MaybeSent };
         Error::Refused(match (reply.status, r.error.as_str()) {
             (401, "invalid_key") => No::InvalidKey,
             (403, "forbidden") => No::Forbidden,
