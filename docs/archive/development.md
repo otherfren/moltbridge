@@ -1,13 +1,13 @@
 # Development
 
-- [Architecture and implementation plan](archive/01_moltbridge.md): the whole of MoltBridge, built in part,
+- [Architecture and implementation plan](01_moltbridge.md): the whole of MoltBridge, built in part,
   with the changes it needs in MoltRepublic
-- [Stage 1](archive/02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
-- [Stage 1.1](archive/04_stage_1_1.md): how its operation works, as designed
-- [Bridge mode](archive/06_bridge_mode.md) and its [files](archive/07_files.md): the rules of what runs;
-  [what is open](06_bridge_mode_open.md)
-- [Roadmap](03_roadmap.md): what is not done yet
-- [Archive](archive/): finished plans
+- [Stage 1](02_stage_1_telegram.md): the rules of the Telegram bot in `crates/molt-bridge`
+- [Stage 1.1](04_stage_1_1.md): how its operation works, as designed
+- [Bridge mode](06_bridge_mode.md) and its [files](07_files.md): the rules of what runs;
+  [what is open](../06_bridge_mode_open.md)
+- [Roadmap](../03_roadmap.md): what is not done yet
+- [Archive](./): finished plans and the guides
 
 MoltBridge and MoltRepublic release independently. They share the versioned Consulate API.
 The regular suite uses a fake Telegram and a fake door. It needs loopback and Unix sockets.
@@ -108,7 +108,7 @@ and an unchanged toolchain and `~/.cargo/registry/src`. Another version of tar o
 |---|---|---|
 | x86_64, musl | the whole suite: `cargo test --locked --target x86_64-unknown-linux-musl`. The packed program: the tests of `operator`, the service file among them; `an_older_program` last at `4cc1cf9` | a long run |
 | ARM64, musl | it builds; `file` says static, `readelf` 64 KB alignment, so 16 KB pages fit | never started: no ARM64 machine and no emulator here |
-| [Container](archive/setup_container.md) | its places with `bwrap`: read-only root, two volumes, uid 65532, the bridge as first process. Setup, a message, stop, kill, backup, restore, lost key, lost marker | image, engine, network, the unit for Podman, the Compose file: no engine here |
+| [Container](setup_container.md) | its places with `bwrap`: read-only root, two volumes, uid 65532, the bridge as first process. Setup, a message, stop, kill, backup, restore, lost key, lost marker | image, engine, network, the unit for Podman, the Compose file: no engine here |
 | Two instances on one host | `two_instances_in_the_same_directories_stay_apart` | |
 
 ```sh
@@ -133,8 +133,8 @@ serves the service and the container.
 store on disk to `MOLT_LOAD_MB` (default 1024), closes, deletes and refills. Set `MOLT_LOAD_CLOSED=1`
 to close all but the last 50 messages. Both runs time a normal open and an open that rebuilds the index.
 
-Runs of `bbf582f` on a shared machine, load 16 to 20; 1 GB closed is of `5a341e7`, load 20 to 29, [in full](archive/load_1_1.md).
-Making the index has since become cheaper in memory: [before and after](archive/load_1_1.md#making-the-index-before-and-after). File / payload is after the refill; the largest is of the first fill.
+Runs of `bbf582f` on a shared machine, load 16 to 20; 1 GB closed is of `5a341e7`, load 20 to 29, [in full](load_1_1.md).
+Making the index has since become cheaper in memory: [before and after](load_1_1.md#making-the-index-before-and-after). File / payload is after the refill; the largest is of the first fill.
 
 | Stored | Unfinished | File / payload, largest | Open | after a kill | with a new index | `status` | Peak memory |
 |---|---|---|---|---|---|---|---|
