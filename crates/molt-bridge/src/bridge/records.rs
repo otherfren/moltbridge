@@ -105,7 +105,8 @@ fn guid_pair(v: &str) -> bool {
     v.split_once('/').is_some_and(|(a, b)| guid(a) && guid(b))
 }
 
-fn address(v: &str) -> bool {
+/// As the node takes it for `email`.
+pub fn is_address(v: &str) -> bool {
     v.len() <= 254 && v.bytes().all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase())
         && v.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'))
 }
@@ -115,7 +116,7 @@ fn context(provider: &str, id: &str) -> bool {
     match provider {
         "telegram" => id.len() <= 20 && id.parse::<i64>().is_ok_and(|n| n != 0 && n.to_string() == id),
         "teams" => guid_pair(id),
-        "email" => address(id),
+        "email" => is_address(id),
         _ => false,
     }
 }
@@ -169,8 +170,8 @@ impl Event {
         event_id(&self.bot, &self.context_id, self.gen, &self.provider_event)
     }
 
-    pub fn digest(&self, rid: &str) -> Result<String, &'static str> {
-        Ok(hex(&Sha256::digest(&self.signed_bytes(rid)?)))
+    pub fn digest(&self, provider: &str, rid: &str) -> Result<String, &'static str> {
+        Ok(hex(&Sha256::digest(&self.signed_as(provider, rid)?)))
     }
 
     /// Whether the id is one of `provider`'s, and `edits` the first version of the message it names.

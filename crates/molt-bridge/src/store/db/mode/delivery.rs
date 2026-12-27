@@ -177,7 +177,7 @@ impl Delivery {
     fn check_head(&self, b: &Bridge, report: &Report) -> Result<()> {
         if self.stopped.is_some() { return Err(ORDER); }
         let head = self.head().ok_or(ORDER)?;
-        if head.signed_bytes(&b.rid).map_err(|_| ORDER)? != report.signed_bytes(&b.rid).map_err(|_| ORDER)? {
+        if head.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)? != report.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)? {
             return Err(ORDER);
         }
         Ok(())
@@ -185,7 +185,7 @@ impl Delivery {
 
     fn report(&mut self, b: &Bridge, step: Step, at: u64) -> Result<()> {
         let r = Report { bot: b.row.bot.clone(), action: self.action.clone(), step, at };
-        r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
+        r.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)?;
         self.reports.push(r);
         Ok(())
     }
@@ -658,7 +658,7 @@ impl Store {
         if !self.said().contains_key(action) { return Ok(None); }
         let b = self.bridge()?;
         let r = Report { bot: b.row.bot.clone(), action: action.into(), step: Step::Cancelled, at: crate::store::unix_now().max(0) as u64 };
-        r.signed_bytes(&b.rid).map_err(|_| ORDER)?;
+        r.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)?;
         Ok(Some(r))
     }
 
@@ -882,7 +882,7 @@ impl Delivery {
                 _ => true,
             })
             && self.reports.iter().enumerate().all(|(i, r)| r.bot == b.row.bot && r.action == self.action
-                && r.signed_bytes(&b.rid).is_ok() && match &r.step {
+                && r.signed_as(&b.row.provider, &b.rid).is_ok() && match &r.step {
                     Step::Begun { parts } => i == 0 && parts.iter().eq(self.parts.iter().map(|p| &p.digest)),
                     Step::Accepted { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark == Mark::Accepted),
                     Step::Refused { part, .. } => self.parts.get(*part as usize).is_some_and(|p| p.mark.firm()),

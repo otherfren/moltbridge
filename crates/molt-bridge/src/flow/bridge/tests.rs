@@ -102,13 +102,17 @@ fn customer(n: usize) -> String {
 
 impl World {
     async fn new() -> World {
+        World::of("telegram", "42").await
+    }
+
+    async fn of(provider: &str, account: &str) -> World {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (data, key) = (tmp.path().join("data"), tmp.path().join("bridge.key"));
         create_key_file(&key).expect("key file");
         let mut store = Store::create(&data, &key).expect("create");
         store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
         let dao = FakeDao::new(RID, KEY);
-        dao.bot(BOT, "42", [3; 32], KEY, &store.ensure_machine_key().expect("identity").public());
+        dao.bot_of(provider, BOT, account, [3; 32], KEY, &store.ensure_machine_key().expect("identity").public());
         for n in 0..CHATS.len() {
             dao.invite(BOT, &format!("{:016x}", n + 1), &Private::new(code(n)), 90_000);
         }
@@ -190,6 +194,8 @@ impl World {
         self.dao.calls().iter().filter(|c| **c == call).count()
     }
 }
+
+mod email;
 
 #[tokio::test]
 async fn a_reply_leaves_part_by_part_and_ends_done() {
@@ -307,7 +313,7 @@ async fn a_reply_not_begun_that_an_earlier_machine_called_ended_is_shown_and_nev
     // the operator's word, told by hand, ends it; the next whole list forgets it
     let report = w.store.said_ended_report(&id).expect("report").expect("shown");
     let key = w.store.ensure_machine_key().expect("key");
-    let sig = b::Signed::sign(&report, &w.store.bridge().expect("bridge").rid, &key).expect("sign");
+    let sig = b::Signed::sign_as(&report, "telegram", &w.store.bridge().expect("bridge").rid, &key).expect("sign");
     w.dao.report(ByMachine { sig, pk: key.public(), said: report }).await.expect("stored");
     assert_eq!(w.state(&id).await, D::Cancelled);
     w.pass(600);

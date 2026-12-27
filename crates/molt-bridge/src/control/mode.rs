@@ -272,7 +272,7 @@ impl Machine {
         let failed = |why: String| json!({"ok": false, "operator": true, "error": why});
         let signed = self.store.bridge().map_err(|e| e.to_string()).and_then(|b| {
             let key = self.store.ensure_machine_key().map_err(|e| e.to_string())?;
-            let sig = report.sign(&b.rid, &key).map_err(String::from)?;
+            let sig = report.sign_as(&b.row.provider, &b.rid, &key).map_err(String::from)?;
             Ok(bridge::ByMachine { sig, pk: key.public(), said: report.clone() })
         });
         let signed = match signed {

@@ -62,6 +62,7 @@ impl Store {
                         } else {
                             b.blocked_dropped += theirs.len() as u64;
                         }
+                        p.first_contact(b);
                         p.save(tx)?;
                     }
                     Err(Error::Illegal(_)) => left += 1,
@@ -135,12 +136,14 @@ impl Store {
     }
 
     pub fn contact_answer(&self, customer: &str, at_ms: u64, result: ContactResult) -> Result<()> {
-        self.change_bridge(|tx, _| {
+        self.change_bridge(|tx, b| {
             let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
             let c = p.contact.as_mut().filter(|c| c.at_ms == at_ms).ok_or(ORDER)?;
             if p.told { return Err(ORDER); }
             match result {
                 ContactResult::Stored => p.told = true,
+                // the DAO knows more of them than this bridge, which only repeated what the DAO said
+                ContactResult::Outdated { .. } if b.row.provider == "email" && c.at_ms == FIRST => p.told = true,
                 ContactResult::Outdated { at_ms } if at_ms > ahead() => return Err(Error::Illegal("time far ahead")),
                 ContactResult::Outdated { at_ms } => c.at_ms = next(c.at_ms, at_ms + 1),
             }
@@ -161,7 +164,7 @@ impl Store {
             held.brought = true;
             let mut e: Event = tx.get(Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?;
             (e.omitted, e.files) = (None, vec![file]);
-            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            if e.signed_as(&b.row.provider, &b.rid).is_err() { return Err(ORDER); }
             tx.put(Table::Events, event.as_bytes(), &e)?;
             p.save(tx)
         })
@@ -173,7 +176,7 @@ impl Store {
             let mut p: Person = tx.get(Table::People, customer.as_bytes())?.ok_or(ORDER)?;
             let held = p.files.remove(event).filter(|h| !h.brought).ok_or(ORDER)?;
             let e = without_file(tx, event, &held.kind, Some(why))?;
-            if e.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+            if e.signed_as(&b.row.provider, &b.rid).is_err() { return Err(ORDER); }
             p.save(tx)
         })
     }
@@ -188,7 +191,7 @@ impl Store {
             let enough = held.tries >= FILE_TRIES;
             if enough {
                 let kind = p.files.remove(event).ok_or(Error::Inconsistent)?.kind;
-                if without_file(tx, event, &kind, Some("gone"))?.signed_bytes(&b.rid).is_err() { return Err(ORDER); }
+                if without_file(tx, event, &kind, Some("gone"))?.signed_as(&b.row.provider, &b.rid).is_err() { return Err(ORDER); }
             }
             p.save(tx)?;
             Ok(enough)
@@ -433,6 +436,9 @@ pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     }
 }
 
+/// The time of a contact made of the DAO's own words: older than any that somebody saw.
+const FIRST: u64 = 1;
+
 /// Later than any contact's time can be: a day from now, in milliseconds.
 fn ahead() -> u64 {
     (crate::store::unix_now().max(0) as u64 + 86_400) * 1000
@@ -459,6 +465,15 @@ fn update(c: &mut Contact, step: &Inbound, ms: u64) -> bool {
 }
 
 impl Person {
+    /// The members name an email customer by the address, and nobody has written yet: the contact is what they said.
+    /// In Telegram one comes with a profile or not at all.
+    fn first_contact(&mut self, b: &Bridge) {
+        if b.row.provider != "email" || self.contact.is_some() || self.row.state == CustomerState::Ended { return; }
+        let Some(chat) = &self.row.context else { return };
+        self.contact = Some(contact(b, &self.row.customer, chat.expose(), FIRST));
+        self.told = false;
+    }
+
     fn enqueue(&mut self, tx: &Tx, b: &Bridge, m: &Incoming) -> Result<()> {
         let cid = self.row.context_id.as_ref().ok_or(Error::Inconsistent)?;
         let target = |event: &str| b::event_id(&b.row.bot, cid, self.row.generation, event);
@@ -477,7 +492,7 @@ impl Person {
         let bytes = text_len(&m.text);
         if self.waiting.len() >= WAITING_CAP.messages
             || self.waiting.iter().map(|(_, n)| n).sum::<usize>() + bytes > WAITING_CAP.bytes
-            || e.signed_bytes(&b.rid).is_err()
+            || e.signed_as(&b.row.provider, &b.rid).is_err()
         {
             self.dropped += 1;
             return Ok(());

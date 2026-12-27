@@ -87,6 +87,7 @@ struct State {
 
 #[derive(Clone)]
 struct Bot {
+    provider: String,
     account: String,
     secret: Zeroizing<[u8; 32]>,
     key: String,
@@ -97,7 +98,7 @@ struct Bot {
 
 impl Bot {
     fn context(&self, chat: &Private) -> String {
-        context_id(&self.secret, "telegram", &self.account, chat.expose())
+        context_id(&self.secret, &self.provider, &self.account, chat.expose())
     }
 }
 
@@ -118,6 +119,7 @@ struct Invite {
 #[derive(Clone)]
 struct Customer {
     bot: String,
+    listed: Option<Private>,
     context: Option<String>,
     gen: u32,
     state: C,
@@ -131,7 +133,7 @@ struct Customer {
 impl Customer {
     fn new(bot: &str, context: Option<String>, state: C, out: u64) -> Self {
         Self {
-            bot: bot.into(), context, gen: 1, state, out, hold: None, contact: None, events: BTreeMap::new(),
+            bot: bot.into(), listed: None, context, gen: 1, state, out, hold: None, contact: None, events: BTreeMap::new(),
             limits: Limits { open: 3, bytes: 65_536, per_min: 5, per_hour: 20 },
         }
     }
@@ -213,8 +215,12 @@ impl FakeDao {
     }
 
     pub fn bot(&self, bot: &str, account: &str, secret: [u8; 32], key: &str, pk: &str) {
+        self.bot_of("telegram", bot, account, secret, key, pk);
+    }
+
+    pub fn bot_of(&self, provider: &str, bot: &str, account: &str, secret: [u8; 32], key: &str, pk: &str) {
         self.state().bots.insert(bot.into(), Bot {
-            account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(),
+            provider: provider.into(), account: account.into(), secret: Zeroizing::new(secret), key: key.into(), pk: pk.into(),
             paused: false, ended: false,
         });
     }
@@ -285,6 +291,21 @@ impl FakeDao {
         let mut s = self.state();
         let context = s.bots[bot].context(&Private::new(chat.to_string()));
         s.customers.insert(customer_id(bot, &context), Customer::new(bot, None, state, 0));
+    }
+
+    /// A customer the members named by their address: the DAO tells it to the bridge, which has no contact yet.
+    pub fn list(&self, bot: &str, address: &str) -> String {
+        let mut s = self.state();
+        let context = s.bots[bot].context(&Private::new(address));
+        let id = customer_id(bot, &context);
+        let customer = Customer { listed: Some(Private::new(address)), ..Customer::new(bot, Some(context), C::Active, 0) };
+        s.customers.insert(id.clone(), customer);
+        id
+    }
+
+    /// The contact the DAO holds for the customer.
+    pub fn contact_of(&self, customer: &str) -> Option<Contact> {
+        self.state().customers[customer].contact.clone()
     }
 
     pub fn invite(&self, bot: &str, invite: &str, raw: &Private, until: u64) {
@@ -531,8 +552,8 @@ impl State {
         self.bots.get(bot).filter(|b| b.key == self.key).ok_or(No::NotYourBot)
     }
 
-    fn verify<T: Signed>(&self, m: &ByMachine<T>) -> Result<(), No> {
-        let bytes = m.said.signed_bytes(&self.rid).map_err(malformed)?;
+    fn verify<T: Signed>(&self, provider: &str, m: &ByMachine<T>) -> Result<(), No> {
+        let bytes = m.said.signed_as(provider, &self.rid).map_err(malformed)?;
         let pk = VerifyingKey::from_bytes(&decode(&m.pk).ok_or(No::Machine)?).map_err(|_| No::Machine)?;
         let sig = Signature::from_bytes(&decode(&m.sig).ok_or(No::Machine)?);
         pk.verify_strict(&bytes, &sig).map_err(|_| No::Machine)
@@ -543,7 +564,7 @@ impl State {
         if b.pk != m.pk {
             return Err(No::Machine);
         }
-        self.verify(m)?;
+        self.verify(&b.provider, m)?;
         Ok(b)
     }
 
@@ -580,7 +601,7 @@ impl Dao for FakeDao {
             let bots = s.bots.iter().filter(|(_, b)| b.key == s.key).map(|(id, b)| {
                 let open = s.invites.iter().filter(|(_, i)| i.bot == *id && i.closed.is_none() && i.until > s.now);
                 BotRow {
-                    bot: id.clone(), provider: "telegram".into(), account: b.account.clone(), pk: b.pk.clone(),
+                    bot: id.clone(), provider: b.provider.clone(), account: b.account.clone(), pk: b.pk.clone(),
                     state: if b.ended { BotState::Ended } else if b.paused || s.resting { BotState::Paused }
                         else { BotState::On },
                     secret: Some(Private::new(hex(&*b.secret))),
@@ -601,7 +622,7 @@ impl Dao for FakeDao {
             let rows = s.customers.iter().filter(|(id, c)| c.bot == bot && id.as_str() > after && c.out <= s.gate);
             let mut rows = rows.map(|(id, c)| CustomerRow {
                 customer: id.clone(), context_id: c.context.clone(),
-                context: c.contact.as_ref().map(|c| c.context.clone()), generation: c.gen, state: c.state,
+                context: c.contact.as_ref().map(|c| c.context.clone()).or_else(|| c.listed.clone()), generation: c.gen, state: c.state,
                 held_until: c.hold.filter(|t| *t > s.now),
             });
             let page: Vec<_> = rows.by_ref().take(PAGE_MAX).collect();
@@ -635,10 +656,10 @@ impl Dao for FakeDao {
             if r.at_ms > s.now.saturating_mul(1000).saturating_add(AHEAD_MS) {
                 return Err(No::Ahead);
             }
-            let context = b.context(&r.context);
+            let (context, provider) = (b.context(&r.context), b.provider.clone());
             let c = s.customers.get_mut(&r.customer).filter(|c| c.state != C::Ended).ok_or(No::UnknownCustomer)?;
             if let Some(old) = &c.contact {
-                if old.signed_bytes(&s.rid) == r.signed_bytes(&s.rid) {
+                if old.signed_as(&provider, &s.rid) == r.signed_as(&provider, &s.rid) {
                     return Ok(ContactResult::Stored);
                 }
                 if old.at_ms >= r.at_ms {
@@ -782,7 +803,8 @@ impl State {
         let s = self;
         {
             let b = s.bots.get(&m.said.bot).filter(|b| !b.ended).ok_or(No::NotYourBot)?;
-            s.verify(&m)?;
+            // a report's bytes are the same for every provider
+            s.verify("", &m)?;
             let r = s.replies.iter().position(|r| r.id == m.said.action && r.visible(s.gate)
                 && s.customers[&r.customer].bot == m.said.bot);
             let past = r.is_some_and(|i| s.replies[i].beginnings().any(|x| x.pk == m.pk) && b.pk != m.pk);
@@ -870,7 +892,7 @@ impl State {
     fn event(&mut self, e: &Event) -> E {
         let Some(c) = self.customers.get_mut(&e.customer) else { return E::UnknownCustomer };
         let id = e.id();
-        let digest = e.digest(&self.rid).expect("checked event");
+        let digest = e.digest(&self.bots[&e.bot].provider, &self.rid).expect("checked event");
         let held = c.events.get_mut(&id);
         if held.as_ref().is_some_and(|x| x.contents.contains(&digest)) {
             return E::Duplicate;

@@ -217,6 +217,7 @@ impl Bridge {
     fn valid(&self) -> bool {
         let account = match self.row.provider.as_str() {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
+            "email" => b::is_address(&self.row.account),
             _ => false,
         };
         account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
@@ -380,7 +381,7 @@ impl Store {
                         reachable: c.state != crate::store::CustomerState::Left, name, username,
                         ..contact(&b, &row.customer, chat, at_ms)
                     };
-                    b::Signed::signed_bytes(&told, &b.rid).map_err(|_| Error::Inconsistent)?;
+                    b::Signed::signed_as(&told, &b.row.provider, &b.rid).map_err(|_| Error::Inconsistent)?;
                     p.contact = Some(told);
                 }
                 p.save(tx)?;
@@ -708,7 +709,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         return Err(bad);
     }
     let contact = |c: &Contact| -> Result<()> {
-        if c.bot != b.row.bot || c.signed_bytes(&b.rid).is_err()
+        if c.bot != b.row.bot || c.signed_as(&b.row.provider, &b.rid).is_err()
             || c.customer != b::customer_id(&c.bot, &b.context(c.context.expose())?)
         {
             return Err(Error::Inconsistent);
@@ -750,7 +751,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
     each(tx, s, Table::Events, |e: Event, key| {
         let id = e.id();
         if key != s.record_key(Table::Events, id.as_bytes()) || e.bot != b.row.bot
-            || e.signed_bytes(&b.rid).is_err() || waiting.remove(&id) != Some((e.customer, e.gen, text_len(&e.text)))
+            || e.signed_as(&b.row.provider, &b.rid).is_err() || waiting.remove(&id) != Some((e.customer, e.gen, text_len(&e.text)))
             // an event names a file only once the DAO has it
             || e.files.len() != usize::from(files.get(&id).copied().unwrap_or(false))
         {
@@ -766,7 +767,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         let hash = b::code_hash(&decode(r.code.expose()).ok_or(Error::Inconsistent)?);
         if Some(&r.op) != intake::operation(&b, &r, &cid, &hash, &p.step).as_ref() { return Err(Error::Inconsistent); }
         if key != s.record_key(Table::Pending, p.contact.customer.as_bytes()) || r.bot != b.row.bot
-            || r.context != p.contact.context || r.signed_bytes(&b.rid).is_err() || p.messages.len() > 10
+            || r.context != p.contact.context || r.signed_as(&b.row.provider, &b.rid).is_err() || p.messages.len() > 10
             || p.messages.iter().map(|m| text_len(&m.text)).sum::<usize>() > 65536
         {
             return Err(Error::Inconsistent);

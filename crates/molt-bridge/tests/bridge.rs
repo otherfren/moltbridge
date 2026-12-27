@@ -36,7 +36,7 @@ fn check(record: impl Signed + Serialize, vector: &Value, rid: &str, key: &Machi
     assert_eq!(record.sign_as(provider, rid, key).expect("sign"), vector["sig"]);
     assert!(record.sign_as(provider, "bad", key).is_err());
     // a record of another messenger's spelling is not Telegram's
-    assert_eq!(record.sign(rid, key).is_ok(), provider == "telegram" || vector["kind"] == "report");
+    assert_eq!(record.sign_as("telegram", rid, key).is_ok(), provider == "telegram" || vector["kind"] == "report");
 }
 
 #[test]
@@ -67,11 +67,7 @@ fn bridge_vectors_v1() {
             "event" => {
                 let event: Event = serde_json::from_value(r).expect("event");
                 assert_eq!(event.id(), row["event_id"]);
-                // the digest is that of the signed bytes, which `check` compares
-                assert_eq!(row["event_digest"], row["sha256"]);
-                if provider(&row["record"]) == "telegram" {
-                    assert_eq!(event.digest(rid).expect("digest"), row["event_digest"]);
-                }
+                assert_eq!(event.digest(provider(&row["record"]), rid).expect("digest"), row["event_digest"]);
                 check(event, row, rid, &key);
             }
             _ => panic!("unknown vector kind"),
@@ -178,13 +174,13 @@ fn the_longest_ids_and_names_of_the_contract_are_signed() {
     let rows = &v["signed"];
     let mut contact = rows[2]["record"].clone();
     contact["username"] = json!("a".repeat(320));
-    serde_json::from_value::<Contact>(contact).expect("contact").sign(rid, &key).expect("username");
+    serde_json::from_value::<Contact>(contact).expect("contact").sign_as("telegram", rid, &key).expect("username");
     let mut event = rows[6]["record"].clone();
     event["reply_to"] = json!({"to":"message", "reference":"x".repeat(256)});
-    serde_json::from_value::<Event>(event).expect("event").sign(rid, &key).expect("reference");
+    serde_json::from_value::<Event>(event).expect("event").sign_as("telegram", rid, &key).expect("reference");
     let mut report = rows[13]["record"].clone();
     report["step"] = json!({"step":"accepted", "part":1, "reference":"x".repeat(256)});
-    serde_json::from_value::<Report>(report).expect("report").sign(rid, &key).expect("reference");
+    serde_json::from_value::<Report>(report).expect("report").sign_as("telegram", rid, &key).expect("reference");
 }
 
 #[test]
@@ -195,6 +191,6 @@ fn every_omitted_word_can_stand_alone() {
     for word in v["omitted_words"].as_array().expect("omitted words").iter().filter(|w| *w != "deleted") {
         r["omitted"] = word.clone();
         let event: Event = serde_json::from_value(r.clone()).expect("event");
-        event.signed_bytes(string(&v["republic_id"])).expect("omitted content");
+        event.signed_as("telegram", string(&v["republic_id"])).expect("omitted content");
     }
 }

@@ -16,7 +16,7 @@ fn key(n: u8) -> MachineKey {
 
 fn signed<T: Signed>(said: T, n: u8) -> ByMachine<T> {
     let key = key(n);
-    let sig = said.sign(&"a".repeat(64), &key).expect("sign fixture");
+    let sig = said.sign_as("telegram", &"a".repeat(64), &key).expect("sign fixture");
     ByMachine { said, sig, pk: key.public() }
 }
 

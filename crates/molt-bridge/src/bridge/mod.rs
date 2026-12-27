@@ -18,7 +18,7 @@ pub use http::{Api, PROTOCOL};
 pub(crate) use http::is_hex;
 pub use ids::{code_hash, context_commitment, context_id, customer_id, event_id, whole_part};
 pub use inbound::{Carried, Inbound, InboundOp, Incoming, Mark, ReplyTo};
-pub use records::{Contact, Event, File, Redemption, Report, Step, Target, KINDS, OTHER_KINDS, WHYS};
+pub use records::{is_address, Contact, Event, File, Redemption, Report, Step, Target, KINDS, OTHER_KINDS, WHYS};
 
 pub struct MachineKey(SigningKey);
 
@@ -46,14 +46,6 @@ impl MachineKey {
 pub trait Signed {
     /// By the rules `provider` has for its ids.
     fn signed_as(&self, provider: &str, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str>;
-
-    fn signed_bytes(&self, rid: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        self.signed_as("telegram", rid)
-    }
-
-    fn sign(&self, rid: &str, key: &MachineKey) -> Result<String, &'static str> {
-        self.sign_as("telegram", rid, key)
-    }
 
     fn sign_as(&self, provider: &str, rid: &str, key: &MachineKey) -> Result<String, &'static str> {
         let bytes = self.signed_as(provider, rid)?;

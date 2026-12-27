@@ -122,6 +122,8 @@ pub struct Rounds<'a, D, M> {
     messenger: &'a M,
     store: &'a Store,
     key: MachineKey,
+    /// The messenger's word in the bot's row, which never changes.
+    provider: String,
     /// The customer served last, so the next batch of events begins behind them.
     after: String,
     /// One event a call, after the DAO refused a batch.
@@ -180,9 +182,10 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
     pub fn new(dao: &'a D, messenger: &'a M, store: &'a Store) -> Result<Self, Halt> {
         let key = store.machine_key()?.ok_or(Halt::NoKey)?;
         // a bridge that starts again counts by what the DAO said last
-        let told = store.bridge()?.budgets.map(|(polls_per_min, checks_per_min)| Budgets { polls_per_min, checks_per_min });
+        let here = store.bridge()?;
+        let told = here.budgets.map(|(polls_per_min, checks_per_min)| Budgets { polls_per_min, checks_per_min });
         Ok(Rounds {
-            dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
+            dao, messenger, store, key, provider: here.row.provider.clone(), after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, replaced: false, brought: String::new(), odd: HashMap::new(), wanted: false, replied: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
@@ -353,7 +356,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
     }
 
     fn signed<T: Signed>(&self, rid: &str, said: T) -> Result<ByMachine<T>, Halt> {
-        let sig = said.sign(rid, &self.key).map_err(|why| Halt::Store(store::Error::Illegal(why)))?;
+        let sig = said.sign_as(&self.provider, rid, &self.key).map_err(|why| Halt::Store(store::Error::Illegal(why)))?;
         Ok(ByMachine { sig, pk: self.key.public(), said })
     }
 }

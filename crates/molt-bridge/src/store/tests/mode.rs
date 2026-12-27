@@ -320,7 +320,7 @@ async fn events_use_messenger_fields_and_the_known_generation() {
     assert!(e.provider_event == "e:4:10:8" && e.at == 10 && e.omitted.as_deref() == Some("photo"));
     assert!(e.edits == Some(b::event_id(BOT, &e.context_id, 1, "m:4")));
     assert!(matches!(&e.reply_to, Some(b::Target::Message { reference }) if reference == "2"));
-    e.signed_bytes(RID).expect("signed");
+    e.signed_as("telegram", RID).expect("signed");
     counted(&s);
 }
 
@@ -542,7 +542,7 @@ async fn delivery_waits_for_begun_and_each_prior_result() {
     assert!(matches!(r.step, Step::Uncertain { part: 1, .. }));
     drop(s);
     let s = p.open();
-    assert!(due(&s).reports[0].signed_bytes(RID) == r.signed_bytes(RID));
+    assert!(due(&s).reports[0].signed_as("telegram", RID) == r.signed_as("telegram", RID));
     assert!(matches!(s.send_part(&v, 1, 5), Err(Error::Illegal(_))));
     ack(&s);
     s.resolve_delivery(RID, accepted(1), 6).expect("operator");
@@ -678,7 +678,7 @@ async fn random_orders_match_a_queue_model() {
 
 fn signed<T: Signed>(s: &Store, said: T) -> b::ByMachine<T> {
     let key = s.machine_key().expect("read").expect("identity");
-    b::ByMachine { sig: said.sign(RID, &key).expect("sign"), pk: key.public(), said }
+    b::ByMachine { sig: said.sign_as("telegram", RID, &key).expect("sign"), pk: key.public(), said }
 }
 
 #[tokio::test]
@@ -1100,7 +1100,7 @@ async fn a_begun_refused_for_good_or_out_of_turn_ends_the_row_and_others_wait() 
         let r = due(&s).reports.remove(0);
         for stop in [Held { until: 30 }, Paused, Waits, Unknown, Earlier] {
             s.report_refused(&r, &No::Stopped { stop }, 3).expect("wait");
-            assert!(due(&s).reports[0].signed_bytes(RID) == r.signed_bytes(RID));
+            assert!(due(&s).reports[0].signed_as("telegram", RID) == r.signed_as("telegram", RID));
         }
         s.report_refused(&r, &permanent, 4).expect("end");
         drop(s);
@@ -1245,7 +1245,7 @@ async fn behind_replays_only_reports() {
         let (s, a, _, id) = reply(&p, if count == 1 { 1 } else { 8193 }).await;
         let mut other = a.node();
         let stale = a.action(&id).await.expect("waiting");
-        let mut bytes = vec![head(&s).signed_bytes(RID).expect("begun")];
+        let mut bytes = vec![head(&s).signed_as("telegram", RID).expect("begun")];
         tell(&s, &a).await;
         if count == 3 {
             other = a.node();
@@ -1256,13 +1256,13 @@ async fn behind_replays_only_reports() {
             s.send_part(&v, part, 1210).expect("send once");
             if part == 1 {
                 s.part_result(&id, Step::Uncertain { part, reason: Private::new("lost") }, 1220).expect("doubt");
-                bytes.push(head(&s).signed_bytes(RID).expect("doubt"));
+                bytes.push(head(&s).signed_as("telegram", RID).expect("doubt"));
                 tell(&s, &a).await;
                 s.resolve_delivery(&id, accepted(part), 1230).expect("resolve");
             } else {
                 s.part_result(&id, accepted(part), 1240).expect("part");
             }
-            bytes.push(head(&s).signed_bytes(RID).expect("result"));
+            bytes.push(head(&s).signed_as("telegram", RID).expect("result"));
             if part+1 < count {
                 tell(&s, &a).await;
             } else if count == 3 {
@@ -1275,7 +1275,7 @@ async fn behind_replays_only_reports() {
         assert_eq!(other.report(signed(&s, head(&s))).await, Err(b::Error::Refused(no.clone())));
         assert!(!s.report_refused(&head(&s), &no, 1260).expect("rewind"));
         for original in bytes {
-            assert!(head(&s).signed_bytes(RID).expect("repeat") == original);
+            assert!(head(&s).signed_as("telegram", RID).expect("repeat") == original);
             tell(&s, &other).await;
         }
         assert!(s.delivery_results(&stale, 0).is_err());
@@ -1391,7 +1391,7 @@ async fn refusal_table() {
             PartBefore { .. } | NotFound | NoBridge | NotSynced | Busy | Machine | NotYourBot | OpReused | WrongGen { .. }
             | Ahead | UnknownCustomer | InvalidKey | Forbidden | RateLimited | TooLarge | BadRequest | Other { .. }
             | Stopped { stop: Waits | Held { .. } | Paused | Earlier | Uncertain | Contradicts | Unknown | Seats { .. } } => {
-                assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+                assert!(head(&s).signed_as("telegram", RID) == r.signed_as("telegram", RID));
             }
         }
         s.check_records().expect("valid");
@@ -1476,7 +1476,7 @@ async fn takeover_cannot_replay_an_absent_report() {
     let r = head(&s);
     for no in [No::NotBegun, No::PartBefore { part: 0 }] {
         assert!(!s.report_refused(&r, &no, 3).expect("nothing earlier"));
-        assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+        assert!(head(&s).signed_as("telegram", RID) == r.signed_as("telegram", RID));
     }
     s.report_refused(&r, &No::PartBefore { part: 0 }, 3603).expect("stop");
     assert_eq!(due(&s).stopped, [(RID.into(), "part_before".into())]);
@@ -1540,7 +1540,7 @@ async fn initial_begun_keeps_other_refusals() {
     for no in [No::NotBegun, No::PartBefore { part: 0 }] {
         for now in [1, 3602] {
             assert!(!s.report_refused(&r, &no, now).expect("wait"));
-            assert!(head(&s).signed_bytes(RID) == r.signed_bytes(RID));
+            assert!(head(&s).signed_as("telegram", RID) == r.signed_as("telegram", RID));
         }
     }
 }
