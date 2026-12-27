@@ -23,6 +23,14 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
     Arc::new(p)
 }
 
+/// X25519, then P-256: some mail servers know only the second.
+pub(super) fn mail_provider() -> Arc<CryptoProvider> {
+    let mut p = rustls_rustcrypto::provider();
+    p.kx_groups.retain(|g| matches!(g.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
+    p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519);
+    Arc::new(p)
+}
+
 pub(super) fn server_name(host: &Host) -> Result<ServerName<'static>, Kind> {
     match host {
         Host::Ip(ip) => Ok(ServerName::IpAddress((*ip).into())),
@@ -30,13 +38,29 @@ pub(super) fn server_name(host: &Host) -> Result<ServerName<'static>, Kind> {
     }
 }
 
+fn authorities() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
 impl Tls {
     pub(super) fn public() -> Result<Tls, Kind> {
-        Tls::trusting(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())
+        Tls::trusting(authorities())
     }
 
     pub(super) fn trusting(roots: RootCertStore) -> Result<Tls, Kind> {
-        let mut config = ClientConfig::builder_with_provider(provider())
+        Tls::with(provider(), roots)
+    }
+
+    pub(super) fn mail() -> Result<Tls, Kind> {
+        Tls::mail_trusting(authorities())
+    }
+
+    pub(super) fn mail_trusting(roots: RootCertStore) -> Result<Tls, Kind> {
+        Tls::with(mail_provider(), roots)
+    }
+
+    fn with(provider: Arc<CryptoProvider>, roots: RootCertStore) -> Result<Tls, Kind> {
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| Kind::TlsSetup)?
             .with_root_certificates(roots)

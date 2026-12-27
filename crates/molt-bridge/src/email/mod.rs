@@ -1,9 +1,10 @@
-//! Mail that only goes out: a signed message as bytes, and the keys behind the signature.
-//! No clock, no randomness and no network here: the caller hands them in.
+//! Mail that only goes out: a signed message as bytes, the keys behind the signature, and the way to the
+//! server. But for `smtp` there is no clock, no randomness and no network here: the caller hands them in.
 
 mod build;
 mod key;
 mod sign;
+mod smtp;
 
 #[cfg(test)]
 mod gpg;
@@ -11,6 +12,7 @@ mod gpg;
 pub use build::{build, subject, whole_part, Attachment, Letter};
 pub use key::{accept, certify, end, main, request, revocation, revoke, Cert, MainKey, Request, Subkey};
 pub use sign::Signer;
+pub use smtp::{Answer, Fault, Limits, Mailer, Post, Sent, Step, Why};
 
 /// Names what is wrong, never the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

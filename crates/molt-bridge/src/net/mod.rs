@@ -1,14 +1,17 @@
-//! One HTTPS or loopback HTTP exchange that reports whether it may have been sent.
+//! One HTTPS or loopback HTTP exchange that reports whether it may have been sent, and the encrypted
+//! connection to a mail server.
 
 mod dial;
 mod http;
+mod stream;
 mod tls;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use self::dial::Dialer;
 pub use self::http::{Client, Limits, Outcome, Reply, Request};
+pub use self::stream::Secure;
 
 /// What failed. No variant carries text from the request, the peer or a library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

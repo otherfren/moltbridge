@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use p256::ecdsa::signature::Signer;
 use p256::pkcs8::EncodePrivateKey;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyIdMethod, PublicKeyData, SigningKey};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -18,8 +19,8 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use super::http::{converse, Marked};
-use super::tls::{provider, Tls};
-use super::{Client, Dialer, Error, Kind, Limits, Outcome, Reply, Request};
+use super::tls::{mail_provider, provider, Tls};
+use super::{Client, Dialer, Error, Kind, Limits, Outcome, Reply, Request, Secure};
 use crate::store::{Private, TelegramId};
 use crate::telegram::Api;
 use crate::testing::telegram::{self, FakeTelegram, Person};
@@ -658,13 +659,13 @@ fn params(names: &[&str]) -> CertificateParams {
     p
 }
 
-struct Authority {
+pub(crate) struct Authority {
     root: CertificateDer<'static>,
     issuer: Issuer<'static, TestKey>,
 }
 
 impl Authority {
-    fn new() -> Authority {
+    pub(crate) fn new() -> Authority {
         let (mut p, key) = (params(&[]), TestKey::new());
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let root = p.self_signed(&key).expect("root").der().clone();
@@ -673,19 +674,31 @@ impl Authority {
 
     /// A server certificate valid until `year`, and a client side that trusts this root.
     fn issue(&self, names: &[&str], year: i32) -> (Arc<ServerConfig>, Tls) {
+        (self.server(names, year), Tls::trusting(self.roots()).expect("tls"))
+    }
+
+    pub(crate) fn roots(&self) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.root.clone()).expect("root");
+        roots
+    }
+
+    pub(crate) fn server(&self, names: &[&str], year: i32) -> Arc<ServerConfig> {
+        self.server_with(provider(), names, year)
+    }
+
+    fn server_with(&self, provider: Arc<CryptoProvider>, names: &[&str], year: i32) -> Arc<ServerConfig> {
         let (mut p, key) = (params(names), TestKey::new());
         p.not_after = rcgen::date_time_ymd(year, 1, 1);
         let cert = p.signed_by(&key, &self.issuer).expect("cert").der().clone();
         let pkcs8 = key.secret.to_pkcs8_der().expect("pkcs8");
-        let config = ServerConfig::builder_with_provider(provider())
+        let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("version")
             .with_no_client_auth()
             .with_single_cert(vec![cert], PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()).into())
             .expect("server config");
-        let mut roots = RootCertStore::empty();
-        roots.add(self.root.clone()).expect("root");
-        (Arc::new(config), Tls::trusting(roots).expect("tls"))
+        Arc::new(config)
     }
 }
 
@@ -778,6 +791,85 @@ async fn closed_after_a_request_over_tls_is_maybe_sent() {
         assert_eq!(maybe_sent(client.exchange(&request(), limits()).await), Kind::Lost);
         served.await.expect("server").expect("request read");
     }
+}
+
+// --- mail ---
+
+#[test]
+fn the_mail_profile_offers_x25519_then_p256() {
+    let groups: Vec<_> = mail_provider().kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(groups, [rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1]);
+}
+
+#[tokio::test]
+async fn mail_reaches_a_server_with_either_group_and_http_does_not() {
+    let ours = Authority::new();
+    for group in [rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1] {
+        let mut only = CryptoProvider::clone(&mail_provider());
+        only.kx_groups.retain(|g| g.name() == group);
+        let cert = ours.server_with(Arc::new(only), &["127.0.0.1"], 2100);
+
+        let (addr, served) = tls_server(cert.clone(), None).await;
+        let mail = Secure::trusting(&addr.to_string(), Dialer::direct(), ours.roots()).expect("mail");
+        let mut s = mail.connect(limits().connect).await.expect("handshake");
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.expect("write");
+        s.flush().await.expect("flush");
+        served.await.expect("server").expect("read");
+
+        let (addr, _served) = tls_server(cert, Some(OK)).await;
+        let tls = Tls::trusting(ours.roots()).expect("tls");
+        let out = Client::with_tls(&format!("https://{addr}"), Dialer::direct(), tls).expect("client").exchange(&request(), limits()).await;
+        if group == rustls::NamedGroup::X25519 {
+            assert_eq!(replied(out).status, 200);
+        } else {
+            assert_eq!(not_sent(out), Kind::Handshake);
+        }
+    }
+}
+
+#[test]
+fn a_mail_server_is_a_host_and_a_port() {
+    let at = |at: &str| Secure::mail(at, Dialer::direct()).map(|s| format!("{s:?}"));
+    for (given, read) in [
+        ("mail.example.org:465", "mail.example.org:465"),
+        ("Mail.Example.ORG:993", "mail.example.org:993"),
+        ("192.0.2.1:465", "192.0.2.1:465"),
+        ("[2001:db8::1]:465", "2001:db8::1:465"),
+    ] {
+        assert_eq!(at(given), Ok(format!("Secure({read})")));
+    }
+    for bad in ["", "mail.example.org", ":465", "mail.example.org:", "mail.example.org:0", "mail.example.org:65536", "mail.example.org:+465",
+        "smtp://mail.example.org:465", "user@mail.example.org:465", "mail.example.org:465/", "mail example.org:465", "mail.example.org :465",
+        "2001:db8::1:465", "[mail.example.org]:465", "[192.0.2.1]:465", "a\\b.example.org:465", "mail.example.org\r\n:465"] {
+        assert_eq!(at(bad), Err(Kind::Origin), "{bad:?}");
+    }
+    for onion in ["example.onion:465", "example.ONION:465", "example.onion.:465"] {
+        assert_eq!(at(onion), Err(Kind::OnionWithoutTor), "{onion}");
+    }
+}
+
+#[tokio::test]
+async fn mail_goes_through_tor_by_name_or_not_at_all() {
+    let ours = Authority::new();
+    let (addr, served) = tls_server(ours.server(&["mail.invalid"], 2100), None).await;
+    let (proxy, asked) = socks(0, addr).await;
+    let mail = Secure::trusting("mail.invalid:465", Dialer::tor(proxy).expect("tor"), ours.roots()).expect("mail");
+    let mut s = mail.connect(limits().connect).await.expect("handshake");
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.expect("write");
+    s.flush().await.expect("flush");
+    served.await.expect("server").expect("read");
+    drop(s);
+    let asked = asked.await.expect("proxy");
+    assert_eq!((asked.kind, asked.target.as_slice(), asked.port), (3, b"mail.invalid".as_slice(), 465));
+
+    let (trap, direct) = listen().await;
+    let (_held, down) = closed_port();
+    let (refusing, _asked) = socks(5, direct).await;
+    for (proxy, kind) in [(down, Kind::ProxyDown), (refusing, Kind::ProxyRefused)] {
+        let mail = Secure::trusting(&direct.to_string(), Dialer::tor(proxy).expect("tor"), ours.roots()).expect("mail");
+        assert_eq!(mail.connect(limits().connect).await.err(), Some(kind));
+    }
+    untouched(trap).await;
 }
 
 // --- secrets ---

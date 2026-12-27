@@ -7,7 +7,9 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use molt_bridge::net::{Client, Dialer, Kind, Limits, Outcome, Request};
+use molt_bridge::email::{Mailer, Post, Sent, Why};
+use molt_bridge::net::{Client, Dialer, Kind, Limits, Outcome, Request, Secure};
+use molt_bridge::store::Private;
 
 static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -22,6 +24,18 @@ async fn failure(dialer: Dialer) -> Kind {
     let ten = Duration::from_secs(10);
     match client.exchange(&Request::get("/"), Limits { connect: ten, total: ten, reply: 10 }).await {
         Outcome::NotSent(e) => e.kind,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn mail_failure(dialer: Dialer) -> Kind {
+    let server = Secure::mail("mail.invalid:465", dialer).expect("server");
+    let post = Post::new("noreply@example.org", "ada@example.net", b"x").expect("post");
+    match Mailer::new(server, Private::new("a"), Private::new("b")).send(&post, std::future::pending()).await {
+        Sent::NotSent(f) => match f.why {
+            Why::Net(kind) => kind,
+            other => panic!("{other:?}"),
+        },
         other => panic!("{other:?}"),
     }
 }
@@ -44,9 +58,13 @@ async fn the_tor_route_never_calls_the_resolver() {
     assert!(asked.windows(16).any(|w| w == b"telegram.invalid"), "{asked:?}");
     // the listener is gone: the proxy is down now
     assert_eq!(failure(Dialer::tor(addr).expect("tor")).await, Kind::ProxyDown);
+    assert_eq!(mail_failure(Dialer::tor(addr).expect("tor")).await, Kind::ProxyDown);
     assert_eq!(LOOKUPS.load(Ordering::SeqCst), 0);
 
     // the counter does see a lookup
     assert_eq!(failure(Dialer::direct()).await, Kind::Connect);
-    assert!(LOOKUPS.load(Ordering::SeqCst) > 0);
+    let http = LOOKUPS.load(Ordering::SeqCst);
+    assert!(http > 0);
+    assert_eq!(mail_failure(Dialer::direct()).await, Kind::Connect);
+    assert!(LOOKUPS.load(Ordering::SeqCst) > http);
 }
