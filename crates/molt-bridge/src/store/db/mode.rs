@@ -159,6 +159,9 @@ struct Moved {
     messages: Vec<Incoming>,
     /// Whether they can be reached there, and since when, in milliseconds.
     reachable: Option<(bool, u64)>,
+    /// The messenger was asked and did not say.
+    #[serde(default)]
+    asked: bool,
 }
 
 /// Such chats of one customer, and how long one waits in seconds.
@@ -370,6 +373,10 @@ fn enter(tx: &Tx, b: &Bridge) -> Result<()> {
 }
 
 impl Moved {
+    fn is(&self, u: &Unchecked) -> bool {
+        self.op == u.op && self.place == u.place
+    }
+
     fn lapsed(&self, now: u64) -> bool {
         self.since.saturating_add(MOVED_TIME) <= now
     }
@@ -600,9 +607,7 @@ impl Store {
             self.change_bridge(|tx, b| {
                 for id in &late {
                     let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { continue };
-                    let (gone, open): (Vec<_>, Vec<_>) = std::mem::take(&mut p.moved).into_iter().partition(|m| m.lapsed(now));
-                    p.dropped += gone.iter().map(|m| m.messages.len() as u64).sum::<u64>();
-                    p.moved = open;
+                    p.drop_late(now);
                     p.save(tx)?;
                 }
                 for id in &over {

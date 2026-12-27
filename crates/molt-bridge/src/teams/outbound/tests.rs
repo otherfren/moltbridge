@@ -65,7 +65,7 @@ impl Desk {
         assert_eq!(guests.len(), 1, "the code fitted");
         for who in guests {
             let colleague = Some((Private::new("Ada Example"), Private::new("ada@example.org")));
-            assert!(desk.store().checked(who.context.expose(), &who.op, colleague, desk.now.get()).expect("checked"));
+            assert!(desk.store().checked(&who, colleague, desk.now.get()).expect("checked"));
         }
         desk.rounds(&connector, 2, 60).await;
         assert_eq!(desk.dao.pending(BOT).len(), 1, "the DAO heard of it");
@@ -356,7 +356,7 @@ async fn a_reply_waits_while_the_chat_is_checked_and_leaves_or_is_refused_after(
         assert_eq!((d.state(&id).await, d.waits(), d.posted().len()), (D::Waiting, None, 0));
         let open = d.store().unchecked(d.now.get()).expect("open").remove(0);
         let who = theirs.then(|| (Private::new("Bert Example"), Private::new("bert@example.org")));
-        assert!(d.store().checked(&context, &open.op, who, d.now.get()).expect("checked"));
+        assert!(d.store().checked(&open, who, d.now.get()).expect("checked"));
         d.rounds(&connector, 4, 60).await;
         let refused = [Some(NO_CHAT.to_owned())];
         assert_eq!((d.state(&id).await, d.posted().len(), d.reasons(&id).await == refused), (D::Done, usize::from(theirs), !theirs));

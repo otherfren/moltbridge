@@ -40,8 +40,10 @@ const RATE: (f64, f64) = (50.0, 100.0);
 const ASK_TIME: Duration = Duration::from_secs(15);
 /// Between two rounds of asking about people Microsoft gave no answer on.
 const AGAIN: Duration = Duration::from_secs(60);
-/// Before somebody refused is asked about again.
+/// Before a chat that is not theirs is asked about again.
 const REFUSED: Duration = Duration::from_secs(300);
+/// Questions about one person in that time: whoever holds a genuine token can name ever new chats.
+const QUESTIONS: usize = 3;
 const SAID: Duration = Duration::from_secs(60);
 
 /// Loopback only, or a socket file whose rights and folder keep others out.
@@ -236,38 +238,58 @@ impl Intake {
     /// Asks Microsoft about everybody who sent a fitting code, until it says who they are or the invitation ends.
     async fn ask(&self, stop: &mut watch::Receiver<bool>) -> Result<(), store::Error> {
         let mut rests: HashMap<String, Instant> = HashMap::new();
+        // when each question about a person stops counting
+        let mut asked: HashMap<String, Vec<Instant>> = HashMap::new();
+        let mut pause: Option<Instant> = None;
         loop {
-            rests.retain(|_, until| *until > Instant::now());
+            let begun = Instant::now();
+            rests.retain(|_, until| *until > begun);
+            asked.retain(|_, all| { all.retain(|until| *until > begun); !all.is_empty() });
+            pause = pause.filter(|until| *until > begun);
             for u in self.store.unchecked(now())? {
                 let chat = format!("{} {}", u.context.expose(), u.place.conversation.expose());
-                if rests.contains_key(&chat) { continue; }
+                if pause.is_some() || rests.contains_key(&chat) { continue; }
+                let questions = asked.entry(u.context.expose().to_owned()).or_default();
+                if questions.len() >= QUESTIONS { continue; }
+                questions.push(Instant::now() + REFUSED);
                 let Some(reply) = unless(stop, timeout(ASK_TIME, self.api.members(&u.place))).await else { return Ok(()) };
                 let reply = reply.unwrap_or(Err(Fault::Net));
                 let person = u.context.expose().rsplit_once('/').map_or("", |(_, id)| id);
                 let who = match reply.map(|body| member(&body, person, &self.own)) {
                     // for a customer's chat the same as a list without them
-                    Err(Fault::Status(403 | 404, _)) if u.known => Ok(Some(Member::Stranger)),
+                    Err(Fault::Status(400 | 403 | 404, _)) if u.known => Ok(Some(Member::Stranger)),
                     who => who,
                 };
                 let fault = match who {
                     Ok(Some(Member::Own { name, username })) => {
-                        self.store.checked(u.context.expose(), &u.op, Some((name, username)), now())?;
+                        self.store.checked(&u, Some((name, username)), now())?;
                         continue;
                     }
                     Ok(Some(Member::Stranger)) => {
-                        rests.insert(chat, Instant::now() + REFUSED);
-                        if self.store.checked(u.context.expose(), &u.op, None, now())? { self.count(2); }
+                        // else they moved to another chat meanwhile, which is asked about on its own
+                        if self.store.checked(&u, None, now())? {
+                            rests.insert(chat, Instant::now() + REFUSED);
+                            self.count(2);
+                        }
                         continue;
                     }
                     Ok(None) => Fault::Net,
                     Err(fault) => fault,
                 };
-                let told = if let Fault::Status(_, Some(wait)) = fault { wait } else { Duration::ZERO };
-                rests.insert(chat, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
+                if let Fault::Status(429, wait) = fault {
+                    // it was no answer about this person
+                    questions.pop();
+                    pause = Some(Instant::now() + wait.unwrap_or(AGAIN).clamp(Duration::from_secs(1), 60 * AGAIN));
+                } else {
+                    let told = if let Fault::Status(_, Some(wait)) = fault { wait } else { Duration::ZERO };
+                    rests.insert(chat, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
+                    self.store.no_answer(&u)?;
+                }
                 (self.report)(Event::Unasked(fault));
             }
             // a code that came before its invitation wakes nobody when the list brings that
-            let next = rests.values().min().map_or(AGAIN, |until| until.saturating_duration_since(Instant::now()).min(AGAIN));
+            let next = rests.values().chain(asked.values().flatten()).chain(&pause).min();
+            let next = next.map_or(AGAIN, |until| until.saturating_duration_since(Instant::now()).min(AGAIN));
             let wait = async { tokio::select! { () = tokio::time::sleep(next) => {}, () = self.came.notified() => {} } };
             if unless(stop, wait).await.is_none() { return Ok(()); }
         }

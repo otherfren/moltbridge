@@ -74,7 +74,7 @@ Anything else: 200, no trace, no answer.
 
 **The rule.** After a fitting code, and before anything goes to the DAO, the bridge reads the member details:
 
-- sign-in name present, without `#EXT#` in any case, object id equal: accepted.
+- exactly one member besides the bot, sign-in name present, without `#EXT#` in any case, object id equal: accepted.
 - `#EXT#`: refused. No answer to the person, nothing to the DAO, the code is **not** used up. The operator sees one counted
   line without a name.
 - no sign-in name, or details that do not fit: **refused in the same way**. What cannot be recognised does not come in.
@@ -171,7 +171,7 @@ operator's own; a third party's tunnel is advised against. A customer's chat is 
 | 503 | no room, over the rate, no key list, or the DAO's list of customers not read in this run, looked at again right before the store: a customer would look like a stranger |
 | Per customer | the present limits: 100 messages or 1 MiB waiting. Above that a message is dropped and counted, as for Telegram |
 | Strangers | no answer, no outgoing call, no trace, with one exception: 64 hex characters may be a code whose invitation is not listed yet. They are kept, sealed, with name and object id until the bot's next row comes, one a person and 256 in all. A code has 256 bits, so guessing needs no extra brake |
-| Refused guests | not asked about again for 5 minutes |
+| Questions to Microsoft | a chat that was refused rests 5 minutes, one without an answer at least a minute. At most 3 questions a person in 5 minutes. After a 429 nobody is asked about for as long as Microsoft says, at most an hour, else a minute |
 
 Measured with worthless tokens under a known key id beside genuine calls, on loopback: at 500 a second the slowest genuine call took 16 ms, at
 9,400 a second 53 ms, and none was refused. So refused calls have no limit of their own.
@@ -223,18 +223,20 @@ else from a stranger, the installation too, leaves nothing. The used code stays 
 | `message` | `m:<id>`, time from `timestamp` |
 | `messageUpdate` (`editMessage`, `undeleteMessage`) | `e:<id>:<timestamp in ms>`, edits `m:<id>` |
 | `messageDelete` (`softDeleteMessage`) | an edit without text, word `deleted`. The first text stays with the DAO |
-| `installationUpdate` `remove` / `add` | Left / Returned, for known customers only |
+| `installationUpdate` `remove` / `add` | Left / Returned, for known customers only. A message newer than `remove` counts as Returned too, as `add` can be lost |
 | reactions, typing, `invoke`, anything else | 200, nothing kept |
 
-Step id is the SHA-256 of the person's object id and the event id: two people can write in the same millisecond, and it names nobody.
+Step id is the SHA-256 of the person's object id, the event id and the conversation: two people can write in the same millisecond, no two
+conversations share a step, and it names nobody. A time ahead of the bridge's clock counts as now where a contact changes.
 The last 200 are remembered; a call repeated later than that is kept once by the DAO, which knows the event id. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
 on as an edit; T1 checks against the node that it is shown. `reply_to` only if the quoted id is known; its field is read
 off a real call [open].
 
 **The chat.** Replies go only to a conversation for which Microsoft named the customer's object id. A known customer's message from
 another conversation, or the first one of a customer this bridge never checked, waits as section 3 says for a new person, "left"
-and "returned" too; the old chat stays until then. It goes, counted, if the person is not in that conversation, or after a day
-without an answer. At most 3 such conversations a customer, 10 messages each.
+and "returned" too; the old chat stays until then. It goes, and is counted, if the person is not in that conversation, or after a day
+without an answer. At most 3 such conversations a customer, 10 messages each; a further one takes the place of the oldest that Microsoft was
+asked about without an answer. An answer counts only for the conversation it was asked about; 400, 403 and 404 mean that it is not theirs.
 
 **Text.** Teams sends `text` and mostly the formatted version as `text/html` [doc]. The bridge takes the HTML turned into plain
 text; without it, `text`.

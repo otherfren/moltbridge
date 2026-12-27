@@ -280,16 +280,116 @@ async fn a_list_lost_while_a_call_is_read_lets_no_customer_look_like_a_stranger(
     assert_eq!(status(&out), 503);
 }
 
+/// Person `who` in the chat `id`, with the message number `n`.
+fn from(who: u8, n: u64, id: &str, words: &str) -> Value {
+    activity(who, n, json!({"text": words, "conversation": {"conversationType": "personal", "id": id}}))
+}
+
+/// Person 1 as a customer of the DAO's list, whose chat nobody knows yet: the context and the customer id.
+fn listed(w: &World) -> (String, String) {
+    let context = format!("{TENANT}/{}", person(1));
+    let cid = crate::bridge::context_id(&[3; 32], "teams", &format!("{TENANT}/{APP}"), &context);
+    let customer = crate::bridge::customer_id("00000000000000b4", &cid);
+    let row = crate::bridge::CustomerRow {
+        customer: customer.clone(), context_id: Some(cid), context: None, generation: 1, state: crate::bridge::CustomerState::Active, held_until: None,
+    };
+    assert_eq!(w.store.take_customers(&[row]).expect("listed"), 0);
+    (context, customer)
+}
+
+const SOON: Duration = Duration::from_millis(500);
+
 #[tokio::test]
-async fn a_refused_guest_is_not_asked_about_at_once_again() {
+async fn one_person_costs_a_few_questions_in_five_minutes_and_no_more() {
     let w = world().await;
     w.microsoft.members(&[(200, guest(1))]);
-    for n in 0..5 {
-        assert_eq!(w.genuine(&activity(1, 100 + n, text(&code()))).await, 200);
-        w.until(|w| w.intake.refused().guest == 1).await;
+    // the same chat again, then others
+    for (n, id, asked) in [(0, "a:0", 1), (1, "a:0", 1), (2, "a:2", 2), (3, "a:3", 3), (4, "a:4", 3), (5, "a:5", 3)] {
+        assert_eq!(w.genuine(&from(1, 100 + n, id, &code())).await, 200);
+        w.until(|w| w.microsoft.count("GET /amer") >= asked).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.microsoft.count("GET /amer"), asked, "{id}");
     }
-    assert_eq!(w.microsoft.count("GET /amer/v3"), 1);
+    // a customer too, and nobody else has to wait
+    listed(&w);
+    w.microsoft.members(&[(200, colleague(2))]);
+    w.genuine(&from(2, 200, "a:other", &code())).await;
+    w.until(|w| w.redemptions() == 1).await;
+    for n in 0..20 {
+        w.genuine(&from(1, 300 + n, &format!("a:x{n}"), "words")).await;
+    }
+    tokio::time::sleep(SOON).await;
+    assert_eq!(w.microsoft.count("GET /amer"), 4);
+}
+
+#[tokio::test]
+async fn a_false_chat_does_not_hold_up_the_real_one() {
+    let w = world().await;
+    w.microsoft.members(&[(200, colleague(9)), (200, colleague(1))]);
+    w.genuine(&from(1, 5, "a:false", &code())).await;
+    w.until(|w| w.intake.refused().guest == 1).await;
+    w.genuine(&from(1, 6, "a:1", &code())).await;
+    w.until(|w| w.redemptions() == 1).await;
+}
+
+#[tokio::test]
+async fn when_microsoft_wants_a_pause_nobody_is_asked_about() {
+    let w = world().await;
+    w.microsoft.members(&[(429, json!({})), (200, colleague(2))]);
+    w.microsoft.state().wait = Some(2);
+    w.genuine(&activity(1, 100, text(&code()))).await;
+    w.until(|w| w.microsoft.count("GET /amer") == 1).await;
+    let begun = Instant::now();
+    for n in 0..5 {
+        w.genuine(&activity(2, 101 + n, text(&code()))).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(w.microsoft.count("GET /amer"), 1);
+    // and goes on when the time is over
+    w.until(|w| w.redemptions() == 1).await;
+    assert!((1800..5000).contains(&begun.elapsed().as_millis()), "{:?}", begun.elapsed());
+}
+
+#[tokio::test]
+async fn chats_that_are_not_theirs_leave_room_for_the_real_one() {
+    for status in [400, 403, 404, 500] {
+        let w = world().await;
+        let (context, customer) = listed(&w);
+        w.microsoft.members(&[(status, json!({})), (status, json!({})), (200, colleague(1))]);
+        for (n, id) in [(1, "a:x1"), (2, "a:x2"), (3, "a:1")] {
+            w.genuine(&from(1, n, id, "words")).await;
+            w.until(|w| w.microsoft.count("GET /amer") == n as usize).await;
+        }
+        w.until(|w| w.store.place_of(&customer).expect("store").is_some_and(|p| p.conversation.expose() == "a:1")).await;
+        assert_eq!(w.store.chat_in_check(&context).expect("store"), status == 500, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_nobody_answered_on_makes_room_for_a_new_one() {
+    let w = world().await;
+    let (_, customer) = listed(&w);
+    w.microsoft.members(&[(500, json!({}))]);
+    for n in 1..4 {
+        w.genuine(&from(1, n, &format!("a:x{n}"), "words")).await;
+        w.until(|w| w.said.lock().expect("lock").iter().filter(|e| matches!(e, Event::Unasked(_))).count() == n as usize).await;
+    }
+    w.genuine(&from(1, 4, "a:1", "words")).await;
+    let open: Vec<_> = w.store.unchecked(0).expect("open").iter().map(|u| u.place.conversation.expose().to_owned()).collect();
+    assert_eq!(open, ["a:x2", "a:x3", "a:1"]);
+    assert_eq!((w.store.due(21, "").expect("due").dropped, w.store.place_of(&customer).expect("store").is_none()), (1, true));
+}
+
+#[tokio::test]
+async fn a_chat_of_several_is_nobodys_own() {
+    let w = world().await;
+    let (context, customer) = listed(&w);
+    let mut both = colleague(9);
+    both.as_array_mut().expect("list").extend(colleague(1).as_array().expect("list").clone());
+    w.microsoft.members(&[(200, both)]);
+    w.genuine(&from(1, 1, "19:group@thread.v2", "words")).await;
+    w.until(|w| !w.store.chat_in_check(&context).expect("store")).await;
+    assert!(w.store.place_of(&customer).expect("store").is_none());
 }
 
 #[tokio::test]
@@ -309,6 +409,18 @@ async fn a_customers_other_chat_is_asked_about() {
     }
     let due = w.store.due(21, "").expect("due");
     assert_eq!((due.dropped, due.events.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_answer_about_the_first_chat_does_not_hold_up_the_second() {
+    let w = world().await;
+    w.microsoft.members(&[(200, json!([])), (200, colleague(1))]);
+    w.microsoft.state().slow = ("a%3A1/members", Duration::from_secs(1));
+    w.genuine(&activity(1, 100, text(&code()))).await;
+    w.until(|w| w.microsoft.count("GET /amer") == 1).await;
+    let from = json!({"text": code(), "conversation": {"conversationType": "personal", "id": "a:new"}});
+    assert_eq!(w.genuine(&activity(1, 101, from)).await, 200);
+    w.until(|w| w.redemptions() == 1).await;
 }
 
 #[tokio::test]

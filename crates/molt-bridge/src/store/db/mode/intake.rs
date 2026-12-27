@@ -58,18 +58,18 @@ impl Store {
                             p.row.context_id = Some(b.context(first.context.expose())?);
                             p.row.context = Some(first.context.clone());
                         }
-                        if active {
-                            // the list can say so before the answer to the code does
-                            let waits = tx.get::<Pending>(Table::Pending, row.customer.as_bytes())?;
-                            if let Some(w) = waits.filter(|w| w.redemption.gen <= p.row.generation) {
+                        // the list can say it before the answer to the code does
+                        let waits = tx.get::<Pending>(Table::Pending, row.customer.as_bytes())?;
+                        if let Some(w) = waits.filter(|w| w.redemption.gen <= p.row.generation) {
+                            if active && w.redemption.gen == p.row.generation {
                                 tx.remove(Table::Pending, row.customer.as_bytes())?;
-                                // written before the customer began anew, it is not of this time
-                                if w.redemption.gen < p.row.generation {
-                                    p.dropped += w.dropped + w.messages.len() as u64;
-                                } else {
-                                    p.let_in(tx, b, w)?;
-                                }
+                                p.let_in(tx, b, w)?;
+                            } else if w.redemption.gen < p.row.generation || ended || p.row.state == CustomerState::Blocked {
+                                tx.remove(Table::Pending, row.customer.as_bytes())?;
+                                p.dropped += w.dropped + w.messages.len() as u64;
                             }
+                        }
+                        if active {
                             for w in &theirs {
                                 p.enqueue(tx, b, &w.message)?;
                             }
@@ -130,20 +130,36 @@ impl Store {
         })
     }
 
+    /// The messenger did not say whose chat it is: it gives way when there is no room for another one.
+    pub fn no_answer(&self, u: &Unchecked) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            let id = b::customer_id(&b.row.bot, &b.context(u.context.expose())?);
+            let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { return Ok(()) };
+            let Some(m) = p.moved.iter_mut().find(|m| m.is(u) && !m.asked) else { return Ok(()) };
+            m.asked = true;
+            p.save(tx)
+        })
+    }
+
     /// What the messenger said of somebody `unchecked` gave: their name and address, or `None` for a guest, who
     /// leaves nothing, and for a chat that is not the customer's. The code stays good. False if they are not waiting
     /// any more, or the invitation is over at `now`.
-    pub fn checked(&self, context: &str, op: &str, who: Option<(Private, Private)>, now: u64) -> Result<bool> {
+    pub fn checked(&self, u: &Unchecked, who: Option<(Private, Private)>, now: u64) -> Result<bool> {
         self.change_bridge(|tx, b| {
-            let id = b::customer_id(&b.row.bot, &b.context(context)?);
-            let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?.filter(|p| p.unchecked && p.redemption.op == op);
+            let id = b::customer_id(&b.row.bot, &b.context(u.context.expose())?);
+            let waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?
+                .filter(|p| p.unchecked && p.redemption.op == u.op && p.place.as_ref() == Some(&u.place));
             let Some(mut p) = waits else {
                 let Some(mut p) = tx.get::<Person>(Table::People, id.as_bytes())? else { return Ok(false) };
-                let Some(at) = p.moved.iter().position(|m| m.op == op) else { return Ok(false) };
+                let Some(at) = p.moved.iter().position(|m| m.is(u)) else { return Ok(false) };
                 let m = p.moved.remove(at);
-                if who.is_some() { p.move_to(tx, b, m)?; } else { p.dropped += m.messages.len() as u64; }
+                let late = who.is_some() && m.lapsed(now);
+                match who.filter(|_| !late) {
+                    Some(who) => p.move_to(tx, b, m, who)?,
+                    None => p.dropped += m.messages.len() as u64,
+                }
                 p.save(tx)?;
-                return Ok(true);
+                return Ok(!late);
             };
             if who.is_some() && lapsed(b, &p, now) {
                 tx.remove(Table::Pending, id.as_bytes())?;
@@ -333,15 +349,28 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     });
     let known = tx.get::<Person>(Table::People, id.as_bytes())?;
     let mut waits = tx.get::<Pending>(Table::Pending, id.as_bytes())?;
-    let over = waits.take_if(|w| lapsed(b, w, at)).is_some();
+    let over = waits.take_if(|w| lapsed(b, w, now())).is_some();
     let elsewhere = |old: &Option<Place>| place.is_some_and(|new| {
         old.as_ref().is_none_or(|old| old.conversation.expose() != new.conversation.expose())
     });
     if let Some(mut pending) = waits {
-        let same = matches!(step.ops.last(), Some(InboundOp::Redeem { code, .. }) if code.expose() == pending.redemption.code.expose());
-        // whoever has the code may say where they write from
-        if elsewhere(&pending.place) && !(same && pending.unchecked) {
-            pending.dropped += all as u64;
+        if elsewhere(&pending.place) {
+            match step.ops.last() {
+                // whoever has the code may say where they write from; nothing of the first chat goes along,
+                // and with another operation no answer about it counts
+                Some(InboundOp::Redeem { code, name, username })
+                    if pending.unchecked && code.expose() == pending.redemption.code.expose() =>
+                {
+                    pending.dropped += pending.messages.drain(..).len() as u64;
+                    pending.step = step.id.clone();
+                    let hash = b::code_hash(&decode(code.expose()).ok_or(ORDER)?);
+                    pending.redemption.op = operation(b, &pending.redemption, &cid, &hash, &step.id).ok_or(ORDER)?;
+                    pending.contact = contact(b, &id, context, ms);
+                    (pending.contact.name, pending.contact.username) = (name.clone(), username.clone());
+                    pending.place = place.cloned();
+                }
+                _ => pending.dropped += all as u64,
+            }
             tx.put(Table::Pending, id.as_bytes(), &pending)?;
             return Ok((0, all));
         }
@@ -445,7 +474,7 @@ pub(super) fn lapsed(b: &Bridge, p: &Pending, now: u64) -> bool {
 
 /// A start that waited, against the list of now: a pending person if an open invitation has its code.
 pub(super) fn judge(tx: &Tx, b: &Bridge, start: &Start) -> Result<()> {
-    if tx.get::<Pending>(Table::Pending, start.customer.as_bytes())?.is_some_and(|p| !lapsed(b, &p, start.at)) { return Ok(()); }
+    if tx.get::<Pending>(Table::Pending, start.customer.as_bytes())?.is_some_and(|p| !lapsed(b, &p, now())) { return Ok(()); }
     let last = match tx.get::<Person>(Table::People, start.customer.as_bytes())? {
         Some(p) if p.row.state == CustomerState::Ended => p.row.generation,
         Some(_) => return Ok(()),
@@ -511,10 +540,12 @@ pub(super) fn person(tx: &Tx, b: &Bridge, row: &CustomerRow) -> Result<Person> {
     if row.generation != p.row.generation || matches!(row.state, CustomerState::Blocked | CustomerState::Ended) {
         p.dropped += p.waiting.len() as u64;
         p.files.clear();
-        p.dropped += p.moved.drain(..).map(|m| m.messages.len() as u64).sum::<u64>();
         for (id, _) in p.waiting.drain(..) {
             tx.remove(Table::Events, id.as_bytes())?;
         }
+    }
+    if row.generation != p.row.generation || row.state != CustomerState::Active {
+        p.dropped += p.moved.drain(..).map(|m| m.messages.len() as u64).sum::<u64>();
     }
     if row.state == CustomerState::Ended {
         p.contact = None;
@@ -536,9 +567,13 @@ pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
 /// The time of a contact made of the DAO's own words: older than any that somebody saw.
 const FIRST: u64 = 1;
 
+fn now() -> u64 {
+    crate::store::unix_now().max(0) as u64
+}
+
 /// Later than any contact's time can be: a day from now, in milliseconds.
 fn ahead() -> u64 {
-    (crate::store::unix_now().max(0) as u64 + 86_400) * 1000
+    (now() + 86_400) * 1000
 }
 
 /// The time of a contact that changed at `at`. Never an error, or one customer's contact would end the intake.
@@ -562,6 +597,8 @@ fn update(c: &mut Contact, step: &Inbound, ms: u64) -> bool {
         match op {
             InboundOp::Left => c.reachable = false,
             InboundOp::Returned => c.reachable = true,
+            // the word that they are back can be lost; only calls of Teams name a place
+            InboundOp::Message(m) if m.edits.is_none() && ms > c.at_ms && matches!(step.ops[0], InboundOp::Place(_)) => c.reachable = true,
             InboundOp::Contact { name, username } => (c.name, c.username) = (name.clone(), username.clone()),
             _ => {}
         }
@@ -587,7 +624,8 @@ impl Person {
         self.row.context = Some(w.redemption.context);
         self.dropped += w.dropped;
         if let (true, Some(place)) = (w.unchecked, w.place.clone()) {
-            self.moved.push(Moved { op: w.redemption.op, place, since: crate::store::unix_now().max(0) as u64, messages: w.messages, reachable: None });
+            self.moved.push(Moved { op: w.redemption.op, place, since: now(), messages: w.messages,
+                reachable: (!w.contact.reachable).then_some((false, w.contact.at_ms)), asked: false });
             return Ok(());
         }
         self.contact = Some(w.contact);
@@ -599,17 +637,28 @@ impl Person {
         Ok(())
     }
 
+    /// Without what waited too long.
+    pub(super) fn drop_late(&mut self, now: u64) {
+        let (late, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.moved).into_iter().partition(|m| m.lapsed(now));
+        self.dropped += late.iter().map(|m| m.messages.len() as u64).sum::<u64>();
+        self.moved = open;
+    }
+
     /// How many of its messages were kept.
     fn wait_elsewhere(&mut self, step: &Inbound, place: &Place) -> usize {
+        self.drop_late(now());
         let known = self.moved.iter().position(|m| m.place.conversation.expose() == place.conversation.expose());
         let messages = step.ops.iter().filter_map(|op| if let InboundOp::Message(m) = op { Some(m) } else { None });
         if known.is_none() && self.moved.len() >= MOVED_MAX {
-            self.dropped += messages.count() as u64;
-            return 0;
+            let Some(old) = self.moved.iter().position(|m| m.asked) else {
+                self.dropped += messages.count() as u64;
+                return 0;
+            };
+            self.dropped += self.moved.remove(old).messages.len() as u64;
         }
         let at = known.unwrap_or(self.moved.len());
         if known.is_none() {
-            self.moved.push(Moved { op: step.id.clone(), place: place.clone(), since: crate::store::unix_now().max(0) as u64, messages: Vec::new(), reachable: None });
+            self.moved.push(Moved { op: step.id.clone(), place: place.clone(), since: now(), messages: Vec::new(), reachable: None, asked: false });
         }
         let moved = &mut self.moved[at];
         moved.place = place.clone();
@@ -621,6 +670,9 @@ impl Person {
             match op {
                 InboundOp::Left => moved.reachable = Some((false, step.contact_ms)),
                 InboundOp::Returned => moved.reachable = Some((true, step.contact_ms)),
+                InboundOp::Message(m) if m.edits.is_none() && moved.reachable.is_none_or(|(_, at)| at < step.contact_ms) => {
+                    moved.reachable = Some((true, step.contact_ms));
+                }
                 _ => {}
             }
         }
@@ -628,10 +680,18 @@ impl Person {
     }
 
     /// The messenger said the chat is theirs.
-    fn move_to(&mut self, tx: &Tx, b: &Bridge, m: Moved) -> Result<()> {
+    fn move_to(&mut self, tx: &Tx, b: &Bridge, m: Moved, who: (Private, Private)) -> Result<()> {
         self.place = Some(m.place);
+        // an empty name would replace the DAO's
+        if let (None, Some(chat), false) = (&self.contact, &self.row.context, who.0.expose().is_empty()) {
+            let mut c = contact(b, &self.row.customer, chat.expose(), now() * 1000);
+            (c.name, c.username) = (who.0, Some(who.1));
+            c.signed_as(&b.row.provider, &b.rid).map_err(|_| ORDER)?;
+            self.contact = Some(c);
+            self.told = false;
+        }
         if let (Some(c), Some((reachable, ms))) = (self.contact.as_mut(), m.reachable) {
-            if c.reachable != reachable {
+            if c.reachable != reachable && (!reachable || ms > c.at_ms) {
                 (c.reachable, c.at_ms) = (reachable, next(c.at_ms, ms));
                 self.told = false;
             }
@@ -676,7 +736,19 @@ impl Person {
 
 #[cfg(test)]
 mod tests {
-    use super::next;
+    use super::*;
+
+    #[test]
+    fn a_chat_that_waited_a_day_takes_no_new_message_with_it() {
+        let place = Place { conversation: Private::new("a:1"), service: Private::new("s") };
+        let words = |event: &str| Incoming { event: event.into(), edits: None, reply_to: None, at: 1, text: Some(Private::new("x")), omitted: None, file: None };
+        let old = Moved { op: "old".into(), place: place.clone(), since: 1, messages: vec![words("m:1")], reachable: None, asked: false };
+        let row = CustomerRow { customer: "c".into(), context_id: None, context: None, generation: 1, state: CustomerState::Active, held_until: None };
+        let mut p = Person { row, contact: None, told: false, waiting: Vec::new(), dropped: 0, files: Default::default(), place: None, moved: vec![old] };
+        let step = Inbound { id: "new".into(), context: Private::new("t/p"), at: 1, contact_ms: 1, ops: vec![InboundOp::Message(words("m:2"))] };
+        assert_eq!(p.wait_elsewhere(&step, &place), 1);
+        assert_eq!((p.moved.len(), p.moved[0].op.as_str(), p.moved[0].messages.len(), p.dropped), (1, "new", 1, 1));
+    }
 
     #[test]
     fn a_contacts_time_goes_on_from_the_last_and_leaves_one_far_ahead() {

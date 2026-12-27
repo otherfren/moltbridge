@@ -102,6 +102,8 @@ pub struct State {
     pub posted: Vec<(String, Value)>,
     /// Messages in the chats.
     pub shown: usize,
+    /// `Retry-After` of member details that are refused.
+    pub wait: Option<u64>,
     /// No key list.
     pub keyless: bool,
     /// Paths that end so are answered this late.
@@ -212,6 +214,7 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
         // a message without a token that counts, or nothing it knows
         (if path.ends_with("/activities") { 401 } else { 404 }, json!({}))
     };
-    let r = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
+    let mut r = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
+    if let (Some(wait), true) = (s.wait, status != 200) { r = r.header(header::RETRY_AFTER, wait); }
     Ok(r.body(Full::from(reply.to_string())).expect("reply"))
 }
