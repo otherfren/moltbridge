@@ -3,16 +3,17 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub(super) struct Gpg(tempfile::TempDir);
+pub(super) struct Gpg(tempfile::TempDir, Option<&'static str>);
 
 /// A moment in which the keys of the tests are valid.
 const NOW: &str = "1809460800";
 
 impl Gpg {
-    pub(super) fn new() -> Self {
+    /// Without `faked` it goes by the clock on the wall.
+    pub(super) fn new(faked: bool) -> Self {
         let under = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
         std::fs::create_dir_all(under).expect("target/tmp");
-        Self(tempfile::Builder::new().prefix("gpg").tempdir_in(under).expect("a folder"))
+        Self(tempfile::Builder::new().prefix("gpg").tempdir_in(under).expect("a folder"), faked.then_some(NOW))
     }
 
     pub(super) fn file(&self, name: &str, bytes: &[u8]) -> String {
@@ -25,7 +26,8 @@ impl Gpg {
         let mut child = Command::new("gpg")
             .env("GNUPGHOME", self.0.path())
             .env("LC_ALL", "C")
-            .args(["--batch", "--no-tty", "--status-fd", "1", "--faked-system-time", NOW])
+            .args(["--batch", "--no-tty", "--status-fd", "1"])
+            .args(self.1.iter().flat_map(|now| ["--faked-system-time", now]))
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -1,6 +1,8 @@
 //! Mail that only goes out: a signed message as bytes, the keys behind the signature, and the way to the
-//! server. But for `smtp` there is no clock, no randomness and no network here: the caller hands them in.
+//! server. But for `smtp` there is no clock and no network here, and but for `backup` no randomness: the
+//! caller hands them in.
 
+mod backup;
 mod build;
 mod key;
 mod sign;
@@ -9,8 +11,11 @@ mod smtp;
 #[cfg(test)]
 mod gpg;
 
+pub use backup::{lock, unlock};
 pub use build::{build, subject, whole_part, Attachment, Letter};
-pub use key::{accept, certify, end, main, request, revocation, revoke, Cert, MainKey, Request, Subkey};
+pub use key::{
+    accept, certify, end, main, request, revocation, revoke, Cert, Changes, MainKey, Request, Shown, State, Subkey, FILE_MAX,
+};
 pub use sign::Signer;
 pub use smtp::{Answer, Fault, Limits, Mailer, Post, Sent, Step, Why};
 
@@ -41,6 +46,16 @@ pub enum Broken {
     RunOut,
     #[error("the clock is outside what a key can hold")]
     Clock,
+    #[error("wrong passphrase, or not such a backup")]
+    Backup,
+}
+
+/// As people read it, such as 27 Dec 2026.
+pub fn day(at: std::time::SystemTime) -> String {
+    let mut headers = lettre::message::header::Headers::new();
+    headers.set(lettre::message::header::Date::from(at));
+    // `Sun, 27 Dec 2026 10:00:00 +0000`
+    headers.get_raw("Date").and_then(|d| d.get(5..16)).unwrap_or_default().to_owned()
 }
 
 /// As the node takes it: printable ASCII, lower case, one `@`, at most 254 bytes.
@@ -57,4 +72,10 @@ fn address(s: &str) -> Result<lettre::Address, Broken> {
 fn line(s: &str, most: usize) -> bool {
     let turns = |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     (1..=most).contains(&s.chars().count()) && s.trim() == s && !s.contains("=?") && !s.chars().any(|c| c.is_control() || turns(c))
+}
+
+#[test]
+fn a_day_is_shown_as_people_write_it() {
+    let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+    assert_eq!((day(at(1_800_000_000)), day(at(u32::MAX.into()))), ("15 Jan 2027".into(), "07 Feb 2106".into()));
 }

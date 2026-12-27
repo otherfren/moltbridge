@@ -1655,6 +1655,7 @@ dependencies = [
  "molt-bridge",
  "p256 0.13.2",
  "pgp",
+ "rand_core 0.10.1",
  "rcgen",
  "redb",
  "rustix",

@@ -9,12 +9,14 @@ mod lock;
 mod log;
 mod marker;
 mod mode;
+mod pgp;
 mod run;
 mod secret;
 mod setup;
 mod show;
 mod socket;
 mod storage;
+mod vault;
 mod waits;
 
 pub use cli::main;

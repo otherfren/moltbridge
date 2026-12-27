@@ -413,7 +413,7 @@ fn a_whole_part_is_that_of_the_shared_vectors() {
 #[test]
 #[ignore = "needs gpg"]
 fn gnupg_verifies_the_mail() {
-    let gpg = crate::email::gpg::Gpg::new();
+    let gpg = crate::email::gpg::Gpg::new(true);
     let (signer, cert) = signer();
     gpg.run(&["--import"], cert.armored().expect("armor").as_bytes());
     let files = [Attachment { name: "a.bin", mime: "application/octet-stream", bytes: &[0, 255, 13, 10] }];

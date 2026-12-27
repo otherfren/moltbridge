@@ -360,7 +360,7 @@ fn every_signature_is_sha512_with_time_and_maker() {
 #[test]
 #[ignore = "needs gpg"]
 fn gnupg_reads_main_key_subkey_and_revocation() {
-    let gpg = crate::email::gpg::Gpg::new();
+    let gpg = crate::email::gpg::Gpg::new(true);
     let main = main_key(1);
     let (_, cert) = first(&main);
     gpg.run(&["--import"], main.armored().expect("armor").expose().as_bytes());
@@ -378,4 +378,49 @@ fn gnupg_reads_main_key_subkey_and_revocation() {
     gpg.run(&["--import"], revocation.expose().as_bytes());
     let listed = gpg.run(&["--with-colons", "--list-keys"], b"");
     assert_eq!(field(&row(&listed, "pub:"), 1), "r", "{listed}");
+}
+
+#[test]
+fn every_subkey_is_shown_with_its_state() {
+    let main = main_key(1);
+    let (_, one) = first(&main);
+    let (_, asked) = request(&one, at(1.0), &seed(3)).expect("request");
+    let two = certify(&main, &asked, at(1.1)).expect("certify");
+    let fp = one.signing(at(0.3)).expect("time").remove(0);
+    let states = |cert: &Cert, now| cert_sent(cert).subkeys(at(now)).expect("time").iter().map(|s| s.state).collect::<Vec<_>>();
+    assert_eq!(states(&two, 1.05), [State::Valid, State::Early]);
+    assert_eq!(states(&two, 1.5), [State::Valid, State::Valid]);
+    assert_eq!(states(&two, 2.5), [State::RunOut, State::Valid]);
+    let shown = two.subkeys(at(1.5)).expect("time");
+    assert_eq!((&shown[0].fingerprint, &shown[1].fingerprint), (&fp, &asked.fingerprint()));
+    assert_eq!(shown[1].made, seconds(at(1.0)).expect("time"));
+    assert_eq!(shown[1].runs_out - shown[1].made, 2 * YEAR as u32);
+
+    let gone = revoke(&main, &two, &fp, at(1.2)).expect("revoke");
+    assert_eq!(states(&gone, 1.5), [State::Revoked, State::Valid]);
+    let first = &gone.subkeys(at(1.5)).expect("time")[0];
+    assert_eq!((first.made, first.runs_out), (shown[0].made, shown[0].runs_out), "a revoked one still shows its time");
+    let ended = end(&two, &revocation(&main, at(1.3)).expect("end")).expect("ended");
+    assert_eq!(states(&ended, 1.5), [State::Revoked, State::Revoked]);
+}
+
+#[test]
+fn what_an_old_request_forgets_is_named() {
+    let main = main_key(1);
+    let (_, one) = first(&main);
+    let fp = one.signing(at(0.3)).expect("time").remove(0);
+    let gone = revoke(&main, &one, &fp, at(0.4)).expect("revoke");
+    let named = |new: &[&String], missing: &[&String], unrevoked: &[&String]| {
+        let own = |list: &[&String]| list.iter().map(|s| (*s).clone()).collect();
+        Changes { new: own(new), missing: own(missing), unrevoked: own(unrevoked) }
+    };
+    assert_eq!(one.since(&one), Ok(Changes::default()));
+    assert_eq!(gone.since(&one), Ok(Changes::default()));
+    assert_eq!(one.since(&main.cert()), Ok(named(&[&fp], &[], &[])));
+    assert_eq!(main.cert().since(&one), Ok(named(&[], &[&fp], &[])));
+    assert_eq!(one.since(&gone), Ok(named(&[], &[], &[&fp])));
+    assert_eq!(one.since(&main_key(2).cert()), Err(Broken::OtherKey));
+    let ended = end(&one, &revocation(&main, at(0.5)).expect("end")).expect("ended");
+    assert_eq!(one.since(&ended), Err(Broken::Ended));
+    assert_eq!(ended.since(&one), Ok(Changes::default()));
 }

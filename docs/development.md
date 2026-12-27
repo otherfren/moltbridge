@@ -88,7 +88,7 @@ BRIDGE=/path/to/copy OLD_BRIDGE=/path/to/older cargo test --locked -p molt-bridg
 What the bridge signs and the keys it makes, held against `gpg` in a folder of its own under `target/tmp`. Last run with GnuPG 2.4.7.
 
 ```sh
-cargo test --locked -p molt-bridge --lib -- --ignored gnupg
+cargo test --locked -p molt-bridge --lib --test pgp -- --ignored gnupg
 ```
 
 ## The service file

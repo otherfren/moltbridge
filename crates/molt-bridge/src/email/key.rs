@@ -29,7 +29,7 @@ const DAY: u32 = 24 * 60 * 60;
 /// Counted from the making of the subkey.
 const SUBKEY_LIFE: NonZeroU32 = NonZeroU32::new(2 * 365 * DAY).expect("not zero");
 /// Far more than a key with a subkey for each year of a century.
-const FILE_MAX: usize = 64 * 1024;
+pub const FILE_MAX: usize = 64 * 1024;
 
 pub(super) fn seconds(at: SystemTime) -> Result<u32, Broken> {
     Timestamp::try_from(at).map(Timestamp::as_secs).map_err(|_| Broken::Clock)
@@ -54,6 +54,34 @@ pub struct MainKey(SignedSecretKey);
 /// The public side: main key, user id, all subkeys.
 #[derive(Clone)]
 pub struct Cert(SignedPublicKey);
+
+/// A signing subkey as the public key shows it. Seconds since 1970.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub fingerprint: String,
+    pub made: u32,
+    pub runs_out: u32,
+    pub state: State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Valid,
+    /// Bound by a clock ahead of this one.
+    Early,
+    RunOut,
+    /// Or the main key was ended.
+    Revoked,
+}
+
+/// Subkeys in which one public key differs from an earlier one, as fingerprints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub new: Vec<String>,
+    pub missing: Vec<String>,
+    /// Revoked before, and now no more.
+    pub unrevoked: Vec<String>,
+}
 
 /// The bridge's half of a new subkey, with the public key it is to join.
 pub struct Request {
@@ -136,6 +164,47 @@ impl Cert {
         Ok(live.map(|s| s.key.fingerprint().to_string()).collect())
     }
 
+    /// All of them, in the order of the key.
+    pub fn subkeys(&self, now: SystemTime) -> Result<Vec<Shown>, Broken> {
+        let at = seconds(now)?;
+        let shown = |s: &SignedPublicSubKey| {
+            let life = life(s).ok_or(Broken::Key)?;
+            let state = match () {
+                () if self.ended() || revoked(s) => State::Revoked,
+                () if at >= life.until => State::RunOut,
+                () if at < life.from => State::Early,
+                () => State::Valid,
+            };
+            let made = s.key.created_at().as_secs();
+            Ok(Shown { fingerprint: s.key.fingerprint().to_string(), made, runs_out: life.until, state })
+        };
+        self.0.public_subkeys.iter().map(shown).collect()
+    }
+
+    /// `before` is an earlier public key of the same main key.
+    pub fn since(&self, before: &Cert) -> Result<Changes, Broken> {
+        if self.0.fingerprint() != before.0.fingerprint() {
+            return Err(Broken::OtherKey);
+        }
+        if before.ended() && !self.ended() {
+            return Err(Broken::Ended);
+        }
+        let find = |cert: &Cert, s: &SignedPublicSubKey| {
+            cert.0.public_subkeys.iter().find(|o| o.key.fingerprint() == s.key.fingerprint()).cloned()
+        };
+        let mut changes = Changes::default();
+        for old in &before.0.public_subkeys {
+            match find(self, old) {
+                None => changes.missing.push(old.key.fingerprint().to_string()),
+                Some(new) if revoked(old) && !revoked(&new) => changes.unrevoked.push(old.key.fingerprint().to_string()),
+                Some(_) => {}
+            }
+        }
+        let new = self.0.public_subkeys.iter().filter(|s| find(before, s).is_none());
+        changes.new = new.map(|s| s.key.fingerprint().to_string()).collect();
+        Ok(changes)
+    }
+
     pub fn ended(&self) -> bool {
         !self.0.details.revocation_signatures.is_empty()
     }
@@ -192,6 +261,11 @@ impl Request {
     /// Of the new subkey, to compare by eye.
     pub fn fingerprint(&self) -> String {
         self.subkey.fingerprint().to_string()
+    }
+
+    /// The public key it was made for, without the new subkey.
+    pub fn cert(&self) -> Cert {
+        Cert(self.cert.clone())
     }
 
     /// The public key, then the subkey, then its consent.
@@ -312,13 +386,19 @@ pub fn accept(subkey: Subkey, cert: &Cert, account: &str, now: SystemTime) -> Re
 
 /// When this subkey may sign. Its signatures must have been verified.
 fn window(subkey: &SignedPublicSubKey) -> Option<Window> {
-    if subkey.signatures.iter().any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)) {
-        return None;
-    }
-    let newest = subkey.signatures.iter().max_by_key(|s| s.created())?;
+    if revoked(subkey) { None } else { life(subkey) }
+}
+
+fn revoked(subkey: &SignedPublicSubKey) -> bool {
+    subkey.signatures.iter().any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+}
+
+/// The same, revoked or not.
+fn life(subkey: &SignedPublicSubKey) -> Option<Window> {
+    let bound = subkey.signatures.iter().find(|s| s.typ() == Some(SignatureType::SubkeyBinding))?;
     let made = subkey.key.created_at().as_secs();
-    let life = newest.key_expiration_time().and_then(ExpirationDuration::as_secs);
-    Some(Window { from: newest.created()?.as_secs().max(made), until: life.map_or(u32::MAX, |l| made.saturating_add(l)) })
+    let life = bound.key_expiration_time().and_then(ExpirationDuration::as_secs);
+    Some(Window { from: bound.created()?.as_secs().max(made), until: life.map_or(u32::MAX, |l| made.saturating_add(l)) })
 }
 
 /// A signature in the making, with time and maker. SHA-512 throughout.
@@ -422,7 +502,7 @@ fn armored(packets: &impl Serialize, kind: BlockType) -> Result<String, Broken> 
 }
 
 /// The library's words can hold what it read.
-fn bad<E>(_: E) -> Broken {
+pub(super) fn bad<E>(_: E) -> Broken {
     Broken::Key
 }
 

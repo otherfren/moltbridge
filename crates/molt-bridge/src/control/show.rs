@@ -16,7 +16,11 @@ fn steers(c: char) -> bool {
 
 /// Customers choose their names.
 fn plain(v: &Value) -> String {
-    v.as_str().unwrap_or_default().chars().map(|c| if steers(c) { '?' } else { c }).collect()
+    harmless(v.as_str().unwrap_or_default())
+}
+
+pub(super) fn harmless(text: &str) -> String {
+    text.chars().map(|c| if steers(c) { '?' } else { c }).collect()
 }
 
 /// The same reply in one line, with such characters escaped. They only stand inside strings.

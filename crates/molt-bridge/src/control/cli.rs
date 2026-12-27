@@ -134,6 +134,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
     },
+    /// For whoever holds the main key of a mailbox, on their own machine
+    #[command(subcommand)]
+    Pgp(super::pgp::Pgp),
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -211,7 +214,9 @@ pub fn main() -> ExitCode {
 /// clap repeats what it does not understand, which could be a secret.
 fn usage(e: &clap::Error) -> ExitCode {
     let help = matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
-    if !help && std::env::args().any(|a| a.contains("mrk_") || a.contains(':')) {
+    // the address of a node has a colon too
+    let secret = |a: &str| a.contains("mrk_") || a.contains(':') && super::vault::address(a).is_err();
+    if !help && std::env::args().any(|a| secret(&a)) {
         let _ = writeln!(std::io::stderr(), "Tokens and keys are never arguments: use a prompt, stdin or a file.");
         return ExitCode::from(OPERATOR);
     }
@@ -291,6 +296,9 @@ fn act(cli: Cli) -> Done<String> {
     if let Command::Run { accept_restored_state } = cli.command {
         return run::run(|| Config::load(&cli.config), accept_restored_state).map(|()| String::new());
     }
+    if let Command::Pgp(what) = cli.command {
+        return super::pgp::act(what, cli.json);
+    }
     let config = Config::load(&cli.config)?;
     if let Command::Backup { file } | Command::Export { file: Some(file), .. } = &cli.command {
         let path = real(file);
@@ -300,7 +308,7 @@ fn act(cli: Cli) -> Done<String> {
     }
     let mut target = None;
     let request = match cli.command {
-        Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } => unreachable!(),
+        Command::Doctor { .. } | Command::Run { .. } | Command::Switch { check: true, .. } | Command::Pgp(_) => unreachable!(),
         Command::Switch { check: false, api_key_file } => {
             let done = super::mode::switch(&config, api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck { key: None }, &done) });
