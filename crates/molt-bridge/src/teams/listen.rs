@@ -34,8 +34,10 @@ const CONNECTIONS: usize = 32;
 const HEAD_TIME: Duration = Duration::from_secs(5);
 const BODY_TIME: Duration = Duration::from_secs(10);
 const CALL_TIME: Duration = Duration::from_secs(15);
-/// Calls a second, and how many may come at once.
+/// Genuine calls a second, and how many may come at once.
 const RATE: (f64, f64) = (50.0, 100.0);
+/// For one person: the others wait behind them.
+const ASK_TIME: Duration = Duration::from_secs(15);
 /// Between two rounds of asking about people Microsoft gave no answer on.
 const AGAIN: Duration = Duration::from_secs(60);
 const SAID: Duration = Duration::from_secs(60);
@@ -170,9 +172,6 @@ impl Intake {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let Some(token) = form(head) else { return self.refuse(Refusal::Token) };
-        // before the DAO named its customers, a customer would look like a stranger
-        if !self.within_rate() || !(self.room)(()) || !self.store.listed() { return StatusCode::SERVICE_UNAVAILABLE; }
-        let Ok(Ok(body)) = timeout(BODY_TIME, Limited::new(body, BODY_MAX).collect()).await else { return self.refuse(Refusal::Token) };
         let Some(id) = token::key_id(token) else { return self.refuse(Refusal::Token) };
         let key = match self.keys.find(&id).await {
             Found::Key(key) => key,
@@ -180,6 +179,10 @@ impl Intake {
             Found::NoList => return StatusCode::SERVICE_UNAVAILABLE,
         };
         let Some(vouched) = token::vouched(token, &key, &self.own.app) else { return self.refuse(Refusal::Token) };
+        // only from here on, or strangers could use up what genuine calls share.
+        // before the DAO named its customers, a customer would look like a stranger
+        if !self.within_rate() || !(self.room)(()) || !self.store.listed() { return StatusCode::SERVICE_UNAVAILABLE; }
+        let Ok(Ok(body)) = timeout(BODY_TIME, Limited::new(body, BODY_MAX).collect()).await else { return self.refuse(Refusal::Token) };
         let step = match read(&body.to_bytes(), &vouched, &self.own) {
             Read::Step(step) => step,
             Read::Nothing => return StatusCode::OK,
@@ -227,17 +230,18 @@ impl Intake {
         let mut rests: HashMap<String, Instant> = HashMap::new();
         loop {
             rests.retain(|_, until| *until > Instant::now());
-            for u in self.store.unchecked(store::unix_now().max(0) as u64)? {
+            for u in self.store.unchecked(now())? {
                 if rests.contains_key(&u.op) { continue; }
-                let Some(reply) = unless(stop, self.api.members(&u.place)).await else { return Ok(()) };
+                let Some(reply) = unless(stop, timeout(ASK_TIME, self.api.members(&u.place))).await else { return Ok(()) };
+                let reply = reply.unwrap_or(Err(Fault::Net));
                 let person = u.context.expose().rsplit_once('/').map_or("", |(_, id)| id);
                 let fault = match reply.map(|body| member(&body, person, &self.own)) {
                     Ok(Some(Member::Own { name, username })) => {
-                        self.store.checked(u.context.expose(), &u.op, Some((name, username)))?;
+                        self.store.checked(u.context.expose(), &u.op, Some((name, username)), now())?;
                         continue;
                     }
                     Ok(Some(Member::Stranger)) => {
-                        if self.store.checked(u.context.expose(), &u.op, None)? { self.count(2); }
+                        if self.store.checked(u.context.expose(), &u.op, None, now())? { self.count(2); }
                         continue;
                     }
                     Ok(None) => Fault::Net,
@@ -253,6 +257,10 @@ impl Intake {
             if unless(stop, wait).await.is_none() { return Ok(()); }
         }
     }
+}
+
+fn now() -> u64 {
+    store::unix_now().max(0) as u64
 }
 
 /// The token of a call that looks like Microsoft's.

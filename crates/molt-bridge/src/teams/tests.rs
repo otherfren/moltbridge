@@ -215,12 +215,42 @@ async fn an_unknown_key_causes_one_fetch_in_a_while() {
 
 #[tokio::test]
 async fn a_wish_for_keys_is_not_lost_when_the_last_fetch_took_long() {
-    let slow = |m: &Microsoft| m.state().slow = Duration::from_millis(600);
+    let slow = |m: &Microsoft| m.state().slow = ("/keys", Duration::from_millis(600));
     let w = world_with(slow, Pace { rest: Duration::from_millis(1000), ..Pace::default() }).await;
     w.until(|w| w.microsoft.count("GET /v1") == 1).await;
     // a second after the fetch began, less than a second after it ended
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(w.post(&signed(&claims(), "new", &pairs()[1].private), "{}").await, 403);
+}
+
+#[tokio::test]
+async fn callers_with_unknown_keys_do_not_fill_the_listener() {
+    let rest = Duration::from_millis(100);
+    let w = world_with(|_| {}, Pace { rest, ..Pace::default() }).await;
+    assert_eq!(w.genuine(&activity(1, 1, text("x"))).await, 200);
+    w.microsoft.state().slow = ("/keys", Duration::from_secs(5));
+    tokio::time::sleep(rest * 2).await;
+    let mut held = Vec::new();
+    for n in 0..40 {
+        let mut s = TcpStream::connect(w.at).await.expect("connect");
+        let _ = s.write_all(&request(&signed(&claims(), &format!("unknown-{n}"), &pairs()[1].private), "{}")).await;
+        held.push(s);
+    }
+    tokio::time::sleep(rest * 5).await;
+    let begun = Instant::now();
+    assert_eq!(w.genuine(&activity(1, 2, text("x"))).await, 200);
+    assert!(begun.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn one_chat_microsoft_is_slow_with_does_not_keep_the_others_waiting() {
+    let w = world().await;
+    w.microsoft.members(&[(200, colleague(2))]);
+    w.microsoft.state().slow = ("a%3A1/members", Duration::from_secs(40));
+    for who in [1, 2] {
+        assert_eq!(w.genuine(&activity(who, 100, text(&code()))).await, 200);
+    }
+    w.until(|w| w.redemptions() == 1).await;
 }
 
 #[tokio::test]
@@ -357,23 +387,64 @@ async fn slow_headers_are_cut_off_after_five_seconds() {
 
 #[tokio::test]
 async fn slow_bodies_are_cut_off_after_ten_seconds() {
-    let head = format!("POST {PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer x\r\nContent-Length: 9\r\n\r\n{{");
+    let head = format!("POST {PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer {}\r\nContent-Length: 9\r\n\r\n{{", token());
     let took = kept_out(head.as_bytes()).await;
     assert!((9..14).contains(&took.as_secs()), "{took:?}");
+}
+
+/// 500 a second for five seconds, each with a real key id, so that each costs a check of its signature.
+#[tokio::test]
+async fn worthless_tokens_do_not_keep_genuine_calls_out() {
+    use std::io::{Read, Write};
+    let w = world().await;
+    assert_eq!(w.genuine(&activity(1, 1, text("x"))).await, 200);
+    let bytes = request(&signed(&claims(), KEY, &pairs()[1].private), "{}");
+    let (at, begun, length) = (w.at, Instant::now(), Duration::from_secs(5));
+    let senders: Vec<_> = (0..20u32).map(|n| {
+        let bytes = bytes.clone();
+        std::thread::spawn(move || {
+            let mut refused = 0;
+            for turn in 0.. {
+                let due = Duration::from_millis(40) * turn + Duration::from_millis(2) * n;
+                if due >= length { break; }
+                std::thread::sleep(due.saturating_sub(begun.elapsed()));
+                let mut s = std::net::TcpStream::connect(at).expect("connect");
+                let _ = s.write_all(&bytes);
+                let mut out = Vec::new();
+                let _ = s.read_to_end(&mut out);
+                refused += usize::from(out.starts_with(b"HTTP/1.1 403"));
+            }
+            refused
+        })
+    }).collect();
+    let (mut genuine, mut slowest) = (0, Duration::ZERO);
+    while begun.elapsed() < length {
+        let sent = Instant::now();
+        assert_eq!(w.genuine(&activity(1, 2 + genuine, text("x"))).await, 200, "call {genuine}");
+        slowest = slowest.max(sent.elapsed());
+        genuine += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let refused: usize = tokio::task::spawn_blocking(|| senders.into_iter().map(|t| t.join().expect("sender")).sum()).await.expect("senders");
+    println!("refused {refused} in {:?}, genuine {genuine}, slowest {slowest:?}", begun.elapsed());
+    // far more than the limit of genuine calls lets through
+    assert!(refused > 1000 && genuine > 10 && slowest < Duration::from_secs(2), "{refused} {genuine} {slowest:?}");
 }
 
 #[tokio::test]
 async fn more_calls_than_the_rate_are_to_come_again() {
     let w = world().await;
+    let token = token();
+    assert_eq!(w.post(&token, "{}").await, 403);
     let mut all = std::collections::BTreeMap::new();
     let begun = Instant::now();
     let mut n = 0;
     while !all.contains_key(&503) && n < 2000 {
-        *all.entry(w.post("x", "{}").await).or_insert(0) += 1;
+        *all.entry(w.post(&token, "{}").await).or_insert(0) += 1;
         n += 1;
     }
     let most = 100 + (begun.elapsed().as_secs_f64() * 50.0) as usize + 1;
-    if let Some(taken) = all.get(&403) { assert!((100..=most).contains(taken), "{all:?}"); }
+    assert!(all.get(&403).is_some_and(|taken| (99..=most).contains(taken)), "{all:?}");
     assert!(all.contains_key(&503), "{all:?}");
 }
 

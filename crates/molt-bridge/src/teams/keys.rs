@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use jsonwebtoken::DecodingKey;
 use serde::Deserialize;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 
 use crate::flow::unless;
 use crate::json::object_bytes;
 use crate::net::{Client, Limits, Outcome, Request};
 
+/// Callers that may wait for a fetch at once: fewer than the listener has connections.
+const WAITERS: usize = 8;
 const PATH: &str = "/v1/.well-known/keys";
 /// It has 776 KB today.
 const LIMITS: Limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(60), reply: 4 << 20 };
@@ -84,11 +86,12 @@ pub struct Keys {
     state: Mutex<State>,
     wanted: Notify,
     news: watch::Sender<()>,
+    waiters: Semaphore,
 }
 
 impl Keys {
     pub fn new(client: Client, pace: Pace) -> Keys {
-        Keys { client, pace, state: Mutex::default(), wanted: Notify::new(), news: watch::Sender::new(()) }
+        Keys { client, pace, state: Mutex::default(), wanted: Notify::new(), news: watch::Sender::new(()), waiters: Semaphore::new(WAITERS) }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -107,6 +110,7 @@ impl Keys {
                 if last || rests { return if fresh { Found::Unknown } else { Found::NoList }; }
                 (fresh, s.asking)
             };
+            let Ok(_seat) = self.waiters.try_acquire() else { return Found::NoList };
             // the fetch under way answers this wish too
             if !asking { self.wanted.notify_one(); }
             if news.changed().await.is_err() { return if fresh { Found::Unknown } else { Found::NoList }; }

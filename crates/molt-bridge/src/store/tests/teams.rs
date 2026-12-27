@@ -91,9 +91,9 @@ async fn nothing_of_a_redemption_leaves_before_the_person_is_known() {
     let open = s.unchecked(UNTIL - 1).expect("open");
     assert!(open.len() == 1 && open[0].place.conversation.expose() == "a:1" && open[0].place.service.expose() == URL);
     let (context, op) = (open[0].context.expose(), &open[0].op);
-    assert!(!s.checked(context, "other", None).expect("another"));
-    assert!(s.checked(context, op, colleague()).expect("checked"));
-    assert!(s.unchecked(UNTIL - 1).expect("none").is_empty() && !s.checked(context, op, None).expect("once"));
+    assert!(!s.checked(context, "other", None, 0).expect("another"));
+    assert!(s.checked(context, op, colleague(), 0).expect("checked"));
+    assert!(s.unchecked(UNTIL - 1).expect("none").is_empty() && !s.checked(context, op, None, 0).expect("once"));
     assert_eq!(s.due(21, "").expect("due").redemptions.len(), 1);
     s.redemption_answer(context, op, A::Admitted { generation: 1 }).expect("admitted");
     let due = s.due(21, "").expect("due");
@@ -114,11 +114,11 @@ async fn a_guest_is_gone_and_the_code_stays_good() {
     take(&s, call(1, 1, text(&code())));
     take(&s, call(1, 2, text("words")));
     let guest = s.unchecked(0).expect("open").remove(0);
-    assert!(s.checked(guest.context.expose(), &guest.op, None).expect("refused"));
+    assert!(s.checked(guest.context.expose(), &guest.op, None, 0).expect("refused"));
     assert!(raw_get(&s, Table::Pending).is_empty() && raw_get(&s, Table::People).is_empty() && raw_get(&s, Table::Events).is_empty());
     take(&s, call(2, 3, text(&code())));
     let own = s.unchecked(0).expect("open").remove(0);
-    assert!(s.checked(own.context.expose(), &own.op, colleague()).expect("checked"));
+    assert!(s.checked(own.context.expose(), &own.op, colleague(), 0).expect("checked"));
     assert_eq!(s.due(21, "").expect("due").redemptions.len(), 1);
     // the same person again after a refusal
     take(&s, call(1, 4, text(&code())));
@@ -145,7 +145,7 @@ async fn a_repeated_call_is_one_event_and_two_people_share_no_number() {
     let open = s.unchecked(0).expect("open");
     assert_eq!(open.len(), 2);
     for o in &open {
-        s.checked(o.context.expose(), &o.op, colleague()).expect("checked");
+        s.checked(o.context.expose(), &o.op, colleague(), 0).expect("checked");
         s.redemption_answer(o.context.expose(), &o.op, A::Admitted { generation: 1 }).expect("admitted");
     }
     for who in [1, 2, 1, 2] {
@@ -154,4 +154,91 @@ async fn a_repeated_call_is_one_event_and_two_people_share_no_number() {
     assert_eq!(s.due(21, "").expect("due").events.len(), 2);
     assert_eq!(raw_get(&s, Table::Events).len(), 2);
     s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_customer_may_write_what_looks_like_a_code() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    take(&s, call(1, 1, text(&code())));
+    // sent twice by somebody in a hurry: no message
+    take(&s, call(1, 2, text(&code())));
+    let open = s.unchecked(0).expect("open").remove(0);
+    s.checked(open.context.expose(), &open.op, colleague(), 0).expect("checked");
+    s.redemption_answer(open.context.expose(), &open.op, A::Admitted { generation: 1 }).expect("admitted");
+    assert!(raw_get(&s, Table::Events).is_empty());
+    let sum = "0f".repeat(32);
+    take(&s, call(1, 3, text(&sum)));
+    assert_eq!(s.due(21, "").expect("due").events[0].text.as_ref().map(Private::expose), Some(&*sum));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn an_answer_after_the_end_of_the_invitation_lets_nobody_in() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    take(&s, call(1, 1, text(&code())));
+    let open = s.unchecked(UNTIL - 1).expect("open").remove(0);
+    assert!(!s.checked(open.context.expose(), &open.op, colleague(), UNTIL).expect("late"));
+    assert!(s.due(21, "").expect("due").redemptions.is_empty() && raw_get(&s, Table::Pending).is_empty());
+}
+
+#[tokio::test]
+async fn a_code_is_taken_though_an_ended_one_still_waits() {
+    let later = json!("2023-12-01T00:00:00Z");
+    // the DAO's list names the second invitation before the code comes, or after it
+    for listed in [true, false] {
+        let p = Place::new();
+        let (s, d) = found(&p).await;
+        take(&s, call(1, 1, text(&code())));
+        let second = "cd".repeat(32);
+        d.invite(BOT, "00000000000000c5", &Private::new(second.clone()), UNTIL * 2);
+        let row = d.bots().await.expect("bots").bots.pop().expect("bot");
+        let step = call(1, 2, json!({"text": second, "timestamp": later}));
+        if listed {
+            s.set_bridge(RID, row).expect("row");
+            take(&s, step);
+        } else {
+            take(&s, step);
+            s.set_bridge_after(RID, row, u64::MAX).expect("row");
+        }
+        assert_eq!(s.unchecked(UNTIL + 1).expect("open").len(), 1, "{listed}");
+    }
+}
+
+#[tokio::test]
+async fn whom_the_dao_already_let_in_loses_no_message() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    take(&s, call(1, 1, text(&code())));
+    let open = s.unchecked(0).expect("open").remove(0);
+    s.checked(open.context.expose(), &open.op, colleague(), 0).expect("checked");
+    take(&s, call(1, 2, text("before")));
+    let cid = b::context_id(&[3; 32], "teams", ACCOUNT, open.context.expose());
+    let customer = b::customer_id(BOT, &cid);
+    // the list says it, the answer to the code never came
+    let row = b::CustomerRow {
+        customer: customer.clone(), context_id: Some(cid), context: None, generation: 1, state: b::CustomerState::Active, held_until: None,
+    };
+    assert_eq!(s.take_customers(&[row]).expect("listed"), 0);
+    for n in 3..18 {
+        take(&s, call(1, n, text("after")));
+    }
+    let due = s.due(21, "").expect("due");
+    assert_eq!((raw_get(&s, Table::Events).len(), due.dropped), (16, 0));
+    assert_eq!(due.events[0].text.as_ref().map(Private::expose), Some("before"));
+    assert!(raw_get(&s, Table::Pending).is_empty() && s.place_of(&customer).expect("place").is_some());
+    assert_eq!(due.contacts[0].username.as_ref().map(Private::expose), Some("ada@example.org"));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn nothing_kept_names_a_refused_guest() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    take(&s, call(1, 1, text(&code())));
+    let guest = s.unchecked(0).expect("open").remove(0);
+    s.checked(guest.context.expose(), &guest.op, None, 0).expect("refused");
+    let kept = serde_json::to_string(&s.bridge().expect("bridge")).expect("text");
+    assert!(!kept.contains("99999999-8888"), "{kept}");
 }

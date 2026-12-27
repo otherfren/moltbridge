@@ -98,6 +98,11 @@ impl TokenSink for Page {
                 self.dropped.set(start);
                 if start { return TokenSinkResult::RawData(if &*tag.name == "script" { RawKind::ScriptData } else { RawKind::Rawtext }); }
             }
+            "textarea" | "title" if start => {
+                self.line();
+                return TokenSinkResult::RawData(RawKind::Rcdata);
+            }
+            "xmp" | "iframe" | "noembed" | "noframes" if start => return TokenSinkResult::RawData(RawKind::Rawtext),
             "a" => {
                 // a second one begun inside ends the first
                 self.close_link();
@@ -140,6 +145,14 @@ mod tests {
 
     fn text(html: &str) -> String {
         plain(html).expect("short").text
+    }
+
+    #[test]
+    fn what_a_browser_shows_as_letters_is_text() {
+        for tag in ["textarea", "title", "xmp"] {
+            let p = plain(&format!("<{tag}>a <script>b</script> <i>c</i></{tag}>d")).expect("page");
+            assert!(["a ", "b", "<i>c</i>", "d"].iter().all(|part| p.text.contains(part)), "{tag}: {}", p.text);
+        }
     }
 
     #[test]
