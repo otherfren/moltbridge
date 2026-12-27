@@ -151,7 +151,7 @@ fn ready(tx: &Tx, b: &Bridge, v: &ActionView, now: u64) -> Result<Private> {
     let p: Person = tx.get(Table::People, v.customer.as_bytes())?.ok_or(ORDER)?;
     if v.bot != b.row.bot || b.row.state != BotState::On || p.row.generation != v.gen || !p.active(now)
         || v.stop.is_some() || v.until.is_none_or(|t| v.parts.is_none() && t <= now)
-        || p.contact.is_some_and(|c| !c.reachable)
+        || b.believes_left() && p.contact.is_some_and(|c| !c.reachable)
     {
         return Err(ORDER);
     }

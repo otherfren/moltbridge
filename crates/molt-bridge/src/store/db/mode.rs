@@ -326,6 +326,11 @@ impl Bridge {
         self.row.provider != "email"
     }
 
+    /// Whether nothing is sent to somebody said to have left. In Teams the notice can be wrong, and Microsoft's answer to a message tells.
+    pub fn believes_left(&self) -> bool {
+        self.row.provider != "teams"
+    }
+
     /// Whether the messenger takes a reply as one message, files included.
     pub fn whole(&self) -> bool {
         self.row.provider == "email"

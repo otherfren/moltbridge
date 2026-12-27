@@ -223,7 +223,7 @@ else from a stranger, the installation too, leaves nothing. The used code stays 
 | `message` | `m:<id>`, time from `timestamp` |
 | `messageUpdate` (`editMessage`, `undeleteMessage`) | `e:<id>:<timestamp in ms>`, edits `m:<id>` |
 | `messageDelete` (`softDeleteMessage`) | an edit without text, word `deleted`. The first text stays with the DAO |
-| `installationUpdate` `remove` / `add` | Left / Returned, for known customers only. A message newer than `remove` counts as Returned too, as `add` can be lost |
+| `installationUpdate` `remove` / `add` | Left / Returned, for known customers only. A message newer than `remove` counts as Returned too, as `add` can be lost. Neither stops a reply: Microsoft's 403 does |
 | reactions, typing, `invoke`, anything else | 200, nothing kept |
 
 Step id is the SHA-256 of the person's object id, the event id and the conversation: two people can write in the same millisecond, no two

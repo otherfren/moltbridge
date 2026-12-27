@@ -322,6 +322,27 @@ async fn while_an_administrator_has_the_bot_turned_off_replies_wait() {
 }
 
 #[tokio::test]
+async fn a_notice_that_the_app_was_removed_stops_no_reply_and_microsofts_word_ends_it_once() {
+    for gone in [false, true] {
+        let d = Desk::new().await;
+        let connector = d.connector();
+        let call = ms::activity(1, 20, json!({"type": "installationUpdate", "action": "remove"})).to_string();
+        let Read::Step(step) = read(call.as_bytes(), SERVICE, &Own::of(&format!("{TENANT}/{APP}")).expect("own")) else { panic!("a step") };
+        d.store().bridge_intake(Mark::Teams, &[step]).expect("intake");
+        assert!(d.store().due(d.now.get(), "").expect("due").contacts.iter().any(|c| !c.reachable), "the DAO is told");
+        if gone { d.then([say(403, "BotNotInConversationRoster")]); }
+        let id = d.reply(&"x".repeat(PART_MAX + 1), &[]);
+        d.rounds(&connector, 12, 900).await;
+        let (state, posts) = if gone { (D::CustomerLeft, 1) } else { (D::Done, 2) };
+        assert_eq!((d.state(&id).await, d.posted().len()), (state, posts));
+        // the next voted one is tried as well
+        let next = d.reply("On its way.", &[]);
+        d.rounds(&connector, 6, 900).await;
+        assert_eq!((d.state(&next).await, d.posted().len()), (D::Done, posts + 1));
+    }
+}
+
+#[tokio::test]
 async fn a_file_does_not_go_and_the_text_beside_it_does() {
     let d = Desk::new().await;
     let id = d.reply("On its way.", &[("a.txt", "text/plain", b"one")]);
