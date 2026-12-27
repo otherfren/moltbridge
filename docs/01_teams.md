@@ -256,7 +256,8 @@ conversation 7 a second and 1,800 an hour [doc]; one part after the other stays 
 | connection broke after the first byte | uncertain |
 | no connection, no token | not sent |
 
-A refused secret, or a second refused token, rests 15 minutes or until a new secret; then it is tried again. After a move to
+A refused secret, or a second refused token, rests 15 minutes or until a new secret; then it is tried again. `Retry-After`
+is followed up to an hour. A restart forgets both waits, which costs one early try. After a move to
 another machine a chat is known with the customer's next message; until then a reply is refused, and the members read why.
 
 `look_up` answers "unknown": no documented call lets a bot read its own messages. A person settles it, as today.

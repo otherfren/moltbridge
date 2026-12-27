@@ -43,8 +43,8 @@ fn manifest(p: &Package, t: &Teams) -> Done<Vec<u8>> {
         }
     }
     for (what, url) in [("--website", &p.website), ("--privacy", &p.privacy), ("--terms", &p.terms)] {
-        let host = url.strip_prefix("https://").unwrap_or_default();
-        if host.is_empty() || host.starts_with('/') || url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic()) {
+        let good = |u: &http::Uri| u.scheme_str() == Some("https") && u.host().is_some_and(|h| !h.is_empty());
+        if url.len() > 2048 || !url.parse().as_ref().is_ok_and(good) {
             return Err(Fail::operator(format!("{what}: an https:// address is needed")));
         }
     }
@@ -142,7 +142,7 @@ mod tests {
     fn what_teams_would_refuse_is_refused_here() {
         for (name, website, what) in [
             ("", "https://example.org", "--name"), (&"x".repeat(31), "https://example.org", "--name"),
-            ("Parcels", "http://example.org", "--website"), ("Parcels", "https://", "--website"),
+            ("Parcels", "http://example.org", "--website"), ("Parcels", "https://", "--website"), ("Parcels", "https://?", "--website"),
         ] {
             let e = manifest(&package(name, website), &teams()).expect_err(what);
             assert!(e.text.starts_with(what), "{}", e.text);

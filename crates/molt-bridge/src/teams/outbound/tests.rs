@@ -12,7 +12,7 @@ use crate::net::{Client, Dialer};
 use crate::store::mode::Access;
 use crate::store::{create_key_file, Killed, Lineage};
 use crate::teams::{read, Own, Read};
-use crate::testing::dao::FakeDao;
+use crate::testing::dao::{Call, FakeDao};
 use crate::testing::microsoft::{self as ms, Microsoft, Post, APP, SERVICE, TENANT};
 
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -258,6 +258,21 @@ async fn without_a_token_nothing_is_sent() {
 }
 
 #[tokio::test]
+async fn an_answer_about_the_old_secret_does_not_count_for_the_new_one() {
+    let mut d = Desk::new().await;
+    d.secret = "an old one";
+    let connector = d.connector();
+    d.microsoft.state().slow = ("/token", Duration::from_millis(500));
+    let renew = async {
+        while d.tokens() == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+        connector.renew_secret(Private::new(ms::SECRET));
+    };
+    let (sent, ()) = tokio::join!(d.send(&connector), renew);
+    assert!(matches!(sent, Sent::Accepted { .. }), "{sent:?}");
+    assert_eq!((connector.trouble(), d.tokens()), (None, 2));
+}
+
+#[tokio::test]
 async fn a_host_that_is_not_there_gets_it_later() {
     let d = Desk::new().await;
     let closed = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("port");
@@ -304,7 +319,7 @@ async fn a_file_does_not_go_and_the_text_beside_it_does() {
     let id = d.reply("On its way.", &[("a.txt", "text/plain", b"one")]);
     d.rounds(&d.connector(), 6, 60).await;
     assert_eq!((d.state(&id).await, d.reasons(&id).await), (D::Done, vec![None, Some(NO_FILES.to_owned())]));
-    assert_eq!(d.posted().len(), 1);
+    assert_eq!((d.posted().len(), d.dao.calls().iter().filter(|c| **c == Call::File).count()), (1, 0));
 }
 
 #[tokio::test]
@@ -349,6 +364,8 @@ async fn killed_at(n: u64, after: bool, fault: Option<Post>) -> (bool, D, usize)
     d.store().check_records().expect("after a kill");
     d.rounds(&d.connector(), 10, 900).await;
     let shown = d.microsoft.state().shown;
+    let parts: Vec<_> = d.posted().into_iter().map(|(_, m)| m["text"].as_str().expect("text").len()).collect();
+    assert!(parts.is_sorted_by(|a, b| a > b), "each part once and in order: {parts:?}");
     (killed, d.state(&id).await, shown)
 }
 

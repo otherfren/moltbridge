@@ -31,6 +31,8 @@ struct Out {
     dies: Cell<bool>,
     /// Why nothing can go, or not this reply.
     fault: Mutex<Option<NoSend>>,
+    /// The one whose chat is not checked yet.
+    unchecked: Mutex<Option<&'static str>>,
     /// The next login is refused, and from then on nothing is tried.
     locked: Cell<bool>,
     /// A send ends only when the bridge is to stop.
@@ -52,11 +54,13 @@ struct Out {
 impl Connector for Out {
     type Ready = Attempt;
 
-    fn check(&self, _: &str, _: &b::ActionView) -> Result<(), NoSend> {
+    fn check(&self, context: &str, _: &b::ActionView) -> Result<(), NoSend> {
+        if *self.unchecked.lock().expect("unchecked") == Some(context) { return Err(NoSend::Soon); }
         self.fault.lock().expect("fault").map_or(Ok(()), Err)
     }
 
     fn ready(&self, attempt: Attempt) -> Result<Attempt, NoSend> {
+        if *self.unchecked.lock().expect("unchecked") == Some(attempt.context.expose()) { return Err(NoSend::Soon); }
         self.fault.lock().expect("fault").map_or(Ok(attempt), Err)
     }
 
@@ -222,6 +226,10 @@ impl World {
         self.dao.admit(BOT, &op);
         self.pass(600);
         self.turn(r).await;
+    }
+
+    fn unchecked(&self, chat: Option<&'static str>) {
+        *self.out.unchecked.lock().expect("unchecked") = chat;
     }
 
     async fn reply(&self, r: &mut R<'_>, n: usize, text: &str) -> String {
@@ -2925,4 +2933,35 @@ async fn a_stop_during_the_look_that_names_another_machine_drops_what_waits() {
     crate::testing::dao::at_look(None);
     assert!(r.stopping.get() && w.names().is_empty());
     assert_eq!(w.store.bridge().expect("bridge").starts(), (0, 3));
+}
+
+#[tokio::test]
+async fn a_chat_that_is_not_checked_yet_holds_up_its_own_reply_only() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    for n in [0, 1] { w.admitted(&mut r, n).await; }
+    w.unchecked(Some(CHATS[0]));
+    let (one, two) = (w.reply(&mut r, 0, &"x".repeat(6000)).await, w.reply(&mut r, 1, "On its way.").await);
+    let to = |n: usize| w.out.sent.lock().expect("sent").iter().filter(|s| s.0 == CHATS[n]).count();
+    w.turn(&mut r).await;
+    // not begun, and no fault of the bridge
+    assert_eq!((w.state(&one).await, w.state(&two).await, to(0), to(1)), (D::Waiting, D::Done, 0, 1));
+    assert_eq!(w.store.seen(w.now.get()).waits, None);
+    // the same between two parts
+    w.unchecked(None);
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    for _ in 0..40 {
+        if to(0) > 0 { break; }
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+        w.pass(5);
+    }
+    assert_eq!(to(0), 1);
+    w.unchecked(Some(CHATS[0]));
+    let three = w.reply(&mut r, 1, "It arrived.").await;
+    w.turn(&mut r).await;
+    assert_eq!((to(0), w.state(&three).await), (1, D::Done));
+    w.unchecked(None);
+    w.pass(120);
+    w.turn(&mut r).await;
+    assert_eq!((w.state(&one).await, to(0)), (D::Done, 2));
 }

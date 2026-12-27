@@ -96,7 +96,9 @@ impl RawTeams {
     fn read(self) -> Result<Teams, String> {
         let own = Own::of(&format!("{}/{}", self.tenant, self.app));
         let listen = if self.listen.starts_with('/') {
-            Some(Listen::Unix(self.listen.into()))
+            // the longest name the system takes for a socket
+            let path = PathBuf::from(&self.listen);
+            (path.file_name().is_some() && self.listen.len() <= 107).then_some(Listen::Unix(path))
         } else {
             self.listen.parse().ok().filter(|a: &SocketAddr| a.ip().is_loopback() && a.port() > 0).map(Listen::Tcp)
         };
@@ -362,9 +364,10 @@ pub(super) mod tests {
         let mut socket = TEAMS;
         socket[2].1 = "/run/molt-bridge/teams.sock";
         assert!(matches!(with_teams(&socket).expect("socket").teams.expect("teams").listen, Listen::Unix(_)));
+        let long = format!("/run/{}", "x".repeat(103));
         for (i, bad) in [
             (0, "11111111-2222-4333-8444-55555555555"), (1, "AAAAAAAA-bbbb-4ccc-8ddd-eeeeeeeeeeee"), (2, "0.0.0.0:3978"), (2, "192.0.2.1:3978"),
-            (2, "127.0.0.1:0"), (3, "https://bot.example.org/"), (3, "http://bot.example.org/api/messages"),
+            (2, "127.0.0.1:0"), (2, "/"), (2, "/run/.."), (2, &long), (3, "https://bot.example.org/"), (3, "http://bot.example.org/api/messages"),
             (3, "https://bot.example.org/x/api/messages"), (4, "2027-02-30"), (4, "31.12.2027"),
         ] {
             let mut rows = TEAMS;

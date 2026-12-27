@@ -20,15 +20,15 @@ ReadOnlyTmpfs=false
 DropCapability=all
 NoNewPrivileges=true
 Ulimit=core=0
-# above the 25 s a stop may take
-StopTimeout=40
+# above the 40 s a stop may take
+StopTimeout=60
 
 [Service]
 Restart=on-failure
 RestartSec=10
 # 2: the operator has to act first
 RestartPreventExitStatus=2
-TimeoutStopSec=60
+TimeoutStopSec=80
 
 [Install]
 WantedBy=default.target

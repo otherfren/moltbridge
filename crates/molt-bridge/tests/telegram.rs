@@ -1055,6 +1055,7 @@ async fn leave(api: &molt_bridge::telegram::Api, context: &str, answers: Option<
     match api.ready(attempt) {
         Ok(ready) => api.send(ready, &Stopping::default()).await,
         Err(NoSend::Refuse(reason)) => Sent::Refused { reason, left: false },
+        Err(no @ NoSend::Soon) => panic!("{no:?}"),
         Err(NoSend::Wait(why)) => panic!("{why}"),
     }
 }

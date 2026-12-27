@@ -558,15 +558,15 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         }
         let waiting = v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none();
         let may = if waiting { self.may(&v, report)? } else { Ok(()) };
-        if matches!(may, Err(NoSend::Wait(_))) {
-            // the bridge is at fault: nothing begins until that is put right
+        if matches!(may, Err(NoSend::Wait(_) | NoSend::Soon)) {
+            // nothing begins until that is put right or known
             self.fresh.push_back(v.action.clone());
             self.looked(&v.action, false, now);
             return Ok(false);
         }
         // nothing begins whose files cannot be had: each is fetched once and dropped, and fetched again at its turn.
         // One that is at fault itself begins without, and is refused at its turn, or the members would not read why
-        if waiting && may.is_ok() && !(self.whole && deliver::too_large(&v)) {
+        if waiting && may.is_ok() && self.messenger.no_files().is_none() && !(self.whole && deliver::too_large(&v)) {
             let from = self.had.get(&v.action).copied().unwrap_or(0);
             for (i, f) in v.files.iter().enumerate().skip(from) {
                 if matches!(self.fetch(&v.action, f, now, calls, report).await?, deliver::Fetched::NotNow | deliver::Fetched::NoCall) {

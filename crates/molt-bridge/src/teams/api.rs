@@ -77,7 +77,8 @@ impl Api {
     }
 
     pub fn renew_secret(&self, secret: Private) {
-        *self.secret.lock().unwrap_or_else(PoisonError::into_inner) = secret;
+        let mut now = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = secret;
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -88,28 +89,28 @@ impl Api {
     }
 
     async fn token(&self) -> Result<Private, Fault> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some((token, _)) = held.filter(|(_, until)| *until > Instant::now()) { return Ok(token); }
-        let asked = Instant::now();
-        let form = {
-            let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
-            format!("grant_type=client_credentials&client_id={}&client_secret={}&scope=https%3A%2F%2Fapi.botframework.com%2F.default",
-                self.own.app, escaped(secret.expose()))
-        };
-        let path = format!("/{}/oauth2/v2.0/token", self.own.tenant);
-        let reply = match self.login.exchange(&Request::post_as(path, "application/x-www-form-urlencoded", form.into_bytes()), LIMITS).await {
-            Outcome::Reply(r) => r,
-            _ => return Err(Fault::Net),
-        };
-        match reply.status {
-            200 => {}
-            400 | 401 => return Err(Fault::Secret),
-            status => return Err(Fault::Status(status, reply.retry_after)),
+        loop {
+            if let Some(told) = self.asked().await { return told; }
         }
-        let g = object_bytes::<Granted>(&reply.body).filter(|g| g.token_type.eq_ignore_ascii_case("bearer")).ok_or(Fault::Net)?;
-        let until = asked + Duration::from_secs(g.expires_in.min(86_400)).saturating_sub(SPARE);
-        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some((g.access_token.clone(), until));
-        Ok(g.access_token)
+    }
+
+    /// `None`: the secret was renewed meanwhile, and the answer is about the old one.
+    async fn asked(&self) -> Option<Result<Private, Fault>> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some((token, _)) = held.filter(|(_, until)| *until > Instant::now()) { return Some(Ok(token)); }
+        let asked = Instant::now();
+        let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let form = format!("grant_type=client_credentials&client_id={}&client_secret={}&scope=https%3A%2F%2Fapi.botframework.com%2F.default",
+            self.own.app, escaped(secret.expose()));
+        let path = format!("/{}/oauth2/v2.0/token", self.own.tenant);
+        let answer = self.login.exchange(&Request::post_as(path, "application/x-www-form-urlencoded", form.into_bytes()), LIMITS).await;
+        let now = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
+        if *now != secret { return None; }
+        Some(granted(answer).map(|g| {
+            let until = asked + Duration::from_secs(g.expires_in.min(86_400)).saturating_sub(SPARE);
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some((g.access_token.clone(), until));
+            g.access_token
+        }))
     }
 
     /// Who is in a chat, as Microsoft writes it. Asked once more with a new token if this one is not taken.
@@ -154,6 +155,15 @@ impl Api {
             }
         }
         Posted::Not(Fault::Net)
+    }
+}
+
+fn granted(answer: Outcome) -> Result<Granted, Fault> {
+    let Outcome::Reply(reply) = answer else { return Err(Fault::Net) };
+    match reply.status {
+        200 => object_bytes::<Granted>(&reply.body).filter(|g| g.token_type.eq_ignore_ascii_case("bearer")).ok_or(Fault::Net),
+        400 | 401 => Err(Fault::Secret),
+        status => Err(Fault::Status(status, reply.retry_after)),
     }
 }
 

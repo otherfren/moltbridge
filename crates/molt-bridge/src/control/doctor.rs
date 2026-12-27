@@ -223,7 +223,7 @@ impl Report {
         let access = b.access();
         // a secret goes to its own messenger and nowhere else
         if b.row.provider == "teams" {
-            self.teams(config, &access.credential, up).await?;
+            self.teams(config, &b.row.account, &access.credential, up).await?;
         } else if b.row.provider == "email" {
             match super::mode::password_checked(config, &access.credential).await {
                 Ok(()) => self.add("mail server", "ok", "login taken"),
@@ -281,11 +281,11 @@ impl Report {
         Ok(())
     }
 
-    async fn teams(&mut self, config: &Config, secret: &crate::store::Private, up: bool) -> Done<()> {
+    async fn teams(&mut self, config: &Config, account: &str, secret: &crate::store::Private, up: bool) -> Done<()> {
         use super::teams;
         let t = teams::section(config)?;
         self.add("trial", "ok", teams::UNTRIED);
-        match teams::hosts(config, secret).await {
+        match teams::hosts(config, account, secret).await {
             Ok(()) => self.add("microsoft", "ok", "secret taken, all hosts answer"),
             Err(e) => self.failed("microsoft", e),
         }

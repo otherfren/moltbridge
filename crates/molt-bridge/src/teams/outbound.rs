@@ -134,6 +134,8 @@ impl flow::Connector for Connector {
         self.place(context).map(|_| ())
     }
 
+    fn no_files(&self) -> Option<&'static str> { Some(NO_FILES) }
+
     fn ready(&self, a: Attempt) -> Result<Message, NoSend> {
         let text = match a.piece {
             Piece::Text(text) => text,

@@ -81,9 +81,9 @@ docker compose run --rm -v /absolute/DIR:/backup molt-bridge backup /backup/FILE
 
 ## What differs from the service
 
-- **Stopping** may take 25 seconds, so both files allow 40. With `podman stop -t` or `docker stop -t` never go below:
+- **Stopping** may take 40 seconds, so both files allow 60. With `podman stop -t` or `docker stop -t` never go below:
   a kill during a send leaves a part you have to resolve by hand.
-- **A stop in the very first moment**, before the program can listen for it, is lost: the engine then waits those 40 seconds and kills it.
+- **A stop in the very first moment**, before the program can listen for it, is lost: the engine then waits 60 seconds and kills it.
   Nothing has been opened by then.
 - **Exit code 2** means you have to change something first. Podman's service then stays down; Docker tries 5 times and gives up.
   Read the log.

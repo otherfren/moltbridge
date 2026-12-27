@@ -58,7 +58,7 @@ trial = true
 
 - `secret_ends`: the last day of the client secret. `doctor` reminds you in the 30 days before.
 - `listen`: a socket that only the bridge and the proxy can open. Run `systemctl edit molt-bridge`, add the lines below, and
-  put the proxy's user into the group `molt-bridge`.
+  put the proxy's user into the group `molt-bridge`: `sudo usermod -aG molt-bridge caddy`. Then restart the proxy.
 
   ```ini
   [Service]
@@ -122,7 +122,7 @@ colleagues to the bridge. Only this setting keeps them out.
 
 | It shows | Do |
 |---|---|
-| `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet; `doctor` adds four. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good |
+| `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet, and `doctor` too. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good |
 | `microsoft  failing for ... - no key list, so no message is taken` | Microsoft's list of keys cannot be fetched. The bridge tries again |
 | `sending  failing for ... - Microsoft refused the client secret - ...` | It ran out or was deleted. Make a new one, then `new-token`. Messages from known customers still come in |
 | `sending  failing for ... - Microsoft refused the bot's token` | Look at the bot in the Developer Portal. The bridge tries again every 15 minutes |

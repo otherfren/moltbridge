@@ -112,6 +112,7 @@ fn now() -> u64 {
 /// Runs the bot with the messenger its row names, until the bridge is told to stop.
 pub(super) async fn start(config: Config, store: Store, marker: Marker, signals: &mut run::Signals) -> Done<()> {
     let provider = store.bridge()?.row.provider;
+    same_messenger(&config, &provider)?;
     let store = Arc::new(store);
     match provider.as_str() {
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
@@ -123,6 +124,15 @@ pub(super) async fn start(config: Config, store: Store, marker: Marker, signals:
         }
         _ => Err(Fail::operator(format!("This version cannot run a bot for {provider}."))),
     }
+}
+
+/// A section for one messenger beside the bot of another is a mistake, and a secret could go to the wrong one.
+fn same_messenger(config: &Config, provider: &str) -> Done<()> {
+    let other = |here: bool, name| here && provider != name;
+    if other(config.email.is_some(), "email") || other(config.teams.is_some(), "teams") {
+        return Err(Fail::operator("The config is for another messenger than the stored bot."));
+    }
+    Ok(())
 }
 
 fn on_email(config: Config, store: Arc<Store>) -> Done<Machine<email::Connector>> {
@@ -551,6 +561,7 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
     run::unless_ended(async {
         match request {
             Request::NewToken { token } => {
+                same_messenger(config, &b.row.provider)?;
                 match b.row.provider.as_str() {
                     "email" => password_checked(config, token).await?,
                     "teams" => super::teams::secret_checked(config, &b.row.account, token).await?,
@@ -627,6 +638,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     if store.is_bridge() && store.first_lineage()?.is_some() {
         // a setup that was cut off after it wrote the store ends here
         marker.check_unclaimed(Some(&store))?;
+        if store.bridge()?.row.provider == "teams" { super::teams::section(config)?; }
         let claim = marker.lock()?;
         marker.start(&store)?;
         drop(claim);

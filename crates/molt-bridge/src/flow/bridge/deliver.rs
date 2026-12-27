@@ -60,6 +60,8 @@ pub enum NoSend {
     Refuse(&'static str),
     /// The bridge's fault: nothing begins or leaves until the operator has put it right.
     Wait(&'static str),
+    /// Not known yet for this recipient: only this reply waits.
+    Soon,
 }
 
 /// Whether the bridge is to stop. A copy says the same.
@@ -96,6 +98,8 @@ pub trait Connector {
     /// Whether the reply could go to `context`, by its text and the names and sizes of its files. Asked before it
     /// begins and again before it leaves. No network.
     fn check(&self, _context: &str, _reply: &ActionView) -> Result<(), NoSend> { Ok(()) }
+    /// Why no file ever goes to this messenger. None is fetched then, and its part is refused.
+    fn no_files(&self) -> Option<&'static str> { None }
     /// All that can fail without the network. A whole reply is not marked as leaving before this is done.
     fn ready(&self, attempt: Attempt) -> Result<Self::Ready, NoSend>;
     /// The only call that sends. After `stop` it ends as soon as it is certain that nothing went.
@@ -146,6 +150,10 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         let (asked, began) = (std::time::Instant::now(), now);
         let file = if d.file && !self.whole { soft(self.store.part_file(v, part, now), "part", report)?.flatten() } else { None };
         let files = match file {
+            Some(_) if self.messenger.no_files().is_some() => {
+                let reason = self.messenger.no_files().unwrap_or_default();
+                return self.refuse(v, part, reason, now, report);
+            }
             Some(file) => vec![file],
             None if self.whole => {
                 if soft(self.store.whole_ready(v, part, now), "part", report)?.is_none() { return Ok(false); }
@@ -154,7 +162,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
                 match self.may(v, report)? {
                     Ok(()) => {}
                     Err(NoSend::Refuse(reason)) => return self.refuse(v, part, reason, now, report),
-                    Err(NoSend::Wait(_)) => {
+                    Err(NoSend::Wait(_) | NoSend::Soon) => {
                         self.unkeep(&d.action);
                         return Ok(false);
                     }
@@ -259,6 +267,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
             Ok(ready) => self.messenger.send(ready, &self.stopping).await,
             Err(NoSend::Refuse(reason)) => Sent::Refused { reason, left: false },
             Err(NoSend::Wait(_)) => Sent::NotSent { wait: AGAIN },
+            Err(NoSend::Soon) => Sent::Later { wait: AGAIN },
         }
     }
 

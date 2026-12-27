@@ -80,7 +80,7 @@ sudo install -m 755 target/release/molt-bridge /usr/local/bin/
 sudo install -d /etc/molt-bridge
 sudo install -m 644 scripts/molt-bridge.example.toml /etc/molt-bridge/config.toml
 sudo install -m 644 scripts/molt-bridge.service /etc/systemd/system/
-sudo useradd --system --shell /usr/sbin/nologin molt-bridge
+sudo useradd --system --user-group --shell /usr/sbin/nologin molt-bridge
 sudo install -d -m 700 -o molt-bridge -g molt-bridge /var/lib/molt-bridge /var/lib/molt-bridge-key
 ```
 

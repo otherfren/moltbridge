@@ -15,8 +15,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     ulimits:
       core: 0
-    # above the 25 s a stop may take
-    stop_grace_period: 40s
+    # above the 40 s a stop may take
+    stop_grace_period: 60s
     # also after exit code 2, where the operator has to act: hence the 5
     restart: on-failure:5
 volumes:

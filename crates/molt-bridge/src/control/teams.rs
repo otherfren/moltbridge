@@ -88,6 +88,10 @@ impl Connector for Bot {
         self.out.check(context, v)
     }
 
+    fn no_files(&self) -> Option<&'static str> {
+        self.out.no_files()
+    }
+
     fn ready(&self, attempt: Attempt) -> Result<Message, NoSend> {
         self.out.ready(attempt)
     }
@@ -144,9 +148,9 @@ impl Runs for Bot {
 }
 
 /// What the three hosts say to this machine and its secret.
-pub(super) async fn hosts(config: &Config, secret: &Private) -> Done<()> {
+pub(super) async fn hosts(config: &Config, account: &str, secret: &Private) -> Done<()> {
     let t = section(config)?;
-    secret_checked(config, &t.own.account(), secret).await?;
+    secret_checked(config, account, secret).await?;
     for (host, path) in [(teams::KEYS_AT, teams::KEYS_PATH), (teams::SERVICE_AT, "/")] {
         let limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(60), reply: 4 << 20 };
         let client = config.microsoft_client(t, host).map_err(Fail::operator)?;
@@ -186,13 +190,19 @@ pub(super) async fn probe(config: &Config) -> Done<()> {
         None => return Err(Fail::new("no answer")),
     }
     for (what, request) in [("GET", Request::get(teams::PATH)), ("another path", post("/", b"{}".to_vec()))] {
-        if ask(request).await.is_some_and(|(status, _)| status < 400) {
-            return Err(Fail::operator(format!("the proxy takes {what}")));
+        match ask(request).await {
+            Some((status, _)) if status >= 400 => {}
+            Some(_) => return Err(Fail::operator(format!("the proxy takes {what}"))),
+            None => return Err(Fail::new("no answer")),
         }
     }
-    // a proxy may also close before it read all
-    if ask(post(teams::PATH, vec![b' '; BODY + 1])).await.is_some_and(|(status, _)| status != 413) {
-        return Err(Fail::operator("the proxy passes on calls over 256 KiB"));
+    match ask(post(teams::PATH, vec![b' '; BODY + 1])).await {
+        Some((413, _)) => Ok(()),
+        Some(_) => Err(Fail::operator("the proxy passes on calls over 256 KiB")),
+        // it may close before it read all, but has to be there still
+        None => match ask(post(teams::PATH, b"{}".to_vec())).await {
+            Some((403, true)) => Ok(()),
+            _ => Err(Fail::new("no answer")),
+        },
     }
-    Ok(())
 }

@@ -54,7 +54,7 @@ key_file = "/var/lib/molt-bridge-key/store.key"
 marker_file = "/var/lib/molt-bridge-key/marker"
 C
 chmod 755 "$work"; chmod 644 "$work/config.toml"
-hard=(--read-only --cap-drop=all --security-opt=no-new-privileges --ulimit core=0 --stop-timeout 40
+hard=(--read-only --cap-drop=all --security-opt=no-new-privileges --ulimit core=0 --stop-timeout 60
   -v "$work/config.toml:/etc/molt-bridge/config.toml:ro")
 # else Podman adds a writable /tmp, /run and /var/tmp
 [ "$(basename "$engine")" != podman ] || hard+=(--read-only-tmpfs=false)

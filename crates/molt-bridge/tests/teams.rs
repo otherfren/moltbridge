@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use molt_bridge::net::{Client, Dialer, Limits, Outcome, Request};
-use molt_bridge::store::Private;
+use molt_bridge::bridge::Dao as _;
+use molt_bridge::store::mode::Access;
+use molt_bridge::store::{Private, Store};
 use molt_bridge::testing::dao::FakeDao;
 use molt_bridge::testing::dao_http::FakeDaoServer;
 use molt_bridge::testing::microsoft::{self as ms, Microsoft, APP, SECRET, TENANT};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const RID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "mrk_0123456789abcdef_InventedSecretOfTheBotsOwnKey";
@@ -33,6 +36,13 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The same config for a mailbox instead of Teams.
+fn with_mailbox(config: &str) -> String {
+    let base = config.split("[teams]").next().expect("base");
+    format!("{base}[email]\naddress = \"office@example.org\"\ndisplay_name = \"Example\"\nsubject = \"Example\"\n\
+         closing = \"This address is not read.\"\nsmtp = \"mail.example.org:465\"")
 }
 
 fn now() -> u64 {
@@ -212,12 +222,84 @@ async fn doctor_looks_at_microsoft_the_secret_and_the_public_address() {
     assert_eq!(find(&stopped, "guests").0, "skipped");
     assert_eq!(find(&stopped, "dao"), ("ok".into(), "bot on".into()));
     b.config(&format!("listen = \"127.0.0.1:{}\"", b.port), "2020-01-31");
-    let _running = b.start();
+    let running_bridge = b.start();
     b.until("the start", async |b| b.calls(json!({}), "nothing").await.is_some()).await;
     let running = b.checks().await;
     assert_eq!(find(&running, "secret"), ("failed".into(), "ended on 2020-01-31 - make a new one, then new-token".into()));
     // no proxy stands before the bridge here
     assert_eq!(find(&running, "public address"), ("failed".into(), "the proxy passes on calls over 256 KiB".into()));
+    drop(running_bridge);
+    // one as in the examples, then one that goes away after the first call
+    let good = b.proxied(usize::MAX).await;
+    assert_eq!(find(&good, "public address").0, "ok", "{good:?}");
+    assert_eq!(find(&b.proxied(1).await, "public address"), ("failed".into(), "no answer".into()));
+}
+
+impl Bench {
+    /// What `doctor` says with a proxy before the bridge that answers `calls` calls.
+    async fn proxied(&self, calls: usize) -> Vec<(String, String, String)> {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("proxy");
+        let port = proxy.local_addr().expect("address").port();
+        let config = fs::read_to_string(self.path("config.toml")).expect("config");
+        let serve = async {
+            for _ in 0..calls {
+                let (mut s, _) = proxy.accept().await.expect("accept");
+                let mut read = tokio::io::BufReader::new(&mut s);
+                let (mut head, mut line) = (Vec::new(), String::new());
+                while read.read_line(&mut line).await.expect("line") > 2 { head.push(std::mem::take(&mut line)); }
+                let length = head.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                let mut body = vec![0; length.unwrap_or(0)];
+                read.read_exact(&mut body).await.expect("body");
+                let status = match head[0].as_str() {
+                    l if !l.starts_with("POST /api/messages HTTP") => 404,
+                    _ if body.len() > 256 << 10 => 413,
+                    _ => self.calls(json!({}), "nothing").await.unwrap_or(502),
+                };
+                s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.expect("answer");
+            }
+            drop(proxy);
+            std::future::pending::<()>().await;
+        };
+        // the bridge has read its config, so it is started anew
+        self.write("config.toml", config.replace(&format!("public = \"http://127.0.0.1:{}", self.port), &format!("public = \"http://127.0.0.1:{port}")).trim_end());
+        let _running = self.start();
+        let checks = async {
+            self.until("the start", async |b| b.calls(json!({}), "nothing").await == Some(403)).await;
+            self.checks().await
+        };
+        let said = tokio::select! { said = checks => said, () = serve => unreachable!() };
+        self.write("config.toml", config.trim_end());
+        said
+    }
+}
+
+#[tokio::test]
+async fn the_config_has_to_be_the_one_of_the_stored_bot() {
+    let b = Bench::new().await;
+    b.set_up().await;
+    let config = fs::read_to_string(b.path("config.toml")).expect("config");
+    b.write("config.toml", &config.replace(APP, "99999999-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
+    let checks = b.checks().await;
+    let microsoft = checks.iter().find(|c| c.0 == "microsoft").expect("microsoft");
+    assert_eq!((microsoft.1.as_str(), microsoft.2.as_str()), ("failed", "The config names another bot."));
+    b.write("config.toml", &with_mailbox(&config));
+    for args in [&["run"][..], &["new-token", "--token-file", "secret"]] {
+        b.bad(args, "The config is for another messenger than the stored bot.").await;
+    }
+}
+
+#[tokio::test]
+async fn a_setup_that_was_cut_off_does_not_end_without_the_trial_either() {
+    let b = Bench::new().await;
+    let mut store = Store::open(&b.path("data"), &b.path("keys/store.key")).expect("open");
+    let row = b.dao.bots().await.expect("bots").bots.pop().expect("bot");
+    store.found_bridge(RID, row, Access { key: Private::new(KEY), credential: Private::new(SECRET) }).expect("bridge");
+    drop(store);
+    let config = fs::read_to_string(b.path("config.toml")).expect("config");
+    b.write("config.toml", &config.replace("trial = true\n", ""));
+    b.bad(&["setup", "--bridge"], "cannot run a bot for teams").await;
+    b.write("config.toml", config.trim_end());
+    assert!(b.good(&["setup", "--bridge"]).await.contains("Setup finished"));
 }
 
 #[tokio::test]
@@ -260,9 +342,7 @@ async fn without_the_word_trial_a_teams_bot_is_neither_set_up_nor_run() {
 async fn a_mailbox_is_not_set_up() {
     let b = Bench::new().await;
     let with = fs::read_to_string(b.path("config.toml")).expect("config");
-    let base = with.split("[teams]").next().expect("base");
-    b.write("config.toml", &format!("{base}[email]\naddress = \"office@example.org\"\ndisplay_name = \"Example\"\n\
-         subject = \"Example\"\nclosing = \"This address is not read.\"\nsmtp = \"mail.example.org:465\"\n"));
+    b.write("config.toml", &with_mailbox(&with));
     b.bad(&["setup", "--bridge", "--token-file", "secret", "--api-key-file", "apikey"], "cannot run a bot for email").await;
 }
 

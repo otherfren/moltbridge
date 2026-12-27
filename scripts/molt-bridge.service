@@ -16,8 +16,8 @@ Restart=on-failure
 RestartSec=10
 # 2: the operator has to act first, such as after a restored state
 RestartPreventExitStatus=2
-# above the 25 s a stop may take
-TimeoutStopSec=40
+# above the 40 s a stop may take
+TimeoutStopSec=60
 
 # Only the first belongs in a backup: the second holds the key and notices an old state.
 StateDirectory=molt-bridge molt-bridge-key
