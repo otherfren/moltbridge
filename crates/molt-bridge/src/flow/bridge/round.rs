@@ -337,8 +337,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         for ((customer, id), result) in ids.into_iter().zip(results) {
             let rest = match result {
                 E::Stored | E::Duplicate | E::Conflict | E::TooLarge | E::StaleGeneration => None,
-                E::Limit { retry_after } => Some((now.saturating_add(retry_after), "limit")),
-                E::Held { until } => Some((until, "held")),
+                E::Limit { retry_after } => Some((now.saturating_add(retry_after.min(b::WAIT_MAX)), "limit")),
+                E::Held { until } => Some((until.min(now.saturating_add(b::WAIT_MAX)), "held")),
                 _ => Some((now + REST, "wait")),
             };
             match rest {
@@ -380,7 +380,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let (customer, at_ms) = (c.customer.clone(), c.at_ms);
         self.served.insert(Kind::Contacts, customer.clone());
         match self.dao.contact(self.signed(rid, c)?).await {
-            Ok(result) => Ok(soft(self.store.contact_answer(&customer, at_ms, result), "contact", report)?.is_some()),
+            Ok(result) => {
+                let taken = soft(self.store.contact_answer(&customer, at_ms, result), "contact", report)?.is_some();
+                if !taken { self.looked(&contact_key(&customer), false, now); }
+                Ok(taken)
+            }
             Err(e) => {
                 self.unread(&contact_key(&customer), &e, now);
                 item("contact", &customer, e, report)?;

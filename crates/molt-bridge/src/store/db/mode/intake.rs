@@ -141,7 +141,8 @@ impl Store {
             if p.told { return Err(ORDER); }
             match result {
                 ContactResult::Stored => p.told = true,
-                ContactResult::Outdated { at_ms } => c.at_ms = next(c.at_ms, at_ms.saturating_add(1))?,
+                ContactResult::Outdated { at_ms } if at_ms > ahead() => return Err(Error::Illegal("time far ahead")),
+                ContactResult::Outdated { at_ms } => c.at_ms = next(c.at_ms, at_ms + 1),
             }
             p.save(tx)
         })
@@ -269,7 +270,7 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
         _ => None,
     });
     if let Some(mut pending) = tx.get::<Pending>(Table::Pending, id.as_bytes())? {
-        update(&mut pending.contact, step, ms)?;
+        update(&mut pending.contact, step, ms);
         let before = pending.messages.len();
         for m in messages {
             let bytes = pending.messages.iter().map(|m| text_len(&m.text)).sum::<usize>();
@@ -291,7 +292,7 @@ fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
             if p.contact.is_some() || step.ops.iter().any(|op| matches!(op, InboundOp::Contact { .. })) {
                 let new = p.contact.is_none();
                 let c = p.contact.get_or_insert_with(|| contact(b, &id, context, 0));
-                if update(c, step, ms)? || new {
+                if update(c, step, ms) || new {
                     if new { c.at_ms = ms; }
                     p.told = false;
                 }
@@ -432,11 +433,17 @@ pub(super) fn contact(b: &Bridge, id: &str, chat: &str, at_ms: u64) -> Contact {
     }
 }
 
-fn next(last: u64, at: u64) -> Result<u64> {
-    Ok(at.max(last.checked_add(1).ok_or(ORDER)?))
+/// Later than any contact's time can be: a day from now, in milliseconds.
+fn ahead() -> u64 {
+    (crate::store::unix_now().max(0) as u64 + 86_400) * 1000
 }
 
-fn update(c: &mut Contact, step: &Inbound, ms: u64) -> Result<bool> {
+/// The time of a contact that changed at `at`. Never an error, or one customer's contact would end the intake.
+fn next(last: u64, at: u64) -> u64 {
+    if last > ahead() { at } else { at.max(last + 1) }
+}
+
+fn update(c: &mut Contact, step: &Inbound, ms: u64) -> bool {
     let (reachable, name, username) = (c.reachable, c.name.clone(), c.username.clone());
     for op in &step.ops {
         match op {
@@ -446,9 +453,9 @@ fn update(c: &mut Contact, step: &Inbound, ms: u64) -> Result<bool> {
             _ => {}
         }
     }
-    if reachable == c.reachable && name == c.name && username == c.username { return Ok(false); }
-    c.at_ms = next(c.at_ms, ms)?;
-    Ok(true)
+    if reachable == c.reachable && name == c.name && username == c.username { return false; }
+    c.at_ms = next(c.at_ms, ms);
+    true
 }
 
 impl Person {
@@ -481,5 +488,17 @@ impl Person {
         }
         self.waiting.push((id, bytes));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next;
+
+    #[test]
+    fn a_contacts_time_goes_on_from_the_last_and_leaves_one_far_ahead() {
+        assert_eq!((next(4000, 5000), next(5000, 5000), next(6000, 5000)), (5000, 5001, 6001));
+        // kept by an earlier version: it holds up neither the intake nor what is told next
+        assert_eq!((next(u64::MAX, 5000), next(u64::MAX - 1, 5000)), (5000, 5000));
     }
 }

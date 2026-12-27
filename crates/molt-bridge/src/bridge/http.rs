@@ -311,7 +311,7 @@ impl Api {
         let r = object_bytes::<Refusal>(&reply.body);
         let told = r.as_ref().and_then(|r| r.retry_after_seconds).map(Duration::from_secs);
         if let Some(wait) = told.or(reply.retry_after) {
-            *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now().checked_add(wait);
+            *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + wait.min(Duration::from_secs(WAIT_MAX)));
         }
         let Some(r) = r else { return Error::MaybeSent };
         Error::Refused(match (reply.status, r.error.as_str()) {

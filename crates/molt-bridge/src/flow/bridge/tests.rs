@@ -2614,3 +2614,25 @@ async fn a_batch_refused_with_an_unknown_word_goes_again_one_by_one_and_then_res
         assert_eq!((w.dao.heard(&customer(0)), w.dao.heard(&customer(1))), (1, 1));
     }
 }
+
+#[tokio::test]
+async fn a_customer_rests_an_hour_at_most_before_the_dao_is_asked_again() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.dao.hold(&customer(0), 200_000);
+    w.says(0, "Still there?");
+    let round = async |r: &mut R<'_>| {
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    };
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 0);
+    w.dao.release(&customer(0));
+    w.pass(3599);
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 0);
+    w.pass(1);
+    round(&mut r).await;
+    assert_eq!(w.dao.heard(&customer(0)), 1);
+}

@@ -102,7 +102,7 @@ Open: a second bot, the second test with real nodes.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id, and the next customer has the turn.
-- **Events of a customer** rest after `limit` and `held` until the time named, after any other word that leaves them
+- **Events of a customer** rest after `limit` and `held` until the time named, an hour at most, after any other word that leaves them
   for 30 seconds. A hold that is lifted or shortened ends that rest with the next look at the customers. A customer
   who rests takes none of the 32 places of a batch.
 - **What the messenger says of a part** is one of four: accepted with its id, refused for good (the customer left: the
