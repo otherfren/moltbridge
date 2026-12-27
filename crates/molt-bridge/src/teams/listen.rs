@@ -247,7 +247,8 @@ impl Intake {
                 rests.insert(u.op, Instant::now() + told.clamp(AGAIN, 60 * AGAIN));
                 (self.report)(Event::Unasked(fault));
             }
-            let next = rests.values().min().map_or(10 * AGAIN, |until| until.saturating_duration_since(Instant::now()));
+            // a code that came before its invitation wakes nobody when the list brings that
+            let next = rests.values().min().map_or(AGAIN, |until| until.saturating_duration_since(Instant::now()).min(AGAIN));
             let wait = async { tokio::select! { () = tokio::time::sleep(next) => {}, () = self.came.notified() => {} } };
             if unless(stop, wait).await.is_none() { return Ok(()); }
         }
