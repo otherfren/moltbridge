@@ -2682,3 +2682,61 @@ async fn results_without_a_begun_are_no_leave_to_begin() {
     assert!(matches!(s.begin_delivery(&v, 1), Err(Error::Illegal(_))));
     assert!(raw_get(&s, Table::Deliveries).is_empty());
 }
+
+#[tokio::test]
+async fn what_a_blocked_customer_writes_waits_for_one_list_and_leaves_nothing() {
+    const SECRET: &str = "a text only this test writes";
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    let blocked = |chat: i64| b::CustomerRow { state: C::Blocked, context: Some(Private::new(chat.to_string())), ..row(chat) };
+    assert_eq!(s.take_customers(&[blocked(CHAT), b::CustomerRow { state: C::Ended, ..blocked(CHAT + 1) }]).expect("page"), 0);
+    // the record as it is sealed; an event would hold the text too
+    let held = |s: &Store| {
+        assert!(due(s).events.is_empty());
+        serde_json::to_string(&s.bridge().expect("bridge")).expect("json").contains(SECRET)
+    };
+    // an ended customer and a stranger get nothing kept
+    intake(&s, &[message(CHAT + 1, 1, SECRET), message(CHAT + 2, 2, SECRET)]);
+    assert!(!held(&s));
+    intake(&s, &[message(CHAT, 3, SECRET)]);
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 0));
+    assert!(held(&s));
+    let mark = s.bridge().expect("bridge").starts_mark();
+    // a list asked for before the message says nothing of it
+    s.take_customers_after(&[blocked(CHAT)], mark - 1).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (1, 0));
+    s.take_customers_after(&[blocked(CHAT)], mark).expect("page");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 1));
+    assert!(!held(&s));
+    assert!(due(&s).events.is_empty());
+    // ten of one, and no more than the bound of all together
+    for id in 0..12 { intake(&s, &[message(CHAT, 10 + id, "x")]); }
+    assert_eq!(s.bridge().expect("bridge").blocked(), (10, 3));
+    let many: Vec<_> = (0..8).map(|n| blocked(CHAT + 10 + n)).collect();
+    s.take_customers(&many).expect("page");
+    for n in 0..8 {
+        for id in 0..10 { intake(&s, &[message(CHAT + 10 + n, 100 + n * 10 + id, "x")]); }
+    }
+    assert_eq!(s.bridge().expect("bridge").blocked(), (64, 3 + 26));
+    // a customer no list names any more
+    s.customers_whole_after(s.bridge().expect("bridge").starts_mark()).expect("whole");
+    assert_eq!(s.bridge().expect("bridge").blocked(), (0, 3 + 26 + 64));
+    s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_list_asked_for_before_a_start_does_not_judge_it() {
+    let p = Place::new();
+    let (s, _) = setup(&p).await;
+    intake(&s, &[start(&format!("{:064x}", 0xfeed))]);
+    let b = s.bridge().expect("bridge");
+    let (rid, mark) = (b.rid.clone(), b.starts_mark());
+    assert_eq!(b.starts(), (1, 0));
+    s.set_bridge_after(&rid, b.row, mark - 1).expect("an older list");
+    assert_eq!(s.bridge().expect("bridge").starts(), (1, 0));
+    let row = s.bridge().expect("bridge").row;
+    s.set_bridge_after(&rid, row, mark).expect("a newer list");
+    assert_eq!(s.bridge().expect("bridge").starts(), (0, 0));
+    assert!(due(&s).redemptions.is_empty());
+    s.check_records().expect("valid");
+}

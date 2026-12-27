@@ -72,7 +72,7 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
         let answers = v.answers.last().filter(|_| part == 0).map(String::as_str);
         let asked = std::time::Instant::now();
         let sent = if let Some(file) = file {
-            let kept = self.kept.take().filter(|k| k.action == v.action && k.part == part && k.sha256 == file.sha256);
+            let kept = self.kept.take().and_then(|k| k.of(&v.action, part, &file.sha256));
             let later;
             let (v, now, bytes) = match kept {
                 // this look came after the fetch
@@ -100,6 +100,8 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
                         Err(b::Error::Refused(No::NotFound)) => return Ok(false),
                         Err(e) => return Err(Halt::Dao(e)),
                     };
+                    // a stop during that look: it was the call under way, and no part follows it
+                    if self.stopping.get() { return Ok(false); }
                     let now = now.saturating_add(asked.elapsed().as_secs());
                     if self.other_machine(&later, report) || soft(self.store.delivery_results(&later, now), "action", report)?.is_none() {
                         return Ok(false);
@@ -177,8 +179,15 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
 pub(super) struct Kept {
     pub(super) action: String,
     pub(super) part: u32,
-    sha256: String,
-    bytes: Vec<u8>,
+    pub(super) sha256: String,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl Kept {
+    /// The bytes, for the reply, part and digest they were fetched for and for nothing else.
+    pub(super) fn of(self, action: &str, part: u32, sha256: &str) -> Option<Self> {
+        (self.action == action && self.part == part && self.sha256 == sha256).then_some(self)
+    }
 }
 
 /// What came of asking the DAO for a file.

@@ -56,6 +56,11 @@ impl<D: Dao, M: Messenger> Rounds<'_, D, M> {
     /// Tells the DAO what the store owes it and carries every reply one step on. True if something went.
     pub async fn round(&mut self, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<bool, Halt> {
         let here = self.store.bridge()?;
+        // an invitation may be newer than the list a start met: one look at the list, out of the polls
+        if !self.former && here.starts().0 > 0 && now >= self.early && self.poll(calls) {
+            self.early = now.saturating_add(EARLY);
+            self.bot(&here, report).await?;
+        }
         self.looks.retain(|_, (until, _)| *until + LOOK_MAX > now);
         // what the DAO takes of a customer is the key's, and the key may be another by now
         if self.store.files_max().is_none() { self.files_max = None; }

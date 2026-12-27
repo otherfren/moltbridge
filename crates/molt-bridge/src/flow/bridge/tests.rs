@@ -726,6 +726,41 @@ async fn another_machine_named_while_a_file_is_fetched_gets_nothing_sent() {
 }
 
 #[tokio::test]
+async fn a_stop_during_the_look_after_a_fetch_sends_no_part() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    let id = w.with_files(&mut r, "On its way.", &FILES).await;
+    let mut calls = Calls { polls: 100, checks: 100, files: 2 };
+    for _ in 0..6 {
+        r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    }
+    assert!(w.out.count() == 1 && w.names().is_empty() && w.calls(Call::File) == 2);
+    w.pass(600);
+    // the round's first look finds the file part, the second comes after its fetch
+    let (stopping, mut looks) = (r.stopping.clone(), 0);
+    crate::testing::dao::at_look(Some(Box::new(move || {
+        looks += 1;
+        if looks == 2 { stopping.set(true); }
+    })));
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    crate::testing::dao::at_look(None);
+    assert!(r.stopping.get() && w.calls(Call::File) == 3);
+    assert!(w.names().is_empty());
+    // nothing is marked as on its way: a bridge that starts again sends the files, and nothing is in doubt
+    assert!(w.store.due(w.now.get(), "").expect("due").uncertain.is_empty());
+    let mut r = w.rounds();
+    for _ in 0..4 {
+        w.turn(&mut r).await;
+        w.pass(600);
+    }
+    assert_eq!(w.names(), ["a.pdf", "b.txt"]);
+    assert_eq!(w.state(&id).await, D::Done);
+    assert!(!w.dao.broken());
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
 async fn a_stop_while_a_file_is_on_its_way_sends_it_no_more() {
     let w = World::new().await;
     let mut r = w.rounds();
@@ -2183,4 +2218,229 @@ async fn the_intake_counts_what_it_kept_and_what_came_from_strangers() {
     assert_eq!(counted, (2, 1));
     // a step seen before counts as nothing
     assert_eq!(w.store.bridge_intake(Mark::Telegram { offset: 904, received_at: 0 }, &steps).expect("again"), (0, 0));
+}
+
+/// A code no list of the bridge names yet, as the members just voted it.
+fn fresh(w: &World, n: usize) -> String {
+    let code = format!("{:064x}", 0xf0 + n);
+    w.dao.invite(BOT, &format!("{:016x}", 0xa0 + n), &Private::new(code.clone()), 90_000);
+    code
+}
+
+fn start(w: &World, n: usize, code: &str) {
+    w.intake(n, InboundOp::Redeem { code: Private::new(code), name: Private::new("Aurelia"), username: None });
+}
+
+#[tokio::test]
+async fn a_start_with_a_code_voted_a_moment_ago_is_judged_by_the_next_list() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.turn(&mut r).await;
+    let code = fresh(&w, 0);
+    start(&w, 0, &code);
+    assert!(w.store.due(w.now.get(), "").expect("due").redemptions.is_empty());
+    // a round alone fetches the list, without the look at the customers
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    let customers = w.calls(Call::Customers);
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert_eq!(w.calls(Call::Customers), customers);
+    let op = w.dao.pending(BOT).remove(0);
+    w.dao.admit(BOT, &op);
+    w.pass(600);
+    w.turn(&mut r).await;
+    w.says(0, "Where is my parcel?");
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.told(&customer(0)), [told(Some("Where is my parcel?"), None, 0)]);
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_start_that_comes_while_the_dao_is_away_is_judged_when_it_is_back() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.turn(&mut r).await;
+    let code = fresh(&w, 0);
+    w.dao.fault_at(Call::Bots, b::Error::NotSent);
+    start(&w, 0, &code);
+    for _ in 0..5 {
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        assert!(r.round(w.now.get(), &mut calls, &mut |_| {}).await.is_err());
+        w.pass(3600);
+    }
+    w.dao.no_fault();
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.pending(BOT).len(), 1);
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_start_that_waits_is_still_there_after_a_restart() {
+    let w = World::new().await;
+    w.turn(&mut w.rounds()).await;
+    let code = fresh(&w, 0);
+    start(&w, 0, &code);
+    let World { _tmp, store, dao, out, now, step } = w;
+    drop(store);
+    let store = Store::open(&_tmp.path().join("data"), &_tmp.path().join("bridge.key")).expect("open");
+    let w = World { _tmp, store, dao, out, now, step };
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (1, 0));
+    w.turn(&mut w.rounds()).await;
+    assert_eq!(w.dao.pending(BOT).len(), 1);
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (0, 0));
+}
+
+/// Starts of `from..to` strangers in one step of the messenger, each with a code of its own that no one voted.
+fn garbage(w: &World, from: u64, to: u64, real: Option<(usize, &str)>) {
+    let id = w.step.get() + 1;
+    w.step.set(id + to);
+    let stranger = |n: u64| Inbound {
+        id: (id + n).to_string(), context: Private::new(format!("81{n:08}")), at: id, contact_ms: id * 1000,
+        ops: vec![InboundOp::Redeem { code: Private::new(format!("{:064x}", 0xdead_0000 + n)), name: Private::new("x"), username: None }],
+    };
+    let mut steps: Vec<_> = (from..to).map(stranger).collect();
+    if let Some((n, code)) = real {
+        let op = InboundOp::Redeem { code: Private::new(code), name: Private::new("Aurelia"), username: None };
+        steps.insert(steps.len() / 2, Inbound { id: id.to_string(), context: Private::new(CHATS[n]), at: id, contact_ms: id * 1000, ops: vec![op] });
+    }
+    w.store.bridge_intake(Mark::Telegram { offset: (id + to) as i64 + 1, received_at: 0 }, &steps).expect("intake");
+}
+
+#[tokio::test]
+async fn a_thousand_codes_no_one_voted_cost_few_looks_and_keep_no_one_out() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 1).await;
+    w.pass(600);
+    w.turn(&mut r).await;
+    let code = fresh(&w, 0);
+    let (looks, asked) = (w.calls(Call::Bots), w.dao.pending(BOT).len());
+    for batch in 0..20 {
+        garbage(&w, batch * 50, batch * 50 + 50, (batch == 7).then_some((0, code.as_str())));
+        if batch == 12 { w.says(1, "Where is my parcel?"); }
+        for _ in 0..3 {
+            let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+            r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+        }
+        w.pass(1);
+    }
+    // twenty seconds of them: a look at the start and one every ten seconds
+    assert!(w.calls(Call::Bots) - looks <= 3, "{}", w.calls(Call::Bots) - looks);
+    assert_eq!(w.dao.pending(BOT).len(), asked + 1);
+    assert_eq!(w.dao.told(&customer(1)), [told(Some("Where is my parcel?"), None, 0)]);
+    w.pass(60);
+    w.turn(&mut r).await;
+    // fifty a second are more than wait between two looks: the oldest went, and are counted
+    let (waiting, dropped) = w.store.bridge().expect("bridge").starts();
+    assert!(waiting == 0 && dropped > 0 && dropped < 1000, "{waiting} {dropped}");
+    assert_eq!(w.dao.pending(BOT).len(), asked + 1);
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn starts_that_wait_are_bounded_and_one_a_sender() {
+    let w = World::new().await;
+    w.turn(&mut w.rounds()).await;
+    garbage(&w, 0, 300, None);
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (256, 44));
+    // the same senders again: each replaces its own
+    garbage(&w, 200, 300, None);
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (256, 44));
+    // a message beside a start that waits is no one's
+    let before = w.store.backlog().expect("backlog");
+    start(&w, 0, &format!("{:064x}", 0xbeef));
+    w.says(0, "hello");
+    assert_eq!(w.store.backlog().expect("backlog"), before);
+    w.store.check_records().expect("valid");
+}
+
+/// Customer 1, blocked, and the bridge knows it.
+async fn blocked<'a>(w: &'a World) -> R<'a> {
+    let mut r = w.rounds();
+    w.admitted(&mut r, 1).await;
+    w.dao.block(&customer(1));
+    w.pass(600);
+    w.turn(&mut r).await;
+    r
+}
+
+#[tokio::test]
+async fn what_a_customer_writes_right_after_the_block_was_lifted_is_not_lost() {
+    let w = World::new().await;
+    let mut r = blocked(&w).await;
+    w.dao.bring_back(&customer(1));
+    w.says(1, "Where is my parcel?");
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (1, 0));
+    // no look of its own: the list comes when it is due
+    let looks = w.calls(Call::Bots) + w.calls(Call::Customers);
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round");
+    assert_eq!(w.calls(Call::Bots) + w.calls(Call::Customers), looks);
+    w.pass(600);
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.told(&customer(1)), [told(Some("Where is my parcel?"), None, 0)]);
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (0, 0));
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn what_a_blocked_customer_writes_while_the_dao_is_away_is_judged_when_it_is_back() {
+    let w = World::new().await;
+    let mut r = blocked(&w).await;
+    w.dao.bring_back(&customer(1));
+    w.dao.fault_at(Call::Customers, b::Error::NotSent);
+    w.says(1, "Where is my parcel?");
+    for _ in 0..5 {
+        let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+        assert!(r.sync(&mut calls, &mut |_| {}).await.is_err());
+        w.pass(3600);
+    }
+    w.dao.no_fault();
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.told(&customer(1)), [told(Some("Where is my parcel?"), None, 0)]);
+}
+
+#[tokio::test]
+async fn a_list_begun_before_the_message_does_not_judge_it() {
+    let w = World::new().await;
+    let mut r = blocked(&w).await;
+    // the bot's row is asked for, then the budget is out: the list of customers is begun and not read
+    let mut calls = Calls { polls: 1, checks: 0, files: 0 };
+    assert!(r.sync(&mut calls, &mut |_| {}).await.expect("sync").is_none());
+    w.says(1, "Where is my parcel?");
+    let mut calls = Calls { polls: 100, checks: 100, files: 100 };
+    r.sync(&mut calls, &mut |_| {}).await.expect("sync");
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (1, 0));
+    w.turn(&mut r).await;
+    assert_eq!(w.store.bridge().expect("bridge").blocked(), (0, 1));
+    assert!(w.dao.told(&customer(1)).is_empty());
+}
+
+#[test]
+fn a_kept_file_is_handed_out_for_its_reply_part_and_digest_only() {
+    let kept = || deliver::Kept { action: "a".into(), part: 1, sha256: sha(b"one"), bytes: b"one".to_vec() };
+    assert_eq!(kept().of("a", 1, &sha(b"one")).map(|k| k.bytes), Some(b"one".to_vec()));
+    assert!(kept().of("b", 1, &sha(b"one")).is_none());
+    assert!(kept().of("a", 2, &sha(b"one")).is_none());
+    assert!(kept().of("a", 1, &sha(b"two")).is_none());
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_be_judged_goes_and_keeps_no_list_from_being_stored() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.turn(&mut r).await;
+    let code = fresh(&w, 0);
+    // a step whose id is no number has no operation id
+    let op = InboundOp::Redeem { code: Private::new(code), name: Private::new("Aurelia"), username: None };
+    let step = Inbound { id: "x".into(), context: Private::new(CHATS[0]), at: 1, contact_ms: 1000, ops: vec![op] };
+    w.store.bridge_intake(Mark::Telegram { offset: 2, received_at: 0 }, &[step]).expect("intake");
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (1, 0));
+    w.turn(&mut r).await;
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (0, 1));
+    assert!(w.dao.pending(BOT).is_empty());
+    // and the list was stored: the same code, sent again, is known at once
+    start(&w, 0, &format!("{:064x}", 0xf0));
+    assert_eq!(w.store.bridge().expect("bridge").starts(), (0, 1));
+    w.turn(&mut r).await;
+    assert_eq!(w.dao.pending(BOT).len(), 1);
 }

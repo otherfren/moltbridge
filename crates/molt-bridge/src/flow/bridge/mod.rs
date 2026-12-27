@@ -10,7 +10,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, Signed};
-use crate::store::{self, Store};
+use crate::store::{self, mode::Bridge, Store};
 
 pub use deliver::{Got, Messenger, Sent};
 pub use run::Pace;
@@ -22,6 +22,8 @@ const LOOK_MAX: u64 = 30;
 
 /// Seconds before the DAO is asked again how large a customer's file may be.
 const FILES_MAX_AGE: u64 = 600;
+/// Seconds between two looks at the list that starts bring forward, however many wait.
+const EARLY: u64 = 10;
 
 /// Seconds an event rests after a word that names no time.
 const REST: u64 = 30;
@@ -151,6 +153,10 @@ pub struct Rounds<'a, D, M> {
     messenger_until: u64,
     /// The most bytes of a customer's file the DAO takes, and when it said so.
     files_max: Option<(u64, std::time::Instant)>,
+    /// What the store had taken in when the list of customers was begun: the list judges nothing newer.
+    listed_from: u64,
+    /// Not before this is the list fetched early for a start that waits.
+    early: u64,
     /// The files' budget ran out under the last step: it is tried again soon, not ever more rarely.
     starved: bool,
     /// Files of a reply not begun that the DAO gave whole, by action: how many from the first.
@@ -170,7 +176,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
             sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
-            files_max: None, starved: false, had: HashMap::new(), kept: None, stopping: Default::default(),
+            files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: 0, early: 0, stopping: Default::default(),
         })
     }
 
@@ -180,31 +186,9 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         if self.customers.is_none() {
             if !self.poll(calls) { return Ok(None); }
             self.sync_cost = 1;
-            let bots = match self.dao.bots().await {
-                Ok(bots) => bots,
-                // the key is shown no bot any more: what this machine did is still to be told
-                Err(b::Error::Refused(No::NoBridge | No::NotYourBot)) => return Ok(Some(self.unnamed(report))),
-                Err(b::Error::Refused(No::InvalidKey)) => {
-                    self.store.unlisted("API key refused");
-                    // the key of a machine that was replaced is revoked: nothing of it is heard any more
-                    return Err(if self.former { Halt::Former } else { Halt::Dao(b::Error::Refused(No::InvalidKey)) });
-                }
-                Err(e) => return Err(Halt::Dao(e)),
-            };
-            if bots.rid != here.rid { return Err(Halt::OtherDao); }
-            self.told = Some(Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min });
-            self.store.set_budgets(bots.polls_per_min, bots.checks_per_min)?;
-            let Some(row) = bots.bots.into_iter().find(|r| r.bot == here.row.bot) else {
-                return Ok(Some(self.unnamed(report)));
-            };
-            self.former = row.pk != self.key.public();
-            if self.former {
-                self.store.unlisted("another machine is named");
-                report(Event::Odd { what: "bot", why: "another machine is named" });
-                return Ok(self.told);
-            }
-            soft(self.store.set_bridge(&here.rid, row), "bot", report)?;
+            if let Some(end) = self.bot(&here, report).await? { return Ok(end); }
             self.customers = Some(Paging::default());
+            self.listed_from = here.starts_mark();
         }
         // a call that fails begins the list anew
         while let Some(mut paging) = self.customers.take() {
@@ -227,14 +211,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
                     }
                 }
             }
-            if soft(self.store.take_customers(&page.rows), "customers", report)?.is_some_and(|left| left > 0) {
+            if soft(self.store.take_customers_after(&page.rows, self.listed_from), "customers", report)?.is_some_and(|left| left > 0) {
                 report(Event::Odd { what: "customers", why: "rows not taken" });
             }
             let last = page.next.is_none();
             if paging.on(page.next, "customers", report) {
                 self.customers = Some(paging);
             } else if last {
-                self.store.customers_whole()?;
+                self.store.customers_whole_after(self.listed_from)?;
             }
         }
         // once a run, for `status`, behind all the list needs; a file to bring asks again when this is old
@@ -249,6 +233,37 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             }
         }
         Ok(self.told)
+    }
+
+    /// The bot's row as the DAO has it now. `Some` is what ends a `sync` here.
+    async fn bot(&mut self, here: &Bridge, report: &mut impl FnMut(Event)) -> Result<Option<Option<Budgets>>, Halt> {
+        // read before the call: the list judges the starts that came before it was asked for
+        let mark = here.starts_mark();
+        let bots = match self.dao.bots().await {
+            Ok(bots) => bots,
+            // the key is shown no bot any more: what this machine did is still to be told
+            Err(b::Error::Refused(No::NoBridge | No::NotYourBot)) => return Ok(Some(Some(self.unnamed(report)))),
+            Err(b::Error::Refused(No::InvalidKey)) => {
+                self.store.unlisted("API key refused");
+                // the key of a machine that was replaced is revoked: nothing of it is heard any more
+                return Err(if self.former { Halt::Former } else { Halt::Dao(b::Error::Refused(No::InvalidKey)) });
+            }
+            Err(e) => return Err(Halt::Dao(e)),
+        };
+        if bots.rid != here.rid { return Err(Halt::OtherDao); }
+        self.told = Some(Budgets { polls_per_min: bots.polls_per_min, checks_per_min: bots.checks_per_min });
+        self.store.set_budgets(bots.polls_per_min, bots.checks_per_min)?;
+        let Some(row) = bots.bots.into_iter().find(|r| r.bot == here.row.bot) else {
+            return Ok(Some(Some(self.unnamed(report))));
+        };
+        self.former = row.pk != self.key.public();
+        if self.former {
+            self.store.unlisted("another machine is named");
+            report(Event::Odd { what: "bot", why: "another machine is named" });
+            return Ok(Some(self.told));
+        }
+        soft(self.store.set_bridge_after(&here.rid, row, mark), "bot", report)?;
+        Ok(None)
     }
 
     /// The customer's events wait until `until`, and `status` says why.

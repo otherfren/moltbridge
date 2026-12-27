@@ -25,3 +25,7 @@
 - Bridge mode: with a small `polls_per_min` everything is slow, also what has a budget of its own.
   At 1 a minute a round comes about every 160 seconds, and a raised budget is noticed after some
   minutes.
+- Bridge mode: what a person writes right after `/start` is lost if the bridge did not know the code yet
+  (an invitation voted seconds before). The start itself is not lost.
+- Bridge mode: more than 256 starts with unknown codes, or more than 64 messages of blocked customers,
+  between two lists from the DAO push out the oldest. `status` counts them.

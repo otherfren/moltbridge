@@ -151,6 +151,14 @@ fn bridge_status(s: &Value) -> String {
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
     rows.push(("files", plain(&s["files"])));
     rows.push(("dropped", s["dropped"].to_string()));
+    let starts = (s["starts"]["waiting"].as_u64().unwrap_or(0), s["starts"]["dropped"].as_u64().unwrap_or(0));
+    if starts != (0, 0) {
+        rows.push(("starts", format!("{} waiting for the invitations, {} dropped unjudged", starts.0, starts.1)));
+    }
+    let blocked = (s["blocked"]["waiting"].as_u64().unwrap_or(0), s["blocked"]["dropped"].as_u64().unwrap_or(0));
+    if blocked != (0, 0) {
+        rows.push(("blocked", format!("{} messages waiting for the customers, {} dropped", blocked.0, blocked.1)));
+    }
     rows.push(("conflicts", s["conflicts"].to_string()));
     for r in list(&s["seats"]) {
         rows.push(("waiting", format!("{} for seats, {} of {}", plain(&r["reply"]), r["have"], r["need"])));

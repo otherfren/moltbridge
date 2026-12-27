@@ -32,16 +32,35 @@ impl Store {
 
     /// The rows not taken are counted: one of them does not hold back the others.
     pub fn take_customers(&self, rows: &[CustomerRow]) -> Result<usize> {
+        self.take_customers_after(rows, 0)
+    }
+
+    /// A page of a list of customers begun after `mark` was read: it judges what blocked customers wrote up to there.
+    pub fn take_customers_after(&self, rows: &[CustomerRow], mark: u64) -> Result<usize> {
         self.change_bridge(|tx, b| {
             if rows.len() > b::PAGE_MAX { return Err(ORDER); }
-            let mut left = 0;
+            let (mut left, mut judged) = (0, false);
             for row in rows {
                 match person(tx, b, row) {
-                    Ok(p) => p.save(tx)?,
+                    Ok(mut p) => {
+                        let (theirs, others) = std::mem::take(&mut b.blocked).into_iter()
+                            .partition(|w| w.customer == row.customer && w.seq <= mark);
+                        b.blocked = others;
+                        judged |= !theirs.is_empty();
+                        if p.row.state == CustomerState::Active && p.row.context_id.is_some() {
+                            for w in &theirs {
+                                p.enqueue(tx, b, &w.message)?;
+                            }
+                        } else {
+                            b.blocked_dropped += theirs.len() as u64;
+                        }
+                        p.save(tx)?;
+                    }
                     Err(Error::Illegal(_)) => left += 1,
                     Err(e) => return Err(e),
                 }
             }
+            if judged { tx.put(Table::Bridge, ID, b)?; }
             Ok(left)
         })
     }
@@ -230,7 +249,7 @@ pub(super) fn operation(b: &Bridge, r: &Redemption, cid: &str, hash: &str, step:
 }
 
 /// How many of the step's messages were kept, and how many it had.
-fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
+fn take(tx: &Tx, b: &mut Bridge, step: &Inbound) -> Result<(usize, usize)> {
     let context = step.context.expose();
     let all = step.ops.iter().filter(|op| matches!(op, InboundOp::Message(_))).count();
     if step.ops.is_empty() { return Ok((0, 0)); }
@@ -275,27 +294,79 @@ fn take(tx: &Tx, b: &Bridge, step: &Inbound) -> Result<(usize, usize)> {
             p.save(tx)?;
             return Ok((all, all));
         }
+        if p.row.state == CustomerState::Blocked {
+            // the block may be lifted and the list older than that: a list begun after this decides
+            let mut kept = 0;
+            for m in messages {
+                let (n, bytes) = b.blocked.iter().filter(|w| w.customer == id)
+                    .fold((0, 0), |(n, bytes), w| (n + 1, bytes + text_len(&w.message.text)));
+                if n >= BLOCKED_ONE.0 || bytes + text_len(&m.text) > BLOCKED_ONE.1 {
+                    b.blocked_dropped += 1;
+                    continue;
+                }
+                if b.blocked.len() >= BLOCKED_MAX {
+                    b.blocked.remove(0);
+                    b.blocked_dropped += 1;
+                }
+                b.starts_seq += 1;
+                b.blocked.push(Wait { seq: b.starts_seq, customer: id.clone(), message: m.clone() });
+                kept += 1;
+            }
+            return Ok((kept, all));
+        }
         if p.row.state != CustomerState::Ended { return Ok((0, all)); }
         last = p.row.generation;
     }
     let Some(InboundOp::Redeem { code, name, username }) = step.ops.last() else { return Ok((0, all)) };
-    let Some(raw) = decode::<32>(code.expose()) else { return Ok((0, all)) };
-    let hash = b::code_hash(&raw);
-    let Some(i) = b.row.invites.iter().find(|i| i.until > at && i.code.expose() == hash) else {
-        return Ok((0, all));
+    if decode::<32>(code.expose()).is_none() { return Ok((0, all)); }
+    let start = Start {
+        seq: 0, customer: id, context: Private::new(context), code: code.clone(), name: name.clone(),
+        username: username.clone(), step: step.id.clone(), at, ms,
     };
-    let Some(gen) = last.checked_add(1) else { return Ok((0, all)) };
+    // one start a sender, the newest
+    b.starts.retain(|s| s.customer != start.customer);
+    if !pend(tx, b, &start, last)? {
+        // the invitation may be newer than the list: the start waits for a list fetched after it
+        if b.starts.len() >= STARTS_MAX {
+            b.starts.remove(0);
+            b.starts_dropped += 1;
+        }
+        b.starts_seq += 1;
+        b.starts.push(Start { seq: b.starts_seq, ..start });
+    }
+    Ok((0, all))
+}
+
+/// A start that waited, against the list of now: a pending person if an open invitation has its code.
+pub(super) fn judge(tx: &Tx, b: &Bridge, start: &Start) -> Result<()> {
+    if tx.get::<Pending>(Table::Pending, start.customer.as_bytes())?.is_some() { return Ok(()); }
+    let last = match tx.get::<Person>(Table::People, start.customer.as_bytes())? {
+        Some(p) if p.row.state == CustomerState::Ended => p.row.generation,
+        Some(_) => return Ok(()),
+        None => 0,
+    };
+    pend(tx, b, start, last).map(|_| ())
+}
+
+/// False if no open invitation of the list has the start's code.
+fn pend(tx: &Tx, b: &Bridge, start: &Start, last: u32) -> Result<bool> {
+    let Some(raw) = decode::<32>(start.code.expose()) else { return Ok(false) };
+    let hash = b::code_hash(&raw);
+    let Some(i) = b.row.invites.iter().find(|i| i.until > start.at && i.code.expose() == hash) else { return Ok(false) };
+    // nothing to wait for: the customer had every generation there is
+    let Some(gen) = last.checked_add(1) else { return Ok(true) };
+    let context = start.context.expose();
     let mut redemption = Redemption {
         bot: b.row.bot.clone(), op: String::new(), invite: i.invite.clone(),
-        context: Private::new(context), code: code.clone(), gen,
+        context: Private::new(context), code: start.code.clone(), gen,
     };
-    redemption.op = operation(b, &redemption, &cid, &hash, &step.id).ok_or(ORDER)?;
-    let mut c = contact(b, &id, context, ms);
-    (c.name, c.username) = (name.clone(), username.clone());
-    tx.put(Table::Pending, id.as_bytes(), &Pending {
-        redemption, step: step.id.clone(), submitted: false, contact: c, messages: Vec::new(),
+    redemption.op = operation(b, &redemption, &b.context(context)?, &hash, &start.step).ok_or(ORDER)?;
+    let mut c = contact(b, &start.customer, context, start.ms);
+    (c.name, c.username) = (start.name.clone(), start.username.clone());
+    tx.put(Table::Pending, start.customer.as_bytes(), &Pending {
+        redemption, step: start.step.clone(), submitted: false, contact: c, messages: Vec::new(),
     })?;
-    Ok((0, all))
+    Ok(true)
 }
 
 /// The row as it would be kept; what it must not be is refused here, with or without a store.

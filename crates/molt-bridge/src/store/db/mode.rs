@@ -44,6 +44,51 @@ pub struct Bridge {
     /// The id of the API key of that mode: the DAO's members revoke it.
     #[serde(default)]
     pub old_key: Option<String>,
+    /// Starts with a code the list did not name when they came: an invitation may be newer than the list.
+    #[serde(default)]
+    starts: Vec<Start>,
+    /// Counts the starts ever kept, so that a list is known to be newer than a start.
+    #[serde(default)]
+    starts_seq: u64,
+    /// Starts that went unjudged because more waited than are kept.
+    #[serde(default)]
+    starts_dropped: u64,
+    /// What blocked customers wrote: the block may be lifted, and the list older than that.
+    #[serde(default)]
+    blocked: Vec<Wait>,
+    #[serde(default)]
+    blocked_dropped: u64,
+}
+
+/// The most messages of blocked customers that wait for a list, of all together; with more the oldest goes.
+pub(super) const BLOCKED_MAX: usize = 64;
+/// And of one of them, as for a person whose invitation is pending.
+pub(super) const BLOCKED_ONE: (usize, usize) = (10, 65536);
+
+/// A message of a blocked customer that waits for a list of customers begun after it. `seq` counts with the starts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Wait {
+    pub(super) seq: u64,
+    pub(super) customer: String,
+    pub(super) message: Incoming,
+}
+
+/// The most starts that wait for a list; with more the oldest goes.
+pub(super) const STARTS_MAX: usize = 256;
+
+/// A start that waits for a list fetched after it. Of the person only what a redemption needs.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Start {
+    pub(super) seq: u64,
+    pub(super) customer: String,
+    pub(super) context: Private,
+    pub(super) code: Private,
+    pub(super) name: Private,
+    pub(super) username: Option<Private>,
+    /// The messenger's id of the step, and its times.
+    pub(super) step: String,
+    pub(super) at: u64,
+    pub(super) ms: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,13 +197,31 @@ impl Bridge {
         self.access.clone()
     }
 
+    /// The count of starts kept so far: read before the list is asked for, it says which starts that list may judge.
+    pub fn starts_mark(&self) -> u64 {
+        self.starts_seq
+    }
+
+    /// Starts that wait for a list, and those that went unjudged.
+    pub fn starts(&self) -> (usize, u64) {
+        (self.starts.len(), self.starts_dropped)
+    }
+
+    /// Messages of blocked customers that wait for a list, and those that went.
+    pub fn blocked(&self) -> (usize, u64) {
+        (self.blocked.len(), self.blocked_dropped)
+    }
+
     fn valid(&self) -> bool {
         let account = match self.row.provider.as_str() {
             "telegram" => self.row.account.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == self.row.account),
             _ => false,
         };
         account && !self.access.key.expose().is_empty() && !self.access.credential.expose().is_empty()
-            && self.seen.len() <= SEEN_MAX && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
+            && self.seen.len() <= SEEN_MAX && self.starts.len() <= STARTS_MAX && self.blocked.len() <= BLOCKED_MAX
+            && self.blocked.iter().all(|w| w.seq <= self.starts_seq)
+            && self.starts.iter().all(|s| s.seq <= self.starts_seq && decode::<32>(s.code.expose()).is_some())
+            && decode::<32>(&self.rid).is_some() && decode::<8>(&self.row.bot).is_some()
             && self.secret().is_ok() && self.row.invites.iter().all(|i| {
                 decode::<8>(&i.invite).is_some() && decode::<32>(i.code.expose()).is_some()
             })
@@ -198,7 +261,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -231,7 +294,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -260,7 +323,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0 };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -328,8 +391,18 @@ impl Store {
 
     /// The DAO's customers were read to their end.
     pub fn customers_whole(&self) -> Result<()> {
+        self.customers_whole_after(0)
+    }
+
+    /// The list of customers, begun after `mark` was read, is read to its end.
+    pub fn customers_whole_after(&self, mark: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
-            if b.synced { return Ok(()); }
+            // a customer the list did not name is no one's
+            let before = b.blocked.len();
+            b.blocked.retain(|w| w.seq > mark);
+            let gone = before - b.blocked.len();
+            if b.synced && gone == 0 { return Ok(()); }
+            b.blocked_dropped += gone as u64;
             b.synced = true;
             tx.put(Table::Bridge, ID, b)
         })?;
@@ -458,11 +531,29 @@ impl Store {
     }
 
     pub fn set_bridge(&self, rid: &str, row: BotRow) -> Result<()> {
+        self.set_bridge_after(rid, row, 0)
+    }
+
+    /// The bot's row as the DAO gave it after `mark` was read: starts up to there are judged by its invitations.
+    pub fn set_bridge_after(&self, rid: &str, row: BotRow, mark: u64) -> Result<()> {
         self.change_bridge(|tx, old| {
-            let b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
+            let mut b = Bridge { rid: rid.into(), row, conflicts: old.conflicts, mark: old.mark, seen: old.seen.clone(),
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
-                old_key: old.old_key.clone(),
+                old_key: old.old_key.clone(), starts: Vec::new(), starts_seq: old.starts_seq, starts_dropped: old.starts_dropped,
+                blocked: old.blocked.clone(), blocked_dropped: old.blocked_dropped,
             };
+            for start in &old.starts {
+                if start.seq > mark {
+                    b.starts.push(start.clone());
+                } else {
+                    // one the list does not name either leaves nothing, as a code that fits nothing always did
+                    match intake::judge(tx, &b, start) {
+                        // one that cannot be judged would keep every later row from being stored
+                        Err(Error::Illegal(_) | Error::Inconsistent) => b.starts_dropped += 1,
+                        other => other?,
+                    }
+                }
+            }
             if old.rid != rid || old.row.bot != b.row.bot || old.row.secret != b.row.secret || old.row.pk != b.row.pk
                 || old.row.provider != b.row.provider || old.row.account != b.row.account || !b.valid()
                 || (old.row.state == BotState::Ended && b.row.state != BotState::Ended)

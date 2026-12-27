@@ -33,6 +33,15 @@ type Known = BTreeSet<(String, Option<u32>)>;
 
 pub struct FakeDao(Mutex<State>);
 
+thread_local! {
+    static AT_LOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called at every look at a reply made on this thread, before the DAO answers; `None` ends it.
+pub fn at_look(then: Option<Box<dyn FnMut()>>) {
+    AT_LOOK.set(then);
+}
+
 #[derive(Default, Clone)]
 struct State {
     rid: String,
@@ -667,6 +676,7 @@ impl Dao for FakeDao {
     }
 
     async fn action(&self, id: &str) -> Result<ActionView, Error> {
+        AT_LOOK.with_borrow_mut(|then| if let Some(then) = then { then() });
         self.call(Call::Action, |s| {
             s.looked.push(id.into());
             let r = s.replies.iter().find(|r| r.id == id && r.visible(s.gate)).ok_or(No::NotFound)?;

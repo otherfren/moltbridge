@@ -246,6 +246,10 @@ async fn a_new_token_and_a_new_key_are_taken_for_this_bot_and_this_machine_only(
     b.write("api-key", KEY_2);
     b.bad(&["new-key", "--api-key-file", &key], 2, "").await;
     b.dao.rekey(KEY_2);
+    // the key names this machine, for another bot only
+    b.dao.bot("00000000000000bb", &(BOT_ID + 1).to_string(), SECRET, KEY_2, &pk);
+    b.dao.machine(BOT, KEY, &pk);
+    b.bad(&["new-key", "--api-key-file", &key], 2, "does not name this machine").await;
     b.dao.machine(BOT, KEY_2, &"c".repeat(64));
     b.bad(&["new-key", "--api-key-file", &key], 2, "does not name this machine").await;
     b.dao.machine(BOT, KEY_2, &pk);
