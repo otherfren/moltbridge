@@ -147,7 +147,8 @@ const HEAD_MAX: usize = 64 * 1024;
 impl Client {
     /// `origin` is `https://host[:port]`, or `http://` with a loopback IP address.
     pub fn new(origin: &str, dialer: Dialer) -> Result<Client, Kind> {
-        Client::with_tls(origin, dialer, Tls::public()?)
+        let (_, host, _) = parse_origin(origin).ok_or(Kind::Origin)?;
+        Client::with_tls(origin, dialer, Tls::public(&host)?)
     }
 
     pub(super) fn with_tls(origin: &str, dialer: Dialer, tls: Tls) -> Result<Client, Kind> {

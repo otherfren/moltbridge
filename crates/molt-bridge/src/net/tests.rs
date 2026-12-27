@@ -709,12 +709,18 @@ impl Authority {
     }
 
     fn server_with(&self, provider: Arc<CryptoProvider>, names: &[&str], year: i32) -> Arc<ServerConfig> {
+        self.server_as(provider, &rustls::version::TLS13, names, year)
+    }
+
+    fn server_as(
+        &self, provider: Arc<CryptoProvider>, version: &'static rustls::SupportedProtocolVersion, names: &[&str], year: i32,
+    ) -> Arc<ServerConfig> {
         let (mut p, key) = (params(names), TestKey::new());
         p.not_after = rcgen::date_time_ymd(year, 1, 1);
         let cert = p.signed_by(&key, &self.issuer).expect("cert").der().clone();
         let pkcs8 = key.secret.to_pkcs8_der().expect("pkcs8");
         let config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(&[version])
             .expect("version")
             .with_no_client_auth()
             .with_single_cert(vec![cert], PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()).into())
@@ -763,7 +769,7 @@ async fn a_certificate_that_does_not_fit_is_refused_before_the_request() {
     let (good, trusting) = ours.issue(&["127.0.0.1"], 2100);
     let (other_name, _) = ours.issue(&["example.org"], 2100);
     let (expired, _) = ours.issue(&["127.0.0.1"], 2020);
-    let public = Tls::public().expect("tls");
+    let public = Tls::public(&super::dial::Host::Name("example.org".into())).expect("tls");
     for (what, cert, tls) in [("unknown root", good, public), ("name", other_name, trusting.clone()), ("expired", expired, trusting)] {
         let (addr, served) = tls_server(cert, Some(OK)).await;
         let client = Client::with_tls(&format!("https://{addr}"), Dialer::direct(), tls).expect("client");
@@ -927,4 +933,36 @@ async fn token_key_and_customer_text_are_in_no_printed_form() {
     assert!(headers.contains("authorization") && !headers.contains(KEY), "{headers}");
     let e = Error { host: "h".into(), kind: Kind::Lost };
     assert_eq!(e.to_string(), "h: connection lost before the whole reply");
+}
+
+#[tokio::test]
+async fn only_three_hosts_of_microsoft_get_tls_1_2_and_p_256() {
+    use rustls::{NamedGroup::{secp256r1, X25519}, ProtocolVersion::{TLSv1_2, TLSv1_3}};
+    let ours = Authority::new();
+    let old = ours.server_as(super::tls::microsoft_provider(), &rustls::version::TLS12, &["127.0.0.1"], 2100);
+    let mut reached = Vec::new();
+    for host in [
+        "smba.trafficmanager.net", "login.botframework.com", "login.microsoftonline.com",
+        "api.telegram.org", "evil.smba.trafficmanager.net", "smba.trafficmanager.net.evil.example", "trafficmanager.net",
+    ] {
+        let (provider, versions) = super::tls::profile(&super::dial::Host::Name(host.into()));
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        let versions: Vec<_> = versions.iter().map(|v| v.version).collect();
+        let (addr, _served) = tls_server(old.clone(), Some(OK)).await;
+        let client = Client::with_tls(&format!("https://{addr}"), Dialer::direct(), Tls::of_trusting(host, ours.roots()).expect("tls"));
+        let out = client.expect("client").exchange(&request(), limits()).await;
+        if groups == [secp256r1, X25519] && versions == [TLSv1_3, TLSv1_2] {
+            assert_eq!(replied(out).status, 200, "{host}");
+            reached.push(host);
+        } else {
+            assert!(groups == [X25519] && versions == [TLSv1_3], "{host}");
+            assert_eq!(not_sent(out), Kind::Handshake, "{host}");
+        }
+    }
+    assert_eq!(reached, ["smba.trafficmanager.net", "login.botframework.com", "login.microsoftonline.com"]);
+    let suites = super::tls::microsoft_provider().cipher_suites.clone();
+    let old: Vec<_> = suites.iter().filter(|s| s.version().version == TLSv1_2).map(|s| format!("{:?}", s.suite())).collect();
+    assert!(old.len() == 6 && old.iter().all(|s| {
+        s.starts_with("TLS_ECDHE_") && ["AES_128_GCM", "AES_256_GCM", "CHACHA20_POLY1305"].iter().any(|a| s.contains(a))
+    }), "{old:?}");
 }

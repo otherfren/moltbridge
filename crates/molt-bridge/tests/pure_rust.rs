@@ -90,7 +90,7 @@ fn check_graph(target: Option<&str>) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let tree = String::from_utf8(out.stdout).expect("utf-8");
     let names: BTreeSet<&str> = tree.lines().filter_map(|l| l.split(' ').next()).collect();
-    for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen", "lettre", "pgp"] {
+    for expected in ["rustls-rustcrypto", "rustls-webpki", "rcgen", "lettre", "pgp", "jsonwebtoken", "html5ever"] {
         assert!(names.contains(expected), "cargo tree does not show {expected}");
     }
     // `pgp` writes user ids to `log`, which goes nowhere as long as nobody listens

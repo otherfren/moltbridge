@@ -5,7 +5,8 @@ use std::sync::Arc;
 use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, NamedGroup, RootCertStore};
+use rustls::version::{TLS12, TLS13};
+use rustls::{ClientConfig, NamedGroup, RootCertStore, SupportedProtocolVersion};
 use tokio::net::TcpStream;
 pub(super) use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -31,6 +32,29 @@ pub(super) fn mail_provider() -> Arc<CryptoProvider> {
     Arc::new(p)
 }
 
+/// Hosts of Microsoft: the first speaks TLS 1.2 alone, and none of them X25519 alone.
+const MICROSOFT: [&str; 3] = ["smba.trafficmanager.net", "login.botframework.com", "login.microsoftonline.com"];
+
+/// P-256, then X25519; the library's suites for TLS 1.2 are ECDHE with an AEAD only.
+pub(super) fn microsoft_provider() -> Arc<CryptoProvider> {
+    let mut p = CryptoProvider::clone(&mail_provider());
+    p.kx_groups.reverse();
+    Arc::new(p)
+}
+
+type Versions = &'static [&'static SupportedProtocolVersion];
+
+static NEW: [&SupportedProtocolVersion; 1] = [&TLS13];
+static BOTH: [&SupportedProtocolVersion; 2] = [&TLS13, &TLS12];
+
+/// The one place where a host gets another profile than TLS 1.3 with X25519.
+pub(super) fn profile(host: &Host) -> (Arc<CryptoProvider>, Versions) {
+    match host {
+        Host::Name(name) if MICROSOFT.contains(&name.as_str()) => (microsoft_provider(), &BOTH),
+        _ => (provider(), &NEW),
+    }
+}
+
 pub(super) fn server_name(host: &Host) -> Result<ServerName<'static>, Kind> {
     match host {
         Host::Ip(ip) => Ok(ServerName::IpAddress((*ip).into())),
@@ -43,12 +67,14 @@ fn authorities() -> RootCertStore {
 }
 
 impl Tls {
-    pub(super) fn public() -> Result<Tls, Kind> {
-        Tls::trusting(authorities())
+    pub(super) fn public(host: &Host) -> Result<Tls, Kind> {
+        let (provider, versions) = profile(host);
+        Tls::with(provider, versions, authorities())
     }
 
+    #[cfg(test)]
     pub(super) fn trusting(roots: RootCertStore) -> Result<Tls, Kind> {
-        Tls::with(provider(), roots)
+        Tls::with(provider(), &NEW, roots)
     }
 
     pub(super) fn mail() -> Result<Tls, Kind> {
@@ -56,12 +82,18 @@ impl Tls {
     }
 
     pub(super) fn mail_trusting(roots: RootCertStore) -> Result<Tls, Kind> {
-        Tls::with(mail_provider(), roots)
+        Tls::with(mail_provider(), &NEW, roots)
     }
 
-    fn with(provider: Arc<CryptoProvider>, roots: RootCertStore) -> Result<Tls, Kind> {
+    #[cfg(test)]
+    pub(super) fn of_trusting(host: &str, roots: RootCertStore) -> Result<Tls, Kind> {
+        let (provider, versions) = profile(&Host::Name(host.into()));
+        Tls::with(provider, versions, roots)
+    }
+
+    fn with(provider: Arc<CryptoProvider>, versions: Versions, roots: RootCertStore) -> Result<Tls, Kind> {
         let mut config = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(versions)
             .map_err(|_| Kind::TlsSetup)?
             .with_root_certificates(roots)
             .with_no_client_auth();

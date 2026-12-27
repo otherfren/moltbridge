@@ -7,7 +7,7 @@ publish = false
 
 [features]
 # fakes for the tests of this package; never for a release build
-testing = ["hyper/server"]
+testing = ["dep:rsa"]
 
 [[example]]
 name = "fake_telegram"
@@ -22,23 +22,29 @@ email-encoding = { version = "0.4.4", default-features = false }
 getrandom = "0.2"
 hkdf = "0.12.4"
 hmac = "0.12.1"
+html5ever = { version = "0.40.1", default-features = false }
 http = "1.6"
 http-body-util = "0.1.5"
-hyper = { version = "1.13", features = ["client", "http1"] }
+hyper = { version = "1.13", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+# never `aws_lc_rs`; keys come as plain numbers, so no `use_pem`
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # never `tracing`, it logs the login; not below 0.11.26, which has the last security fix
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
 pgp = { version = "=0.23.1", default-features = false }
 # the traits by which `pgp` is given its randomness
 rand_core = { version = "0.10.1", default-features = false }
 redb = "5.0.1"
+# the key of the fake Microsoft; the bridge itself only checks signatures, through `jsonwebtoken`
+rsa = { version = "0.10.0", default-features = false, features = ["encoding"], optional = true }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std", "termios"] }
-rustls = { version = "0.23.49", default-features = false, features = ["std"] }
-rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["std", "zeroize"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["std", "tls12", "zeroize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10.9"
 thiserror = "2"
+time = { version = "0.3.55", default-features = false, features = ["parsing"] }
 tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-socks = "0.5.3"

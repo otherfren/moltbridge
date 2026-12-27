@@ -124,110 +124,16 @@ management port stays closed to the outside.
 
 A bridge at home behind a proxy on a rented server: join them by WireGuard or an SSH tunnel; the listener stays on loopback.
 
-**Caddy** (written for 2.11; it gets the certificate itself)
+Two examples, to be changed only in host name and port:
 
-```caddyfile
-{
-	# counts for every site of this Caddy
-	servers {
-		protocols h1 h2
-		max_header_size 16KiB
-		timeouts {
-			read_header 5s
-			read_body 10s
-			write 20s
-			idle 30s
-		}
-	}
-}
-
-bot.example.org {
-	header -Server
-
-	@teams {
-		method POST
-		path /api/messages
-	}
-	handle @teams {
-		request_body {
-			max_size 256KiB
-		}
-		reverse_proxy 127.0.0.1:3978 {
-			request_buffers 256KiB
-			header_up -X-Forwarded-For
-			header_down -Server
-			transport http {
-				dial_timeout 2s
-				response_header_timeout 15s
-			}
-		}
-	}
-	handle {
-		respond 404
-	}
-	handle_errors {
-		header -Server
-		respond "" {err.status_code}
-	}
-	# no `log` line: no access log
-}
-```
-
-Caddy has no rate limit of its own (only as an add-on); the bridge's limits do that work.
-
-**nginx** (1.25.1 or later; certificate from certbot or the like)
-
-```nginx
-# in the http { } block
-limit_req_zone  $binary_remote_addr zone=teams_req:2m rate=20r/s;
-limit_conn_zone $binary_remote_addr zone=teams_ip:2m;
-limit_conn_zone $server_name        zone=teams_all:1m;
-
-server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
-    server_name bot.example.org;
-
-    ssl_certificate     /etc/letsencrypt/live/bot.example.org/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/bot.example.org/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    server_tokens off;
-    access_log    off;
-    error_log     /var/log/nginx/bot.error.log crit;
-
-    client_header_timeout   5s;
-    client_body_timeout     5s;
-    send_timeout            10s;
-    keepalive_timeout       30s;
-    client_max_body_size    256k;
-    client_body_buffer_size 256k;    # a body never touches the disk
-
-    location = /api/messages {
-        limit_except POST { deny all; }
-        limit_req  zone=teams_req burst=40 nodelay;
-        limit_req_status 503;
-        limit_conn teams_ip  32;
-        limit_conn teams_all 200;
-
-        proxy_pass http://127.0.0.1:3978;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header Connection "";
-        proxy_connect_timeout 2s;
-        proxy_send_timeout    5s;
-        proxy_read_timeout    15s;
-        proxy_next_upstream   off;
-        proxy_hide_header     Server;
-    }
-    location / { return 404; }
-}
-```
-
-Both are written from the documentation and **not run yet** (state in section 11). nginx still
-says "nginx" without a version on its own error pages. Microsoft's calls come from few addresses, so the limit per
-address must stay above the whole company's traffic.
+- **Caddy**, `scripts/teams.Caddyfile`. Run and probed with Caddy 2.11.9 [measured]: 256 KiB pass and one byte more is a 413, with
+  and without a length; other paths and methods are a 404; TLS 1.0 and 1.1, and headers over the limit, end the connection; a
+  body that stops is given up after 10 s; every answer is empty and names no server. Caddy compares the path loosely: `//api/messages`, `/API/MESSAGES` and
+  `/api/%6dessages` pass as they were written. So the bridge must compare the path exactly. It has no rate limit of its own
+  (only as an add-on); the bridge's limits do that work.
+- **nginx**, `scripts/teams.nginx.conf`, for 1.25.1 or later. **Never run**, written from the documentation. It still says "nginx"
+  without a version on its own error pages. Microsoft's calls come from few addresses, so the limit per address must stay
+  above the whole company's traffic.
 
 ### 4.2 What the bridge does
 
@@ -240,13 +146,13 @@ programs on the machine reach the listener too.
 | Connections | 32 at once, further ones closed. HTTP/1.1 only |
 | Time | headers 5 s, body 10 s, the whole call 15 s |
 | Size | headers 16 KiB and 64 lines, body 256 KiB, counted while reading, with or without `Content-Length` |
-| Rate | 50 calls a second in all, burst 100, then 503 |
+| Rate | 50 calls a second in all, burst 100, then 503. Only calls that pass the line "Order" count |
 | Order | method, exact path, `Content-Type: application/json`, `Authorization` present and at most 8 KiB. Only then is the body read |
 | Unknown key id | Microsoft's key list is fetched again at most once in 5 minutes, by one task. A stranger can never cause more |
 
 **Check of the call, in this order:**
 
-1. RS256 and nothing else; key id in Microsoft's list (`login.botframework.com/v1/.well-known/keys`, kept 24 hours).
+1. RS256 and nothing else; key id in Microsoft's list (`login.botframework.com/v1/.well-known/keys`, fetched every 12 hours, not used after 24).
 2. Signature; issuer `https://api.botframework.com`; audience is our app id; time with 5 minutes of tolerance.
 3. The key is endorsed for `msteams`; `channelId` is `msteams`.
 4. The token's `serviceurl` equals the body's `serviceUrl`, https, host exactly `smba.trafficmanager.net`. Only there may our
@@ -261,9 +167,12 @@ text. So the proxy must be the operator's own; a third party's tunnel is advised
 | After the check | |
 |---|---|
 | 200 | only once the step is safely on disk, or if there is nothing to keep |
-| 503 | stopping, no room, over the rate |
+| 503 | no room, over the rate, no key list, or the DAO's list of customers not read in this run: a customer would look like a stranger |
 | Per customer | the present limits: 100 messages or 1 MiB waiting. Above that a message is dropped and counted, as for Telegram |
 | Strangers | no answer, no trace, no outgoing call. A code has 256 bits, so guessing needs no extra brake |
+
+A stranger who sends calls in the right form with worthless tokens, 50 a second, keeps genuine calls out as long as they go
+on. The limit per address at nginx slows them; Caddy has none.
 
 **Every answer** has an empty body, no `Server` line, and the same 403 for every reason. The reason goes only into a counter
 (`status`: `refused calls: token 12, tenant 0, guest 1`). **Logs** never hold body, token, ids, names or a caller's address;
@@ -271,8 +180,8 @@ at most one line a minute for refused calls.
 
 **When the bridge is off** the proxy answers 502. If Teams does not repeat the call, the message is lost; T0 measures it.
 A repeated call has the same message id and is dropped. While the bridge is off, another program on the same machine
-could take the port and read messages. On a machine with other users a Unix socket closes that; both proxies can do it. T3
-adds it as an option.
+could take the port and read messages. On a machine with other users a Unix socket closes that; both proxies can do it
+(Caddy: `reverse_proxy unix//run/molt-bridge/teams.sock`). The file has mode 0660, and the proxy's user is in the bridge's group.
 
 ## 5. TLS: proven, with a second profile
 
@@ -315,7 +224,7 @@ else from a stranger, the installation too, leaves nothing. The used code stays 
 | `installationUpdate` `remove` / `add` | Left / Returned, for known customers only |
 | reactions, typing, `invoke`, anything else | 200, nothing kept |
 
-Step id is the event id. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
+Step id is the event id behind the person's object id: two people can write in the same millisecond. Order is by arrival; the DAO sorts by time and number. An edit whose message never came is passed
 on as an edit; T1 checks against the node that it is shown. `reply_to` only if the quoted id is known; its field is read
 off a real call [open].
 
@@ -326,7 +235,8 @@ text; without it, `text`.
   injection must see it. CSS is not interpreted; comments and scripts are dropped.
 - A link is written as `text (address)`, so a false link shows.
 - If HTML and `text` differ beyond blanks, both are given, the second under a fixed line.
-- A card or picture without text: word `card` or `photo`. Depth and size are capped.
+- A card or picture: word `card` or `photo`, beside the text if there is one. HTML over 128 KiB is left out, and a text is cut at the
+  64 KiB the DAO takes; the word `other` then says that something is missing.
 
 ## 7. Sending
 
@@ -355,7 +265,7 @@ certificate, not a client secret; from 15 January 2027 the app must also name `F
 an RSA key in the bridge, which breaks the reason `deny.toml` gives for ignoring RUSTSEC-2023-0071. The advisory is fixed from
 `rsa` 0.10: the key is used only there, and the reason is rewritten. Files are fetched only from `*.sharepoint.com`, no redirect,
 size cut while reading. **To the customer** a bot must first ask with a card and wait for consent [doc]; that does not fit
-"sent and over", so such a part is `refused` with `files not supported` , as [files](archive/07_files.md) describe.
+"sent and over", so such a part is `refused` with `files not supported` (step F1 of [files](archive/07_files.md)).
 
 **Secrets.** One: the client secret, with an end date. Asked for without echo, sealed like the bot token, never in
 config, log, `status` or errors. The operator enters the end date; `doctor` warns 30 days before. Access tokens (about
@@ -371,7 +281,7 @@ Outgoing calls go through Tor if set; the way in cannot, so the public name and 
 |---|---|---|---|
 | Token check | `jsonwebtoken` 12, only `rust_crypto` | MIT | established; no `aws-lc`. Brings the fixed `rsa` 0.10. Key list is plain JSON with `serde` |
 | Listener | `hyper`, feature `server` | MIT | in the tree, today for tests only |
-| HTML to text | `html2text` 0.17 without `css` | MIT | on `html5ever`; does not hide what CSS hides. Shared with mail |
+| HTML to text | `html5ever` 0.40, its tokenizer alone | MIT or Apache-2.0 | the established parser. No CSS, so nothing hides. Shared with mail |
 | Bot protocol | own `serde` types | | Microsoft has SDKs for .NET, TypeScript and Python only; we use four calls |
 
 Not `josekit` (OpenSSL by default) nor `jwt-simple` (BoringSSL by default). All fit GPL-3.0-or-later; `tests/pure_rust.rs` guards.
@@ -431,22 +341,26 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 |---|---|---|
 | N | The node's part | released in v0.2.2 |
 | A | Common interface for messengers | built |
-| T0a | Trial **without any tenant** | TLS done, the rest below |
+| T0a | Trial **without any tenant** | done, results below; nginx not run |
 | T0b | Trial with the company's tenant | open, needs the list below |
 | T1 | Fake Microsoft, activities, text, guests, fuzz | open |
 | T2 | Token check and listener with its limits | open |
-| T3 | Proxy examples run and probed, Unix socket | open |
+| T3 | Proxy examples probed against the bridge, Unix socket | open; Caddy probed against a stand-in |
 | T4 | Sending | open |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | open |
 | T6 | Files from the customer | open, after T5 |
 | T7 | Admission by list (section 3.1) | open, not decided |
 
-**T0a, in this order:**
+**T0a, on 27 December 2026** [measured]
 
-1. **Done, passed** (section 5): TLS to the three hosts, direct and through Tor.
-2. `jsonwebtoken` 12 reads the real key list and checks a token of our own key; `pure_rust` and advisories stay green.
-3. Both proxy examples start and pass the probes with `curl`.
-4. The example calls of Microsoft's documentation as samples for the parser.
+1. TLS to the three hosts, direct and through Tor: passed (section 5).
+2. `jsonwebtoken` 12.0.0 reads Microsoft's real key list: 220 keys of 2048 bits, 776 KB, 95 of them endorsed for Teams, so point
+   3 of section 4.2 counts. It takes a token of our own key with that key and with none of the real ones. `pure_rust` and the
+   advisories stay green. The library alone would also take a list as issuer or audience, so the bridge compares both again.
+3. Caddy passes the probes (section 4.1). nginx was not on the machine.
+4. The example calls of the documentation are the samples of the parser, with invented values. The example of an edit has no text.
+5. `html2text` 0.17 builds a tree, whose cost grows with the square of the depth: 200 KB of open `<div>` took 75 s (debug build). So
+   the bridge uses the tokenizer under it alone.
 
 **T0b answers:** does Teams repeat a call after 502, 503 and a timeout, how often and how long; what the member details
 hold for a colleague and for a guest; do guests stay out with "Specific users or groups"; real calls for edit,
@@ -508,5 +422,4 @@ Read 26 and 27 December 2026; the date is the page's own. All under `https://lea
 - List of users with object id: `entra/identity/users/users-bulk-download`.
 
 **Not verified:** repeats after a failed call; what the member details really hold for a guest; the "My organization only"
-setting together with a Teams-managed registration; fields for quotes and incoming files; a real call through Tor; the two proxy
-examples.
+setting together with a Teams-managed registration; fields for quotes and incoming files; a real call through Tor; the nginx example.
