@@ -15,7 +15,7 @@ pub const USER: &str = "noreply@example.org";
 pub const PASSWORD: &str = "correct horse 7 battery";
 /// `\0user\0password` in base64.
 pub const PLAIN: &str = "AG5vcmVwbHlAZXhhbXBsZS5vcmcAY29ycmVjdCBob3JzZSA3IGJhdHRlcnk=";
-const USER_64: &str = "bm9yZXBseUBleGFtcGxlLm9yZw==";
+pub const USER_64: &str = "bm9yZXBseUBleGFtcGxlLm9yZw==";
 pub const PASSWORD_64: &str = "Y29ycmVjdCBob3JzZSA3IGJhdHRlcnk=";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

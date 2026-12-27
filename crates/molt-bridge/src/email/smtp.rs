@@ -192,14 +192,15 @@ impl Mailer {
 
     async fn converse<S: Wire>(&self, wire: S, post: &Post<'_>, mark: &Arc<Mark>) -> Result<(), Why> {
         mark.at(Step::Greeting);
-        let lines = Lines { wire, ahead: Vec::new(), last: 0, mark: mark.clone() };
+        let lines = Lines { wire, ahead: Vec::new(), last: 0, flushing: false, mark: mark.clone() };
         // the real name of this machine is nobody's business
         let hello = ClientId::Ipv4(Ipv4Addr::LOCALHOST);
         let mut c = within(self.limits.answer, AsyncSmtpConnection::connect_with_transport(Box::new(lines), &hello)).await?;
         let ended = self.hand_over(&mut c, post, mark).await;
         if matches!(ended, Ok(()) | Err(Why::Answer(Answer { code: 400.., .. }))) {
-            // written if there is room, never waited for: the result is known
-            let _ = timeout(Duration::ZERO, c.command(Quit)).await;
+            // the result is known: written if there is room, and not waited for, or a stop would hide it
+            let mut quit = std::pin::pin!(c.command(Quit));
+            let _ = std::future::poll_fn(|cx| Poll::Ready(quit.as_mut().poll(cx))).await;
         }
         ended
     }
@@ -276,7 +277,8 @@ fn why(e: &Error) -> Why {
 }
 
 fn detail(text: &str) -> Option<(u16, u16, u16)> {
-    let mut parts = text.split_whitespace().next()?.split('.').map(|p| p.parse().ok().filter(|n| *n < 1000));
+    let number = |p: &str| if p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) { p.parse().ok() } else { None };
+    let mut parts = text.split_whitespace().next()?.split('.').map(number);
     let detail = (parts.next()??, parts.next()??, parts.next()??);
     parts.next().is_none().then_some(detail)
 }
@@ -314,6 +316,7 @@ struct Lines<S> {
     wire: S,
     ahead: Vec<u8>,
     last: u8,
+    flushing: bool,
     mark: Arc<Mark>,
 }
 
@@ -367,10 +370,15 @@ impl<S: Wire> AsyncWrite for Lines<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // what is not out yet cannot have been answered
-        match Pin::new(&mut self.wire).poll_flush(cx) {
-            Poll::Pending => self.unasked(cx).map_or_else(|e| Poll::Ready(Err(e)), |()| Poll::Pending),
-            done => done,
+        if self.flushing {
+            self.unasked(cx)?;
         }
+        let done = Pin::new(&mut self.wire).poll_flush(cx);
+        self.flushing = done.is_pending();
+        if self.flushing {
+            self.unasked(cx)?;
+        }
+        done
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

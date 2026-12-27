@@ -227,6 +227,8 @@ fn a_key_of_another_form_is_refused() {
     for (what, other) in [
         ("name taken back", with_name(vec![user.signatures[0].clone(), named(SignatureType::CertRevocation, vec![])])),
         ("main key runs out", with_name(vec![named(SignatureType::CertPositive, vec![flags(true, false), life(DAY)])])),
+        ("name of another kind", with_name(vec![named(SignatureType::CertGeneric, vec![flags(true, false)])])),
+        ("name runs out", with_name(vec![named(SignatureType::CertPositive, vec![flags(true, false), short.clone()])])),
         ("main key signs", with_name(vec![named(SignatureType::CertPositive, vec![flags(true, true)])])),
         ("two names", two_names),
         ("subkey for ever", bound(vec![])),
@@ -246,6 +248,59 @@ fn a_request_out_of_its_time_is_refused() {
     assert!(certify(&main, &asked, at(2.0)).is_ok());
     let (_, early) = request(&main.cert(), at(0.0) - Duration::from_secs(1), &seed(4)).expect("request");
     assert_eq!(certify(&main, &early, at(0.1)).err(), Some(Broken::Clock));
+}
+
+#[test]
+fn a_consent_that_runs_out_is_none() {
+    let main = main_key(1);
+    let (subkey, good) = request(&main.cert(), at(0.1), &seed(4)).expect("request");
+    let consent = |years, more| {
+        let config = config(&subkey.key, SignatureType::KeyBinding, seconds(at(years)).expect("time"), more).expect("config");
+        let signed = config.sign_primary_key_binding(&subkey.key, subkey.key.public_key(), &Password::empty(), main.0.primary_key.public_key());
+        Request { cert: good.cert.clone(), subkey: good.subkey.clone(), consent: signed.expect("sign") }
+    };
+    let short = SubpacketData::SignatureExpirationTime(ExpirationDuration::from_secs(NonZeroU32::new(DAY).expect("not zero")));
+    assert!(certify(&main, &consent(0.1, vec![]), at(0.2)).is_ok());
+    for other in [consent(0.1, vec![short]), consent(0.15, vec![])] {
+        assert_eq!(Request::from_armored(&other.armored().expect("armor")).err(), Some(Broken::Key));
+        assert_eq!(certify(&main, &other, at(0.2)).err(), Some(Broken::Key));
+        // and not in a finished key either
+        let key = &main.0.primary_key;
+        let binding = vec![
+            SubpacketData::KeyFlags(super::flags(false)),
+            SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(SUBKEY_LIFE)),
+            SubpacketData::EmbeddedSignature(Box::new(other.consent.clone())),
+        ];
+        let config = config(key, SignatureType::SubkeyBinding, seconds(at(0.2)).expect("time"), binding).expect("config");
+        let bound = config.sign_subkey_binding(key, key.public_key(), &Password::empty(), &other.subkey).expect("sign");
+        let mut cert = main.cert();
+        cert.0.public_subkeys.push(SignedPublicSubKey::new(other.subkey.clone(), vec![bound]));
+        assert_eq!(Cert::from_armored(&cert.armored().expect("armor")).err(), Some(Broken::Key));
+    }
+}
+
+/// The library reads the first block and says nothing about the rest: here, that the key was ended.
+#[test]
+fn a_file_is_one_block_and_nothing_else() {
+    let main = main_key(1);
+    let (_, cert) = first(&main);
+    let (_, asked) = request(&cert, at(0.3), &seed(4)).expect("request");
+    let ended = end(&cert, &revocation(&main, at(0.0)).expect("revocation")).expect("end").armored().expect("armor");
+    let (public, secret, asked) = (cert.armored().expect("armor"), main.armored().expect("armor"), asked.armored().expect("armor"));
+    let read = |around: &dyn Fn(&str) -> String| {
+        [
+            Cert::from_armored(&around(&public)).err(),
+            Request::from_armored(&around(&asked)).err(),
+            MainKey::from_armored(&Private::new(around(secret.expose()))).err(),
+        ]
+    };
+    assert_eq!(read(&|text| format!("\r\n{text}\n \n")), [None; 3]);
+    assert_eq!(read(&|text| format!("{text}{ended}")), [Some(Broken::Key); 3]);
+    assert_eq!(read(&|text| format!("{text}more")), [Some(Broken::Key); 3]);
+    assert_eq!(read(&|text| format!("Hello\n{text}")), [Some(Broken::Key); 3]);
+    let comment = |n| move |text: &str| text.replacen("-----\n", &format!("-----\nComment: {}\n", "x".repeat(n)), 1);
+    assert_eq!(read(&comment(10)), [None; 3]);
+    assert_eq!(read(&comment(FILE_MAX)), [Some(Broken::Key); 3]);
 }
 
 #[test]

@@ -213,7 +213,7 @@ impl Request {
     }
 
     fn check(&self) -> Result<(), Broken> {
-        if !ours(&self.subkey) {
+        if !ours(&self.subkey) || !agreed(&self.consent, &self.subkey) {
             return Err(Broken::Key);
         }
         self.consent.verify_primary_key_binding(&self.subkey, &self.cert.primary_key).map_err(|_| Broken::OtherKey)
@@ -366,8 +366,16 @@ fn as_we_make_it(key: &SignedPublicKey) -> bool {
         new && ours(&subkey.key)
             && (bound.key_flags(), bound.key_expiration_time()) == (flags(false), Some(ExpirationDuration::from_secs(SUBKEY_LIFE)))
             && lasts(bound)
+            && bound.embedded_signature().is_some_and(|consent| agreed(consent, &subkey.key))
             && other.iter().all(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
     })
+}
+
+/// Given when the subkey was made, and for good. Who gave it is checked elsewhere.
+fn agreed(consent: &Signature, subkey: &PublicSubkey) -> bool {
+    consent.typ() == Some(SignatureType::KeyBinding)
+        && consent.created() == Some(subkey.created_at())
+        && consent.signature_expiration_time().is_none()
 }
 
 fn ours(key: &impl KeyDetails) -> bool {
@@ -391,7 +399,10 @@ fn one<T>(mut found: impl Iterator<Item = pgp::errors::Result<T>>) -> Result<T, 
 }
 
 fn packets(text: &str, kind: BlockType) -> Result<Vec<Packet>, Broken> {
-    if text.len() > FILE_MAX {
+    // the reader takes the first block and leaves the rest unread
+    let text = text.trim();
+    let one = text.starts_with("-----BEGIN ") && text.ends_with("-----") && text.matches("-----BEGIN ").count() == 1;
+    if text.len() > FILE_MAX || !one {
         return Err(Broken::Key);
     }
     let mut reader = Dearmor::with_options(text.as_bytes(), DearmorOptions::new().set_limit(FILE_MAX));

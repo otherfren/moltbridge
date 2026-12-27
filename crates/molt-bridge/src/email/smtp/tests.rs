@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::net::tests::Authority;
 use crate::net::Dialer;
-use crate::testing::mail::{Do, Host, Mail as Taken, Plan, When, PASSWORD, PASSWORD_64, PLAIN, USER};
+use crate::testing::mail::{Do, Host, Mail as Taken, Plan, When, PASSWORD, PASSWORD_64, PLAIN, USER, USER_64};
 
 const TO: &str = "ada@example.net";
 const MAIL: &[u8] = b"Subject: a\r\n\r\none\r\n.\r\n..two\r\nthree\r\n";
@@ -199,6 +199,9 @@ async fn only_a_missing_mailbox_is_a_missing_mailbox() {
         (When::Recipient, "550 4.1.1 x", false),
         (When::Recipient, "550 5.1.1.1 x", false),
         (When::Recipient, "550 unknown", false),
+        (When::Recipient, "550 +5.1.1 x", false),
+        (When::Recipient, "550 5.+1.1 x", false),
+        (When::Recipient, "550 5.0001.1 x", false),
         (When::Sender, "550 5.1.1 x", false),
     ] {
         let Sent::Refused(fault) = answered(when, Do::say(line)).await else { panic!("{line}: not refused") };
@@ -447,11 +450,12 @@ async fn an_answer_before_the_end_of_the_content_is_not_the_answer_to_it() {
     assert!(host.seen().mails.is_empty());
 }
 
-/// Takes the final dot, and while it is still flushed an answer can be read.
+/// Takes the final dot and needs two tries to flush it. An answer can be read after so many looks.
 struct Held<S> {
     wire: S,
     dot: bool,
     flushed: bool,
+    looks: usize,
     said: &'static [u8],
 }
 
@@ -459,6 +463,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Held<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if !self.dot {
             return Pin::new(&mut self.wire).poll_read(cx, buf);
+        }
+        if self.looks > 0 {
+            self.looks -= 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
         buf.put_slice(std::mem::take(&mut self.said));
         Poll::Ready(Ok(()))
@@ -489,10 +498,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Held<S> {
 
 #[tokio::test]
 async fn an_answer_while_the_dot_is_still_flushed_is_not_the_answer_to_it() {
-    for said in [b"250 taken\r\n".as_slice(), b"451 later\r\n", b"550 never\r\n"] {
+    let said = [b"250 taken\r\n".as_slice(), b"451 later\r\n", b"550 never\r\n"];
+    for (said, looks) in said.into_iter().flat_map(|s| [(s, 0), (s, 1)]) {
         let (ours, theirs) = duplex(64 * 1024);
         let served = tokio::spawn(async move { Host::default().serve(theirs).await });
-        let wire = Held { wire: ours, dot: false, flushed: false, said };
+        let wire = Held { wire: ours, dot: false, flushed: false, looks, said };
         let out = soon(anywhere().over(async { Ok(wire) }, &post(MAIL), never())).await;
         assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Lost }));
         served.abort();
@@ -522,7 +532,7 @@ fn what_cannot_be_an_envelope_is_refused() {
         assert_eq!(Post::new(USER, bad, MAIL).err(), Some(Broken::Address), "{bad:?}");
         assert_eq!(Post::new(bad, TO, MAIL).err(), Some(Broken::Address), "{bad:?}");
     }
-    assert_eq!(Post::new(USER, TO, "ü".as_bytes()).err(), Some(Broken::Changed));
+    assert_eq!(Post::new(USER, TO, "ü\r\n".as_bytes()).err(), Some(Broken::Changed));
     // lettre would end the line itself, and the mail would no longer be what was signed
     for bad in ["", "abc", "abc\n", "a\nb\r\n", "a\rb\r\n", "a\r"] {
         assert_eq!(Post::new(USER, TO, bad.as_bytes()).err(), Some(Broken::Changed), "{bad:?}");
@@ -561,6 +571,23 @@ async fn a_stop_goes_before_the_content() {
     assert_eq!(not_sent(out, Step::Content), Why::Stopped);
     let _ = soon(served).await.expect("server");
     assert!(host.seen().mails.is_empty());
+}
+
+/// The refusal is known; what comes of the goodbye must not hide it.
+#[tokio::test]
+async fn a_stop_during_the_goodbye_hides_no_refusal() {
+    let (ours, theirs) = duplex(64 * 1024);
+    let at = HashMap::from([(When::Login, Do::say("535 5.7.8 no")), (When::Quit, Do::Silence)]);
+    let host = Host::new(Plan { at, ..Plan::default() });
+    let server = host.clone();
+    let served = tokio::spawn(async move { server.serve(theirs).await });
+    let parting = std::future::poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        if host.seen().commands.last().is_some_and(|c| c == "QUIT") { Poll::Ready(()) } else { Poll::Pending }
+    });
+    let out = soon(anywhere().over(async { Ok(ours) }, &post(MAIL), parting)).await;
+    assert_eq!(out, Sent::LoginRefused(Fault { step: Step::Login, why: answer(535, Some((5, 7, 8))) }));
+    served.abort();
 }
 
 // --- secrets ---
@@ -622,7 +649,7 @@ fn neither_password_nor_address_is_in_any_output() {
     for all in [out.stdout, out.stderr] {
         let all = String::from_utf8_lossy(&all);
         assert_eq!(all.matches("ENDED").count(), 36);
-        for secret in [PASSWORD, "correct", PASSWORD_64, PLAIN, USER, TO, "three"] {
+        for secret in [PASSWORD, "correct", PASSWORD_64, PLAIN, USER, USER_64, TO, "three"] {
             assert!(!all.contains(secret), "{secret} was printed");
         }
     }
