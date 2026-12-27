@@ -313,7 +313,9 @@ impl Api {
         if let Some(wait) = told.or(reply.retry_after) {
             *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + wait.min(Duration::from_secs(WAIT_MAX)));
         }
-        let Some(r) = r else { return Error::MaybeSent };
+        let Some(r) = r else {
+            return if reply.status >= 500 { Error::Refused(No::Other { status: reply.status }) } else { Error::MaybeSent };
+        };
         Error::Refused(match (reply.status, r.error.as_str()) {
             (401, "invalid_key") => No::InvalidKey,
             (403, "forbidden") => No::Forbidden,

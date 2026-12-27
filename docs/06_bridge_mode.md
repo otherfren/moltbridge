@@ -102,6 +102,9 @@ Open: a second bot, the second test with real nodes.
 - **A reply of more than 63 parts** never begins: a `begun` cannot name more. Its end is reported `cancelled`.
 - **A batch of events the DAO refuses** is sent again one event a call, so the one it does not take is found; that one
   rests for 30 seconds and is named in the log by its id, and the next customer has the turn.
+- **An answer that does not read** (or a word not known) lets what was asked about rest: 30 seconds, twice as long each
+  time, an hour at most, until it reads again. The round goes on; a second one ends it, and so does a fault of the door
+  itself (5xx).
 - **Events of a customer** rest after `limit` and `held` until the time named, an hour at most, after any other word
   that leaves them for 30 seconds; what the list of customers calls held waits as long as the list says so. A hold that
   is lifted or shortened ends that rest with the next look at the customers. A customer who rests takes none of the 32
