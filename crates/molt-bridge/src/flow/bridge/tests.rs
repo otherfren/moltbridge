@@ -2636,3 +2636,22 @@ async fn a_customer_rests_an_hour_at_most_before_the_dao_is_asked_again() {
     round(&mut r).await;
     assert_eq!(w.dao.heard(&customer(0)), 1);
 }
+
+#[tokio::test]
+async fn a_replaced_machine_drops_what_waits_for_a_list_and_one_with_an_old_key_keeps_it() {
+    for replaced in [true, false] {
+        let w = World::new().await;
+        let mut r = blocked(&w).await;
+        w.says(1, "Let me in.");
+        garbage(&w, 0, 3, None);
+        let b = w.store.bridge().expect("bridge");
+        assert_eq!((b.starts(), b.blocked()), ((3, 0), (1, 0)));
+        let (key, pk) = if replaced { (KEY, "c".repeat(64)) } else { ("mrk_0123456789abcdef_other", b.row.pk) };
+        w.dao.machine(BOT, key, &pk);
+        w.pass(600);
+        w.turn(&mut r).await;
+        let b = w.store.bridge().expect("bridge");
+        assert_eq!((b.starts(), b.blocked()), if replaced { ((0, 3), (0, 1)) } else { ((3, 0), (1, 0)) });
+        w.store.check_records().expect("valid");
+    }
+}

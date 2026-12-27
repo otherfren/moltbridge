@@ -145,6 +145,8 @@ pub struct Rounds<'a, D, M> {
     sync_cost: u32,
     /// The DAO names another machine for the bot: this one sends no part and only reports what it did.
     former: bool,
+    /// Another machine is named. A key that is not the bot's says nothing about the machine: with a new one it goes on.
+    replaced: bool,
     /// Whose turn it is among the kinds of calls, for checks and for polls.
     turns: (usize, usize),
     /// The one served last of a kind, so that the next of it comes behind.
@@ -175,13 +177,14 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
         Ok(Rounds {
             dao, messenger, store, key, after: String::new(), single: false, resting: HashMap::new(),
             looks: HashMap::new(), told, customers: None, actions: Paging::default(), fresh: Default::default(), listed: Default::default(), saved: None,
-            sync_cost: 2, former: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
+            sync_cost: 2, former: false, replaced: false, turns: (0, 0), served: HashMap::new(), messenger_until: 0,
             files_max: None, starved: false, had: HashMap::new(), kept: None, listed_from: None, early: 0, stopping: Default::default(),
         })
     }
 
     /// The bot's row and the customers as the DAO has them. `None` until the customers are read to their end.
     pub async fn sync(&mut self, calls: &mut Calls, report: &mut impl FnMut(Event)) -> Result<Option<Budgets>, Halt> {
+        if self.replaced { self.store.drop_waiting()?; }
         let here = self.store.bridge()?;
         if self.customers.is_none() {
             if !self.poll(calls) { return Ok(None); }
@@ -262,6 +265,7 @@ impl<'a, D: Dao, M: Messenger> Rounds<'a, D, M> {
             return Ok(Some(Some(self.unnamed(report))));
         };
         self.former = row.pk != self.key.public();
+        self.replaced = self.former;
         if self.former {
             self.store.unlisted("another machine is named");
             report(Event::Odd { what: "bot", why: "another machine is named" });
