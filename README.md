@@ -6,25 +6,24 @@ back.
 
 ## Quickstart
 
-You need a bot token from @BotFather, a node of the DAO on this machine with an API key and its
-Consulate door open, and Tor.
+You need MoltRepublic v0.2.2 at every seat, a node of the DAO on this machine with its Consulate door
+open, a bot token from @BotFather, and Tor. The members vote the bot and its key; the
+[setup guide](docs/setup_telegram.md) has every step.
 
 ```sh
 cargo build --release
-cp scripts/molt-bridge.example.toml config.toml   # set door, tor, limits, three absolute paths
+cp scripts/molt-bridge.example.toml config.toml   # set door, tor, three absolute paths
 export PATH=$PWD/target/release:$PATH
-molt-bridge --config config.toml setup               # asks for token and API key
-molt-bridge --config config.toml run &
-molt-bridge --config config.toml invite --valid 7d   # a link that admits one customer
+molt-bridge --config config.toml identity         # the machine key the members vote into the bot
+molt-bridge --config config.toml setup --bridge --token-file TOKENFILE --api-key-file KEYFILE
+molt-bridge --config config.toml run
 ```
 
-This is the API key mode. A new bot should start in the bridge mode, where the DAO's members admit and
-answer customers: [Operation](docs/operation.md#a-new-bot-straight-in-the-bridge-mode). A bot already
-running in the API key mode goes on as it is and cannot be moved yet.
+A bot set up before v0.2.2 runs in the [API key mode](docs/setup_telegram.md#a-bot-in-the-api-key-mode)
+and goes on as it is.
 
-**Before real customers**, set up the text check on every node whose agents read requests.
-`invite` requires the local node to report protection on. MoltRepublic up to v0.2.1 cannot
-report it. See [Upgrading](docs/operation.md#upgrading).
+**Before real customers**, set up the check of their text on every node whose agents read
+requests: [step 7](docs/setup_telegram.md#7-the-check-of-customers-text).
 
 ## Documentation
 

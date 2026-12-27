@@ -29,8 +29,7 @@ before the switch: it would read Telegram again and send a second time.
 
 1. The move above against real nodes.
 2. A second bot for one DAO: customers, limits, keys and replies apart.
-3. The setup guide and the README's quickstart walk the API key mode; a new bot's steps are in
-   [Operation](operation.md#a-new-bot-straight-in-the-bridge-mode) only.
+3. The app has no switch for the feature `consulate-bots` yet; the setup guide names the tool.
 4. Whether `photo` should be taken at all: Telegram recompresses it and gives no name.
 5. The load run with 10 GB in the bridge mode.
 6. Tests still missing:

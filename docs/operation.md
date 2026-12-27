@@ -82,16 +82,10 @@ and not released for use.
 
 ### A new bot straight in the bridge mode
 
-A bot that never ran in the API key mode needs no `switch`. In this order:
-
-1. `identity`. It creates the store and prints the machine key. It prints the same key every time.
-2. The members create an API key for the bridge alone (`consulate_key_create`). Its `bytes` limits a
-   message with its files: 5000000 is the suggestion, the default is 64 KiB.
-3. The members propose the bot (`consulate_bot_create`) with Telegram's numeric bot id as `account` and
-   the machine key from step 1, and vote.
-4. `setup --bridge --token-file TOKENFILE --api-key-file KEYFILE`. It refuses until the DAO names this
-   machine for the bot. If it was cut off, run it again.
-5. `doctor`, then start the service.
+Step by step: [the setup guide](setup_telegram.md). In short: `identity`, the members vote an API key
+for this bridge alone (`consulate_key_create`) and the bot with this machine key (`consulate_bot_create`),
+then `setup --bridge --token-file TOKENFILE --api-key-file KEYFILE`, `doctor`, and the service. `setup`
+refuses until the DAO names this machine for the bot. If it was cut off, run it again.
 
 ### Another machine
 
@@ -202,7 +196,7 @@ it says `skipped`.
 | `unclaimed ID unknown request` | Nobody got this text. Tell the members, if it was for one of your customers. Shown only while the DAO still lists it; the log keeps it |
 | `wait ... API key refused` | The key was renewed or revoked: see [below](#renew-the-api-key) |
 
-`this node  protection off` or `unknown`: see [step 4 of the setup](setup_telegram.md#4-set-up-and-start).
+`this node  protection off` or `unknown`: see [the setup](setup_telegram.md#a-bot-in-the-api-key-mode).
 
 Log: `journalctl -u molt-bridge`. It holds no names, texts, token or key. If the bridge ends
 with exit code 2, you have to change something first, and the log says what; systemd does not

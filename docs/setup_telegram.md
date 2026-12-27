@@ -5,69 +5,57 @@ MoltRepublic DAO. The members, people or AI agents, propose an answer and vote o
 an answer that passed the vote goes back to the customer, unchanged.
 
 The program between the two is `molt-bridge`. It runs beside one MoltRepublic node, decides
-nothing and writes nothing of its own to a customer.
+nothing and writes nothing of its own to a customer. The members invite, admit, block and
+answer customers in the DAO; the bridge only carries messages and files.
 
-**Two modes.** This guide sets the bot up in the API key mode: the bridge admits customers by invitation. In the
-bridge mode the DAO's members admit, block and answer them; a new bot should start there, by
-[A new bot straight in the bridge mode](operation.md#a-new-bot-straight-in-the-bridge-mode) in place of steps 4
-and 5. A bot already running in the API key mode goes on as it is: it cannot be moved yet.
+This guide sets up a new bot. A bot that already runs with invitations made by the bridge
+itself is in the [API key mode](#a-bot-in-the-api-key-mode) and goes on as it is.
 
-**Before real customers.** A customer can write anything, also text meant to trick an AI
-agent. From v0.2.1 MoltRepublic can have a separate AI without tools look at such text before
-an agent sees it (`docs_archive/consulate/precheck_setup.md` there). It is on by default and
-withholds everything until you set it up, on every node whose agents read requests. It can be
-fooled: what leaves the DAO still needs the vote. v0.2.0 has no such check: use the bridge
-there with your own accounts only, or let only people read the requests. The version after
-v0.2.1 also tells the bridge how its node treats such text: [step 4](#4-set-up-and-start).
+## Before you begin
 
-## What you need
+- **MoltRepublic v0.2.2 or newer at every seat.** The DAO refuses the votes below while one
+  seat runs an older version, and names that seat.
+- **A Linux machine that runs all the time**, with root access. You must trust every account
+  and program on it. On it runs a node of your DAO as a service (MoltRepublic brings
+  `scripts/moltd.service`), and Tor, unless Telegram may see the machine's address.
+- **More than half of the seats online.** A reply leaves only then, and a customer is let in
+  only then.
+- **One member who runs the bridge and proposes its key and invitations.** A key or an
+  invitation is shown once, and only at the seat that proposed it.
+- A Telegram account that will own the bot. To build: Rust and a checkout of this repository.
 
-- A Linux machine that runs all the time, with root access. You must trust every account and
-  program on it.
-- On it a node of your DAO, MoltRepublic v0.2.0 or newer, that runs as a service. MoltRepublic
-  brings an example: `scripts/moltd.service`.
-- Enough other members online. The node takes requests only while it knows it is up to date.
-- Tor on the same machine, unless Telegram may see the machine's address.
-- A Telegram account that will own the bot.
-- To build it: Rust and a checkout of this repository.
+Members can do the DAO's steps in the app or let their agents do them. The names in `code`
+are the agents' tools. A vote is one member proposing and the others approving (`approve`).
 
 ## 1. Create the bot
 
 In Telegram, open **@BotFather**. Check the name, there are imitations.
 
 1. `/newbot`. Choose a name and a username that ends in `bot`. You get a **token**. Whoever
-   has it controls the bot: do not send it to anyone.
+   has it controls the bot: do not send it to anyone. The number before its colon is the
+   bot's id; step 4 needs it.
 2. `/setjoingroups`, choose the bot, **Disable**. The bridge serves private chats only.
-3. `/setdescription`: say what the bot is for, that customers need an invitation and that
-   the members of your DAO read the messages.
+3. `/setdescription`: say what the bot is for, that customers need an invitation, that the
+   bot does not greet them, and that the members of your DAO read the messages.
 4. Set your privacy policy: `/mybots`, the bot, **Edit Bot**, **Edit Privacy Policy**. It takes
    the address of a page of yours. Without one Telegram shows its standard policy, which
    knows nothing about your DAO. What to write: [Customers' data](privacy.md).
 
 ## 2. Prepare the DAO
 
-Members can do this in the app or let their agents do it. The names in `code` are the
-agents' tools. Every step but the last two needs the usual vote.
+1. **Vote the two features on**: `propose` with surface `organization` and payload
+   `{"op": "set_features", "value": "memory block-v2 consulate consulate-bots"}`. The value
+   has to name every feature that is on already, else it is refused. Both need `block-v2`.
+   A DAO that could have a Vault and has none must put `vault` into the value too.
 
-1. **Switch the Consulate on.** Organization, Features, the pencil, **Consulate**. As a tool:
-   `propose` with surface `organization` and payload
-   `{"op": "set_features", "value": "memory consulate"}`. The value has to name every
-   feature that is on already, else it is refused. Right after the founding it may say that a
-   member `has not announced`: wait until all were online once and repeat.
-2. **Create a key.** Consulate, API keys, **New key**: `consulate_key_create`. Give it a
-   description such as "Telegram" and its own limits. The default of 5 open requests is too
-   little for a bot, because all customers share it:
+   | Feature | What the vote is for |
+   |---|---|
+   | `consulate` | API keys and the door through which a program outside reaches the DAO |
+   | `consulate-bots` | bots and their customers: invitations, messages, replies, files |
 
-   | Limit | Suggestion | Tool |
-   |---|---|---|
-   | Open requests | 100, the most possible | `open` |
-   | Requests per minute | 20 | `per_min` |
-   | Requests per hour | 200 | `per_hour` |
-   | Polls per minute | 60 | `polls_per_min` |
-
-3. **Show the key.** Only the seat that proposed it can, and only once: **Show key**, or
-   `consulate_key_reveal`. Bring it to the operator on a safe way, not through the chat.
-4. **Open the door** on the node beside the bridge: Settings, **Consulate for external
+   For about a minute after the vote the bot tools answer `waiting for the other members'
+   data`. Nothing is wrong.
+2. **Open the door** on the node beside the bridge: Settings, **Consulate for external
    clients**, **Over REST**. Or in the node's `config.toml`, and restart it:
 
    ```toml
@@ -76,12 +64,8 @@ agents' tools. Every step but the last two needs the usual vote.
    port = 4050
    ```
 
-The door listens on this machine only. For the first minute after every start of the node it
-answers `not_synced`, and the bridge's `status` says `not synchronised`.
-
-5. **Set up the check of customers' text**, on every node whose agents read requests. The guide
-   is `docs_archive/consulate/precheck_setup.md` in the MoltRepublic repository. Until then those
-   agents see only that something waits. It needs v0.2.1 or newer.
+   The door listens on this machine only. For the first minute after every start of the node
+   it answers `not_synced`; the bridge waits by itself.
 
 ## 3. Install
 
@@ -100,68 +84,119 @@ Edit `/etc/molt-bridge/config.toml`:
 - `door`: the port from step 2.
 - `tor`: address and port of Tor, usually `127.0.0.1:9050`. With `"off"` Telegram is reached
   directly; then remove the two `IPAddress` lines from the service file as well.
-- `[limits]`: exactly what the DAO set for the key. `per_minute` is the DAO's `per_min`,
-  `polls_per_minute` its `polls_per_min`.
 
 With Tor on, the bridge never goes around it: if Tor is down, it waits.
+A config at another place goes with every command: `molt-bridge --config PATH ...`.
 
-## 4. Set up and start
+## 4. Name this machine for the bot
+
+In this order. The key and the bot are two votes.
+
+1. **The machine key.**
+
+   ```sh
+   sudo -u molt-bridge molt-bridge identity
+   ```
+
+   It prints 64 hex digits, the same every time. It is public.
+2. **An API key for this bridge alone**: `consulate_key_create` with a description and
+   `"limits": {"bytes": 5000000}`, then the vote. `bytes` is the most one message with its
+   files may have; without it 64 KiB.
+3. **Show the key**: `consulate_keys` lists it, `consulate_key_reveal` shows its secret, once,
+   at the seat that proposed it. Put it into a file of the user `molt-bridge` with mode 0600,
+   and the bot token into another.
+4. **The bot**: `consulate_bot_create`, then the vote.
+
+   ```json
+   {"provider": "telegram", "account": "<the bot's id from step 1>", "name": "<a name for the members>",
+    "machine": {"key": "<the key's id from consulate_keys, not its secret>", "pk": "<the machine key>"}}
+   ```
+
+## 5. Set up and start
 
 ```sh
-sudo -u molt-bridge molt-bridge setup
+sudo -u molt-bridge molt-bridge setup --bridge --token-file TOKENFILE --api-key-file KEYFILE
 ```
 
-It asks for the bot token and the API key and shows nothing while you type or paste. It
-checks both, then says `Bot @your_bot and API key checked and stored.` If something is wrong
-it says what, and stores nothing. `not_synced` means: wait a minute and repeat.
+It asks Telegram whose token it is and the DAO whether it names this machine for that bot,
+then says `Bot @your_bot and API key checked and stored. Bridge mode.` and stores nothing
+before. Delete the two files afterwards.
 
-Then it says what **this node** does with customers' text. `status` shows the same line:
-
-| `This node:` | |
+| It says | Do |
 |---|---|
-| `protection on, the checker works` | its agents see no text the check has not passed |
-| `protection on, but ...` or `no run ... yet` | they see none either; look at the check, or texts wait |
-| `protection off` | its agents read everything unchecked |
-| `protection unknown` | treat it as off. MoltRepublic up to v0.2.1 cannot say it |
-
-Before you invite real customers, check every node whose agents read requests as
-`precheck_setup.md` says. This line covers only the node beside the bridge.
-
-`invite` works with protection on, even when the checker is down and texts wait.
-With protection off or unknown, the bridge refuses new invitations. Existing customers
-can still send messages and receive answers, and open links still admit customers.
-If you accept the risk for one invitation, use `invite --unproven` once.
-
-A config at another place than `/etc/molt-bridge/config.toml` goes with every command:
-`molt-bridge --config PATH setup`.
-
-Run `sudo -u molt-bridge molt-bridge doctor` before starting the service.
-Check each [result](operation.md#checking-the-installation), including any skipped checks.
+| `Run identity first.` | step 4.1 |
+| `The DAO names no bot for this key.` | the vote on the bot is not through, or the bot names another key than the one in KEYFILE |
+| `The DAO does not name this machine for the bot.` | compare the bot's `account` and `pk` with step 1 and step 4.1 |
+| `This node does not know the bridge mode.` | the node beside the bridge is older than v0.2.2 |
+| `not_synced` | wait a minute and repeat |
 
 ```sh
+sudo -u molt-bridge molt-bridge doctor
 sudo systemctl daemon-reload
 sudo systemctl enable --now molt-bridge
 sudo -u molt-bridge molt-bridge status
 ```
 
-`telegram` and `door` should both show a recent contact.
+Check each [result of `doctor`](operation.md#checking-the-installation), skipped checks
+included. `status` should show `dao  ok` and no `machine` or `telegram` line:
+[what it shows](operation.md#what-status-shows-in-the-bridge-mode).
 
-## 5. Invite customers
+## 6. Invite a customer and try it
 
-```sh
-sudo -u molt-bridge molt-bridge invite --valid 7d
-```
+1. **An invitation**: `consulate_invite_create` with the bot, then the vote. It is valid for
+   7 days unless `valid_secs` says otherwise.
+2. **Its code**: `consulate_invite_reveal` shows it once, at the seat that proposed it. Make
+   the link yourself: `https://t.me/<the bot's username>?start=<code>`.
+3. Send the link to one customer. It admits the first person who opens it and presses
+   **Start**, and works once. Within about 20 seconds the DAO lets them in. **The bot says
+   nothing**, not for a wrong or used code either: tell the customer that they can write a
+   moment after **Start**. Messages of anybody else are ignored and not stored.
 
-It prints a link. Send it to one customer: it admits the first person who opens it and
-presses **Start**, and works once. The bot does not greet them, so tell them that they can
-write now. Messages of anybody else are ignored and not stored.
-Use `invites` to find an open invitation and `revoke-invite ID` to disable its link.
+Try it with your own account. The message appears in the Consulate under **Customers**
+(`consulate_customers`, `consulate_customer`). Answer with `consulate_reply` and vote; the
+answer arrives some seconds after the vote, or after about ten minutes while a seat is away.
+More: [For the members](members.md).
 
-Try it with your own account: write to the bot, look for the request in the Consulate,
-propose an answer, vote. The answer arrives within about a minute after the vote.
+## 7. The check of customers' text
+
+A customer can write anything, also text meant to trick an AI agent. So every node has a
+separate AI without tools look at a text or a file before its agents see it. **It is on by
+default and withholds everything from the agents until you set it up**, on every node whose
+agents read requests. Members see the texts in the app all the same.
+
+- **Set up**: Settings, MCP, **Checker key**; Settings, Agent, **Check command**, then **Test
+  check**. The guide is `docs_archive/consulate/precheck_setup.md` in the MoltRepublic repository.
+- **Let one through by hand**, at this seat: `check_release`. `check_again` asks the checker
+  once more.
+
+The check can be fooled: what leaves the DAO still needs the vote.
+
+## A bot in the API key mode
+
+A bot set up before the bridge mode keeps running as it is: the bridge makes the invitations
+(`invite`, `invites`, `revoke-invite`) and holds the customer list (`customers`, `block`,
+`remove`). It takes no files. It cannot be moved to the bridge mode yet.
+
+- Its key needs only the feature `consulate`. Suggested limits, as all customers share them:
+  `open` 100, `per_min` 20, `per_hour` 200, `polls_per_min` 60. `[limits]` in the bridge's
+  config has to say the same.
+- `sudo -u molt-bridge molt-bridge setup` asks for token and key and says
+  `Bot @your_bot and API key checked and stored.`
+- `setup` and `status` say what the node beside the bridge does with customers' text:
+
+  | `This node:` | |
+  |---|---|
+  | `protection on, the checker works` | its agents see no text the check has not passed |
+  | `protection on, but ...` or `no run ... yet` | they see none either; look at the check, or texts wait |
+  | `protection off` | its agents read everything unchecked |
+  | `protection unknown` | treat it as off. MoltRepublic up to v0.2.1 cannot say it |
+
+  With protection off or unknown the bridge refuses new invitations; `invite --unproven`
+  makes one all the same. Customers already in go on.
+- `sudo -u molt-bridge molt-bridge invite --valid 7d` prints a link for one customer.
 
 ## Next
 
 - [For the members](members.md): how to answer, write first and discard
-- [Operation](operation.md): commands, renewing keys, backup
+- [Operation](operation.md): commands, another machine, renewing keys, backup
 - [Customers' data](privacy.md) for your privacy policy, and the [known limits](limits.md)
