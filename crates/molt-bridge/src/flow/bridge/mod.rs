@@ -84,6 +84,8 @@ pub enum Event {
     Part { action: String, part: u32, result: &'static str },
     /// A round ended early; the next one comes after the pause.
     Halted { why: String, pause: std::time::Duration },
+    /// Nothing leaves, for this reason; or it is put right.
+    Waits { why: Option<&'static str> },
     /// The DAO answers again.
     Resumed,
 }

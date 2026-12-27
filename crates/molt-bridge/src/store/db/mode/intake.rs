@@ -449,6 +449,16 @@ fn next(last: u64, at: u64) -> u64 {
     if last > ahead() { at } else { at.max(last + 1) }
 }
 
+/// The messenger takes nothing more for the customer.
+pub(super) fn unreachable(tx: &Tx, customer: &str, at: u64) -> Result<()> {
+    let Some(mut p) = tx.get::<Person>(Table::People, customer.as_bytes())? else { return Ok(()) };
+    let Some(c) = p.contact.as_mut().filter(|c| c.reachable) else { return Ok(()) };
+    c.at_ms = next(c.at_ms, at.saturating_mul(1000));
+    c.reachable = false;
+    p.told = false;
+    p.save(tx)
+}
+
 fn update(c: &mut Contact, step: &Inbound, ms: u64) -> bool {
     let (reachable, name, username) = (c.reachable, c.name.clone(), c.username.clone());
     for op in &step.ops {

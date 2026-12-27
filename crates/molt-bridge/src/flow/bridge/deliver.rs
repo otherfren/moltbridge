@@ -10,8 +10,13 @@ pub enum Sent {
     Accepted { reference: String },
     /// Taken and refused for good. `left`: the customer no longer takes messages of the bot.
     Refused { reason: &'static str, left: bool },
-    /// Surely not sent; no try before `wait` seconds are over.
+    /// Surely not sent, and nothing else leaves either before `wait` seconds are over.
     NotSent { wait: u64 },
+    /// Surely not sent for a reason of this recipient: only this reply waits, an hour at most.
+    Later { wait: u64 },
+    /// Broke off with the whole reply on its way, and surely not sent. Each try carries all of it, so they are
+    /// counted, and the last one refuses it with `reason`.
+    Broken { reason: &'static str },
     Uncertain { reason: &'static str },
 }
 
@@ -95,6 +100,8 @@ pub trait Connector {
     fn ready(&self, attempt: Attempt) -> Result<Self::Ready, NoSend>;
     /// The only call that sends. After `stop` it ends as soon as it is certain that nothing went.
     async fn send(&self, ready: Self::Ready, stop: &Stop) -> Sent;
+    /// How long the send under way has waited for the messenger's last word, before which nobody can say whether it went.
+    fn last_answer(&self) -> Option<std::time::Duration> { None }
     /// The bytes of a customer's file by the messenger's reference, cut off at `max`. Where it takes more
     /// than one call, none begins once `stopped` says so.
     async fn fetch(&self, _reference: &str, _max: u64, _stopped: &dyn Fn() -> bool) -> Got { Got::Never("not read") }
@@ -144,6 +151,14 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
                 if soft(self.store.whole_ready(v, part, now), "part", report)?.is_none() { return Ok(false); }
                 // by the sizes named, before anything is fetched
                 if too_large(v) { return self.refuse(v, part, "too large", now, report); }
+                match self.may(v, report)? {
+                    Ok(()) => {}
+                    Err(NoSend::Refuse(reason)) => return self.refuse(v, part, reason, now, report),
+                    Err(NoSend::Wait(_)) => {
+                        self.unkeep(&d.action);
+                        return Ok(false);
+                    }
+                }
                 v.files.clone()
             }
             None => {
@@ -200,7 +215,10 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
             let ready = match self.messenger.ready(attempt(context, Piece::Whole { text: v.text.clone(), files })) {
                 Ok(ready) => ready,
                 Err(NoSend::Refuse(reason)) => return self.refuse(v, part, reason, now, report),
-                Err(NoSend::Wait(_)) => return Ok(false),
+                Err(no) => {
+                    self.told_why(Some(no), report);
+                    return Ok(false);
+                }
             };
             if soft(self.store.send_file(v, part, now), "part", report)?.is_none() { return Ok(false); }
             self.messenger.send(ready, &self.stopping).await
@@ -211,6 +229,20 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         };
         // `now` is the time of the look; the answer may have been long in coming
         self.went(d, part, sent, now.saturating_add(asked.elapsed().as_secs()), report)
+    }
+
+    /// What the messenger says of the reply before anything is fetched or begun. A fault of the bridge is told once.
+    pub(super) fn may(&self, v: &ActionView, report: &mut impl FnMut(Event)) -> Result<Result<(), NoSend>, Halt> {
+        // without a context the store refuses it anyway
+        let Some(context) = self.store.context_of(&v.customer)? else { return Ok(Ok(())) };
+        let said = self.messenger.check(context.expose(), v);
+        self.told_why(said.err(), report);
+        Ok(said)
+    }
+
+    fn told_why(&self, no: Option<NoSend>, report: &mut impl FnMut(Event)) {
+        let why = if let Some(NoSend::Wait(why)) = no { Some(why) } else { None };
+        if self.store.waits(why) { report(Event::Waits { why }); }
     }
 
     /// The part does not go, and the members read why.
@@ -248,6 +280,11 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
                 self.store.part_result(&d.action, Step::Uncertain { part, reason: Private::new(reason) }, at)?;
                 "uncertain"
             }
+            Sent::Later { wait } => {
+                self.store.part_later(&d.action, part, at.saturating_add(wait.min(b::WAIT_MAX)), at)?;
+                "not_sent"
+            }
+            Sent::Broken { reason } => if self.store.part_broken(&d.action, part, reason, at)? { "refused" } else { "not_sent" },
             Sent::NotSent { wait } => {
                 self.store.part_not_sent(&d.action, part, at)?;
                 // a second more for the parts of seconds not counted

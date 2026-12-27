@@ -183,6 +183,8 @@ pub struct Due {
 /// What this run met that keeps it from its work, for `status`. Nothing of it is kept.
 #[derive(Clone, Default)]
 pub struct Seen {
+    /// Why nothing leaves, for the operator to put right.
+    pub waits: Option<&'static str>,
     /// Why the messenger is not this machine's to read.
     pub unnamed: Option<&'static str>,
     /// Replies the DAO keeps back: customer, the word for it, and until when if it said.
@@ -449,6 +451,18 @@ impl Store {
         self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Why nothing leaves, or `None`. Whether that is new.
+    pub fn waits(&self, why: Option<&'static str>) -> bool {
+        std::mem::replace(&mut self.seen_mut().waits, why) != why
+    }
+
+    /// The customer's context at the messenger, if the DAO or the customer told it.
+    pub fn context_of(&self, customer: &str) -> Result<Option<Private>> {
+        self.bridge_mode()?;
+        let p: Option<Person> = get(&self.db.begin_read()?, &self.sealer, Table::People, customer.as_bytes())?;
+        Ok(p.and_then(|p| p.row.context))
+    }
+
     /// A customer's messages rest until `until`; `None` ends it.
     pub fn rests(&self, customer: &str, rest: Option<(u64, &'static str)>) {
         let mut seen = self.seen_mut();
@@ -607,7 +621,10 @@ impl Store {
         self.change_bridge(|tx, b| {
             b.access.credential = credential.clone();
             tx.put(Table::Bridge, ID, b)
-        })
+        })?;
+        // what was wrong with the old one is over
+        self.waits(None);
+        Ok(())
     }
 
     /// Another API key for the same bot and machine. The caller asked the DAO with it.

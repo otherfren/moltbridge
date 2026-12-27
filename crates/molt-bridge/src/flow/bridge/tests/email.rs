@@ -204,3 +204,199 @@ async fn a_whole_part_in_doubt_after_a_change_of_machine_is_not_sent() {
     new.settled(&mut r).await;
     assert_eq!((new.mails().len(), new.state(&id).await), (0, D::Done));
 }
+
+impl World {
+    fn fault(&self, why: Option<NoSend>) {
+        *self.out.fault.lock().expect("fault") = why;
+    }
+
+    /// Why nothing leaves, as `status` has it.
+    fn waits(&self) -> Option<&'static str> {
+        self.store.seen(self.now.get()).waits
+    }
+}
+
+#[tokio::test]
+async fn a_fault_of_the_bridge_begins_nothing() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    w.fault(Some(NoSend::Wait("the subkey has run out")));
+    let id = w.mail(&anna, "On its way.", &TWO);
+    let mut events = w.turn(&mut r).await;
+    w.pass(3600);
+    events.extend(w.turn(&mut r).await);
+    // not begun, nothing fetched for it, and the operator is told once
+    assert_eq!((w.state(&id).await, w.calls(Call::File)), (D::Waiting, 0));
+    let told = |events: &[Event]| events.iter().filter_map(|e| if let Event::Waits { why } = e { Some(*why) } else { None }).collect::<Vec<_>>();
+    assert_eq!((told(&events), w.waits()), (vec![Some("the subkey has run out")], Some("the subkey has run out")));
+    // one that has begun waits too, and keeps no files in memory
+    w.fault(None);
+    w.pass(3600);
+    let mut events = Vec::new();
+    while w.state(&id).await == D::Waiting {
+        let mut calls = Calls { polls: 100, checks: 1, files: 100 };
+        r.round(w.now.get(), &mut calls, &mut |e| events.push(e)).await.expect("round");
+        w.pass(5);
+    }
+    assert_eq!((told(&events), w.waits()), (vec![None], None));
+    assert_eq!(w.state(&id).await, D::Begun);
+    w.fault(Some(NoSend::Wait("the subkey has run out")));
+    let files = w.calls(Call::File);
+    for _ in 0..3 {
+        w.pass(600);
+        w.turn(&mut r).await;
+    }
+    assert!(w.mails().is_empty() && r.kept.is_none() && w.calls(Call::File) == files && w.waits().is_some());
+    w.fault(None);
+    w.settled(&mut r).await;
+    w.pass(3600);
+    w.settled(&mut r).await;
+    assert_eq!((w.state(&id).await, w.mails().len(), w.waits()), (D::Done, 1, None));
+}
+
+#[tokio::test]
+async fn a_fault_of_the_reply_is_told_to_the_members() {
+    let (w, anna) = World::office().await;
+    w.fault(Some(NoSend::Refuse("subject line")));
+    let id = w.mail(&anna, "SUBJECT: x", &TWO);
+    w.settled(&mut w.rounds()).await;
+    assert_eq!((w.reason(&id).await.as_str(), w.state(&id).await), ("subject line", D::Done));
+    // no file is asked for in vain
+    assert!(w.mails().is_empty() && w.calls(Call::File) == 0 && w.waits().is_none());
+}
+
+#[tokio::test]
+async fn one_resting_recipient_holds_up_nobody_else() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    let bert = w.dao.list(BOT, "bert@example.net");
+    w.turn(&mut r).await;
+    let one = w.mail(&anna, "On its way.", &[]);
+    w.out.then(Sent::Later { wait: 2000 });
+    w.turn(&mut r).await;
+    w.turn(&mut r).await;
+    assert_eq!(w.mails().len(), 1);
+    let two = w.dao.reply(&bert, "Yours too.", w.now.get() + 50_000);
+    w.pass(600);
+    w.settled(&mut r).await;
+    assert_eq!((w.state(&one).await, w.state(&two).await, w.mails().len()), (D::Begun, D::Done, 2));
+    w.pass(1200);
+    w.settled(&mut r).await;
+    assert_eq!((w.state(&one).await, w.mails().len()), (D::Done, 3));
+}
+
+#[tokio::test]
+async fn a_refused_login_is_tried_once_and_reports_go_on() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    let one = w.mail(&anna, "On its way.", &[]);
+    w.out.locked.set(true);
+    w.settled(&mut r).await;
+    let bert = w.dao.list(BOT, "bert@example.net");
+    let two = w.dao.reply(&bert, "Yours too.", w.now.get() + 50_000);
+    for _ in 0..5 {
+        w.pass(600);
+        w.settled(&mut r).await;
+    }
+    assert_eq!((w.mails().len(), w.waits()), (1, Some("login refused")));
+    // the new customer's contact was told, and the first reply's beginning
+    assert!(w.dao.contact_of(&bert).is_some());
+    assert_eq!((w.state(&one).await, w.state(&two).await), (D::Begun, D::Waiting));
+    // a new password: what the operator put right is no longer said, and all goes
+    w.fault(None);
+    w.store.renew_credential(&Private::new("another")).expect("password");
+    assert_eq!(w.waits(), None);
+    w.pass(3600);
+    w.settled(&mut r).await;
+    w.pass(3600);
+    w.settled(&mut r).await;
+    assert_eq!((w.state(&one).await, w.state(&two).await, w.mails().len()), (D::Done, D::Done, 3));
+}
+
+#[tokio::test]
+async fn a_stop_reaches_a_send_under_way() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    w.mail(&anna, "On its way.", &[]);
+    w.out.waits.set(true);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let watch = async {
+        while w.mails().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        stop.send_replace(true);
+    };
+    let both = async { tokio::join!(r.run(stopped, quick(), || w.now.get(), |_| {}), watch).0 };
+    tokio::time::timeout(std::time::Duration::from_secs(20), both).await.expect("it ends").expect("run");
+    // surely not sent: no doubt is left, and the next start sends it
+    assert!(w.store.due(w.now.get(), "").expect("due").uncertain.is_empty());
+    w.out.waits.set(false);
+    w.settled(&mut w.rounds()).await;
+    assert_eq!(w.mails().len(), 2);
+}
+
+const BROKE: Sent = Sent::Broken { reason: "the mail server broke off 5 times, nothing was sent" };
+
+#[tokio::test]
+async fn five_broken_tries_take_an_hour_and_then_refuse() {
+    let (w, anna) = World::office().await;
+    let mut r = w.rounds();
+    for _ in 0..5 { w.out.then(BROKE); }
+    let id = w.mail(&anna, "On its way.", &[]);
+    let (mut tried, mut at) = (0, Vec::new());
+    for _ in 0..400 {
+        w.turn(&mut r).await;
+        if w.mails().len() > tried {
+            tried = w.mails().len();
+            at.push(w.now.get());
+        }
+        w.pass(20);
+    }
+    let pauses: Vec<_> = at.windows(2).map(|t| (t[1] - t[0]) / 60).collect();
+    assert_eq!(pauses, [2, 6, 15, 37]);
+    assert_eq!((w.reason(&id).await.as_str(), w.state(&id).await), ("the mail server broke off 5 times, nothing was sent", D::Done));
+    w.store.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_count_and_the_pause() {
+    let (w, anna) = World::office().await;
+    for _ in 0..5 { w.out.then(BROKE); }
+    let id = w.mail(&anna, "On its way.", &[]);
+    // rounds made anew each time, as after a restart: all they know is on disk
+    let (mut tried, mut at) = (0, Vec::new());
+    for _ in 0..400 {
+        w.turn(&mut w.rounds()).await;
+        if w.mails().len() > tried {
+            tried = w.mails().len();
+            at.push(w.now.get());
+        }
+        w.pass(20);
+    }
+    let pauses: Vec<_> = at.windows(2).map(|t| (t[1] - t[0]) / 60).collect();
+    assert_eq!((pauses, w.state(&id).await), (vec![2, 6, 15, 37], D::Done));
+}
+
+#[tokio::test]
+async fn a_clock_set_back_keeps_no_reply_for_longer_than_an_hour() {
+    let (w, anna) = World::office().await;
+    w.out.then(Sent::Later { wait: 900 });
+    w.pass(40_000);
+    let id = w.mail(&anna, "On its way.", &[]);
+    for _ in 0..3 { w.turn(&mut w.rounds()).await; }
+    assert_eq!(w.mails().len(), 1);
+    w.now.set(w.now.get() - 20_000);
+    for _ in 0..3 { w.turn(&mut w.rounds()).await; }
+    assert_eq!((w.mails().len(), w.state(&id).await), (2, D::Done));
+}
+
+#[tokio::test]
+async fn a_mailbox_that_does_not_exist_ends_the_reply_and_is_told() {
+    let (w, anna) = World::office().await;
+    let id = w.mail(&anna, "On its way.", &[]);
+    w.out.then(Sent::Refused { reason: "no such mailbox", left: true });
+    w.settled(&mut w.rounds()).await;
+    assert_eq!(w.state(&id).await, D::Done);
+    let c = w.dao.contact_of(&anna).expect("contact");
+    assert!(!c.reachable && c.at_ms > 1);
+}

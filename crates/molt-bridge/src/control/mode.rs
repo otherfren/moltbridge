@@ -11,7 +11,7 @@ use super::config::Config;
 use super::marker::{Marker, Standing};
 use super::{log, run, socket, storage, Done, Fail};
 use crate::bridge::{self, BotState, Dao, Step};
-use crate::flow::bridge::{Event, Halt, Pace, Rounds};
+use crate::flow::bridge::{Connector, Event, Halt, Pace, Rounds};
 use crate::flow::unless;
 use crate::store::{self, unix_now, Private, Store};
 use crate::telegram;
@@ -198,6 +198,8 @@ impl Machine {
                     log::warn("dao_wait").with("error", &why).with("retry_s", pause.as_secs()).write();
                     *halted = Some(why);
                 }
+                Event::Waits { why: Some(why) } => log::warn("nothing_leaves").with("why", why).write(),
+                Event::Waits { why: None } => log::info("replies_leave_again").write(),
                 Event::Resumed => {
                     log::info("dao_back").write();
                     *halted = None;
@@ -343,7 +345,8 @@ impl Machine {
             "seats": due.seats.iter().map(|(reply, have, need)| json!({"reply": reply, "have": have, "need": need})).collect::<Vec<_>>(),
             "conflicts": due.conflicts,
             "storage": self.storage(),
-            "files": super::show::files(self.store.files_max()),
+            "files": if b.whole() { super::show::files_together() } else { super::show::files(self.store.files_max()) },
+            "sending": {"waits": seen.waits, "last_answer": self.telegram.last_answer().map(|d| d.as_secs())},
             "dropped": due.dropped,
             "starts": {"waiting": b.starts().0, "dropped": b.starts().1},
             "blocked": {"waiting": b.blocked().0, "dropped": b.blocked().1},

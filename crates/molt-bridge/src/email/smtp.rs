@@ -5,9 +5,9 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{ready, Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
@@ -30,6 +30,8 @@ pub struct Mailer {
     user: Private,
     password: Private,
     limits: Limits,
+    /// The send under way, if there is one.
+    under_way: Mutex<Weak<Mark>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,7 +165,7 @@ impl fmt::Debug for Post<'_> {
 
 impl Mailer {
     pub fn new(server: Secure, user: Private, password: Private) -> Mailer {
-        Mailer { server, user, password, limits: Limits::default() }
+        Mailer { server, user, password, limits: Limits::default(), under_way: Default::default() }
     }
 
     pub fn limits(self, limits: Limits) -> Mailer {
@@ -176,8 +178,15 @@ impl Mailer {
         self.over(self.server.connect(self.limits.connect), post, stop).await
     }
 
+    /// How long the send under way has waited for the server's last answer, which may take ten minutes.
+    pub fn last_answer(&self) -> Option<Duration> {
+        let mark = self.under_way.lock().unwrap_or_else(PoisonError::into_inner).upgrade()?;
+        mark.verdict.get().map(Instant::elapsed)
+    }
+
     async fn over<S: Wire>(&self, wire: impl Future<Output = Result<S, Kind>>, post: &Post<'_>, stop: impl Future<Output = ()>) -> Sent {
         let mark = Arc::new(Mark::default());
+        *self.under_way.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&mark);
         let mut run = std::pin::pin!(async { self.converse(wire.await.map_err(Why::Net)?, post, &mark).await });
         let ended = tokio::select! {
             biased;
@@ -286,18 +295,21 @@ fn detail(text: &str) -> Option<(u16, u16, u16)> {
 /// How far it came. `Verdict` begins before the first byte of the final dot is offered to the wire.
 struct Mark {
     step: Mutex<Step>,
+    /// Since when it waits for the last answer.
+    verdict: OnceLock<Instant>,
     ended: AtomicBool,
     dot: Notify,
 }
 
 impl Default for Mark {
     fn default() -> Mark {
-        Mark { step: Mutex::new(Step::Connect), ended: AtomicBool::new(false), dot: Notify::new() }
+        Mark { step: Mutex::new(Step::Connect), verdict: OnceLock::new(), ended: AtomicBool::new(false), dot: Notify::new() }
     }
 }
 
 impl Mark {
     fn at(&self, step: Step) {
+        if step == Step::Verdict { self.verdict.get_or_init(Instant::now); }
         *self.step.lock().unwrap_or_else(PoisonError::into_inner) = step;
     }
 

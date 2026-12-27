@@ -41,16 +41,24 @@ fn age(secs: i64) -> String {
     }
 }
 
-/// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
-pub(super) fn files(from: Option<u64>) -> String {
-    use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
-    // rounded down, so that a file of the size shown fits
-    let size = |n: u64| match n {
+/// A size, rounded down, so that a file of the size shown fits.
+fn size(n: u64) -> String {
+    match n {
         0..1024 => format!("{n} bytes"),
         1024..1_000_000 => format!("{} KB", n / 1024),
         _ if n % 1_000_000 < 100_000 => format!("{} MB", n / 1_000_000),
         _ => format!("{}.{} MB", n / 1_000_000, n % 1_000_000 / 100_000),
-    };
+    }
+}
+
+/// What may leave where a reply goes as one message, one line.
+pub(super) fn files_together() -> String {
+    format!("to customers up to {}, text and files together", size(crate::bridge::FILE_OUT_MAX))
+}
+
+/// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
+pub(super) fn files(from: Option<u64>) -> String {
+    use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
     let from = match from {
         None => "from customers not asked yet".into(),
         Some(0) => "none from customers - the DAO takes none".into(),
@@ -164,6 +172,12 @@ fn bridge_status(s: &Value) -> String {
     }
     if let Some(error) = s["telegram"]["error"].as_str() {
         rows.push(("telegram", format!("failing for {} - {error}", age(s["telegram"]["failing"].as_i64().unwrap_or_default()))));
+    }
+    if let Some(why) = s["sending"]["waits"].as_str() {
+        rows.push(("sending", format!("nothing leaves - {why}")));
+    }
+    if let Some(secs) = s["sending"]["last_answer"].as_i64() {
+        rows.push(("sending", format!("waiting for the mail server's last answer for {}", age(secs))));
     }
     rows.push(("dao", s["dao"].as_str().map_or_else(|| "ok".into(), str::to_owned)));
     rows.push(("to tell", counts(&s["waiting"], &["redemptions", "contacts", "customers", "reports"])));
@@ -339,6 +353,21 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
+    }
+
+    #[test]
+    fn status_names_the_wait_for_the_last_answer() {
+        let mut s = json!({"mode": "bridge", "up": 5, "bot": "00000000000000aa", "state": "on", "waiting": {}});
+        assert!(!bridge_status(&s).contains("sending"));
+        s["sending"] = json!({"waits": null, "last_answer": 240});
+        assert!(bridge_status(&s).lines().any(|l| l == "sending    waiting for the mail server's last answer for 4 min"));
+        s["sending"] = json!({"waits": "login refused", "last_answer": null});
+        assert!(bridge_status(&s).lines().any(|l| l == "sending    nothing leaves - login refused"));
+    }
+
+    #[test]
+    fn status_and_doctor_name_the_size_limit() {
+        assert_eq!(files_together(), "to customers up to 20 MB, text and files together");
     }
 
     #[test]

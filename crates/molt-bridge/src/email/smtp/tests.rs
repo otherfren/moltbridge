@@ -559,6 +559,23 @@ async fn a_stop_before_the_dot_ends_it_and_after_it_waits() {
     assert_eq!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Deadline }));
 }
 
+#[tokio::test]
+async fn the_wait_for_the_last_answer_is_seen_while_it_lasts_and_no_longer() {
+    for (when, seen) in [(When::End, true), (When::Data, false)] {
+        let ours = Authority::new();
+        let (at, _served) = Host::new(Plan::at(when, Do::Silence)).listen(ours.server(&["127.0.0.1"], 2100)).await;
+        let mailer = mailer(at, ours.roots()).limits(Limits { verdict: Duration::from_millis(900), ..short() });
+        assert!(mailer.last_answer().is_none());
+        let mail = post(MAIL);
+        let mut send = std::pin::pin!(mailer.send(&mail, never()));
+        let mut waited = false;
+        while tokio::time::timeout(Duration::from_millis(50), &mut send).await.is_err() {
+            waited |= mailer.last_answer().is_some();
+        }
+        assert_eq!((waited, mailer.last_answer()), (seen, None), "{when:?}");
+    }
+}
+
 /// Both can go on at the same moment: the server says 354, and the stop comes.
 #[tokio::test]
 async fn a_stop_goes_before_the_content() {

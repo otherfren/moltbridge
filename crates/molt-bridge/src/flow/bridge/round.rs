@@ -284,7 +284,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
     /// The reply to look at next: what is owed is told first, and a stopped reply waits for the DAO to call it ended.
     fn under_way(&self, w: &Work, now: u64) -> Result<Option<Standing>, Halt> {
         let local = self.store.deliveries()?.into_iter().filter(|d| {
-            let waits = (d.owes && !d.stopped) || (d.next.is_some() && self.messenger_until > now);
+            let waits = (d.owes && !d.stopped) || (d.next.is_some() && (self.messenger_until > now || resting(d, now)));
             !waits && !w.seen.contains(&d.action) && !self.rests(&d.action, now)
         });
         let mut local: Vec<_> = local.collect();
@@ -556,8 +556,17 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
             self.looked(&v.action, false, now);
             return Ok(false);
         }
-        // nothing begins whose files cannot be had: each is fetched once and dropped, and fetched again at its turn
-        if v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none() && !(self.whole && deliver::too_large(&v)) {
+        let waiting = v.state == crate::bridge::DeliveryState::Waiting && v.stop.is_none();
+        let may = if waiting { self.may(&v, report)? } else { Ok(()) };
+        if matches!(may, Err(NoSend::Wait(_))) {
+            // the bridge is at fault: nothing begins until that is put right
+            self.fresh.push_back(v.action.clone());
+            self.looked(&v.action, false, now);
+            return Ok(false);
+        }
+        // nothing begins whose files cannot be had: each is fetched once and dropped, and fetched again at its turn.
+        // One that is at fault itself begins without, and is refused at its turn, or the members would not read why
+        if waiting && may.is_ok() && !(self.whole && deliver::too_large(&v)) {
             let from = self.had.get(&v.action).copied().unwrap_or(0);
             for (i, f) in v.files.iter().enumerate().skip(from) {
                 if matches!(self.fetch(&v.action, f, now, calls, report).await?, deliver::Fetched::NotNow | deliver::Fetched::NoCall) {
@@ -573,4 +582,9 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         self.looked(&v.action, begun, now);
         Ok(begun)
     }
+}
+
+/// The reply rests on its own. A time further off than any pause is left from a clock that was set back.
+fn resting(d: &Standing, now: u64) -> bool {
+    d.later > now && d.later - now <= b::WAIT_MAX
 }

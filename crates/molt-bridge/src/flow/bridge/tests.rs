@@ -27,6 +27,10 @@ struct Out {
     mails: Mutex<Vec<SentWhole>>,
     /// Why nothing can go, or not this reply.
     fault: Mutex<Option<NoSend>>,
+    /// The next login is refused, and from then on nothing is tried.
+    locked: Cell<bool>,
+    /// A send ends only when the bridge is to stop.
+    waits: Cell<bool>,
     /// What the messenger holds for customers, by its reference; and each reference asked for.
     holds: Mutex<std::collections::HashMap<String, Got>>,
     fetched: Mutex<Vec<String>>,
@@ -52,7 +56,7 @@ impl Connector for Out {
         self.fault.lock().expect("fault").map_or(Ok(attempt), Err)
     }
 
-    async fn send(&self, a: Attempt, _: &Stopping) -> Sent {
+    async fn send(&self, a: Attempt, stop: &Stopping) -> Sent {
         let (context, answers) = (a.context.expose().to_owned(), a.answers);
         let reference = match a.piece {
             Piece::Text(text) => {
@@ -81,6 +85,14 @@ impl Connector for Out {
                 format!("<{}@example.org>", mails.len())
             }
         };
+        if self.waits.get() {
+            stop.asked().await;
+            return Sent::NotSent { wait: 0 };
+        }
+        if self.locked.replace(false) {
+            *self.fault.lock().expect("fault") = Some(NoSend::Wait("login refused"));
+            return Sent::NotSent { wait: 0 };
+        }
         self.next.lock().expect("next").pop_front().unwrap_or(Sent::Accepted { reference })
     }
 

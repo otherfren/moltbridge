@@ -43,6 +43,8 @@ pub struct Standing {
     pub stopped: bool,
     /// Nothing more of it is sent or ended from here.
     pub idle: bool,
+    /// No try before this time.
+    pub later: u64,
     /// The part to send next, once every part before has a firm result.
     pub next: Option<u32>,
     /// That part is a file, or not known to be a text.
@@ -61,7 +63,20 @@ struct Part {
     /// Its doubt is the door's word of a part this machine never began to send. Without it a doubt is this machine's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     copied: bool,
+    /// Tries that broke off with all of it on its way.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    tries: u64,
+    /// No try before this time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    later: u64,
 }
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Minutes between the tries of a part that broke off; after one more it is refused.
+const PAUSES: [u64; 4] = [2, 6, 15, 37];
 
 #[derive(Serialize, Deserialize)]
 struct Attached {
@@ -405,7 +420,7 @@ impl Store {
             for (i, c) in cut.into_iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
                 let copied = mark == Mark::Uncertain;
-                d.parts.push(Part { digest: c.digest, text: c.text, mark, file: c.file, copied });
+                d.parts.push(Part { digest: c.digest, text: c.text, mark, file: c.file, copied, tries: 0, later: 0 });
             }
             if !over && tx.all::<Delivery>(Table::Deliveries)?.iter().any(|other| other.customer == v.customer
                 && (other.stopped.is_some() || (v.parts.is_none()
@@ -594,6 +609,8 @@ impl Store {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
             d.result(b, Step::Refused { part, reason }, at, Mark::Sending)?;
+            // no step of the messenger will say so where nothing is read
+            if b.whole() { intake::unreachable(tx, &d.customer, at)?; }
             d.settle(tx, b, at)?;
             if d.stopped.is_none() && !d.ended && !d.closing {
                 d.ended = true;
@@ -605,12 +622,35 @@ impl Store {
 
     /// The messenger refused it for now and surely did not send it.
     pub fn part_not_sent(&self, action: &str, part: u32, at: u64) -> Result<()> {
+        self.part_later(action, part, 0, at)
+    }
+
+    /// The same, and only this reply rests, until `later`.
+    pub fn part_later(&self, action: &str, part: u32, later: u64, at: u64) -> Result<()> {
         self.change_bridge(|tx, b| {
             let mut d = Delivery::load(tx, action)?;
             let p = d.parts.get_mut(part as usize).filter(|p| p.mark == Mark::Sending).ok_or(ORDER)?;
-            p.mark = Mark::Waiting;
+            (p.mark, p.later) = (Mark::Waiting, later);
             d.settle(tx, b, at)?;
             d.save(tx)
+        })
+    }
+
+    /// It broke off with all of the part on its way and was surely not sent: tried again after a pause that grows, and
+    /// refused with `reason` after the last try. Whether it was refused.
+    pub fn part_broken(&self, action: &str, part: u32, reason: &str, at: u64) -> Result<bool> {
+        self.change_bridge(|tx, b| {
+            let mut d = Delivery::load(tx, action)?;
+            let p = d.parts.get_mut(part as usize).filter(|p| p.mark == Mark::Sending).ok_or(ORDER)?;
+            p.tries += 1;
+            let pause = PAUSES.get(p.tries as usize - 1);
+            match pause {
+                Some(minutes) => (p.mark, p.later) = (Mark::Waiting, at + minutes * 60),
+                None => d.result(b, Step::Refused { part, reason: Private::new(reason) }, at, Mark::Sending)?,
+            }
+            d.settle(tx, b, at)?;
+            d.save(tx)?;
+            Ok(pause.is_none())
         })
     }
 
@@ -859,6 +899,7 @@ impl Store {
                 owes: d.head().is_some(),
                 stopped: d.stopped.is_some(),
                 idle: d.closing || d.ended || d.over,
+                later: d.parts.get(firm).map_or(0, |p| p.later),
                 next: d.parts.get(firm).filter(|p| p.mark == Mark::Waiting).map(|_| firm as u32),
                 file: d.parts.get(firm).is_some_and(|p| p.text.is_none()),
                 complete: firm == d.parts.len(),
@@ -896,6 +937,7 @@ impl Delivery {
             && self.parts.iter().all(|p| decode::<32>(&p.digest).is_some()
                 && p.text.as_ref().is_none_or(|t| p.file.is_none() && digest(t.expose()) == p.digest))
             && self.parts.iter().filter(|p| p.mark == Mark::Sending).count() <= 1
+            && self.parts.iter().all(|p| p.tries as usize <= PAUSES.len() + 1)
             && self.parts.iter().all(|p| !p.copied || p.mark == Mark::Uncertain)
             && self.next <= self.stored && self.stored <= self.reports.len()
             && (!self.closing || (!self.ended && self.stopped.is_none() && self.over && self.seats.is_none()

@@ -242,6 +242,11 @@ impl Report {
             self.skip("check dao");
             return Ok(());
         }
+        if b.whole() {
+            // no customer's file is ever read, so the DAO's limit for them says nothing
+            self.add("files", "ok", &super::show::files_together());
+            return Ok(());
+        }
         match dao.files_max().await {
             Ok(max) => self.add("files", "ok", &super::show::files(Some(max.min(bridge::FILE_IN_MAX)))),
             Err(e) => self.failed("files", Fail::new(e.to_string())),
