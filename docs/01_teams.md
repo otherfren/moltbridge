@@ -233,7 +233,7 @@ off a real call [open].
 
 **The chat.** Replies go only to a conversation for which Microsoft named the customer's object id. A known customer's message from
 another conversation, or the first one of a customer this bridge never checked, waits as section 3 says for a new person, "left"
-and "returned" too; the old chat stays until then. It goes, counted, if the person is not in that conversation, or after a day
+and "returned" too; the old chat stays until then. It goes, and is counted, if the person is not in that conversation, or after a day
 without an answer. At most 3 such conversations a customer, 10 messages each.
 
 **Text.** Teams sends `text` and mostly the formatted version as `text/html` [doc]. The bridge takes the HTML turned into plain

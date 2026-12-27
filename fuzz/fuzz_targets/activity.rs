@@ -14,8 +14,11 @@ fuzz_target!(|data: &[u8]| {
         assert!(!path.contains(['@', ':', '\\', '?', '#', '%']));
     }
     if let Read::Step(step) = read(data, URL, &own) {
-        assert!(step.context.expose().len() == 73 && step.ops.len() == 2);
-        if let Some(InboundOp::Message(m)) = step.ops.last() {
+        // a code comes as a message too
+        let code = matches!(step.ops.last(), Some(InboundOp::Redeem { .. }));
+        assert!(step.context.expose().len() == 73 && step.id.len() == 64 && step.ops.len() == 2 + usize::from(code));
+        for op in &step.ops {
+            let InboundOp::Message(m) = op else { continue };
             assert!(m.text.is_some() || m.omitted.is_some());
             assert!(m.text.as_ref().is_none_or(|t| (1..=65_536).contains(&t.expose().len())));
             assert!(m.omitted.as_deref().is_none_or(|w| KINDS.contains(&w) || OTHER_KINDS.contains(&w)));

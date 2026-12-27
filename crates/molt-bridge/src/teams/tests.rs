@@ -285,7 +285,8 @@ async fn a_refused_guest_is_not_asked_about_at_once_again() {
     let w = world().await;
     w.microsoft.members(&[(200, guest(1))]);
     for n in 0..5 {
-        assert_eq!(w.genuine(&activity(1, 100 + n, text(&code()))).await, 200);
+        let from = json!({"text": code(), "conversation": {"conversationType": "personal", "id": format!("a:{n}")}});
+        assert_eq!(w.genuine(&activity(1, 100 + n, from)).await, 200);
         w.until(|w| w.intake.refused().guest == 1).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -997,7 +997,7 @@ async fn stale_redemption_answers_do_nothing() {
 
 #[tokio::test]
 async fn admission_preserves_the_page_that_arrived_first() {
-    for (gen, state) in [(1, C::Blocked), (1, C::Ended), (2, C::Active), (1, C::Active)] {
+    for (gen, state) in [(1, C::Blocked), (1, C::Ended), (2, C::Blocked), (2, C::Ended), (2, C::Active), (1, C::Active)] {
         let p = Place::new();
         let (s, _) = setup(&p).await;
         intake(&s, &[start(CODE), message(CHAT, 2, TEXT)]);
@@ -1008,7 +1008,7 @@ async fn admission_preserves_the_page_that_arrived_first() {
         let kept = usize::from(gen == 1 && state == C::Active);
         assert_eq!(s.due(31, "").expect("after hold").events.len(), kept);
         assert_eq!(due(&s).contacts.len(), kept);
-        if gen == 2 { assert_eq!(due(&s).dropped, 1); }
+        assert_eq!(due(&s).dropped, 1 - kept as u64);
     }
 }
 

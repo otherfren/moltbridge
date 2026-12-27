@@ -12,7 +12,7 @@ const INVITE: &str = "00000000000000c4";
 const API: &str = "mrk_0123456789abcdef_first";
 const ACCOUNT: &str = "11111111-2222-4333-8444-555555555555/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const URL: &str = "https://smba.trafficmanager.net/amer/";
-const UNTIL: u64 = 1_700_000_000;
+const UNTIL: u64 = 4_000_000_000;
 
 async fn found(p: &Place) -> (Store, FakeDao) {
     let mut s = Store::create(&p.data, &p.key).expect("create");
@@ -180,26 +180,26 @@ async fn an_answer_after_the_end_of_the_invitation_lets_nobody_in() {
     assert!(s.due(21, "").expect("due").redemptions.is_empty() && raw_get(&s, Table::Pending).is_empty());
 }
 
+async fn row(d: &FakeDao) -> b::BotRow {
+    d.bots().await.expect("bots").bots.pop().expect("bot")
+}
+
 #[tokio::test]
 async fn a_code_is_taken_though_an_ended_one_still_waits() {
-    let later = json!("2023-12-01T00:00:00Z");
-    // the DAO's list names the second invitation before the code comes, or after it
+    // over by the clock, though the calls name earlier times. The list names the second invitation before its code comes, or after
+    let ended = 1_700_000_000;
     for listed in [true, false] {
         let p = Place::new();
         let (s, d) = found(&p).await;
-        take(&s, call(1, 1, text(&code())));
-        let second = "cd".repeat(32);
-        d.invite(BOT, "00000000000000c5", &Private::new(second.clone()), UNTIL * 2);
-        let row = d.bots().await.expect("bots").bots.pop().expect("bot");
-        let step = call(1, 2, json!({"text": second, "timestamp": later}));
-        if listed {
-            s.set_bridge(RID, row).expect("row");
-            take(&s, step);
-        } else {
-            take(&s, step);
-            s.set_bridge_after(RID, row, u64::MAX).expect("row");
-        }
-        assert_eq!(s.unchecked(UNTIL + 1).expect("open").len(), 1, "{listed}");
+        let (first, second) = ("cd".repeat(32), "ef".repeat(32));
+        d.invite(BOT, "00000000000000c5", &Private::new(first.clone()), ended);
+        s.set_bridge(RID, row(&d).await).expect("row");
+        take(&s, call(1, 1, text(&first)));
+        d.invite(BOT, "00000000000000c6", &Private::new(second.clone()), UNTIL);
+        if listed { s.set_bridge(RID, row(&d).await).expect("row"); }
+        take(&s, call(1, 2, text(&second)));
+        if !listed { s.set_bridge_after(RID, row(&d).await, u64::MAX).expect("row"); }
+        assert_eq!(s.unchecked(ended + 1).expect("open").len(), 1, "{listed}");
     }
 }
 
@@ -294,7 +294,9 @@ async fn another_chat_that_is_not_the_customers_changes_nothing() {
         take(&s, moved(n, text("words")));
         let open = s.unchecked(AT).expect("open").remove(0);
         if end {
-            // nobody could say for a day
+            // nobody could say for a day, and then it is too late
+            let late = crate::store::unix_now() as u64 + 86_401;
+            assert!(!s.checked(&context, &open.op, colleague(), late).expect("late"));
             assert_eq!(s.unchecked(crate::store::unix_now() as u64 + 86_401).expect("over").len(), 0);
         } else {
             assert!(s.checked(&context, &open.op, None, AT).expect("refused"));
@@ -324,9 +326,30 @@ async fn a_customer_of_the_list_is_checked_with_the_first_message() {
     assert_eq!(s.take_customers(&[row(b::CustomerState::Active)]).expect("listed"), 0);
     take(&s, step);
     assert!(raw_get(&s, Table::Events).is_empty() && s.unchecked(AT).expect("open").len() == 1);
-    // blocked meanwhile: nothing waits any more
-    assert_eq!(s.take_customers(&[row(b::CustomerState::Blocked)]).expect("listed"), 0);
-    assert!(s.unchecked(AT).expect("open").is_empty());
+    // in a state this version does not know, or blocked: nothing waits any more
+    for state in [b::CustomerState::Unknown, b::CustomerState::Active, b::CustomerState::Blocked, b::CustomerState::Ended] {
+        assert_eq!(s.take_customers(&[row(state)]).expect("listed"), 0);
+        assert!(s.unchecked(AT).expect("open").is_empty());
+        s.check_records().expect("valid");
+        if state == b::CustomerState::Active { take(&s, call(1, 3, text("again"))); }
+    }
+    assert_eq!(s.due(21, "").expect("due").dropped, 2);
+}
+
+#[tokio::test]
+async fn a_customer_of_the_list_gets_a_contact_with_the_check() {
+    let p = Place::new();
+    let (s, _) = found(&p).await;
+    let step = call(1, 2, json!({"type": "installationUpdate", "action": "remove"}));
+    let cid = b::context_id(&[3; 32], "teams", ACCOUNT, step.context.expose());
+    assert_eq!(s.take_customers(&[b::CustomerRow {
+        customer: b::customer_id(BOT, &cid), context_id: Some(cid), context: None, generation: 1, state: b::CustomerState::Active, held_until: None,
+    }]).expect("listed"), 0);
+    take(&s, step);
+    let open = s.unchecked(AT).expect("open").remove(0);
+    s.checked(open.context.expose(), &open.op, colleague(), AT).expect("checked");
+    let c = s.due(21, "").expect("due").contacts.remove(0);
+    assert_eq!((c.name.expose(), c.username.as_ref().map(Private::expose), c.reachable), ("Ada E.", Some("ada@example.org"), false));
     s.check_records().expect("valid");
 }
 
@@ -336,15 +359,20 @@ async fn while_a_code_waits_only_the_code_moves_the_chat_and_losses_are_counted(
     let (s, _) = found(&p).await;
     take(&s, call(1, 1, text(&code())));
     take(&s, moved(2, text("not taken")));
+    take(&s, call(1, 20, text("goes with the first chat")));
     let at = |s: &Store| s.unchecked(0).expect("open").remove(0);
+    let before = at(&s);
     assert_eq!(at(&s).place.conversation.expose(), "a:1");
     take(&s, moved(3, text(&code())));
     let open = at(&s);
     assert_eq!(open.place.conversation.expose(), "a:new");
+    // the answer about the first chat says nothing of the second
+    assert!(!s.checked(before.context.expose(), &before.op, colleague(), 0).expect("store"));
+    s.check_records().expect("valid");
     for n in 4..16 {
         take(&s, moved(n, text("words")));
     }
     s.checked(open.context.expose(), &open.op, colleague(), 0).expect("checked");
     s.redemption_answer(open.context.expose(), &open.op, A::Admitted { generation: 1 }).expect("admitted");
-    assert_eq!((raw_get(&s, Table::Events).len(), s.due(21, "").expect("due").dropped), (10, 3));
+    assert_eq!((raw_get(&s, Table::Events).len(), s.due(21, "").expect("due").dropped), (10, 4));
 }

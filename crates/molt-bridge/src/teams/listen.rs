@@ -240,7 +240,8 @@ impl Intake {
             rests.retain(|_, until| *until > Instant::now());
             for u in self.store.unchecked(now())? {
                 let chat = format!("{} {}", u.context.expose(), u.place.conversation.expose());
-                if rests.contains_key(&chat) { continue; }
+                let refused = if u.known { chat.clone() } else { u.context.expose().to_owned() };
+                if rests.contains_key(&chat) || rests.contains_key(&refused) { continue; }
                 let Some(reply) = unless(stop, timeout(ASK_TIME, self.api.members(&u.place))).await else { return Ok(()) };
                 let reply = reply.unwrap_or(Err(Fault::Net));
                 let person = u.context.expose().rsplit_once('/').map_or("", |(_, id)| id);
@@ -255,7 +256,7 @@ impl Intake {
                         continue;
                     }
                     Ok(Some(Member::Stranger)) => {
-                        rests.insert(chat, Instant::now() + REFUSED);
+                        rests.insert(refused, Instant::now() + REFUSED);
                         if self.store.checked(u.context.expose(), &u.op, None, now())? { self.count(2); }
                         continue;
                     }
