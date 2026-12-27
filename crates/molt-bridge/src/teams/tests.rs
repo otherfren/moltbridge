@@ -199,15 +199,28 @@ async fn a_clock_may_be_five_minutes_off() {
 
 #[tokio::test]
 async fn an_unknown_key_causes_one_fetch_in_a_while() {
-    let short = Pace { rest: Duration::from_millis(400), ..Pace::default() };
-    let w = world_with(|_| {}, short).await;
+    let rest = Duration::from_millis(400);
+    let w = world_with(|_| {}, Pace { rest, ..Pace::default() }).await;
     let unknown = |n: usize| signed(&claims(), &format!("unknown-{n}"), &pairs()[1].private);
     w.until(|w| w.microsoft.count("GET /v1") == 1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for n in 0..5 {
+    tokio::time::sleep(rest + rest / 4).await;
+    let begun = Instant::now();
+    for n in 0..20 {
         assert_eq!(w.post(&unknown(n), "{}").await, 403);
     }
-    assert_eq!(w.microsoft.count("GET /v1"), 2);
+    let most = 2 + begun.elapsed().as_millis() / rest.as_millis();
+    let fetched = w.microsoft.count("GET /v1") as u128;
+    assert!((2..=most).contains(&fetched) && fetched < 20, "{fetched} of {most}");
+}
+
+#[tokio::test]
+async fn a_wish_for_keys_is_not_lost_when_the_last_fetch_took_long() {
+    let slow = |m: &Microsoft| m.state().slow = Duration::from_millis(600);
+    let w = world_with(slow, Pace { rest: Duration::from_millis(1000), ..Pace::default() }).await;
+    w.until(|w| w.microsoft.count("GET /v1") == 1).await;
+    // a second after the fetch began, less than a second after it ended
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(w.post(&signed(&claims(), "new", &pairs()[1].private), "{}").await, 403);
 }
 
 #[tokio::test]
@@ -284,8 +297,14 @@ async fn only_microsofts_form_is_read() {
         assert_ne!(bad, good);
         assert_eq!(status(&w.raw(bad.as_bytes()).await), 403, "{from} {to}");
     }
-    let long = good.replacen("Bearer ", &format!("Bearer {}", "a".repeat(8 << 10)), 1);
-    assert_eq!(status(&w.raw(long.as_bytes()).await), 403);
+    let sized = |n: usize| {
+        let mut c = claims();
+        c["more"] = json!("a".repeat(n));
+        signed(&c, KEY, &pairs()[0].private)
+    };
+    let (short, long) = (sized(5000), sized(6000));
+    assert!(short.len() <= 8 << 10 && long.len() > 8 << 10);
+    assert_eq!((w.post(&short, &body).await, w.post(&long, &body).await), (200, 403));
     for lines in [format!("X-A: {}\r\n", "a".repeat(20 << 10)), "X-A: b\r\n".repeat(70)] {
         let bad = good.replacen("Host:", &format!("{lines}Host:"), 1);
         assert_eq!(status(&w.raw(bad.as_bytes()).await), 431);
@@ -310,27 +329,37 @@ async fn a_body_is_counted_while_it_is_read() {
     }
 }
 
-#[tokio::test]
-async fn slow_and_many_callers_do_not_keep_a_genuine_one_out() {
+/// How long 1,000 connections that begin with `first` and then fall silent keep a genuine call out.
+async fn kept_out(first: &[u8]) -> Duration {
     let w = world().await;
     let begun = Instant::now();
     let mut slow = Vec::new();
-    for n in 0..1000 {
+    for _ in 0..1000 {
         let mut s = TcpStream::connect(w.at).await.expect("connect");
-        let _ = s.write_all(if n % 2 == 0 { b"POST /api/mess".as_slice() } else { b"POST /api/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer x\r\nContent-Length: 9\r\n\r\n{" }).await;
+        let _ = s.write_all(first).await;
         slow.push(s);
     }
     let call = activity(1, 1, text("x")).to_string();
-    let mut took = None;
-    while took.is_none() && begun.elapsed() < Duration::from_secs(25) {
-        let mut s = TcpStream::connect(w.at).await.expect("connect");
-        let _ = s.write_all(&request(&token(), &call)).await;
-        let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out).await;
-        if out.starts_with(b"HTTP/1.1 200") { took = Some(begun.elapsed()); } else { tokio::time::sleep(Duration::from_millis(100)).await; }
+    // the cap: one more is closed without a word
+    assert_eq!(w.raw(&request(&token(), &call)).await, "");
+    while begun.elapsed() < Duration::from_secs(25) {
+        if w.raw(&request(&token(), &call)).await.starts_with("HTTP/1.1 200") { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // the slow ones among the first 32 are cut off after 5 and 10 seconds
-    assert!(took.is_some_and(|t| t < Duration::from_secs(12)), "{took:?}");
+    begun.elapsed()
+}
+
+#[tokio::test]
+async fn slow_headers_are_cut_off_after_five_seconds() {
+    let took = kept_out(b"POST /api/mess").await;
+    assert!((4..9).contains(&took.as_secs()), "{took:?}");
+}
+
+#[tokio::test]
+async fn slow_bodies_are_cut_off_after_ten_seconds() {
+    let head = format!("POST {PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer x\r\nContent-Length: 9\r\n\r\n{{");
+    let took = kept_out(head.as_bytes()).await;
+    assert!((9..14).contains(&took.as_secs()), "{took:?}");
 }
 
 #[tokio::test]

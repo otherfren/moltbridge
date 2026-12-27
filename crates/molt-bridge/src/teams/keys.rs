@@ -99,15 +99,16 @@ impl Keys {
     pub async fn find(&self, id: &str) -> Found {
         let mut news = self.news.subscribe();
         for last in [false, true] {
-            let fresh = {
+            let (fresh, asking) = {
                 let s = self.state();
                 let fresh = s.read.is_some_and(|at| at.elapsed() < self.pace.kept);
                 if let Some(key) = s.known.get(id).filter(|_| fresh) { return Found::Key(key.clone()); }
                 let rests = !s.asking && s.asked.is_some_and(|at| at.elapsed() < self.pace.rest);
                 if last || rests { return if fresh { Found::Unknown } else { Found::NoList }; }
-                fresh
+                (fresh, s.asking)
             };
-            self.wanted.notify_one();
+            // the fetch under way answers this wish too
+            if !asking { self.wanted.notify_one(); }
             if news.changed().await.is_err() { return if fresh { Found::Unknown } else { Found::NoList }; }
         }
         Found::NoList
@@ -116,9 +117,10 @@ impl Keys {
     /// The one task that fetches. `report` gets whether it worked.
     pub async fn run(&self, stop: &mut watch::Receiver<bool>, report: impl Fn(bool)) {
         loop {
+            let asked = Instant::now();
             {
                 let mut s = self.state();
-                (s.asked, s.asking) = (Some(Instant::now()), true);
+                (s.asked, s.asking) = (Some(asked), true);
             }
             let Some(out) = unless(stop, self.client.exchange(&Request::get(PATH), LIMITS)).await else { return };
             let known = match out {
@@ -135,10 +137,9 @@ impl Keys {
             report(worked);
             // the fetches a stranger can cause keep to `rest`; this one is the bridge's own wish
             let pause = if worked { self.pace.rest } else { self.pace.rest / 5 };
-            if unless(stop, tokio::time::sleep(pause)).await.is_none() { return; }
+            // from the same moment as in `find`, or a wish could come while this still sleeps
+            if unless(stop, tokio::time::sleep(pause.saturating_sub(asked.elapsed()))).await.is_none() { return; }
             if !worked { continue; }
-            // a wish from before the rest was answered by the fetch it waited for
-            let _ = tokio::time::timeout(Duration::ZERO, self.wanted.notified()).await;
             let renewed = tokio::time::sleep(self.pace.renewed.saturating_sub(self.pace.rest));
             let next = async { tokio::select! { () = renewed => {}, () = self.wanted.notified() => {} } };
             if unless(stop, next).await.is_none() { return; }

@@ -104,6 +104,8 @@ pub struct State {
     pub shown: usize,
     /// No key list.
     pub keyless: bool,
+    /// How long the key list takes.
+    pub slow: std::time::Duration,
     /// Every line of a request it got, with the bearer or the form.
     pub seen: Vec<String>,
     tokens: usize,
@@ -168,9 +170,14 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
     let (head, body) = request.into_parts();
     let body = String::from_utf8(body.collect().await.map_err(std::io::Error::other)?.to_bytes().to_vec()).unwrap_or_default();
     let bearer = head.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-    s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
     let path = head.uri.path();
+    let slow = {
+        let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.seen.push(format!("{} {} {bearer}{body}", head.method, head.uri));
+        s.slow
+    };
+    if path == "/v1/.well-known/keys" { tokio::time::sleep(slow).await; }
+    let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     let counts = bearer == format!("Bearer access-{}", s.tokens);
     if let Some(chat) = path.strip_prefix("/amer/v3/conversations/").and_then(|p| p.strip_suffix("/activities")).filter(|_| counts) {
         s.posted.push((chat.to_owned(), serde_json::from_str(&body).expect("json")));

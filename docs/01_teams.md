@@ -343,9 +343,9 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 | A | Common interface for messengers | built |
 | T0a | Trial **without any tenant** | done, results below; nginx not run |
 | T0b | Trial with the company's tenant | open, needs the list below |
-| T1 | Fake Microsoft, activities, text, guests, fuzz | open |
-| T2 | Token check and listener with its limits | open |
-| T3 | Proxy examples probed against the bridge, Unix socket | open; Caddy probed against a stand-in |
+| T1 | Fake Microsoft, activities, text, guests, fuzz | built; each fuzz target ran 10 minutes without a find |
+| T2 | Token check and listener with its limits | built |
+| T3 | Proxy examples probed against the bridge, Unix socket | Caddy probed (an ignored test, `CADDY=<program>`); the listener takes a socket, its setting comes with T5; nginx not run |
 | T4 | Sending | open |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | open |
 | T6 | Files from the customer | open, after T5 |
