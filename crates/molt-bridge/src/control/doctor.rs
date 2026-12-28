@@ -219,6 +219,12 @@ impl Report {
         }
         self.add("store", "ok", "setup complete, marker current, bridge mode");
         if offline {
+            if b.row.provider == "teams" && config.teams.as_ref().is_some_and(|t| t.secret_ends.is_none()) {
+                let t = super::teams::section(config)?;
+                self.add("trial", "ok", super::teams::UNTRIED);
+                self.add("microsoft", "skipped", "offline");
+                self.teams_expiry(t, &b.access().credential, "certificate");
+            }
             self.skip("offline");
             return Ok(());
         }
@@ -264,17 +270,17 @@ impl Report {
             self.skip("check dao");
             return Ok(());
         }
-        if b.row.provider == "teams" {
-            self.add("files", "ok", super::show::NO_FILES);
-            return Ok(());
-        }
         if !b.reads() {
             // no customer's file is ever read, so the DAO's limit for them says nothing
             self.add("files", "ok", &super::show::files_together());
             return Ok(());
         }
         match dao.files_max().await {
-            Ok(max) => self.add("files", "ok", &super::show::files(Some(max.min(bridge::FILE_IN_MAX)))),
+            Ok(max) => {
+                let from = Some(max.min(bridge::FILE_IN_MAX));
+                let detail = if b.row.provider == "teams" { super::show::teams_files(config, from) } else { super::show::files(from) };
+                self.add("files", "ok", &detail);
+            }
             Err(e) => self.failed("files", Fail::new(e.to_string())),
         }
         Ok(())
@@ -314,18 +320,23 @@ impl Report {
         Ok(())
     }
 
+    fn teams_expiry(&mut self, t: &super::config::Teams, stored: &crate::store::Private, kind: &str) {
+        match super::teams::end(t, stored, crate::store::unix_now()) {
+            Ok(detail) => self.add(kind, "ok", &detail),
+            Err(e) => self.failed(kind, e),
+        }
+    }
+
     async fn teams(&mut self, config: &Config, account: &str, secret: &crate::store::Private, up: bool) -> Done<()> {
         use super::teams;
         let t = teams::section(config)?;
         self.add("trial", "ok", teams::UNTRIED);
+        let kind = if t.secret_ends.is_none() { "certificate" } else { "secret" };
         match teams::hosts(config, account, secret).await {
-            Ok(()) => self.add("microsoft", "ok", "secret taken, all hosts answer"),
+            Ok(()) => self.add("microsoft", "ok", &format!("{kind} taken, all hosts answer")),
             Err(e) => self.failed("microsoft", e),
         }
-        match teams::end(t, crate::store::unix_now()) {
-            Ok(detail) => self.add("secret", "ok", &detail),
-            Err(e) => self.failed("secret", e),
-        }
+        self.teams_expiry(t, secret, kind);
         if !up {
             self.add("public address", "skipped", "start the bridge first");
         } else if let Err(e) = teams::probe(config).await {

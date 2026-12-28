@@ -39,6 +39,8 @@ pub(super) trait Runs: Connector + Send + Sync + Sized + 'static {
     fn trouble(&self) -> Option<(Duration, String)> {
         None
     }
+    fn certificate_end(&self) -> Option<i64> { None }
+
     /// Calls from outside that were refused, by reason, where the messenger calls the bridge.
     fn refused_calls(&self) -> Option<Value> {
         None
@@ -458,8 +460,8 @@ impl<M: Runs> Machine<M> {
             (if b.row.provider == "teams" { "microsoft" } else { "telegram" }):
                 reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
             "trial": match b.row.provider.as_str() {
-                "teams" => Some(super::teams::UNTRIED),
-                "email" => Some(super::email::UNTRIED),
+                "teams" => Some(super::teams::trial(self.messenger.certificate_end())),
+                "email" => Some(super::email::UNTRIED.to_owned()),
                 _ => None,
             },
             "one_way": (b.row.provider == "email").then_some(super::email::ONE_WAY),
@@ -487,7 +489,7 @@ impl<M: Runs> Machine<M> {
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": match b.row.provider.as_str() {
-                "teams" => super::show::NO_FILES.into(),
+                "teams" => super::show::teams_files(&self.config, self.store.files_max()),
                 _ if b.whole() => super::show::files_together(),
                 _ => super::show::files(self.store.files_max()),
             },
@@ -568,11 +570,16 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
                 same_messenger(config, &b.row.provider)?;
                 match b.row.provider.as_str() {
                     "email" => password_checked(config, &b.row.account, token).await?,
-                    "teams" => super::teams::secret_checked(config, &b.row.account, token).await?,
+                    "teams" => super::teams::credential_checked(config, &b.row.account, token).await?,
                     _ => token_checked(config, &b.row.account, token).await?,
                 }
                 store.renew_credential(token)?;
-                Ok(json!({"ok": true, "done": renewed(&b.row.provider)}))
+                let done = if b.row.provider == "teams" && super::teams::section(config)?.secret_ends.is_none() {
+                    "Certificate checked and stored."
+                } else {
+                    renewed(&b.row.provider)
+                };
+                Ok(json!({"ok": true, "done": done}))
             }
             Request::NewKey { key } => {
                 key_checked(config, &b, key).await?;
@@ -643,7 +650,9 @@ fn finished(marker: &Marker, store: &Store, done: String) -> Done<Value> {
 }
 
 /// A new bridge, straight in the bridge mode, for the machine `identity` made.
-pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_file: Option<&std::path::Path>) -> Done<Value> {
+pub(super) fn setup(
+    config: &Config, token_file: Option<&std::path::Path>, key_file: Option<&std::path::Path>, certificate: &super::teams::Files,
+) -> Done<Value> {
     let mut store = run::open(config)?.ok_or_else(|| Fail::operator("Run identity first."))?;
     let marker = Marker::new(&config.marker_file)?;
     if store.is_bridge() && store.first_lineage()?.is_some() {
@@ -661,15 +670,15 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     let machine = store.machine_key()?.ok_or_else(|| Fail::operator("Run identity first."))?.public();
     if config.teams.is_some() { super::teams::section(config)?; }
     let email = config.email.as_ref().map(|_| super::email::section(config)).transpose()?;
-    let token = super::secret::read(config.credential(), token_file)?;
+    let token = certificate.credential(config, token_file)?;
     let key = super::secret::read("API key", key_file)?;
     if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
     let dao = bridge::Api::new(config.door_client().map_err(Fail::operator)?, key.clone());
     let (name, bots) = run::unless_ended(async {
         let (provider, account, name) = if let Some(t) = &config.teams {
             let account = t.own.account();
-            super::teams::secret_checked(config, &account, &token).await?;
-            ("teams", account, "Client secret".to_owned())
+            super::teams::credential_checked(config, &account, &token).await?;
+            ("teams", account, if t.secret_ends.is_some() { "Client secret" } else { "Certificate" }.to_owned())
         } else if let Some(e) = email {
             ("email", e.settings.address.clone(), "Mailbox password".to_owned())
         } else {

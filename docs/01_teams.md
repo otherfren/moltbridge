@@ -46,7 +46,7 @@ what is left out, and an optional `home` in a contact. `bridge_vectors_v1.json` 
 |---|---|---|---|
 | Way in | signed call to one address | polling more than once a day breaks Microsoft's terms [doc], so notifications, which need an address too | carry Graph notifications only; agent accounts are a preview [doc] |
 | Allowed | yes | terms say nothing clear about a program behind a user | preview terms |
-| Upkeep | a client secret with an end date | licence, a person's refresh token, right to read all that user's chats | more parts, Azure |
+| Upkeep | an app certificate or client secret with an end date | licence, a person's refresh token, right to read all that user's chats | more parts, Azure |
 
 With customers only from the own company, the one advantage of a user account (reaching outsiders) is gone.
 
@@ -268,7 +268,7 @@ conversation 7 a second and 1,800 an hour [doc]; one part after the other stays 
 | connection broke after the first byte | uncertain |
 | no connection, no token | not sent |
 
-A refused secret, a second refused token or a bot turned off rests 15 minutes or until a new secret; then it is tried again. `Retry-After`
+After a refused credential, a second refused token or a disabled bot, retry in 15 minutes or on renewal. `Retry-After`
 is followed up to an hour. A restart forgets both waits, which costs one early try. After a move to
 another machine a chat is known with the customer's next message; until then a reply is refused, and the members read why.
 While Microsoft is asked whose chat it is, that one reply waits. The parts of files are refused without fetching them.
@@ -286,29 +286,56 @@ word for a document. Beside a file the DAO can receive one omission word, for in
 takes precedence over a picture. If the file itself fails, the word is `document` with the reason.
 
 - **[open]** The simulation uses `application/vnd.microsoft.teams.file.download.info`, attachment `name` and
-  `content.downloadUrl`, with optional `content.size` and `content.mimeType`. Verify these fields and the meaning
-  of expiry in section 13, Files. The size is a hint for skipping an oversized download. The actual byte count and
-  SHA-256 go to the DAO. A 401, 403, 404 or 410 counts as `gone`. A redirect counts as `refused`.
+  `content.downloadUrl`, with optional `content.size` and `content.mimeType`. The Files page does not show
+  the full attachment. Verify the shape and link lifetime in T0b. The size is a hint for skipping an oversized
+  download. The actual byte count and SHA-256 go to the DAO. A 401, 403, 404 or 410 counts as `gone`. A redirect counts as `refused`.
 - **[open]** Read `*.sharepoint.com` narrowly as one DNS label under `sharepoint.com`, HTTPS on the default port.
-  Use the existing `http` URI parser and the bridge's hyper client (both MIT) for a single GET without credentials,
-  redirects or response text in errors. At most 8 KiB for the address, 10 seconds to connect and 30 seconds in all.
+  The example host is `contoso-my.sharepoint.com` [doc]. Use the existing `http` URI parser and the bridge's
+  hyper client (both MIT) for a single GET. No redirects or response text in errors. At most 8 KiB for the address,
+  10 seconds to connect and 30 seconds for the GET.
   Count bytes while reading. Section 5's TLS exception stays limited to the three measured hosts. Verify the download
   hosts and TLS in T0b.
 - Use Tokio's resolver (MIT) once and dial only checked public IPv4 addresses, keeping the name for TLS. With Tor the
   exit resolves names, so refuse the file without a direct fallback. All three libraries are maintained dependencies
-  already in the build. No new HTTP stack or signing key.
+  already in the build.
 
-From 15 January 2027 the app must name `File.ReadSelected.User` and from 1 March 2027 a bot needs a token made with
-a certificate to read files [doc]. **[open]** Confirm how to request the right and present that token before adding
-either. Before using an RSA key, revisit the reason in `deny.toml` for RUSTSEC-2023-0071 and use the fixed `rsa`
-0.10 or later. Keep the current bot token on its one host.
+### Certificate trial plan
+
+Built behind `trial = true`. Tested against simulated Microsoft only.
+
+- Use the existing MIT-licensed `jsonwebtoken` 12 RustCrypto backend for PS256. Its signer reads PKCS#1 DER.
+  The locked RustCrypto `rsa` 0.10 (MIT or Apache-2.0) uses constant-time modular exponentiation and blinded
+  PSS signing with system randomness. Keep 0.9 on verification only (RUSTSEC-2023-0071). Both libraries are
+  maintained. No change to the locked graph. Use the existing rustls PEM reader and RustCrypto DER readers
+  via `rsa` for validity and public key matching. These maintained readers (MIT or Apache-2.0) handle PEM,
+  UTC and GeneralizedTime and both key formats without another X.509 dependency. Entra checks registration.
+- Choose one method in the config. Seal the certificate and key in the existing credential, never substitute a
+  secret on failure. Sign a fresh short assertion with the app as issuer and subject, random id, SHA-256
+  certificate thumbprint (`x5t#S256`, unpadded base64url of SHA-256 over DER) and only the home tenant's
+  `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token` as audience. Limit validity to five minutes
+  and the certificate's end. Keep the existing chat scope `https://api.botframework.com/.default` and cache.
+- **[doc]** For a file, use the tenant named by `content.tenantId`. Request a token for the bot's app id
+  with scope `https://<host>/.default`. Use the host as given. Send `Authorization: Bearer <token>` only to that host.
+  Reject a foreign or malformed tenant before queueing the address. Seal a marker with the reference for a
+  matching tenant. An absent tenant or an old unmarked address cannot trigger a grant. Only after admission
+  and URL checks request a separate token per GET. Never cache it, follow a redirect or reuse the chat token.
+  Allow 30 seconds for the grant and check for a stop before the GET.
+  A secret permits only an existing nonempty `tempauth` query parameter. Tell the operator if a certificate
+  is missing and keep the DAO's existing `refused` reason.
+- **[doc]** From 15 January 2027 the package may request `File.ReadSelected.User` (Application).
+  The trial package always sets `supportsFiles` for `personal`. Only `--file-permission` adds the right under
+  `authorization.permissions.resourceSpecific`. Before that date Teams rejects such a package.
+  Until 1 March 2027 a link with `tempauth` works without a token. From then on downloads
+  require a bearer token. A secret-based token gets 401. Microsoft also lists federation and managed identity.
+  No duration or size limit is given.
 
 For files **to the customer** the bot would need to ask with a card and wait for consent [doc]. The bridge
 refuses such parts with `files not supported` as in [step F1](archive/07_files.md).
 
-**Secrets.** One: the client secret, with an end date. Asked for without echo, sealed like the bot token, never in
-config, log, `status` or errors. The operator enters the end date; `doctor` warns 30 days before. Access tokens (about
-an hour) stay in memory and are fetched from one fixed host for the home tenant.
+**Credentials.** Prefer `certificate = true` and import a PEM pair. Keep `secret_ends` for a client secret.
+`doctor` warns in the last 30 days. `status` and `doctor --offline` also show certificate expiry.
+Rotate a certificate with the bridge stopped so an older running version cannot take the key for a secret.
+Access tokens stay in memory and come from one fixed host for the home tenant.
 
 **For the privacy document.** Microsoft and the company's Teams administrators can read and export all messages, both ways,
 and keep them by the company's rules; the bridge can delete none of the customer's. The proxy's operator could read them and
@@ -334,13 +361,16 @@ A WebSocket crate is no longer needed.
 - Conversation id and `serviceUrl` stand sealed with the customer's record, and with a pending person's until then.
 - `net/` needs a TLS profile chosen by host.
 
-**Setup:** [the guide](archive/setup_teams.md). `doctor` cannot see two things: whether the app is for "Specific users or groups"
-only, and whether an answer names the proxy's version. When the last genuine call came is not shown yet.
+**Setup** follows [the guide](archive/setup_teams.md). `doctor` cannot verify the app's audience, file
+permission, SharePoint access or whether an answer names the proxy's version. The time of the last genuine call
+is not shown yet.
 
 ## 10. Tests
 
 A fake Microsoft (feature `testing`) serves the token endpoint, key list with its own RSA key, member details, connector
-calls and file downloads. On 28 December 2026 the Teams test with real local nodes and simulated Microsoft passed in
+calls and file downloads. It verifies the client assertion with the registered public key and checks the
+thumbprint, tenant endpoint, claims, unique id, scope and separate file bearer. The following recorded run
+predates certificate login. On 28 December 2026 the Teams test with real local nodes and simulated Microsoft passed in
 11 min 42 s. A member saved the attachment by its digest and the test compared the bytes.
 
 - **Forged calls**, each seen red with its check taken out: no token; `alg` none; HS256 with the public key; foreign key; unknown
@@ -369,6 +399,7 @@ calls and file downloads. On 28 December 2026 the Teams test with real local nod
 | T4 | Sending | built |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; [run with real nodes](archive/development.md#recorded-runs) passed, Microsoft simulated |
 | T6 | Files from the customer | built behind `trial = true`, real nodes with simulated Microsoft passed. [Open questions](#8-files-secrets-privacy) for T0b |
+| T6a | Certificate login, file tokens and opt-in permission | built for the trial, simulated Microsoft only. Verify in T0b |
 | T7 | Admission by list (section 3.1) | the node's part is released in v0.2.3; [run with real nodes](archive/development.md#recorded-runs) passed |
 
 **T0a, on 27 December 2026** [measured]
@@ -394,22 +425,26 @@ An ordinary build, `trial = true`, after [the guide](archive/setup_teams.md). `d
 3. One colleague, or a second account, as the test customer. One guest: any private mail address, invited as a guest.
 4. A host name like `bot.example.org` and a small server with ports 80 and 443 open (80 only for the certificate).
 5. Consent that test messages pass through the company's Teams.
+6. A dedicated RSA certificate registered for this app and its matching key. Arrange approval of
+   `File.ReadSelected.User` from 15 January 2027. Use invented files and a colleague's personal chat.
 
 Never note a real name, address, text, id or secret, only what the last column asks.
 
 | Step | Do | Note down |
 |---|---|---|
-| 1 | Set the app to "My organization only", run `setup` and `doctor` | whether both work with that setting |
-| 2 | Upload the app package | accepted, or the words of the error |
+| 1 | Set the app to "My organization only", run certificate setup, restart without input files and run `doctor` and `status` | does login work and does expiry match in UTC |
+| 2 | Upload the package without the switch before 15 January 2027. From then on rebuild with `--file-permission` and approve the Application permission | package accepted and permission offered, yes or no |
 | 3 | The colleague opens the invitation link and sends the code | does the code stand in the text box; seconds until the DAO shows the redemption; are name and mail in the contact |
 | 4 | The guest looks for the app, then opens a new invitation's link | can they open or send at all; if so, does `status` count `guest 1` and does the DAO see nothing |
 | 5 | The colleague writes, edits it, quotes it in a second message, deletes the first | does the DAO show the message, edit, answer to the first and `deleted` |
 | 5a | With permission for direct downloads, send a small invented file with a caption, one over the DAO limit, then a pasted picture | does the first come through with matching bytes, name, size, kind and caption, the second as `document` with `too_large`, the picture as `photo`? Record only yes or no for each, and whether the host and fields fit section 8 |
+| 5b | With a certificate send another document. From 1 March 2027 repeat without relying on a temporary link | does the attachment name the home tenant and does the file arrive, yes or no |
+| 5c | If testing secret login separately before 1 March 2027, try a temporary link | does a link with `tempauth` work, yes or no |
 | 6 | Vote a reply that says `one`, line break, `two`, an empty line, `*three*` and a web address | do both breaks show; do the stars stay; does it stand as an answer to the colleague's message |
 | 7 | Vote a reply of 45,000 characters | three messages, in order |
 | 8 | Stop the bridge (the proxy says 502). The colleague writes. Start it after 1 minute; again with 15 minutes | does the message arrive, after how long; what does the colleague see |
 | 9 | The same with `respond 503` in the proxy, then with the bridge halted by `kill -STOP` and `kill -CONT` | the same |
-| 10 | Delete the client secret at Microsoft, wait until the token ran out (up to an hour) or restart, vote a reply | what `status` says; make a new secret, `new-token`: does the reply leave at once; and without `new-token`, does it try again every 15 minutes and does Microsoft lock anything |
+| 10 | Remove the trial app certificate in Entra, restart, vote a reply, then replace the certificate as in the guide | does `status` explain the wait and does the reply leave after renewal |
 | 11 | The colleague removes the app, a reply is voted; then they add it again and write | the reason the members read; does the next reply arrive |
 | 12 | The administrator blocks the app, a reply is voted | the reason, and the line in `status` |
 | 13 | Only if a developer is there: open the chat from our side with `POST /v3/conversations` for a colleague who has the app | does it give a conversation id without a message from them, and with which id of the person. It decides whether a moved bridge can write first; nothing is built for it |
@@ -454,7 +489,7 @@ Read 26 and 27 December 2026; the date is the page's own. All under `https://lea
 | Unprompted messages, blocked | `microsoftteams/platform/bots/how-to/conversations/send-proactive-messages` | 2026-12-22 |
 | Limits per time | `microsoftteams/platform/bots/how-to/rate-limit` | 2026-12-11 |
 | Link with text | `microsoftteams/platform/concepts/build-and-test/deep-link-teams` | 2026-07-13 |
-| Files | `microsoftteams/platform/bots/how-to/bots-filesv4` | 2026-12-12 |
+| Files, read by the lead on 28 December 2026 | `microsoftteams/platform/bots/how-to/bots-filesv4` | 2026-11-20 |
 | Polling once a day | `graph/api/resources/teams-api-overview` | 2024-11-21 |
 | Relay | `azure/azure-relay/relay-hybrid-connections-protocol`; `https://prices.azure.com/api/retail/prices` | 2026-01-25; today |
 | Caddy | `https://caddyserver.com/docs/caddyfile/options`, `.../directives/reverse_proxy`, `.../request_body` | today |

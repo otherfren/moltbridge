@@ -28,7 +28,12 @@ delete its data folder and its backups.
   guest leaves nothing.
 - Your proxy sees each incoming message, including any download address. The address can give access to a file.
   Keep it out of logs. The examples write no access log.
-- The bridge keeps the address and file details encrypted while the message waits. It holds the bytes in memory
+- The bridge seals the app certificate and private key or the client secret in its store. Backups include the
+  sealed credential. The bridge sends Microsoft a signed assertion for certificate login. The key stays local.
+- For a file, Microsoft learns the app, tenant and requested SharePoint host. Only that host gets the file
+  token. Access tokens stay in memory. A chat token goes only to the chat service. A secret-based setup
+  can use a temporary download address without a token while Microsoft accepts it.
+- The bridge keeps the address, tenant check and file details encrypted while the message waits. It holds the bytes in memory
   for transfer. SharePoint sees the bridge's IP address on a direct download. With Tor on, files are refused.
 - The DAO receives the file, its name, type, size and digest. Members can save copies. The bridge cannot remove
   the original from Microsoft or recall copies.

@@ -81,7 +81,7 @@ pub fn activity(who: u8, id: u64, more: Value) -> Value {
 }
 
 pub const FILE: &[u8] = b"turquoise bytes";
-pub const DOWNLOAD: &str = "https://example-my.sharepoint.com/file/200?ticket=ochre-marker";
+pub const DOWNLOAD: &str = "https://example-my.sharepoint.com/file/200?tempauth=ochre-marker";
 
 pub fn document(url: &str) -> Value {
     json!({"contentType": "application/vnd.microsoft.teams.file.download.info", "name": "parcel.txt",
@@ -119,6 +119,10 @@ pub struct State {
     /// Every line of a request it got, with the bearer or the form.
     pub seen: Vec<String>,
     tokens: usize,
+    /// Registered PKCS#1 public key and certificate thumbprint.
+    pub certificate: Option<(Vec<u8>, String)>,
+    pub assertions: std::collections::BTreeSet<String>,
+    pub file_host: Option<String>,
 }
 
 pub enum Post {
@@ -176,6 +180,34 @@ impl Microsoft {
     }
 }
 
+fn assertion(s: &mut State, body: &str, path: &str) -> Option<String> {
+    use jsonwebtoken::{decode, DecodingKey, Validation};
+    let (public, thumb) = s.certificate.as_ref()?;
+    let prefix = format!("grant_type=client_credentials&client_id={APP}&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_assertion=");
+    let (jwt, scope) = body.strip_prefix(&prefix)?.split_once("&scope=https%3A%2F%2F")?;
+    let host = scope.strip_suffix("%2F.default")?;
+    let mut v = Validation::new(Algorithm::PS256);
+    let audience = format!("https://login.microsoftonline.com{path}");
+    v.set_audience(&[&audience]);
+    v.validate_nbf = true;
+    v.leeway = 0;
+    let token = decode::<Value>(jwt, &DecodingKey::from_rsa_der(public), &v).ok()?;
+    let c = token.claims;
+    let (now, start, end) = (crate::store::unix_now(), c["nbf"].as_i64()?, c["exp"].as_i64()?);
+    let id = c["jti"].as_str()?;
+    if token.header.x5t_s256.as_ref() != Some(thumb) || token.header.typ.as_deref() != Some("JWT")
+        || c["iss"] != APP || c["sub"] != APP || c["aud"] != audience || start < now - 60 || end - start > 600
+        || id.len() < 32 || !s.assertions.insert(id.into()) { return None; }
+    match host {
+        "api.botframework.com" => {
+            s.tokens += 1;
+            Some(format!("access-{}", s.tokens))
+        }
+        h if Some(h) == s.file_host.as_deref() => Some("for-file".into()),
+        _ => None,
+    }
+}
+
 async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, std::io::Error> {
     let (head, body) = request.into_parts();
     let body = String::from_utf8(body.collect().await.map_err(std::io::Error::other)?.to_bytes().to_vec()).unwrap_or_default();
@@ -189,6 +221,8 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
     if path.ends_with(slow.0) { tokio::time::sleep(slow.1).await; }
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(status) = path.strip_prefix("/file/").and_then(|n| n.parse::<u16>().ok()) {
+        let wanted = if s.certificate.is_some() { "Bearer for-file" } else { "" };
+        let status = if bearer == wanted { status } else { 401 };
         let mut r = Response::builder().status(status);
         if status == 302 { r = r.header(header::LOCATION, DOWNLOAD); }
         return Ok(r.body(Full::from(Bytes::from_static(FILE))).expect("file"));
@@ -213,8 +247,16 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
         if s.keyless { (503, json!({})) } else { (200, json!({"keys": [row(0, KEY, &["msteams"]), row(1, OTHER, &["telephony"])]})) }
     } else if path == format!("/{TENANT}/oauth2/v2.0/token") {
         let form = format!("grant_type=client_credentials&client_id={APP}&client_secret=a%20secret%20with%20%2B%26%3D%20in%20it&scope=https%3A%2F%2Fapi.botframework.com%2F.default");
-        s.tokens += 1;
-        if body == form { (200, json!({"token_type": "Bearer", "expires_in": 3599, "access_token": format!("access-{}", s.tokens)})) } else { (401, json!({"error": "invalid_client"})) }
+        let token = if s.certificate.is_some() {
+            assertion(&mut s, &body, path)
+        } else {
+            s.tokens += 1;
+            (body == form).then(|| format!("access-{}", s.tokens))
+        };
+        match token {
+            Some(t) => (200, json!({"token_type": "Bearer", "expires_in": 3599, "access_token": t})),
+            None => (401, json!({"error": "invalid_client"})),
+        }
     } else if path.starts_with("/amer/v3/conversations/") && path.ends_with("/members") {
         if !counts {
             (401, json!({}))

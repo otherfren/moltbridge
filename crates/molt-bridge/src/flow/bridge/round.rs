@@ -252,8 +252,13 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         };
         let Some(x) = w.bring.pop_front() else { return Ok(false) };
         let Some(why) = never else { return Ok(false) };
-        // the event goes with the word for what it was, and the members read that something is missing
-        soft(self.store.event_file_left(&x.customer, &x.event, &why.replace(' ', "_")), "file", report)?;
+        // Keep operator detail out of the DAO's fixed omission vocabulary.
+        let reason = match why {
+            "too large" => "too_large",
+            "gone" => "gone",
+            _ => "refused",
+        };
+        soft(self.store.event_file_left(&x.customer, &x.event, reason), "file", report)?;
         report(Event::Odd { what: "file", why });
         Ok(true)
     }

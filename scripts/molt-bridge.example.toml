@@ -20,7 +20,7 @@ polls_per_minute = 60
 # app = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 # listen = "/run/molt-bridge/teams.sock"  # or 127.0.0.1:3978
 # public = "https://bot.example.org/api/messages"
-# secret_ends = "2027-12-31"
+# certificate = true  # or secret_ends = "2027-12-31" for a client secret
 # trial = true  # it was never tried with Microsoft
 
 # An email bot, which only sends: docs/archive/setup_email.md

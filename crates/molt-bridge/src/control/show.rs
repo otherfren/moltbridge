@@ -58,14 +58,27 @@ pub(super) fn files_together() -> String {
 
 /// The sizes of files, one line. `from`: what the DAO takes of a customer, `None` before it was asked.
 pub(super) fn files(from: Option<u64>) -> String {
-    use crate::bridge::{FILE_IN_MAX, FILE_OUT_MAX};
-    let from = match from {
+    format!("{}, to customers up to {}", incoming(from), size(crate::bridge::FILE_OUT_MAX))
+}
+
+fn incoming(from: Option<u64>) -> String {
+    use crate::bridge::FILE_IN_MAX;
+    match from {
         None => "from customers not asked yet".into(),
         Some(0) => "none from customers - the DAO takes none".into(),
         Some(n) if n < FILE_IN_MAX => format!("from customers up to {} - the DAO can raise it by vote", size(n)),
         Some(n) => format!("from customers up to {}", size(n)),
+    }
+}
+
+pub(super) fn teams_files(config: &super::config::Config, from: Option<u64>) -> String {
+    if config.tor.is_some() { return "no downloads over Tor, text replies".into(); }
+    let method = if config.teams.as_ref().is_some_and(|t| t.secret_ends.is_none()) {
+        "certificate"
+    } else {
+        "tempauth only - certificate missing"
     };
-    format!("{from}, to customers up to {}", size(FILE_OUT_MAX))
+    format!("{} ({method}), text replies", incoming(from))
 }
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
@@ -161,9 +174,6 @@ fn storage(s: &Value) -> String {
     }
     text
 }
-
-/// Of a messenger that carries text alone so far.
-pub(super) const NO_FILES: &str = "text only";
 
 fn bridge_status(s: &Value) -> String {
     let mut rows: Vec<(&str, String)> = Vec::new();

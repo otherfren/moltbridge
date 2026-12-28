@@ -83,7 +83,7 @@ pub fn read(body: &[u8], vouched: &str, own: &Own) -> Read {
     let Some(conversation) = conversation else { return Read::Nothing };
     let ms = s("/timestamp").and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok()).filter(|ms| *ms > 0);
-    let Some((event, ms, what)) = ops(&v, ms) else { return Read::Nothing };
+    let Some((event, ms, what)) = ops(&v, ms, &own.tenant) else { return Read::Nothing };
     let place = Place { conversation: Private::new(conversation), service: Private::new(url) };
     Read::Step(Inbound {
         // two people's messages can have the same number, and a call can name another chat with the same one;
@@ -98,7 +98,7 @@ pub fn read(body: &[u8], vouched: &str, own: &Own) -> Read {
 }
 
 /// Its id among those of its person, its time, and what it is.
-fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
+fn ops(v: &Value, ms: Option<u64>, tenant: &str) -> Option<(String, u64, Vec<InboundOp>)> {
     let s = |path: &str| v.pointer(path).and_then(Value::as_str);
     let kind = s("/type")?;
     if kind == "installationUpdate" {
@@ -119,7 +119,7 @@ fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
     });
     match (kind, s("/channelData/eventType")) {
         ("message", _) => {
-            let (text, omitted, file) = content(v, Some(id));
+            let (text, omitted, file) = content(v, Some((id, tenant)));
             let code = text.as_deref().map(str::trim).filter(|t| omitted.is_none() && decode::<32>(t).is_some()).map(Private::new);
             let name = || Private::new(cut(s("/from/name").unwrap_or_default(), 1024));
             // from a customer it is a message like any other
@@ -139,7 +139,7 @@ fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
 }
 
 /// The text, and the DAO's word for what is not in it. Never neither.
-fn content(v: &Value, new: Option<u64>) -> (Option<String>, Option<&'static str>, Option<Carried>) {
+fn content(v: &Value, new: Option<(u64, &str)>) -> (Option<String>, Option<&'static str>, Option<Carried>) {
     let mut file = None;
     let sent = v["text"].as_str().unwrap_or_default().trim();
     let (mut shown, mut bare, mut omitted, mut lost) = (String::new(), String::new(), None, false);
@@ -157,7 +157,7 @@ fn content(v: &Value, new: Option<u64>) -> (Option<String>, Option<&'static str>
                 None => lost = true,
             }
         } else if kind == files::INFO && new.is_some() && file.is_none() {
-            file = new.map(|id| files::document(a, id));
+            file = new.map(|(id, tenant)| files::document(a, id, tenant));
         } else {
             omitted = omitted.or(Some(match kind {
                 _ if kind.starts_with("image/") => "photo",

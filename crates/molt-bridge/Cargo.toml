@@ -7,7 +7,7 @@ publish = false
 
 [features]
 # fakes for the tests of this package; never for a release build
-testing = ["dep:rsa"]
+testing = []
 
 [[example]]
 name = "fake_telegram"
@@ -29,7 +29,7 @@ http = "1.6"
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-# never `aws_lc_rs`; keys come as plain numbers, so no `use_pem`
+# RustCrypto only. PEM input is handled by rustls.
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # never `tracing`, it logs the login; not below 0.11.26, which has the last security fix
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1"] }
@@ -38,8 +38,8 @@ pgp = { version = "=0.23.1", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
 rawzip = "0.5.3"
 redb = "5.0.1"
-# the key of the fake Microsoft; the bridge itself only checks signatures, through `jsonwebtoken`
-rsa = { version = "0.10.0", default-features = false, features = ["encoding"], optional = true }
+# The same RSA as jsonwebtoken, for reading the Teams app key and certificate.
+rsa = { version = "0.10.0", default-features = false, features = ["encoding"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std", "termios"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["std", "tls12", "zeroize"] }

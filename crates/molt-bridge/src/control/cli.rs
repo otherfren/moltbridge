@@ -31,6 +31,8 @@ enum Command {
         /// Read the bot token from this file, not from a prompt or stdin
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
+        #[command(flatten)]
+        certificate: super::teams::Files,
         /// Read the API key from this file, not from a prompt or stdin
         #[arg(long, value_name = "FILE")]
         api_key_file: Option<PathBuf>,
@@ -140,6 +142,8 @@ enum Command {
     NewToken {
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
+        #[command(flatten)]
+        certificate: super::teams::Files,
     },
     /// Teams: write the app package for the administrator
     TeamsPackage(super::package::Package),
@@ -248,7 +252,10 @@ fn backup_failed(e: Error) -> Fail {
 }
 
 fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
+    // Never hand a PEM pair to a running program that might interpret it as a secret.
+    let pair = matches!(request, Request::NewToken { .. }) && config.teams.as_ref().is_some_and(|t| t.secret_ends.is_none());
     let store = match Store::open(&config.data_dir, &config.key_file) {
+        Err(Error::Locked) if pair => return Err(Fail::operator("Stop the bridge before replacing a certificate.")),
         Err(Error::Locked) => return run::unless_ended(socket::call(config, request))?,
         Err(Error::Missing) if matches!(request, Request::Identity {}) => return super::mode::first_identity(config),
         Err(Error::Missing) => return Err(Fail::operator("No bridge here yet: run setup first.")),
@@ -256,6 +263,7 @@ fn local(config: &Config, request: &Request) -> Done<serde_json::Value> {
         other => other?,
     };
     let renewal = matches!(request, Request::NewKey { .. } | Request::NewToken { .. });
+    if pair && !store.is_bridge() { return Err(Fail::operator("A certificate needs a Teams bridge.")); }
     if renewal && !store.is_bridge() {
         // the API key mode takes both from the running bridge alone
         drop(store);
@@ -335,10 +343,11 @@ fn act(cli: Cli) -> Done<String> {
             let done = super::mode::switch(&config, api_key_file.as_deref())?;
             return Ok(if cli.json { show::json(&done) } else { show::text(&Request::SwitchCheck { key: None }, &done) });
         }
-        Command::Setup { token_file, api_key_file, bridge } => {
+        Command::Setup { token_file, api_key_file, bridge, certificate } => {
             let done = if bridge {
-                super::mode::setup(&config, token_file.as_deref(), api_key_file.as_deref())?
+                super::mode::setup(&config, token_file.as_deref(), api_key_file.as_deref(), &certificate)?
             } else {
+                certificate.unused()?;
                 setup::setup(&config, token_file.as_deref(), api_key_file.as_deref())?
             };
             return Ok(match (cli.json, bridge) {
@@ -381,8 +390,8 @@ fn act(cli: Cli) -> Done<String> {
         Command::Settle { answer, rest } => Request::Settle { answer, rest },
         Command::Decide { message, keys, what } => Request::Decide { message, keys, again: what == Decision::Again },
         Command::NewKey { api_key_file } => Request::NewKey { key: secret::read("API key", api_key_file.as_deref())? },
-        Command::NewToken { token_file } => {
-            Request::NewToken { token: secret::read(config.credential(), token_file.as_deref())? }
+        Command::NewToken { token_file, certificate } => {
+            Request::NewToken { token: certificate.credential(&config, token_file.as_deref())? }
         }
     };
     let reply = match request {

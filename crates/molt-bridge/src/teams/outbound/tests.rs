@@ -485,7 +485,7 @@ async fn teams_file_download_has_one_address_and_no_bearer() {
     let c = d.connector();
     let max = ms::FILE.len() as u64;
     assert_eq!(c.fetch(ms::DOWNLOAD, max, &|| false).await, Got::Bytes(ms::FILE.to_vec()));
-    assert_eq!(d.microsoft.state().seen, ["GET /file/200?ticket=ochre-marker "]);
+    assert_eq!(d.microsoft.state().seen, ["GET /file/200?tempauth=ochre-marker "]);
     assert_eq!(c.fetch(ms::DOWNLOAD, max - 1, &|| false).await, Got::Never("too large"));
     for (status, want) in [(302, "refused"), (401, "gone"), (403, "gone"), (404, "gone"), (410, "gone")] {
         assert_eq!(c.fetch(&ms::DOWNLOAD.replace("200", &status.to_string()), max, &|| false).await, Got::Never(want));
@@ -528,4 +528,30 @@ async fn teams_file_refusal_keeps_the_caption_and_never_uses_the_display_link() 
     assert_eq!(d.microsoft.count("GET /file/"), 1);
     assert_eq!(d.microsoft.count("GET /file/410"), 1);
     assert!(d.dao.files_of(&d.ada).is_empty());
+}
+
+#[tokio::test]
+async fn teams_secret_needs_a_real_tempauth_parameter() {
+    let d = Desk::new().await;
+    let c = d.connector();
+    for suffix in ["", "?ticket=tempauth=x", "?nottempauth=x", "?tempauth=", "?tempauth", "/tempauth=x"] {
+        let url = format!("https://a.sharepoint.com/file/200{suffix}");
+        assert_eq!(c.fetch(&url, 100, &|| false).await, Got::Never("refused - certificate missing"));
+    }
+    assert!(d.microsoft.state().seen.is_empty());
+    let url = "https://a.sharepoint.com/file/200?a=b&tempauth=x%3D&c=d";
+    assert_eq!(c.fetch(url, 100, &|| false).await, Got::Bytes(ms::FILE.to_vec()));
+    assert_eq!(d.tokens(), 0);
+}
+
+#[tokio::test]
+async fn teams_foreign_file_tenant_is_refused_even_with_tempauth() {
+    let d = Desk::new().await;
+    let mut doc = ms::document(ms::DOWNLOAD);
+    doc["content"]["tenantId"] = json!(APP);
+    d.receive(2, json!([doc]));
+    d.receive(3, json!([ms::document("https://a.sharepoint.com/file/200")]));
+    d.rounds(&d.connector(), 5, 60).await;
+    assert_eq!(d.dao.told(&d.ada), vec![(Some("See this.".into()), Some("document: refused".into()), 0); 2]);
+    assert!(d.microsoft.state().seen.is_empty());
 }

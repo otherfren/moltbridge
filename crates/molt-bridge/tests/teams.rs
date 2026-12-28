@@ -193,6 +193,7 @@ async fn a_message_of_teams_reaches_the_dao_and_its_voted_reply_the_chat() {
     let s = b.status().await;
     assert_eq!((&s["provider"], &s["refused_calls"]), (&json!("teams"), &json!({"token": 1, "tenant": 1, "guest": 0})));
     let said = b.good(&["status"]).await;
+    assert!(said.contains("tempauth") && said.contains("certificate missing"), "{said}");
     assert!(said.lines().any(|l| l == "trial      never tried with Microsoft") && b.log().contains("event=trial"), "{said}");
     assert!(said.lines().any(|l| l == "refused    calls: token 1, tenant 1, guest 0"), "{said}");
     for secret in [SECRET, KEY, "ochre-marker", "sharepoint.com", "On its way.", "parcel", "Ada", "ada@example.org", &ms::person(1), &code()] {
@@ -361,4 +362,165 @@ async fn the_app_package_is_a_new_file() {
     assert!(first.starts_with(b"PK"));
     assert!(!b.call(&args).await.status.success());
     assert_eq!(fs::read(b.path("app.zip")).expect("package"), first);
+}
+
+#[tokio::test]
+async fn teams_file_permission_is_explicit_and_only_for_a_trial() {
+    use std::io::Read;
+    let b = Bench::new().await;
+    let args = ["teams-package", "files.zip", "--name", "Post", "--developer", "Example", "--website", "https://example.org",
+        "--privacy", "https://example.org/privacy", "--terms", "https://example.org/terms", "--file-permission"];
+    b.good(&args).await;
+    let bytes = fs::read(b.path("files.zip")).expect("package");
+    let zip = rawzip::ZipArchive::from_slice(&bytes).expect("zip");
+    let entry = zip.entries().next_entry().expect("entry").expect("manifest");
+    let mut data = Vec::new();
+    flate2::read::DeflateDecoder::new(zip.get_entry(entry.wayfinder()).expect("file").data()).read_to_end(&mut data).expect("read");
+    let v: Value = serde_json::from_slice(&data).expect("json");
+    assert_eq!(v["authorization"], json!({"permissions":{"resourceSpecific":[{"name":"File.ReadSelected.User","type":"Application"}]}}));
+    assert_eq!(v["bots"][0]["scopes"], json!(["personal"]));
+    assert_eq!(v["bots"][0]["supportsFiles"], true);
+    let config = fs::read_to_string(b.path("config.toml")).expect("config");
+    b.write("config.toml", &config.replace("trial = true", "trial = false"));
+    let mut other = args;
+    other[1] = "other.zip";
+    b.bad(&other, "trial").await;
+    assert!(!b.path("other.zip").exists());
+}
+
+struct AppKey(rsa::PrivateKey, Vec<u8>);
+
+impl rcgen::PublicKeyData for AppKey {
+    fn der_bytes(&self) -> &[u8] { &self.1 }
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm { &rcgen::PKCS_RSA_SHA256 }
+}
+
+impl rcgen::SigningKey for AppKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        use rsa::sha2::{Digest, Sha256};
+        Ok(self.0.sign(rsa::Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(msg)).expect("sign certificate"))
+    }
+}
+
+fn pem(label: &str, bytes: &[u8]) -> String {
+    let mut body = String::new();
+    email_encoding::body::base64::encode(bytes, &mut body).expect("base64");
+    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----")
+}
+
+const CERT: &[&str] = &["setup", "--bridge", "--api-key-file", "apikey", "--certificate-file", "cert", "--private-key-file", "key"];
+
+impl Bench {
+    fn certificate(&self, year: i32) {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+        use rsa::Generate;
+        use rsa::pkcs8::EncodePrivateKey;
+        use sha2::{Digest, Sha256};
+        let config = fs::read_to_string(self.path("config.toml")).expect("config");
+        self.write("config.toml", &config.replace("secret_ends = \"2999-12-31\"", "certificate = true"));
+        let private = rsa::PrivateKey::try_generate().expect("app key");
+        let der = private.to_public_key().to_pkcs1_der().expect("public");
+        let key = AppKey(private, der.as_bytes().to_vec());
+        let mut p = rcgen::CertificateParams::default();
+        p.serial_number = Some(5u64.into());
+        p.not_before = rcgen::date_time_ymd(2019, 1, 1);
+        p.not_after = rcgen::date_time_ymd(year, 2, 3);
+        let cert = p.self_signed(&key).expect("certificate");
+        self.write("cert", &pem("CERTIFICATE", cert.der()));
+        self.write("key", &pem("PRIVATE KEY", key.0.to_pkcs8_der().expect("pkcs8").as_bytes()));
+        self.write("pkcs1", &pem("RSA PRIVATE KEY", key.0.to_pkcs1_der().expect("pkcs1").as_bytes()));
+        self.microsoft.state().certificate = Some((key.1, ms::base64url(&Sha256::digest(cert.der()))));
+    }
+}
+
+#[tokio::test]
+async fn teams_certificate_checks_the_pair_and_dates_before_login() {
+    let b = Bench::new().await;
+    b.certificate(2020);
+    let config = fs::read_to_string(b.path("config.toml")).expect("certificate config");
+    b.write("config.toml", &config.replace("trial = true", "trial = false"));
+    b.bad(CERT, "trial").await;
+    b.write("config.toml", &format!("{config}secret_ends = \"2999-12-31\""));
+    b.bad(CERT, "secret_ends").await;
+    b.write("config.toml", &config);
+    b.bad(CERT, "expired").await;
+    b.certificate(2049);
+    fs::set_permissions(b.path("key"), fs::Permissions::from_mode(0o644)).expect("public");
+    b.bad(CERT, "private key").await;
+    b.write("key", &pem("RSA PRIVATE KEY", ms::pairs()[0].private.as_bytes()));
+    b.bad(CERT, "match").await;
+    b.write("cert", "not a certificate");
+    b.bad(CERT, "certificate").await;
+    assert_eq!(b.microsoft.count("POST"), 0);
+    b.certificate(2049);
+    b.microsoft.state().certificate.as_mut().expect("registration").1.clear();
+    b.bad(CERT, "Microsoft").await;
+    assert_eq!(b.microsoft.count("POST"), 1);
+    b.certificate(2049);
+    b.good(CERT).await;
+    b.certificate(2051);
+    b.good(&["new-token", "--certificate-file", "cert", "--private-key-file", "pkcs1"]).await;
+    assert!(b.checks().await.iter().any(|(n, r, d)| n == "certificate" && r == "ok" && d.contains("2051-02-03")));
+}
+
+#[tokio::test]
+async fn teams_certificate_survives_restart_and_file_tokens_stay_separate() {
+    let b = Bench::new().await;
+    b.certificate(2049);
+    let host = "Office-my.sharepoint.com";
+    b.microsoft.state().file_host = Some(host.into());
+    assert!(b.good(CERT).await.contains("Certificate"));
+    b.write("key", "discarded");
+    b.write("cert", "discarded");
+    let checks = b.checks().await;
+    assert!(checks.iter().any(|(n, r, d)| n == "certificate" && r == "ok" && d.contains("2049-02-03")));
+    assert!(checks.iter().any(|(n, r, _)| n == "microsoft" && r == "ok"));
+    b.microsoft.members(&[(200, ms::colleague(1))]);
+    let _running = b.start();
+    b.until("the code", async |b| b.calls(ms::activity(1, 1, json!({"text": code()})), &ms::token()).await == Some(200)).await;
+    b.until("the redemption", async |b| !b.dao.pending(BOT).is_empty()).await;
+    b.dao.pending(BOT).iter().for_each(|op| b.dao.admit(BOT, op));
+    b.dao.advance(700);
+    let customer = molt_bridge::bridge::customer_id(BOT, &molt_bridge::bridge::context_id(
+        &[3; 32], "teams", &format!("{TENANT}/{APP}"), &format!("{TENANT}/{}", ms::person(1)),
+    ));
+    b.dao.limits(&customer, molt_bridge::testing::dao::Limits { open: 4, bytes: 65_536, per_min: 5, per_hour: 20 });
+    for (i, (tenant, path)) in [
+        (Value::Null, "200?tempauth=x"), (json!(APP), "200"), (json!(TENANT), "302?tempauth=x"), (json!(TENANT), "200?item=x"),
+    ].into_iter().enumerate() {
+        let mut doc = ms::document(&format!("https://{host}/file/{path}"));
+        if !tenant.is_null() { doc["content"]["tenantId"] = tenant; }
+        let call = ms::activity(1, 1_600_000_000_002 + i as u64, json!({"text":"test","attachments":[doc]}));
+        assert_eq!(b.calls(call, &ms::token()).await, Some(200));
+    }
+    b.until("four events", async |b| b.dao.heard(&customer) == 4).await;
+    assert_eq!(b.dao.files_of(&customer), [("parcel.txt".into(), ms::FILE.to_vec())]);
+    assert_eq!(b.microsoft.count("GET /file/"), 2);
+    assert_eq!(b.microsoft.count("GET /file/200?item=x Bearer for-file"), 1);
+    assert_eq!(b.microsoft.count("GET /file/302?tempauth=x Bearer for-file"), 1);
+    b.dao.reply(&customer, "Seen.", now() + 90_000);
+    b.dao.advance(700);
+    b.until("reply with chat token", async |b| !b.microsoft.state().posted.is_empty()).await;
+    let said = b.good(&["status"]).await;
+    assert!(said.contains("from customers") && said.contains("text replies"), "{said}");
+    assert!(said.contains("certificate") && said.contains("2049-02-03"), "{said}");
+    assert_eq!(b.microsoft.state().assertions.len(), 5);
+    for marker in ["PRIVATE KEY", "client_assertion", "for-file", "sharepoint.com", "tempauth"] {
+        assert!(!said.contains(marker) && !b.log().contains(marker));
+    }
+}
+
+#[tokio::test]
+async fn teams_certificate_expiry_is_local_and_never_uses_a_secret_on_misconfiguration() {
+    let b = Bench::new().await;
+    let original = fs::read_to_string(b.path("config.toml")).expect("secret config");
+    b.certificate(2051);
+    b.good(CERT).await;
+    let calls = b.microsoft.count("POST");
+    let offline = b.good(&["doctor", "--offline"]).await;
+    assert!(offline.contains("certificate") && offline.contains("2051-02-03 00:00:00 UTC"), "{offline}");
+    b.write("config.toml", &original);
+    assert!(b.checks().await.iter().any(|(n, r, _)| n == "microsoft" && r == "failed"));
+    b.bad(&["run"], "certificate").await;
+    assert_eq!(b.microsoft.count("POST"), calls);
 }

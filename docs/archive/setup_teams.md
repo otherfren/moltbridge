@@ -26,11 +26,14 @@ DAO; only an answer that passed the vote goes back. This guide holds what differ
 1. In Teams open the **Developer Portal**, **Apps**, **New app**. Under **App features** add a **Bot** and make a new one.
 2. Note the bot's id: the **app id**. Note your organization's **tenant id**, in the Entra admin center under **Overview**.
 3. As the bot's **endpoint address** enter `https://bot.example.org/api/messages`.
-4. Under **Client secrets** make a secret. It is shown once. Note the day it ends.
-5. In the Entra admin center, **App registrations**, the app, **Authentication**: only accounts in this organization.
+4. In the Entra admin center open **App registrations**, select the bot's app and allow only accounts in this organization.
+5. **Recommended for the trial.** Have the administrator create a dedicated RSA signing key of at least 2048 bits and
+   an X.509 certificate for it. Under **Certificates & secrets**, **Certificates**, upload only the public certificate.
+   Keep the private key separate from the proxy's TLS key. Check that the bridge's clock is correct.
 
-**The client secret** goes to one place: the prompt of `setup` on the bridge's machine (step 5). Not into the config, not
-into the DAO, not into a chat with a person or an agent. Whoever has it can write to your colleagues as the bot.
+For chat alone you can still create a client secret under **Client secrets**. Record its expiry and give the secret
+only to the prompt in step 5. Whoever has the private key or the secret can act as the bot. Keep both out of
+the config, the DAO and chats.
 
 ## 2. The proxy
 
@@ -52,11 +55,12 @@ tenant = "11111111-2222-4333-8444-555555555555"
 app = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 listen = "/run/molt-bridge/teams.sock"
 public = "https://bot.example.org/api/messages"
-secret_ends = "2027-12-31"
+certificate = true
 trial = true
 ```
 
-- `secret_ends`: the last day of the client secret. `doctor` reminds you in the 30 days before.
+- Choose one method. To keep using a secret, replace `certificate = true` with `secret_ends = "2027-12-31"`
+  using its actual last day. The bridge reads a certificate's expiry itself.
 - `listen`: a socket that only the bridge and the proxy can open. Run `systemctl edit molt-bridge`, add the lines below, and
   put the proxy's user into the group `molt-bridge`: `sudo usermod -aG molt-bridge caddy`. Then restart the proxy.
 
@@ -82,26 +86,52 @@ As in the Telegram guide, [step 4](setup_telegram.md#4-name-this-machine-for-the
 
 ## 5. Set up and start
 
-```sh
-sudo -u molt-bridge molt-bridge setup --bridge --api-key-file KEYFILE
-```
-
-It asks for the client secret; nothing shows while you type. It fetches a token for it from Microsoft, asks the DAO whether
-it names this machine, and stores nothing before. Then:
+Prepare two regular files, each a single PEM block up to 32 KiB. CERTFILE holds the registered certificate.
+KEYPEM holds the matching unencrypted RSA private key (PKCS#8 or PKCS#1), owned by the bridge user, mode 0600.
+KEYFILE is the DAO API key.
 
 ```sh
+sudo -u molt-bridge molt-bridge setup --bridge --api-key-file KEYFILE \
+  --certificate-file CERTFILE --private-key-file KEYPEM
 sudo systemctl enable --now molt-bridge
 sudo -u molt-bridge molt-bridge doctor
 ```
 
+For a client secret omit both PEM options. The prompt hides your input. Setup asks Microsoft for a chat token and
+checks the DAO's machine assignment before sealing the credentials. Remove the temporary input files after setup.
+The bridge can restart without them.
+
 | `doctor` checks | It means |
 |---|---|
-| `microsoft` | Microsoft gives a token for the secret, and all three of its hosts answer |
-| `secret` | failed in the last 30 days: make a new one, `new-token`, change `secret_ends`, restart |
-| `public address` | called from outside, the bridge answers, and the proxy passes nothing else. Needs the bridge running |
-| `guests` | always `skipped`: look yourself, step 6 |
+| `microsoft` | Microsoft issues a chat token and all three hosts answer |
+| `certificate` | Expiry in UTC, also in `doctor --offline` and the `trial` line of `status`. Renew if fewer than 30 days remain |
+| `secret` | In the last 30 days make a new one, use `new-token`, update `secret_ends` and restart |
+| `public address` | Called from outside, the bridge answers and the proxy passes nothing else. Needs the bridge running |
+| `guests` | Always `skipped`. Check the app's audience in step 6 |
+
+### Switch to a certificate or renew it
+
+Register the new certificate first. Stop the bridge and set `certificate = true` in place of `secret_ends` if
+switching from a secret. The stop keeps the key out of the command socket. Messages can be lost during the stop.
+
+```sh
+sudo systemctl stop molt-bridge
+sudo -u molt-bridge molt-bridge new-token --certificate-file CERTFILE --private-key-file KEYPEM
+sudo systemctl start molt-bridge
+sudo -u molt-bridge molt-bridge doctor
+```
+
+After a successful check, remove the old credential in Entra and secure or remove the input files.
+If the check before storage fails, the old credential remains. Restore its config before restarting.
+Never open a certificate store or its backup with a secret-only version and an old config.
+That version could send the stored key as a client secret.
 
 ## 6. Give the app to your colleagues
+
+For files, **from 15 January 2027** append `--file-permission` to the command below. Rebuild under a new
+file name, upload the replacement and have the administrator approve the resource-specific Application
+permission `File.ReadSelected.User`. **Before that day** omit the switch because Teams rejects packages
+that request this permission early. The command never checks the clock.
 
 ```sh
 molt-bridge teams-package app.zip --name "Parcels" --developer "Example" --website https://example.org \
@@ -120,10 +150,15 @@ connections on port 443 to a single label under `sharepoint.com`. This needs DNS
 with the [direct service settings](setup_telegram.md#3-install). Check [privacy](privacy.md#teams) first.
 `doctor` does not test SharePoint.
 
-**[open]** The [Teams plan](../01_teams.md#8-files-secrets-privacy) records a requirement for `File.ReadSelected.User`
-from 15 January 2027 and a certificate-based token from 1 March 2027. This trial uses only the download address
-in the message. The package does not request that permission and the bridge cannot make that token. Check these
-requirements with the administrator before a live trial.
+**From 1 March 2027** Microsoft requires a bearer token for downloads. A token obtained with a client
+secret gets HTTP 401. Use a certificate and the permission above before the change. With a certificate,
+the bridge requires the attachment's `content.tenantId` to match the bot's organization. It requests a token
+for the exact host in the download address, even for an address with `tempauth`. A failed login never
+falls back to the link alone. Older queued addresses without a checked tenant need a fresh message.
+
+Until then, a bot with a secret can use a link containing a nonempty `tempauth` parameter without a token.
+For other links the log says `refused - certificate missing` and the DAO receives `document` with `refused`.
+Microsoft gives no link lifetime or file size limit on the [page cited in the plan](../01_teams.md#13-sources).
 
 Send one document per message, with an optional caption. The smaller of 5 MB and the DAO's voted limit applies
 (64 KiB by default, see `status`). The caption and file together must also fit the customer's limit. Edits bring
@@ -145,6 +180,7 @@ send the file again in a new message. The bridge sends no automatic answer.
 |---|---|
 | `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet, and `doctor` too. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good, or a message named a chat that is not the customer's own |
 | `microsoft  failing for ... - no key list, so no message is taken` | Microsoft's list of keys cannot be fetched. The bridge tries again |
+| `sending  failing for ... - Microsoft login failed` | Check the certificate registration, expiry and clock. Renew as in step 5 |
 | `sending  failing for ... - Microsoft refused the client secret - ...` | It ran out or was deleted. Make a new one, then `new-token`. Messages from known customers still come in |
 | `sending  failing for ... - Microsoft refused the bot's token` | Look at the bot in the Developer Portal. The bridge tries again every 15 minutes |
 | `sending  failing for ... - an administrator turned the bot off` | Ask your Teams administrator. Replies wait, and the bridge tries again every 15 minutes |

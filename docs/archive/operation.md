@@ -164,11 +164,11 @@ DAO names this machine for the bot under it.
 
 ### The machine was broken into
 
-Whoever was in there may have all of this: the API key, the **machine key**, the bot token, client secret or mailbox
-password, and the customers' data. A new API key or token alone is not enough: the machine key stays the same.
+Assume the intruder has the API key, the **machine key**, the customers' data and any bot token, Teams signing
+key, client secret or mailbox password. Replacing the API key or token alone leaves the machine key exposed.
 
-1. Stop the bridge, and end what the messenger knows it by: `/revoke` at @BotFather, delete the client secret at Microsoft,
-   or change the mailbox's password.
+1. Stop the bridge. Revoke the Telegram token with `/revoke` at @BotFather, remove the app certificate or client
+   secret at Microsoft, or change the mailbox password.
 2. The members revoke the API key by vote (`consulate_key_revoke`). **Pausing the bot is not enough**: with the key of a
    paused bot one still reads the customers with their addresses or chats, the open invitations, and which replies wait
    with the names of their files. Only the replies' texts and the files are held back.

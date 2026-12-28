@@ -1,4 +1,4 @@
-//! The app package an administrator uploads to Teams: one bot, private chats, no other right.
+//! The app package an administrator uploads to Teams: one bot, private chats, optional file permission.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,9 @@ pub(super) struct Package {
     /// The page with the terms of use
     #[arg(long, value_name = "URL")]
     terms: String,
+    /// Request File.ReadSelected.User for the trial, only from 15 January 2027
+    #[arg(long)]
+    file_permission: bool,
 }
 
 /// By Microsoft's schema 1.25.
@@ -49,7 +52,7 @@ fn manifest(p: &Package, t: &Teams) -> Done<Vec<u8>> {
         }
     }
     let app = &t.own.app;
-    let manifest = json!({
+    let mut manifest = json!({
         "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
         "manifestVersion": "1.25",
         "version": "1.0.0",
@@ -65,6 +68,12 @@ fn manifest(p: &Package, t: &Teams) -> Done<Vec<u8>> {
         "accentColor": "#2F5D8C",
         "bots": [{"botId": app, "scopes": ["personal"], "supportsFiles": t.trial, "isNotificationOnly": false}],
     });
+    if p.file_permission {
+        if !t.trial { return Err(Fail::operator("--file-permission needs trial = true under [teams].")); }
+        manifest["authorization"] = json!({"permissions": {"resourceSpecific": [
+            {"name": "File.ReadSelected.User", "type": "Application"}
+        ]}});
+    }
     serde_json::to_vec_pretty(&manifest).map_err(|e| Fail::new(e.to_string()))
 }
 
@@ -103,7 +112,7 @@ mod tests {
     fn package(name: &str, website: &str) -> Package {
         let text = |s: &str| s.to_owned();
         Package {
-            file: "app.zip".into(), name: text(name), developer: text("Example"), website: text(website),
+            file_permission: false, file: "app.zip".into(), name: text(name), developer: text("Example"), website: text(website),
             privacy: text("https://example.org/privacy"), terms: text("https://example.org/terms"),
         }
     }

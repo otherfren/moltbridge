@@ -40,9 +40,8 @@ pub(super) struct Teams {
     pub listen: Listen,
     /// The host of the public address.
     public: String,
-    /// The day the client secret ends, as written and in Unix seconds.
-    pub ends: String,
-    pub ends_at: i64,
+    /// None selects the app certificate, whose expiry comes from the certificate itself.
+    pub secret_ends: Option<time::OffsetDateTime>,
     /// Another Microsoft on this machine.
     microsoft: Option<String>,
     /// The operator knows that this never ran with Microsoft.
@@ -90,7 +89,9 @@ struct RawTeams {
     app: String,
     listen: String,
     public: String,
-    secret_ends: String,
+    secret_ends: Option<String>,
+    #[serde(default)]
+    certificate: bool,
     /// The client secret goes there, so only the tests' build knows it.
     #[cfg(feature = "testing")]
     microsoft: Option<String>,
@@ -108,13 +109,17 @@ impl RawTeams {
         } else {
             self.listen.parse().ok().filter(|a: &SocketAddr| a.ip().is_loopback() && a.port() > 0).map(Listen::Tcp)
         };
-        let day = time::OffsetDateTime::parse(&format!("{}T00:00:00Z", self.secret_ends), &time::format_description::well_known::Rfc3339);
+        let secret_ends = match (self.certificate, self.secret_ends) {
+            (true, None) => None,
+            (false, Some(day)) => Some(time::OffsetDateTime::parse(&format!("{day}T00:00:00Z"),
+                &time::format_description::well_known::Rfc3339).map_err(|_| "teams.secret_ends: a day is needed, like 2027-12-31")?),
+            _ => return Err("teams: choose certificate = true or secret_ends".into()),
+        };
         Ok(Teams {
             own: own.ok_or("teams: tenant and app are ids like 11111111-2222-4333-8444-555555555555, in lower case")?,
             listen: listen.ok_or("teams.listen: a loopback address and port, like 127.0.0.1:3978, or the path of a socket")?,
             public: self.public.strip_suffix(teams::PATH).ok_or(PUBLIC)?.to_owned(),
-            ends_at: day.map_err(|_| "teams.secret_ends: a day is needed, like 2027-12-31")?.unix_timestamp(),
-            ends: self.secret_ends,
+            secret_ends,
             #[cfg(feature = "testing")]
             microsoft: self.microsoft,
             #[cfg(not(feature = "testing"))]
@@ -392,7 +397,7 @@ pub(super) mod tests {
     #[test]
     fn the_teams_section_is_judged_before_anything_starts() {
         let t = teams();
-        assert_eq!((t.own.account().len(), t.ends_at, t.trial), (73, 1_830_211_200, false));
+        assert_eq!((t.own.account().len(), t.secret_ends.expect("secret expiry").unix_timestamp(), t.trial), (73, 1_830_211_200, false));
         let mut socket = TEAMS;
         socket[2].1 = "/run/molt-bridge/teams.sock";
         assert!(matches!(with_teams(&socket).expect("socket").teams.expect("teams").listen, Listen::Unix(_)));

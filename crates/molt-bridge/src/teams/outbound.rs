@@ -140,7 +140,7 @@ impl flow::Connector for Connector {
 
     async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got {
         if stopped() { return Got::NotNow { wait: 0 }; }
-        self.api.download(reference, max).await
+        super::files::download(&self.api, reference, max, stopped).await
     }
 
     fn no_files(&self) -> Option<&'static str> { Some(NO_FILES) }
@@ -162,6 +162,10 @@ impl flow::Connector for Connector {
             Posted::Reply(reply) => self.judge(&reply),
             Posted::Lost => Sent::Uncertain { reason: UNSURE },
             Posted::Stopped => Sent::NotSent { wait: 0 },
+            Posted::Not(Fault::Certificate) => {
+                self.note("Microsoft login failed - check the certificate and renew with new-token", true);
+                not_sent(None)
+            }
             Posted::Not(Fault::Secret) => {
                 self.note(SECRET, true);
                 not_sent(None)

@@ -1,12 +1,12 @@
-//! The bridge's own calls to Microsoft, with a token it fetches for its secret.
+//! The bridge's own calls to Microsoft, with a token it fetches for its certificate or secret.
 
 use std::fmt::Write;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{service, Own};
+use super::{service, Certificate, Own};
 use crate::bridge::Place;
 use crate::json::object_bytes;
 use crate::net::{Client, Limits, Outcome, Reply, Request};
@@ -22,6 +22,7 @@ const SPARE: Duration = Duration::from_secs(300);
 pub enum Fault {
     /// Microsoft does not take the secret: the operator's to put right.
     Secret,
+    Certificate,
     /// A status that is not a success, and how long to wait if it said.
     Status(u16, Option<Duration>),
     /// No whole answer.
@@ -31,6 +32,7 @@ pub enum Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Fault::Certificate => f.write_str("certificate refused or unavailable"),
             Fault::Secret => f.write_str("client secret refused"),
             Fault::Status(status, _) => write!(f, "HTTP {status}"),
             Fault::Net => f.write_str("no answer"),
@@ -57,32 +59,47 @@ struct Granted {
     expires_in: u64,
 }
 
+pub(crate) enum Credential {
+    Secret(Private),
+    Certificate(Certificate),
+}
+
 pub struct Api {
     own: Own,
     login: Client,
-    service: Client,
-    secret: Mutex<Private>,
+    pub(super) service: Client,
+    credential: Mutex<Arc<Credential>>,
     held: Mutex<Option<(Private, Instant)>>,
 }
 
 impl Api {
     /// `login` and `service` lead to Microsoft's two hosts.
     pub fn new(own: Own, secret: Private, login: Client, service: Client) -> Api {
-        Api { own, login, service, secret: Mutex::new(secret), held: Mutex::default() }
+        Self::with_credential(own, Credential::Secret(secret), login, service)
     }
 
-    pub(super) async fn download(&self, url: &str, max: u64) -> crate::flow::bridge::Got {
-        super::files::download(&self.service, url, max).await
+    pub(crate) fn with_credential(own: Own, credential: Credential, login: Client, service: Client) -> Api {
+        Api { own, login, service, credential: Mutex::new(Arc::new(credential)), held: Mutex::default() }
     }
 
-    /// Whether Microsoft gives a token for the secret.
+    fn credential(&self) -> Arc<Credential> {
+        self.credential.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn certificate_end(&self) -> Option<i64> {
+        match &*self.credential() {
+            Credential::Certificate(c) => Some(c.ends),
+            Credential::Secret(_) => None,
+        }
+    }
+
     pub async fn check(&self) -> Result<(), Fault> {
         self.token().await.map(|_| ())
     }
 
     pub fn renew_secret(&self, secret: Private) {
-        let mut now = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
-        *now = secret;
+        let mut now = self.credential.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = Arc::new(Credential::Secret(secret));
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -103,18 +120,41 @@ impl Api {
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some((token, _)) = held.filter(|(_, until)| *until > Instant::now()) { return Some(Ok(token)); }
         let asked = Instant::now();
-        let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let form = format!("grant_type=client_credentials&client_id={}&client_secret={}&scope=https%3A%2F%2Fapi.botframework.com%2F.default",
-            self.own.app, escaped(secret.expose()));
-        let path = format!("/{}/oauth2/v2.0/token", self.own.tenant);
-        let answer = self.login.exchange(&Request::post_as(path, "application/x-www-form-urlencoded", form.into_bytes()), LIMITS).await;
-        let now = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
-        if *now != secret { return None; }
-        Some(granted(answer).map(|g| {
+        let credential = self.credential();
+        let answer = self.grant(&credential, "api.botframework.com", LIMITS).await;
+        let now = self.credential.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Arc::ptr_eq(&now, &credential) { return None; }
+        Some(answer.map(|g| {
             let until = asked + Duration::from_secs(g.expires_in.min(86_400)).saturating_sub(SPARE);
             *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some((g.access_token.clone(), until));
             g.access_token
         }))
+    }
+
+    /// Never read or fill the chat cache for a file.
+    pub(super) async fn file_token(&self, host: &str) -> Result<Private, Fault> {
+        let credential = self.credential();
+        if !matches!(&*credential, Credential::Certificate(_)) { return Err(Fault::Certificate); }
+        // One call under way must finish within the service's stop window.
+        let limits = Limits { total: POST.total, ..LIMITS };
+        Ok(self.grant(&credential, host, limits).await?.access_token)
+    }
+
+    async fn grant(&self, credential: &Credential, host: &str, limits: Limits) -> Result<Granted, Fault> {
+        let path = format!("/{}/oauth2/v2.0/token", self.own.tenant);
+        let auth = match credential {
+            Credential::Secret(secret) => format!("client_secret={}", escaped(secret.expose())),
+            Credential::Certificate(c) => {
+                let jwt = c.assertion(&self.own.app, &path).ok_or(Fault::Certificate)?;
+                format!("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_assertion={jwt}")
+            }
+        };
+        let form = format!("grant_type=client_credentials&client_id={}&{auth}&scope=https%3A%2F%2F{host}%2F.default", self.own.app);
+        let request = Request::post_as(path, "application/x-www-form-urlencoded", form.into_bytes());
+        match granted(self.login.exchange(&request, limits).await) {
+            Err(Fault::Secret) if matches!(credential, Credential::Certificate(_)) => Err(Fault::Certificate),
+            result => result,
+        }
     }
 
     /// Who is in a chat, as Microsoft writes it. Asked once more with a new token if this one is not taken.
