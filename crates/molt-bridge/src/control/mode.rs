@@ -427,7 +427,7 @@ impl<M: Runs> Machine<M> {
 
     async fn new_token(&self, token: Private) -> Done<Value> {
         M::check_credential(&self.config, &self.store.bridge()?.row.account, &token).await?;
-        self.store.renew_credential(&token)?;
+        self.store.renew_credential(&super::teams::for_store(&self.config, &token))?;
         self.messenger.set_credential(token)?;
         log::info("token_renewed").write();
         Ok(json!({"ok": true, "done": renewed(&self.store.bridge()?.row.provider)}))
@@ -448,6 +448,7 @@ impl<M: Runs> Machine<M> {
         let halted = self.halted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let reading = self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let seen = self.store.seen(now());
+        let certificate_end = self.messenger.certificate_end();
         let left = |until: u64| until.saturating_sub(now());
         Ok(json!({
             "mode": "bridge",
@@ -460,7 +461,7 @@ impl<M: Runs> Machine<M> {
             (if b.row.provider == "teams" { "microsoft" } else { "telegram" }):
                 reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
             "trial": match b.row.provider.as_str() {
-                "teams" => Some(super::teams::trial(self.messenger.certificate_end())),
+                "teams" => Some(super::teams::trial(&self.config, certificate_end)),
                 "email" => Some(super::email::UNTRIED.to_owned()),
                 _ => None,
             },
@@ -489,7 +490,7 @@ impl<M: Runs> Machine<M> {
             "conflicts": due.conflicts,
             "storage": self.storage(),
             "files": match b.row.provider.as_str() {
-                "teams" => super::show::teams_files(&self.config, self.store.files_max()),
+                "teams" => super::show::teams_files(&self.config, self.store.files_max(), certificate_end.is_some()),
                 _ if b.whole() => super::show::files_together(),
                 _ => super::show::files(self.store.files_max()),
             },
@@ -573,7 +574,7 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
                     "teams" => super::teams::credential_checked(config, &b.row.account, token).await?,
                     _ => token_checked(config, &b.row.account, token).await?,
                 }
-                store.renew_credential(token)?;
+                store.renew_credential(&super::teams::for_store(config, token))?;
                 let done = if b.row.provider == "teams" && super::teams::section(config)?.secret_ends.is_none() {
                     "Certificate checked and stored."
                 } else {
@@ -702,7 +703,8 @@ pub(super) fn setup(
     })??;
     let claim = marker.lock()?;
     Marker::new(&config.marker_file)?.check_unclaimed(Some(&store))?;
-    store.found_bridge(&bots.0, bots.1, crate::store::mode::Access { key, credential: token })?;
+    let credential = super::teams::for_store(config, &token).into_owned();
+    store.found_bridge(&bots.0, bots.1, crate::store::mode::Access { key, credential })?;
     marker.start(&store)?;
     drop(claim);
     let next = email.map(|e| format!("\n{}", super::email::next(e))).unwrap_or_default();

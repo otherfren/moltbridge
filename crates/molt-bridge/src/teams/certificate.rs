@@ -11,7 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::store::{hex, unix_now, Private};
+use crate::store::{hex, unix_now};
 
 pub(crate) struct Certificate {
     key: EncodingKey,
@@ -49,10 +49,10 @@ fn fields(bytes: &[u8]) -> der::Result<(i64, i64, &[u8])> {
 }
 
 impl Certificate {
-    pub fn read(stored: &Private) -> Result<Self, &'static str> {
+    pub fn read(stored: &str) -> Result<Self, &'static str> {
         const CERT: &str = "Use an X.509 certificate in PEM with an RSA key of at least 2048 bits.";
         const KEY: &str = "Use an unencrypted RSA private key in PEM (PKCS#8 or PKCS#1).";
-        let (cert, key) = stored.expose().split_once('\0').ok_or("Set the certificate with new-token first.")?;
+        let (cert, key) = stored.split_once('\0').ok_or("Set the certificate with new-token first.")?;
         let der = CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|_| CERT)?;
         let (starts, ends, spki) = fields(&der).map_err(|_| CERT)?;
         let public = rsa::PublicKey::from_public_key_der(spki).map_err(|_| CERT)?;

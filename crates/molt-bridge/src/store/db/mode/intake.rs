@@ -314,7 +314,9 @@ impl Store {
 /// The event as it goes when its file does not: the word for the kind beside its text.
 fn without_file(tx: &Tx, id: &str, kind: &str, why: Option<&str>) -> Result<Event> {
     let mut e: Event = tx.get(Table::Events, id.as_bytes())?.ok_or(Error::Inconsistent)?;
-    (e.omitted, e.omitted_why) = (Some(kind.into()), why.map(Into::into));
+    // FileMissing retries the upload. A different attachment is still missing after it succeeds.
+    if why.is_some() || e.omitted.is_none() { e.omitted = Some(kind.into()); }
+    e.omitted_why = why.map(Into::into);
     e.files.clear();
     tx.put(Table::Events, id.as_bytes(), &e)?;
     Ok(e)

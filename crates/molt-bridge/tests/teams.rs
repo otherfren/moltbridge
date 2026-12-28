@@ -388,48 +388,18 @@ async fn teams_file_permission_is_explicit_and_only_for_a_trial() {
     assert!(!b.path("other.zip").exists());
 }
 
-struct AppKey(rsa::PrivateKey, Vec<u8>);
-
-impl rcgen::PublicKeyData for AppKey {
-    fn der_bytes(&self) -> &[u8] { &self.1 }
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm { &rcgen::PKCS_RSA_SHA256 }
-}
-
-impl rcgen::SigningKey for AppKey {
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        use rsa::sha2::{Digest, Sha256};
-        Ok(self.0.sign(rsa::Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(msg)).expect("sign certificate"))
-    }
-}
-
-fn pem(label: &str, bytes: &[u8]) -> String {
-    let mut body = String::new();
-    email_encoding::body::base64::encode(bytes, &mut body).expect("base64");
-    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----")
-}
+#[path = "teams/certificate.rs"]
+mod certificate;
 
 const CERT: &[&str] = &["setup", "--bridge", "--api-key-file", "apikey", "--certificate-file", "cert", "--private-key-file", "key"];
 
 impl Bench {
     fn certificate(&self, year: i32) {
-        use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
-        use rsa::Generate;
-        use rsa::pkcs8::EncodePrivateKey;
-        use sha2::{Digest, Sha256};
-        let config = fs::read_to_string(self.path("config.toml")).expect("config");
-        self.write("config.toml", &config.replace("secret_ends = \"2999-12-31\"", "certificate = true"));
-        let private = rsa::PrivateKey::try_generate().expect("app key");
-        let der = private.to_public_key().to_pkcs1_der().expect("public");
-        let key = AppKey(private, der.as_bytes().to_vec());
-        let mut p = rcgen::CertificateParams::default();
-        p.serial_number = Some(5u64.into());
-        p.not_before = rcgen::date_time_ymd(2019, 1, 1);
-        p.not_after = rcgen::date_time_ymd(year, 2, 3);
-        let cert = p.self_signed(&key).expect("certificate");
-        self.write("cert", &pem("CERTIFICATE", cert.der()));
-        self.write("key", &pem("PRIVATE KEY", key.0.to_pkcs8_der().expect("pkcs8").as_bytes()));
-        self.write("pkcs1", &pem("RSA PRIVATE KEY", key.0.to_pkcs1_der().expect("pkcs1").as_bytes()));
-        self.microsoft.state().certificate = Some((key.1, ms::base64url(&Sha256::digest(cert.der()))));
+        certificate::select(&self.path("config.toml"));
+        let (cert, key, pkcs1) = certificate::register(&self.microsoft, year);
+        self.write("cert", &cert);
+        self.write("key", &key);
+        self.write("pkcs1", &pkcs1);
     }
 }
 
@@ -447,7 +417,7 @@ async fn teams_certificate_checks_the_pair_and_dates_before_login() {
     b.certificate(2049);
     fs::set_permissions(b.path("key"), fs::Permissions::from_mode(0o644)).expect("public");
     b.bad(CERT, "private key").await;
-    b.write("key", &pem("RSA PRIVATE KEY", ms::pairs()[0].private.as_bytes()));
+    b.write("key", &certificate::pem("RSA PRIVATE KEY", ms::pairs()[0].private.as_bytes()));
     b.bad(CERT, "match").await;
     b.write("cert", "not a certificate");
     b.bad(CERT, "certificate").await;
@@ -520,7 +490,88 @@ async fn teams_certificate_expiry_is_local_and_never_uses_a_secret_on_misconfigu
     let offline = b.good(&["doctor", "--offline"]).await;
     assert!(offline.contains("certificate") && offline.contains("2051-02-03 00:00:00 UTC"), "{offline}");
     b.write("config.toml", &original);
-    assert!(b.checks().await.iter().any(|(n, r, _)| n == "microsoft" && r == "failed"));
-    b.bad(&["run"], "certificate").await;
     assert_eq!(b.microsoft.count("POST"), calls);
+    b.interrupted("certificate", "secret").await;
+    assert_eq!(b.microsoft.state().assertions.len(), 2);
+    b.microsoft.state().certificate = None;
+    b.good(&["new-token", "--token-file", "secret"]).await;
+    assert!(b.checks().await.iter().any(|(n, r, _)| n == "secret" && r == "ok"));
+}
+
+impl Bench {
+    fn store(&self) -> Store {
+        Store::open(&self.path("data"), &self.path("keys/store.key")).expect("open")
+    }
+
+    async fn interrupted(&self, active: &str, requested: &str) {
+        let warning = format!("using stored {active}, config selects {requested}");
+        let checks = self.checks().await;
+        assert!(checks.iter().any(|(n, r, d)| n == "microsoft" && r == "ok" && d.contains(active)), "{checks:?}");
+        assert!(checks.iter().any(|(n, r, d)| n == active && r == "failed" && d.contains(&warning) && d.contains("new-token")));
+        let offline = self.call(&["doctor", "--offline"]).await;
+        assert!(!offline.status.success());
+        let _running = self.start();
+        self.until("start after interrupted switch", async |b| b.call(&["status"]).await.status.success()).await;
+        let status = self.good(&["status"]).await;
+        for text in [&String::from_utf8(offline.stdout).expect("doctor"), &status] {
+            assert_eq!(text.lines().filter(|l| l.contains(&warning) && l.contains("new-token")).count(), 1, "{text}");
+        }
+        assert_eq!(status.contains("tempauth only"), active == "secret", "{status}");
+        assert_eq!(status.contains("2051-02-03"), active == "certificate", "{status}");
+    }
+}
+
+#[tokio::test]
+async fn teams_secret_keeps_working_until_the_certificate_is_stored() {
+    let b = Bench::new().await;
+    b.set_up().await;
+    certificate::select(&b.path("config.toml"));
+    b.interrupted("secret", "certificate").await;
+    b.certificate(2051);
+    b.good(&["new-token", "--certificate-file", "cert", "--private-key-file", "key"]).await;
+    assert!(b.checks().await.iter().any(|(n, r, _)| n == "certificate" && r == "ok"));
+}
+
+#[tokio::test]
+async fn teams_old_untagged_secret_still_works_during_a_switch() {
+    let b = Bench::new().await;
+    b.set_up().await;
+    b.store().renew_credential(&Private::new(SECRET)).expect("old secret");
+    certificate::select(&b.path("config.toml"));
+    b.interrupted("secret", "certificate").await;
+}
+
+#[tokio::test]
+async fn teams_expired_certificate_allows_known_customers_after_restart() {
+    let b = Bench::new().await;
+    b.set_up().await;
+    b.microsoft.members(&[(200, ms::colleague(1))]);
+    let running = b.start();
+    b.until("the code", async |b| b.calls(ms::activity(1, 1, json!({"text": code()})), &ms::token()).await == Some(200)).await;
+    b.until("the redemption", async |b| !b.dao.pending(BOT).is_empty()).await;
+    b.dao.pending(BOT).iter().for_each(|op| b.dao.admit(BOT, op));
+    b.dao.advance(700);
+    let id = molt_bridge::bridge::customer_id(BOT, &molt_bridge::bridge::context_id(
+        &[3; 32], "teams", &format!("{TENANT}/{APP}"), &format!("{TENANT}/{}", ms::person(1)),
+    ));
+    let message = |n| ms::activity(1, n, json!({"text": "Still here?"}));
+    assert_eq!(b.calls(message(1_600_000_000_002), &ms::token()).await, Some(200));
+    b.until("first message", async |b| b.dao.heard(&id) == 1).await;
+    drop(running);
+
+    b.certificate(2020);
+    let calls = b.microsoft.count("POST");
+    b.bad(&["new-token", "--certificate-file", "cert", "--private-key-file", "key"], "expired").await;
+    // The pair in an earlier store has since expired.
+    let cert = fs::read_to_string(b.path("cert")).expect("certificate");
+    let key = fs::read_to_string(b.path("key")).expect("key");
+    b.store().renew_credential(&Private::new(format!("{cert}\0{key}"))).expect("old pair");
+    let _running = b.start();
+    b.until("known customer", async |b| b.calls(message(1_600_000_000_003), &ms::token()).await == Some(200)).await;
+    b.until("received after expiry", async |b| b.dao.heard(&id) == 2).await;
+    let checks = b.checks().await;
+    assert!(checks.iter().any(|(n, r, d)| n == "certificate" && r == "failed" && d.contains("ended on 2020-02-03") && d.contains("new-token")));
+    assert_eq!(b.microsoft.count("POST"), calls);
+    let status = b.good(&["status"]).await;
+    assert!(status.lines().any(|l| l.contains("certificate ended 2020-02-03") && l.contains("new-token")), "{status}");
 }

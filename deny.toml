@@ -9,7 +9,7 @@ unsound = "all"
 yanked = "deny"
 unused-ignored-advisory = "deny"
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 verifies TLS signatures only. Teams assertions and token checks use rsa 0.10, which has the fix" },
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 verifies TLS signatures only. For PS256 jsonwebtoken 12.0.0 calls rsa 0.10.0 pss::SigningKey::sign with getrandom enabled. It passes SysRng to sign_digest with blinding enabled." },
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5: ECDSA verification has public values only; the one secret is a P-256 key exchange (Microsoft's hosts, some mail servers), whose key is made for one handshake, so a timing leak cannot be measured twice. Tests sign with a throwaway key" },
   { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 backend needs nightly, rust-toolchain.toml pins stable" },
   { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102: algorithm ids only; certificates are verified by 0.103, and no CRL is used" },

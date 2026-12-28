@@ -71,9 +71,9 @@ fn incoming(from: Option<u64>) -> String {
     }
 }
 
-pub(super) fn teams_files(config: &super::config::Config, from: Option<u64>) -> String {
+pub(super) fn teams_files(config: &super::config::Config, from: Option<u64>, certificate: bool) -> String {
     if config.tor.is_some() { return "no downloads over Tor, text replies".into(); }
-    let method = if config.teams.as_ref().is_some_and(|t| t.secret_ends.is_none()) {
+    let method = if certificate {
         "certificate"
     } else {
         "tempauth only - certificate missing"

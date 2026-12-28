@@ -12,6 +12,9 @@ use super::lab::{until, Lab};
 use super::members::words;
 use super::wire::{http, Call};
 
+#[path = "../teams/certificate.rs"]
+mod certificate;
+
 pub struct Teams {
     lab: Lab,
     microsoft: Microsoft,
@@ -151,12 +154,21 @@ impl Teams {
         self.lab.done(&ada, &r).await;
         assert_eq!(self.posted(), [("a%3A1".to_owned(), "You may.".to_owned())]);
         assert_eq!(self.customers().await.expect("customers").len(), 2, "nobody else came in");
-        self.end().await;
+        self.end("never tried with Microsoft").await;
     }
 
     pub async fn live(mut self) {
         let start = Instant::now();
         let at = |what: &str| eprintln!("[{:>5} s] {what}", start.elapsed().as_secs());
+
+        at("switch to the registered certificate");
+        self.bridge.stop().await;
+        certificate::select(&self.bridge.path("config.toml"));
+        let (cert, key, _) = certificate::register(&self.microsoft, 2051);
+        self.microsoft.state().file_host = Some("example-my.sharepoint.com".into());
+        self.hidden.extend(["PRIVATE KEY", "client_assertion", "for-file"].map(str::to_owned));
+        self.bridge.say_secret(&["new-token"], &[("--certificate-file", &cert), ("--private-key-file", &key)]).await;
+        self.bridge.start().await;
 
         at("a colleague");
         let code = self.invitation().await;
@@ -176,9 +188,12 @@ impl Teams {
         at("question and voted answer");
         let question = "Where is my turquoise parcel?";
         self.hidden.extend([question, "ochre-marker", "sharepoint.com", "parcel.txt"].map(str::to_owned));
-        self.call(1, json!({"text": question, "attachments": [ms::document(ms::DOWNLOAD)]})).await;
+        let mut document = ms::document(ms::DOWNLOAD);
+        document["content"]["tenantId"] = json!(TENANT);
+        self.call(1, json!({"text": question, "attachments": [document]})).await;
         let e = self.lab.asks(&ada, question).await;
         assert!(e.to_string().contains("parcel.txt") && !e.to_string().contains("ochre-marker"));
+        assert_eq!(self.microsoft.count("GET /file/200?tempauth=ochre-marker Bearer for-file"), 1);
         let dest = self.bridge.path("came.txt");
         let digest = format!("{:x}", Sha256::digest(ms::FILE));
         let from = json!({"store": "bots", "id": e["event"], "sha256": digest, "dest": dest.display().to_string()});
@@ -265,12 +280,12 @@ impl Teams {
         assert!(c["events"].as_array().into_iter().flatten().all(|e| !words(e).is_some_and(|w| w.ends_with("of a blocked one."))), "{c}");
 
         at("the end");
-        self.end().await;
+        self.end("never tried with Microsoft - certificate ends 2051-02-03 00:00:00 UTC").await;
     }
 
-    async fn end(mut self) {
+    async fn end(mut self, trial: &str) {
         let s = self.bridge.status().await;
-        assert_eq!((&s["provider"], &s["trial"]), (&json!("teams"), &json!("never tried with Microsoft")), "{s}");
+        assert_eq!((&s["provider"], &s["trial"]), (&json!("teams"), &json!(trial)), "{s}");
         let public = self.bridge.public();
         for word in &self.hidden {
             assert!(!public.contains(word.as_str()), "a log or `status` shows {} bytes it must not", word.len());

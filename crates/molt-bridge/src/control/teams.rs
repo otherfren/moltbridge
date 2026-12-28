@@ -98,23 +98,70 @@ pub(super) fn section(config: &Config) -> Done<&Teams> {
     Ok(t)
 }
 
-fn api(config: &Config, t: &Teams, stored: &Private, checking: bool) -> Done<Api> {
+// Keep the method inside the same sealed value. The command socket still carries plain secrets.
+pub(super) fn for_store<'a>(config: &Config, value: &'a Private) -> std::borrow::Cow<'a, Private> {
+    use std::borrow::Cow;
+    let Some(t) = &config.teams else { return Cow::Borrowed(value); };
+    let kind = if t.secret_ends.is_some() { "secret" } else { "certificate" };
+    Cow::Owned(Private::new(format!("{kind}\0{}", value.expose())))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Login<'a> {
+    Secret(&'a str),
+    Certificate(&'a str),
+}
+
+impl<'a> Login<'a> {
+    pub fn stored(value: &'a Private) -> Self {
+        let raw = value.expose();
+        match raw.split_once('\0') {
+            None => Self::Secret(raw),
+            Some(("secret", secret)) if !secret.contains('\0') => Self::Secret(secret),
+            Some(("certificate", pair)) => Self::Certificate(pair),
+            // Earlier certificates were two PEM blocks separated by NUL.
+            Some(_) => Self::Certificate(raw),
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Secret(_) => "secret",
+            Self::Certificate(_) => "certificate",
+        }
+    }
+
+    pub fn certificate(self) -> bool { matches!(self, Self::Certificate(_)) }
+}
+
+fn api(config: &Config, t: &Teams, login: Login<'_>, checking: bool) -> Done<Api> {
     let client = |host| config.microsoft_client(t, host).map_err(Fail::operator);
-    let credential = if t.secret_ends.is_none() {
-        let cert = Certificate::read(stored).map_err(Fail::operator)?;
-        if checking { cert.valid(store::unix_now()).map_err(Fail::operator)?; }
-        Credential::Certificate(cert)
-    } else {
-        if stored.expose().contains('\0') { return Err(Fail::operator("Use certificate = true instead of secret_ends.")); }
-        Credential::Secret(stored.clone())
+    let credential = match login {
+        Login::Certificate(pair) => {
+            let cert = Certificate::read(pair).map_err(Fail::operator)?;
+            // An expired credential must not stop messages from known customers.
+            if checking { cert.valid(store::unix_now()).map_err(Fail::operator)?; }
+            Credential::Certificate(cert)
+        }
+        Login::Secret(secret) => Credential::Secret(Private::new(secret)),
     };
     Ok(Api::with_credential(t.own.clone(), credential, client(teams::LOGIN_AT)?, client(teams::SERVICE_AT)?))
 }
 
-pub(super) async fn credential_checked(config: &Config, account: &str, stored: &Private) -> Done<()> {
+pub(super) async fn credential_checked(config: &Config, account: &str, new: &Private) -> Done<()> {
+    let login = if section(config)?.secret_ends.is_none() {
+        Login::Certificate(new.expose())
+    } else {
+        if new.expose().contains('\0') { return Err(Fail::operator("Give a client secret without NUL.")); }
+        Login::Secret(new.expose())
+    };
+    check(config, account, login).await
+}
+
+async fn check(config: &Config, account: &str, login: Login<'_>) -> Done<()> {
     let t = section(config)?;
     if t.own.account() != account { return Err(Fail::operator("The config names another bot.")); }
-    api(config, t, stored, true)?.check().await.map_err(|fault| match fault {
+    api(config, t, login, true)?.check().await.map_err(|fault| match fault {
         teams::Fault::Secret => Fail::operator(REFUSED),
         teams::Fault::Certificate => Fail::operator("Microsoft login failed - check the certificate and registration."),
         fault => Fail::new(format!("Microsoft: {fault}")),
@@ -125,7 +172,7 @@ impl Bot {
     /// Takes the address at once, so that one in use ends the start.
     pub async fn new(config: &Config, store: Arc<Store>) -> Done<Bot> {
         let t = section(config)?;
-        let api = Arc::new(api(config, t, &store.bridge_access()?.credential, false)?);
+        let api = Arc::new(api(config, t, Login::stored(&store.bridge_access()?.credential), false)?);
         let door = match &t.listen {
             Listen::Tcp(at) => {
                 let failed = |e| Fail::io(format!("teams.listen {at}"), e);
@@ -217,9 +264,9 @@ impl Runs for Bot {
 }
 
 /// What the three hosts say to this machine and its credential.
-pub(super) async fn hosts(config: &Config, account: &str, secret: &Private) -> Done<()> {
+pub(super) async fn hosts(config: &Config, account: &str, login: Login<'_>) -> Done<()> {
     let t = section(config)?;
-    credential_checked(config, account, secret).await?;
+    check(config, account, login).await?;
     for (host, path) in [(teams::KEYS_AT, teams::KEYS_PATH), (teams::SERVICE_AT, "/")] {
         let limits = Limits { connect: Duration::from_secs(20), total: Duration::from_secs(60), reply: 4 << 20 };
         let client = config.microsoft_client(t, host).map_err(Fail::operator)?;
@@ -237,20 +284,48 @@ fn expiry(seconds: i64) -> String {
     format!("{} {:02}:{:02}:{:02} UTC", t.date(), t.hour(), t.minute(), t.second())
 }
 
-pub(super) fn trial(ends: Option<i64>) -> String {
-    match ends {
-        Some(at) => format!("{UNTRIED} - certificate {} {}", if at <= store::unix_now() { "ended" } else { "ends" }, expiry(at)),
-        None => UNTRIED.into(),
+const STORED_SECRET: &str = "using stored secret, config selects certificate - run new-token or restore the config";
+
+fn mismatch(t: &Teams, certificate: bool) -> Option<&'static str> {
+    match (certificate, t.secret_ends.is_none()) {
+        (true, false) => Some("using stored certificate, config selects secret - run new-token or restore the config"),
+        (false, true) => Some(STORED_SECRET),
+        _ => None,
     }
 }
 
-pub(super) fn end(t: &Teams, stored: &Private, now: i64) -> Done<String> {
-    let (ends_at, ends) = if let Some(day) = t.secret_ends {
-        (day.unix_timestamp(), day.date().to_string())
-    } else {
-        let c = Certificate::read(stored).map_err(Fail::operator)?;
-        (c.ends, expiry(c.ends))
+pub(super) fn trial(config: &Config, ends: Option<i64>) -> String {
+    let mut line = UNTRIED.to_owned();
+    let expired = ends.is_some_and(|at| at <= store::unix_now());
+    if let Some(at) = ends {
+        let word = if expired { "ended" } else { "ends" };
+        line.push_str(&format!(" - certificate {word} {}", expiry(at)));
+    }
+    if let Some(warning) = config.teams.as_ref().and_then(|t| mismatch(t, ends.is_some())) {
+        line.push_str(&format!(" - {warning}"));
+    } else if expired {
+        line.push_str(" - renew with new-token");
+    }
+    line
+}
+
+pub(super) fn end(t: &Teams, login: Login<'_>, now: i64) -> Done<String> {
+    let (ends_at, ends) = match login {
+        Login::Secret(_) => {
+            let Some(day) = t.secret_ends else {
+                return Err(Fail::operator(STORED_SECRET));
+            };
+            (day.unix_timestamp(), day.date().to_string())
+        }
+        Login::Certificate(pair) => {
+            let c = Certificate::read(pair).map_err(Fail::operator)?;
+            (c.ends, expiry(c.ends))
+        }
     };
+    if let Some(warning) = mismatch(t, login.certificate()) {
+        let word = if ends_at <= now { "ended" } else { "ends" };
+        return Err(Fail::operator(format!("{word} on {ends} - {warning}")));
+    }
     let act = "make a new one, then new-token";
     match ends_at - now {
         ..=0 => Err(Fail::operator(format!("ended on {ends} - {act}"))),

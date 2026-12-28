@@ -555,3 +555,22 @@ async fn teams_foreign_file_tenant_is_refused_even_with_tempauth() {
     assert_eq!(d.dao.told(&d.ada), vec![(Some("See this.".into()), Some("document: refused".into()), 0); 2]);
     assert!(d.microsoft.state().seen.is_empty());
 }
+
+#[tokio::test]
+async fn teams_file_missing_keeps_the_other_attachment_across_restart() {
+    let mut d = Desk::new().await;
+    d.receive(2, json!([ms::document(ms::DOWNLOAD), {"contentType": "image/png"}]));
+    d.rounds(&d.connector(), 1, 3600).await;
+    assert_eq!(d.microsoft.count("GET /file/"), 1);
+    // The DAO has discarded the upload before the event arrives.
+    d.rounds(&d.connector(), 1, 60).await;
+    assert!(d.dao.told(&d.ada).is_empty());
+    drop(d.store.take());
+    d.store = Some(Arc::new(Store::open(&d.tmp.path().join("data"), &d.tmp.path().join("bridge.key")).expect("reopen")));
+    d.store().check_records().expect("waiting");
+    d.rounds(&d.connector(), 4, 60).await;
+    assert_eq!(d.microsoft.count("GET /file/"), 2);
+    assert_eq!(d.dao.files_of(&d.ada), [("parcel.txt".into(), ms::FILE.to_vec())]);
+    assert_eq!(d.dao.told(&d.ada), [(Some("See this.".into()), Some("photo".into()), 1)]);
+    d.store().check_records().expect("delivered");
+}

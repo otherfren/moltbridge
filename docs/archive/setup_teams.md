@@ -109,7 +109,7 @@ The bridge can restart without them.
 | `public address` | Called from outside, the bridge answers and the proxy passes nothing else. Needs the bridge running |
 | `guests` | Always `skipped`. Check the app's audience in step 6 |
 
-### Switch to a certificate or renew it
+### Switch methods or renew a certificate
 
 Register the new certificate first. Stop the bridge and set `certificate = true` in place of `secret_ends` if
 switching from a secret. The stop keeps the key out of the command socket. Messages can be lost during the stop.
@@ -121,8 +121,15 @@ sudo systemctl start molt-bridge
 sudo -u molt-bridge molt-bridge doctor
 ```
 
+To switch back, stop the bridge, replace `certificate = true` with `secret_ends` and the actual last day,
+then run `new-token` without the PEM options. Enter the secret at the prompt. Restart and run `doctor`.
 After a successful check, remove the old credential in Entra and secure or remove the input files.
-If the check before storage fails, the old credential remains. Restore its config before restarting.
+
+The bridge saves the method and credential together. If a switch is interrupted, restart with the stored
+credential. `status` and `doctor` show which method is active and which the config requests. Stop the bridge
+and finish with `new-token` or restore the previous config, then restart. Check with `doctor`.
+
+Older versions cannot read the new method tags. Keep a matching backup before upgrading.
 Never open a certificate store or its backup with a secret-only version and an old config.
 That version could send the stored key as a client secret.
 
@@ -180,6 +187,7 @@ send the file again in a new message. The bridge sends no automatic answer.
 |---|---|
 | `refused  calls: token 12, tenant 0, guest 1` | Calls since the start that were not taken. `token`: not from Microsoft, so anybody on the internet, and `doctor` too. `tenant`: another organization or a group. `guest`: a guest sent a good code, which stays good, or a message named a chat that is not the customer's own |
 | `microsoft  failing for ... - no key list, so no message is taken` | Microsoft's list of keys cannot be fetched. The bridge tries again |
+| `trial  ... certificate ended ...` | Renew as in step 5. Even after restart, messages from known customers still come in. The bridge cannot request new tokens until renewal. Both `setup` and `new-token` refuse expired certificates |
 | `sending  failing for ... - Microsoft login failed` | Check the certificate registration, expiry and clock. Renew as in step 5 |
 | `sending  failing for ... - Microsoft refused the client secret - ...` | It ran out or was deleted. Make a new one, then `new-token`. Messages from known customers still come in |
 | `sending  failing for ... - Microsoft refused the bot's token` | Look at the bot in the Developer Portal. The bridge tries again every 15 minutes |

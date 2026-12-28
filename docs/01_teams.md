@@ -337,6 +337,12 @@ refuses such parts with `files not supported` as in [step F1](archive/07_files.m
 Rotate a certificate with the bridge stopped so an older running version cannot take the key for a secret.
 Access tokens stay in memory and come from one fixed host for the home tenant.
 
+**Recovery.** The method and credential share one sealed write. Existing untagged secrets and earlier PEM
+pairs remain readable. The config selects the next credential. The stored method controls login and files.
+`doctor` and `status` give the mismatch and remedy in one line. An expired certificate still allows known
+chats to write after restart. The bridge refuses it on import and never issues an assertion with it.
+If the DAO asks for a file again, the word for any other attachment survives a successful retry.
+
 **For the privacy document.** Microsoft and the company's Teams administrators can read and export all messages, both ways,
 and keep them by the company's rules; the bridge can delete none of the customer's. The proxy's operator could read them and
 the download addresses too. A direct download shows SharePoint the bridge's IP address. With Tor set there is no
@@ -369,9 +375,9 @@ is not shown yet.
 
 A fake Microsoft (feature `testing`) serves the token endpoint, key list with its own RSA key, member details, connector
 calls and file downloads. It verifies the client assertion with the registered public key and checks the
-thumbprint, tenant endpoint, claims, unique id, scope and separate file bearer. The following recorded run
-predates certificate login. On 28 December 2026 the Teams test with real local nodes and simulated Microsoft passed in
-11 min 42 s. A member saved the attachment by its digest and the test compared the bytes.
+thumbprint, tenant endpoint, claims, unique id, scope and separate file bearer. On 28 December 2026 the Teams
+test with real local nodes and simulated Microsoft passed in 11 min 42 s with a secret and 11 min 23 s
+after switching to a certificate. A member saved the attachment by its digest and the test compared the bytes.
 
 - **Forged calls**, each seen red with its check taken out: no token; `alg` none; HS256 with the public key; foreign key; unknown
   key ids (one fetch); wrong issuer, audience, time; key not endorsed; other `serviceUrl`, host `smba.trafficmanager.net.evil`;
@@ -414,6 +420,9 @@ predates certificate login. On 28 December 2026 the Teams test with real local n
    the bridge uses the tokenizer under it alone.
 
 ### T0b: the run sheet
+
+Before `trial` goes: a second, independent security reading of the download address and of where tokens go
+(`teams/files.rs`, `net/dial.rs`, `teams/api.rs`). The review of T6 and T6a left it out.
 
 An ordinary build, `trial = true`, after [the guide](archive/setup_teams.md). `doctor` first: only `guests` may be skipped.
 
