@@ -11,6 +11,7 @@ use crate::store::Private;
 
 pub(super) const UNTRIED: &str = "never tried with a real mail server";
 pub(super) const NEW_KEY: &str = "make a new one: pgp request";
+pub(super) const OTHER_ADDRESS: &str = "The DAO voted another address for this bot than email.address.";
 /// For `status` and `doctor`.
 pub(super) const ONE_WAY: &str = "send only - nobody reads answers or failure reports here";
 

@@ -202,6 +202,11 @@ async fn the_signing_key_is_asked_for_taken_and_published() {
     assert!(b.good(&["pgp", "accept", "ended.pub"]).await.contains("Nothing is sent from now on."));
     b.bad(&["pgp", "accept", "now.pub"], 2, "ended").await;
     b.bad(&["pgp", "request", "now.pub"], 2, "ended").await;
+    // the website gets the ended key, and the next main key begins
+    b.tidy();
+    assert!(b.good(&["pgp", "wkd"]).await.contains(&now.fingerprint()));
+    b.public("next.pub", &main_key(OFFICE, 9).cert());
+    b.good(&["pgp", "request", "next.pub"]).await;
     drop(running);
 }
 

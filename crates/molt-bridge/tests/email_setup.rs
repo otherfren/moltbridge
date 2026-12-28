@@ -207,7 +207,13 @@ async fn from_the_setup_to_the_first_mail() {
     assert_eq!((&d["mail server"]["result"], &d["dao"]["result"]), (&"ok".into(), &"ok".into()), "{d}");
     assert!(d["signing key"]["result"] == "failed" && d["signing key"]["detail"].as_str().expect("detail").contains("pgp request"), "{d}");
     assert!(d["mode"]["detail"].as_str().expect("detail").contains("send only"), "{d}");
-    assert!(d["closing line"]["detail"].as_str().expect("detail").contains(CLOSING), "{d}");
+    // every word a customer or their mail server sees that no program compares with a vote
+    for (check, shows) in [
+        ("name", "Example"), ("subject", "Message from Example"), ("closing line", CLOSING),
+        ("answers", "go to noreply@example.org, where nobody here reads"), ("failure reports", "go to noreply@example.org"),
+    ] {
+        assert_eq!(d[check]["detail"], shows, "{d}");
+    }
     b.key().await;
     let d = b.doctor().await;
     assert!(d.as_object().expect("checks").values().all(|c| c["result"] == "ok"), "{d}");
@@ -232,6 +238,31 @@ async fn from_the_setup_to_the_first_mail() {
     for hidden in [PASSWORD, ANNA, USER, "parcel", "on its way"] {
         assert!(!log.contains(hidden) && !said.contains(hidden), "{hidden}");
     }
+}
+
+#[tokio::test]
+async fn a_new_password_goes_out_only_for_the_address_the_dao_voted() {
+    let b = Bench::new().await;
+    b.ready().await;
+    let new = ["new-token", "--token-file", "password"];
+    let good = fs::read_to_string(b.path("config.toml")).expect("config");
+    let commands = || b.mail.seen().commands.len();
+    let before = commands();
+    b.config(&b.at, "");
+    b.bad(&new, 2, "never tried with a real mail server").await;
+    let other = good.replace(&format!("address = \"{USER}\""), "address = \"office@example.org\"");
+    assert_ne!(other, good);
+    b.write("config.toml", other.trim_end());
+    b.bad(&new, 2, "another address").await;
+    assert_eq!(commands(), before);
+    b.write("config.toml", good.trim_end());
+    b.good(&new).await;
+    assert!(commands() > before);
+    let more = "trial = true\nreply_to = \"office@example.org\"\nbounces = \"postmaster@example.org\"";
+    b.config(&b.at, more);
+    let d = b.doctor().await;
+    assert_eq!(d["answers"]["detail"], "go to office@example.org", "{d}");
+    assert_eq!(d["failure reports"]["detail"], "go to postmaster@example.org", "{d}");
 }
 
 /// Each time one line, and nothing is stored: in the end the same setup is good.
@@ -358,7 +389,7 @@ async fn what_the_server_refuses_is_told_and_what_it_postpones_waits() {
     b.until("the pause", async |b| b.status().await["later"][0]["reply"] == postponed.as_str()).await;
     b.mail.plan(Plan::default());
     drop(running);
-    let _running = b.start().await;
+    let running = b.start().await;
     let other = b.reply(&customers[3], "Four.");
     b.until_state(&other, D::Done).await;
     assert_eq!(b.status().await["later"][0]["reply"], postponed.as_str());
@@ -369,6 +400,12 @@ async fn what_the_server_refuses_is_told_and_what_it_postpones_waits() {
     let before = tries(&b);
     let waits = b.reply(&customers[3], "Five.");
     b.until("nothing leaves", async |b| b.status().await["sending"]["waits"].as_str().is_some_and(|w| w.contains("new-token"))).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!((tries(&b), b.state(&waits).await == D::Done), (before + 1, false));
+    // nor after a restart: servers lock a mailbox after some refusals
+    drop(running);
+    let _running = b.start().await;
+    b.until("still nothing", async |b| b.status().await["sending"]["waits"].as_str().is_some_and(|w| w.contains("new-token"))).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!((tries(&b), b.state(&waits).await == D::Done), (before + 1, false));
     b.bad(&["new-token", "--token-file", "wrong"], 2, "does not take this password").await;

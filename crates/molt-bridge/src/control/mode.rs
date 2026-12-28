@@ -51,8 +51,8 @@ impl Runs for email::Connector {
         Ok(self.address().to_owned())
     }
 
-    async fn check_credential(config: &Config, _: &str, new: &Private) -> Done<()> {
-        password_checked(config, new).await
+    async fn check_credential(config: &Config, account: &str, new: &Private) -> Done<()> {
+        password_checked(config, account, new).await
     }
 
     fn set_credential(&self, new: Private) -> Done<()> {
@@ -529,7 +529,9 @@ async fn token_checked(config: &Config, account: &str, token: &Private) -> Done<
 }
 
 /// Whose mailbox the login opens the server does not say; that it takes the login is all there is to check.
-pub(super) async fn password_checked(config: &Config, password: &Private) -> Done<()> {
+/// It goes out only for the address the DAO voted.
+async fn password_checked(config: &Config, account: &str, password: &Private) -> Done<()> {
+    if super::email::section(config)?.settings.address != account { return Err(Fail::operator(super::email::OTHER_ADDRESS)); }
     let mailer = super::email::asker(config, password)?;
     super::email::answer(mailer.login()).await
 }
@@ -565,7 +567,7 @@ pub(super) fn renew(config: &Config, store: &Store, request: &Request) -> Done<V
             Request::NewToken { token } => {
                 same_messenger(config, &b.row.provider)?;
                 match b.row.provider.as_str() {
-                    "email" => password_checked(config, token).await?,
+                    "email" => password_checked(config, &b.row.account, token).await?,
                     "teams" => super::teams::secret_checked(config, &b.row.account, token).await?,
                     _ => token_checked(config, &b.row.account, token).await?,
                 }
@@ -682,7 +684,7 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
         let bots = dao.bots().await.map_err(refused)?;
         let here = |own: bool| bots.bots.iter().any(|b| b.provider == provider && b.pk == machine && (b.account == account) == own);
         if email.is_some() && here(false) && !here(true) {
-            return Err(Fail::operator("The DAO voted another address for this bot than email.address."));
+            return Err(Fail::operator(super::email::OTHER_ADDRESS));
         }
         let row = named(bots.bots, provider, &account, &machine)?;
         // the password goes out only for an address the DAO voted

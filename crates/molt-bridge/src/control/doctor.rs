@@ -15,7 +15,7 @@ const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", 
 
 const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao", "files"];
 /// The same of a bot that sends mail.
-const MAIL: &[&str] = &["config", "paths", "permissions", "store", "trial", "mail server", "signing key", "closing line", "mode", "dao", "files"];
+const MAIL: &[&str] = &["config", "paths", "permissions", "store", "trial", "mail server", "signing key", "name", "subject", "closing line", "answers", "failure reports", "mode", "dao", "files"];
 
 const TEAMS: &[&str] = &[
     "config", "paths", "permissions", "store", "trial", "microsoft", "secret", "public address", "guests", "dao", "files",
@@ -302,8 +302,14 @@ impl Report {
                 }
             }
         }
-        let answers = s.reply_to.as_ref().map(|a| format!(" - answers go to {a}")).unwrap_or_default();
-        self.add("closing line", "ok", &format!("{}{answers}", s.closing));
+        // nothing compares these with a vote: the operator does
+        self.add("name", "ok", &s.display_name);
+        self.add("subject", "ok", &s.subject);
+        self.add("closing line", "ok", &s.closing);
+        self.add("answers", "ok", &s.reply_to.as_ref().map_or_else(
+            || format!("go to {}, where nobody here reads", s.address), |to| format!("go to {to}"),
+        ));
+        self.add("failure reports", "ok", &format!("go to {}", s.bounces.as_ref().unwrap_or(&s.address)));
         self.add("mode", "ok", email::ONE_WAY);
         Ok(())
     }
