@@ -5,6 +5,7 @@ mod cli;
 mod commands;
 mod config;
 mod doctor;
+mod email;
 mod lock;
 mod log;
 mod mailkey;

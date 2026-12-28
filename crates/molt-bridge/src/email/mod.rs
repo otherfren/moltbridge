@@ -17,7 +17,7 @@ mod gpg;
 pub(crate) use backup::Os;
 pub use backup::{lock, unlock};
 pub use build::{build, subject, Attachment, Letter};
-pub use connector::{Connector, Settings};
+pub use connector::{signs, Connector, Settings};
 pub use key::{
     accept, certify, end, main, request, revocation, revoke, Cert, Changes, MainKey, Request, Shown, State, Subkey, FILE_MAX,
 };

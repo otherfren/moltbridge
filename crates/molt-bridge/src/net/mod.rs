@@ -40,6 +40,8 @@ pub enum Kind {
     Certificate,
     #[error("TLS handshake failed")]
     Handshake,
+    #[error("no common TLS version")]
+    Version,
     #[error("deadline passed")]
     Deadline,
     #[error("connection lost before the whole reply")]

@@ -89,17 +89,26 @@ pub struct Seen {
     pub mails: Vec<Mail>,
 }
 
-/// One server over any number of connections, one after the other.
+/// One server over any number of connections.
 #[derive(Clone, Default)]
 pub struct Host {
-    plan: Arc<Plan>,
+    plan: Arc<Mutex<Plan>>,
     seen: Arc<Mutex<Seen>>,
     silent: Arc<tokio::sync::Notify>,
 }
 
 impl Host {
     pub fn new(plan: Plan) -> Host {
-        Host { plan: Arc::new(plan), seen: Arc::default(), silent: Arc::default() }
+        Host { plan: Arc::new(Mutex::new(plan)), seen: Arc::default(), silent: Arc::default() }
+    }
+
+    /// From the next answer on.
+    pub fn plan(&self, plan: Plan) {
+        *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = plan;
+    }
+
+    fn planned(&self) -> Plan {
+        self.plan.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Ends once it says nothing where the plan has it so.
@@ -121,10 +130,15 @@ impl Host {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let at = listener.local_addr().expect("addr");
         let served = tokio::spawn(async move {
+            // a silent one holds up no other, and all end with this task
+            let mut all = tokio::task::JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
-                if let Ok(stream) = TlsAcceptor::from(tls.clone()).accept(stream).await {
-                    let _ = self.serve(stream).await;
-                }
+                let (host, tls) = (self.clone(), tls.clone());
+                all.spawn(async move {
+                    if let Ok(stream) = TlsAcceptor::from(tls).accept(stream).await {
+                        let _ = host.serve(stream).await;
+                    }
+                });
             }
         });
         (at, served)
@@ -133,7 +147,7 @@ impl Host {
     /// Until one side hangs up.
     pub async fn serve(&self, stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
         let mut s = BufReader::new(stream);
-        let hello = format!("250-mail.example.org\r\n250-SIZE 50000000\r\n250 AUTH {}\r\n", self.plan.logins.unwrap_or("PLAIN LOGIN"));
+        let hello = format!("250-mail.example.org\r\n250-SIZE 50000000\r\n250 AUTH {}\r\n", self.planned().logins.unwrap_or("PLAIN LOGIN"));
         self.answer(&mut s, When::Greeting, "220 mail.example.org ESMTP\r\n").await?;
         let (mut sender, mut to) = (String::new(), String::new());
         while let Some(command) = self.line(&mut s).await? {
@@ -163,11 +177,11 @@ impl Host {
                 }
                 "DATA" => {
                     self.answer(&mut s, When::Data, "354 go on\r\n").await?;
-                    if let Some(early) = &self.plan.early {
+                    if let Some(early) = &self.planned().early {
                         s.fill_buf().await?;
                         s.write_all(early).await?;
                     }
-                    if let Some(most) = self.plan.content {
+                    if let Some(most) = self.planned().content {
                         let mut some = vec![0; most];
                         s.read_exact(&mut some).await?;
                         return Ok(());
@@ -197,7 +211,7 @@ impl Host {
     }
 
     async fn answer(&self, s: &mut (impl AsyncWrite + Unpin), when: When, good: &str) -> io::Result<()> {
-        match self.plan.at.get(&when) {
+        match self.planned().at.get(&when) {
             None => s.write_all(good.as_bytes()).await?,
             Some(Do::Say(other)) => s.write_all(other).await?,
             Some(Do::Cut) => return Err(io::ErrorKind::ConnectionAborted.into()),

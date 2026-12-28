@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use serde_json::{json, Value};
 
 use super::commands::{Bridge, Request};
@@ -13,7 +15,7 @@ const CHECKS: &[&str] = &["config", "paths", "permissions", "store", "storage", 
 
 const BRIDGE: &[&str] = &["config", "paths", "permissions", "store", "telegram", "dao", "files"];
 /// The same of a bot that sends mail.
-const MAIL: &[&str] = &["config", "paths", "permissions", "store", "mail server", "dao", "files"];
+const MAIL: &[&str] = &["config", "paths", "permissions", "store", "trial", "mail server", "signing key", "closing line", "mode", "dao", "files"];
 
 const TEAMS: &[&str] = &[
     "config", "paths", "permissions", "store", "trial", "microsoft", "secret", "public address", "guests", "dao", "files",
@@ -225,10 +227,7 @@ impl Report {
         if b.row.provider == "teams" {
             self.teams(config, &b.row.account, &access.credential, up).await?;
         } else if b.row.provider == "email" {
-            match super::mode::password_checked(config, &access.credential).await {
-                Ok(()) => self.add("mail server", "ok", "login taken"),
-                Err(e) => self.failed("mail server", e),
-            }
+            self.mail(config, &b, &access.credential).await?;
         } else {
             let api = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, access.credential);
             match check::bot(&api.map_err(|e| Fail::operator(e.to_string()))?).await {
@@ -278,6 +277,34 @@ impl Report {
             Ok(max) => self.add("files", "ok", &super::show::files(Some(max.min(bridge::FILE_IN_MAX)))),
             Err(e) => self.failed("files", Fail::new(e.to_string())),
         }
+        Ok(())
+    }
+
+    async fn mail(&mut self, config: &Config, b: &crate::store::mode::Bridge, password: &crate::store::Private) -> Done<()> {
+        use super::email;
+        let s = &email::section(config)?.settings;
+        self.add("trial", "ok", email::UNTRIED);
+        let checked = if s.address == b.row.account {
+            email::sender_checked(config, password).await
+        } else {
+            Err(Fail::operator("the DAO voted another address"))
+        };
+        match checked {
+            Ok(()) => self.add("mail server", "ok", "TLS 1.3, login and sender address taken"),
+            Err(e) => self.failed("mail server", e),
+        }
+        match crate::email::signs(b.mail_key(), s, SystemTime::now()) {
+            Err(why) => self.failed("signing key", Fail::operator(format!("{why} - {}", email::NEW_KEY))),
+            Ok(until) => {
+                match email::key_end(UNIX_EPOCH + Duration::from_secs(until.into()), SystemTime::now()) {
+                    Ok(detail) => self.add("signing key", "ok", &detail),
+                    Err(e) => self.failed("signing key", e),
+                }
+            }
+        }
+        let answers = s.reply_to.as_ref().map(|a| format!(" - answers go to {a}")).unwrap_or_default();
+        self.add("closing line", "ok", &format!("{}{answers}", s.closing));
+        self.add("mode", "ok", email::ONE_WAY);
         Ok(())
     }
 

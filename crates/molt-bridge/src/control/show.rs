@@ -178,6 +178,7 @@ fn bridge_status(s: &Value) -> String {
             rows.push((messenger, format!("failing for {} - {error}", age(s[messenger]["failing"].as_i64().unwrap_or_default()))));
         }
     }
+    if let Some(how) = s["one_way"].as_str() { rows.push(("mail", how.into())); }
     if let Some(why) = s["trial"].as_str() { rows.push(("trial", why.into())); }
     let refused = &s["refused_calls"];
     if ["token", "tenant", "guest"].iter().any(|why| refused[why].as_u64().is_some_and(|n| n > 0)) {

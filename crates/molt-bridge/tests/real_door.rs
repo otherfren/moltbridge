@@ -1,11 +1,14 @@
-//! The ten ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
+//! The eleven ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
 
+mod authority;
 #[path = "real_door/bridge.rs"]
 mod bridge;
 #[path = "real_door/contract.rs"]
 mod contract;
 #[path = "real_door/door.rs"]
 mod door;
+#[path = "real_door/email.rs"]
+mod email;
 #[path = "real_door/lab.rs"]
 mod lab;
 #[path = "real_door/model.rs"]
@@ -125,6 +128,12 @@ async fn a_bridge_lives_with_a_real_dao() {
 #[ignore = "needs moltd and dev_relay, a quarter of an hour"]
 async fn a_teams_bot_lives_with_a_real_dao() {
     teams::Teams::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await.live().await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd and dev_relay, four minutes"]
+async fn an_email_bot_lives_with_a_real_dao() {
+    email::Mail::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await.live().await;
 }
 
 #[tokio::test]

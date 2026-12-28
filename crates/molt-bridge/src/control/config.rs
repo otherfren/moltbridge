@@ -59,6 +59,10 @@ pub(super) enum Listen {
 pub(super) struct Email {
     pub settings: Settings,
     smtp: String,
+    /// Another authority for the mail server's certificate.
+    authority: Option<PathBuf>,
+    /// The operator knows that this never ran with a real mail server.
+    pub trial: bool,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +136,19 @@ struct RawEmail {
     smtp: String,
     reply_to: Option<String>,
     bounces: Option<String>,
+    /// The password goes to whom it vouches for, so only the tests' build knows it.
+    #[cfg(feature = "testing")]
+    authority: Option<PathBuf>,
+    #[serde(default)]
+    trial: bool,
+}
+
+#[cfg(feature = "testing")]
+fn authority(file: &Path) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let der = std::fs::read(file).map_err(|e| format!("email.authority: {e}"))?;
+    roots.add(der.into()).map_err(|_| "email.authority: not a certificate")?;
+    Ok(roots)
 }
 
 #[derive(Default, Deserialize)]
@@ -244,6 +261,11 @@ impl Config {
                     reply_to: e.reply_to, bounces: e.bounces,
                 },
                 smtp: e.smtp,
+                #[cfg(feature = "testing")]
+                authority: e.authority,
+                #[cfg(not(feature = "testing"))]
+                authority: None,
+                trial: e.trial,
             }),
             teams: raw.teams.map(RawTeams::read).transpose()?,
         };
@@ -307,7 +329,12 @@ impl Config {
     /// The way to the mailbox's own server, over Tor if it is configured.
     pub fn mailer(&self, password: Private) -> Result<Mailer, String> {
         let email = self.email.as_ref().ok_or("the section [email] is missing")?;
-        let server = Secure::mail(&email.smtp, self.dialer()?).map_err(|_| "email.smtp: the server's name and port are needed, like mail.example.org:465")?;
+        let server = match &email.authority {
+            #[cfg(feature = "testing")]
+            Some(root) => Secure::trusting(&email.smtp, self.dialer()?, authority(root)?),
+            _ => Secure::mail(&email.smtp, self.dialer()?),
+        };
+        let server = server.map_err(|_| "email.smtp: the server's name and port are needed, like mail.example.org:465")?;
         Ok(Mailer::new(server, Private::new(&email.settings.address), password))
     }
 

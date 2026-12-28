@@ -116,8 +116,7 @@ pub(super) async fn start(config: Config, store: Store, marker: Marker, signals:
     let store = Arc::new(store);
     match provider.as_str() {
         "telegram" => serve(Arc::new(on_telegram(config, store)?), marker, signals).await,
-        // built, but not offered: the setup is missing
-        "email" if cfg!(feature = "testing") => serve(Arc::new(on_email(config, store)?), marker, signals).await,
+        "email" => serve(Arc::new(on_email(config, store)?), marker, signals).await,
         "teams" => {
             let bot = super::teams::Bot::new(&config, store.clone()).await?;
             serve(Arc::new(machine(config, store, bot)?), marker, signals).await
@@ -137,8 +136,9 @@ fn same_messenger(config: &Config, provider: &str) -> Done<()> {
 
 fn on_email(config: Config, store: Arc<Store>) -> Done<Machine<email::Connector>> {
     let wrong = |e| Fail::operator(format!("config: {e}"));
+    let settings = super::email::section(&config)?.settings.clone();
     let mailer = config.mailer(store.bridge_access()?.credential).map_err(wrong)?;
-    let settings = config.email.as_ref().map(|e| e.settings.clone()).ok_or_else(|| wrong("the section [email] is missing".into()))?;
+    log::warn("trial").with("why", super::email::UNTRIED).write();
     let connector = email::Connector::new(store.clone(), settings, mailer);
     machine(config, store, connector)
 }
@@ -457,7 +457,12 @@ impl<M: Runs> Machine<M> {
             "machine": seen.unnamed,
             (if b.row.provider == "teams" { "microsoft" } else { "telegram" }):
                 reading.map(|(since, error)| json!({"failing": since.elapsed().as_secs(), "error": error})),
-            "trial": (b.row.provider == "teams").then_some(super::teams::UNTRIED),
+            "trial": match b.row.provider.as_str() {
+                "teams" => Some(super::teams::UNTRIED),
+                "email" => Some(super::email::UNTRIED),
+                _ => None,
+            },
+            "one_way": (b.row.provider == "email").then_some(super::email::ONE_WAY),
             "refused_calls": self.messenger.refused_calls(),
             "held": seen.held.iter().map(|(reply, (customer, why, until))| {
                 json!({"reply": reply, "customer": customer, "why": why, "seconds": until.map(left)})
@@ -525,11 +530,8 @@ async fn token_checked(config: &Config, account: &str, token: &Private) -> Done<
 
 /// Whose mailbox the login opens the server does not say; that it takes the login is all there is to check.
 pub(super) async fn password_checked(config: &Config, password: &Private) -> Done<()> {
-    let mailer = config.mailer(password.clone()).map_err(|e| Fail::operator(format!("config: {e}")))?;
-    mailer.login().await.map_err(|fault| match fault {
-        fault if fault.login_refused() => Fail::operator("The mail server does not take this password."),
-        fault => Fail::new(format!("mail server: {fault}")),
-    })
+    let mailer = super::email::asker(config, password)?;
+    super::email::answer(mailer.login()).await
 }
 
 fn renewed(provider: &str) -> &'static str {
@@ -631,6 +633,13 @@ pub(super) fn refused(e: bridge::Error) -> Fail {
     }
 }
 
+fn finished(marker: &Marker, store: &Store, done: String) -> Done<Value> {
+    let claim = marker.lock()?;
+    marker.start(store)?;
+    drop(claim);
+    Ok(json!({"ok": true, "done": done}))
+}
+
 /// A new bridge, straight in the bridge mode, for the machine `identity` made.
 pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_file: Option<&std::path::Path>) -> Done<Value> {
     let mut store = run::open(config)?.ok_or_else(|| Fail::operator("Run identity first."))?;
@@ -638,17 +647,18 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     if store.is_bridge() && store.first_lineage()?.is_some() {
         // a setup that was cut off after it wrote the store ends here
         marker.check_unclaimed(Some(&store))?;
-        if store.bridge()?.row.provider == "teams" { super::teams::section(config)?; }
-        let claim = marker.lock()?;
-        marker.start(&store)?;
-        drop(claim);
-        return Ok(json!({"ok": true, "done": "Setup finished. Bridge mode."}));
+        match store.bridge()?.row.provider.as_str() {
+            "teams" => drop(super::teams::section(config)?),
+            "email" => return finished(&marker, &store, format!("Setup finished. Bridge mode.\n{}", super::email::next(super::email::section(config)?))),
+            _ => {}
+        }
+        return finished(&marker, &store, "Setup finished. Bridge mode.".into());
     }
     if store.is_bridge() || store.bot()?.is_some() { return Err(Fail::operator("Already set up.")); }
     marker.check_unclaimed(Some(&store))?;
     let machine = store.machine_key()?.ok_or_else(|| Fail::operator("Run identity first."))?.public();
     if config.teams.is_some() { super::teams::section(config)?; }
-    if config.email.is_some() { return Err(Fail::operator("This version cannot run a bot for email.")); }
+    let email = config.email.as_ref().map(|_| super::email::section(config)).transpose()?;
     let token = super::secret::read(config.credential(), token_file)?;
     let key = super::secret::read("API key", key_file)?;
     if crate::store::door_key_id(key.expose()).is_none() { return Err(Fail::operator("This is not an API key.")); }
@@ -658,6 +668,8 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
             let account = t.own.account();
             super::teams::secret_checked(config, &account, &token).await?;
             ("teams", account, "Client secret".to_owned())
+        } else if let Some(e) = email {
+            ("email", e.settings.address.clone(), "Mailbox password".to_owned())
         } else {
             let telegram = telegram::Api::new(config.telegram_client().map_err(Fail::operator)?, token.clone());
             let telegram = telegram.map_err(|e| Fail::new(e.to_string()))?;
@@ -668,7 +680,13 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
             return Err(Fail::operator("This node does not know the bridge mode."));
         }
         let bots = dao.bots().await.map_err(refused)?;
+        let here = |own: bool| bots.bots.iter().any(|b| b.provider == provider && b.pk == machine && (b.account == account) == own);
+        if email.is_some() && here(false) && !here(true) {
+            return Err(Fail::operator("The DAO voted another address for this bot than email.address."));
+        }
         let row = named(bots.bots, provider, &account, &machine)?;
+        // the password goes out only for an address the DAO voted
+        if email.is_some() { super::email::sender_checked(config, &token).await?; }
         Ok((name, (bots.rid, row)))
     })??;
     let claim = marker.lock()?;
@@ -676,7 +694,8 @@ pub(super) fn setup(config: &Config, token_file: Option<&std::path::Path>, key_f
     store.found_bridge(&bots.0, bots.1, crate::store::mode::Access { key, credential: token })?;
     marker.start(&store)?;
     drop(claim);
-    Ok(json!({"ok": true, "done": format!("{name} and API key checked and stored. Bridge mode.")}))
+    let next = email.map(|e| format!("\n{}", super::email::next(e))).unwrap_or_default();
+    Ok(json!({"ok": true, "done": format!("{name} and API key checked and stored. Bridge mode.{next}")}))
 }
 
 /// The bot's key at the DAO is a key of its own: the one of the API key mode cannot be it.

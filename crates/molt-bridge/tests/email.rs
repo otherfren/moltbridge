@@ -49,7 +49,7 @@ impl Bench {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("port");
         b.write("config.toml", &format!(
             "door = \"{}\"\ntor = \"off\"\ndata_dir = \"{}\"\nkey_file = \"{}\"\n[email]\naddress = \"{OFFICE}\"\n\
-             display_name = \"Example\"\nsubject = \"Message from Example\"\nclosing = \"This address is not read.\"\nsmtp = \"{closed}\"",
+             display_name = \"Example\"\nsubject = \"Message from Example\"\nclosing = \"This address is not read.\"\nsmtp = \"{closed}\"\ntrial = true",
             b._server.origin(), b.path("data").display(), b.path("keys/store.key").display(),
         ));
         let pk = b.good(&["identity"]).await.trim().to_owned();

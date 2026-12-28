@@ -64,6 +64,18 @@ impl Bridge {
         fs::write(self.path("config.toml"), text).expect("config");
     }
 
+    /// An email bot at the mail server `at`, whose authority is in `root.der`.
+    pub fn configure_email(&self, door: u16, at: &str, closing: &str) {
+        let text = format!(
+            "door = \"http://127.0.0.1:{door}\"\ntor = \"off\"\ndata_dir = \"{}\"\nkey_file = \"{}\"\n\
+             [email]\naddress = \"{}\"\ndisplay_name = \"Example\"\nsubject = \"Message from Example\"\n\
+             closing = \"{closing}\"\nsmtp = \"{at}\"\ntrial = true\nauthority = \"{}\"\n",
+            self.path("data").display(), self.path("keys/store.key").display(), molt_bridge::testing::mail::USER,
+            self.path("root.der").display(),
+        );
+        fs::write(self.path("config.toml"), text).expect("config");
+    }
+
     /// A new file for a secret.
     pub fn keep(&self, name: &str, secret: &str) {
         let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(self.path(name));
@@ -72,7 +84,7 @@ impl Bridge {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.path("molt-bridge"));
-        c.arg("--config").arg(self.path("config.toml")).args(args).stdin(Stdio::null());
+        c.arg("--config").arg(self.path("config.toml")).args(args).current_dir(self.tmp.path()).stdin(Stdio::null());
         c
     }
 

@@ -23,6 +23,17 @@ polls_per_minute = 60
 # secret_ends = "2027-12-31"
 # trial = true  # it was never tried with Microsoft
 
+# An email bot, which only sends: docs/archive/setup_email.md
+# [email]
+# address = "noreply@example.org"
+# display_name = "Example"
+# subject = "Message from Example"
+# closing = "This address is not read. To reply, or to get no more mail: https://example.org/contact"
+# smtp = "mail.example.org:465"
+# reply_to = "office@example.org"
+# bounces = "postmaster@example.org"
+# trial = true  # it was never tried with a real mail server
+
 # [storage]
 # budget_mb = 10240  # at least 100
 # min_free_mb = 1024  # warning only. Default 10% of the filesystem, up to 1024 MB

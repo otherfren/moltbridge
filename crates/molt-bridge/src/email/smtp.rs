@@ -105,12 +105,12 @@ pub struct Fault {
 }
 
 impl Fault {
-    /// The server says that this mailbox does not exist.
     /// For good: another password is needed.
     pub fn login_refused(&self) -> bool {
         self.step == Step::Login && matches!(self.why, Why::Answer(a) if a.code / 100 == 5)
     }
 
+    /// The server says that this mailbox does not exist.
     pub fn no_such_mailbox(&self) -> bool {
         self.step == Step::Recipient && matches!(self.why, Why::Answer(Answer { detail: Some((5, 1, 1)), .. }))
     }
@@ -221,6 +221,23 @@ impl Mailer {
         run.await.map_err(|why| Fault { step: mark.step(), why })
     }
 
+    /// Whether the server lets this login send from `sender`, and takes reports for it. No mail is begun:
+    /// the server drops an envelope that no content follows (RFC 5321, 4.1.1.10).
+    pub async fn check(&self, sender: &str) -> Result<(), Fault> {
+        let mark = Arc::new(Mark::default());
+        let run = async {
+            // the settings were judged when they were read
+            let sender = address(sender).map_err(|_| Why::Lost)?;
+            let wire = self.server.connect(self.limits.connect).await.map_err(Why::Net)?;
+            let mut c = self.greet(wire, &mark).await?;
+            self.log_in(&mut c, &mark).await?;
+            self.envelope(&mut c, &sender, &sender, &mark).await?;
+            let _ = within(self.limits.answer, c.command(Quit)).await;
+            Ok(())
+        };
+        run.await.map_err(|why| Fault { step: mark.step(), why })
+    }
+
     /// `stop` ends it as long as nothing can have been sent. After that only dropping the future does,
     /// and then the mail is uncertain.
     pub async fn send(&self, post: &Post<'_>, stop: impl Future<Output = ()>) -> Sent {
@@ -290,13 +307,18 @@ impl Mailer {
         expect(said, &[235])
     }
 
+    async fn envelope(&self, c: &mut AsyncSmtpConnection, sender: &Address, to: &Address, mark: &Mark) -> Result<(), Why> {
+        let answer = self.limits.answer;
+        mark.at(Step::Sender);
+        expect(within(answer, c.command(Mail::new(Some(sender.clone()), Vec::new()))).await?, &[250])?;
+        mark.at(Step::Recipient);
+        expect(within(answer, c.command(Rcpt::new(to.clone(), Vec::new()))).await?, &[250, 251])
+    }
+
     async fn hand_over(&self, c: &mut AsyncSmtpConnection, post: &Post<'_>, mark: &Mark) -> Result<(), Why> {
         let answer = self.limits.answer;
         self.log_in(c, mark).await?;
-        mark.at(Step::Sender);
-        expect(within(answer, c.command(Mail::new(Some(post.sender.clone()), Vec::new()))).await?, &[250])?;
-        mark.at(Step::Recipient);
-        expect(within(answer, c.command(Rcpt::new(post.to.clone(), Vec::new()))).await?, &[250, 251])?;
+        self.envelope(c, &post.sender, &post.to, mark).await?;
         mark.at(Step::Data);
         expect(within(answer, c.command(Data)).await?, &[354])?;
         mark.at(Step::Content);

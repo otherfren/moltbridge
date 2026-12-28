@@ -2328,7 +2328,7 @@ async fn an_older_program_and_back() {
 /// Only the tests' build knows another Microsoft: the client secret would go there.
 #[tokio::test]
 #[ignore = "needs BRIDGE, a program built without `testing`"]
-async fn a_finished_program_knows_one_microsoft() {
+async fn a_finished_program_knows_one_microsoft_and_public_authorities_only() {
     assert!(std::env::var_os("BRIDGE").is_some(), "BRIDGE");
     let mut b = Bench::new().await;
     let teams = "[teams]\ntenant = \"11111111-2222-4333-8444-555555555555\"\napp = \"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\"\n\
@@ -2338,6 +2338,15 @@ async fn a_finished_program_knows_one_microsoft() {
     b.configure(&b.door.origin(), &b.telegram.origin(), "off");
     b.also(&format!("{teams}\nmicrosoft = \"http://127.0.0.1:1\""));
     b.bad(&["setup", "--bridge"], 2, "microsoft").await;
+    // nor another authority for the mail server's certificate
+    let email = "[email]\naddress = \"noreply@example.org\"\ndisplay_name = \"Example\"\nsubject = \"Example\"\n\
+                 closing = \"This address is not read.\"\nsmtp = \"mail.example.org:465\"\ntrial = true";
+    b.configure(&b.door.origin(), &b.telegram.origin(), "off");
+    b.also(email);
+    b.bad(&["setup", "--bridge"], 2, "Run identity first.").await;
+    b.configure(&b.door.origin(), &b.telegram.origin(), "off");
+    b.also(&format!("{email}\nauthority = \"/root.der\""));
+    b.bad(&["setup", "--bridge"], 2, "authority").await;
 }
 
 /// The places of the Containerfile, with `bwrap` in place of a container engine.

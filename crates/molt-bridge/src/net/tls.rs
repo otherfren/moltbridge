@@ -6,7 +6,7 @@ use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::version::{TLS12, TLS13};
-use rustls::{ClientConfig, NamedGroup, RootCertStore, SupportedProtocolVersion};
+use rustls::{ClientConfig, NamedGroup, PeerIncompatible, RootCertStore, SupportedProtocolVersion};
 use tokio::net::TcpStream;
 pub(super) use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -107,6 +107,13 @@ impl Tls {
             let cause = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
             match cause {
                 Some(rustls::Error::InvalidCertificate(_)) => Kind::Certificate,
+                // the server says so itself, or picks an older one
+                Some(
+                    rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion)
+                    | rustls::Error::PeerIncompatible(
+                        PeerIncompatible::ServerDoesNotSupportTls12Or13 | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+                    ),
+                ) => Kind::Version,
                 _ => Kind::Handshake,
             }
         })

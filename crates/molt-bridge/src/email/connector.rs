@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{accept, address, build, line, Attachment, Broken, Cert, Fault, Letter, Mailer, Post, Signer, Step, Subkey, Why};
 use crate::bridge::ActionView;
 use crate::flow::bridge::{self as flow, Attempt, NoSend, Piece, Stopping};
+use crate::store::mode::MailKey;
 use crate::store::{Private, Store};
 
 /// The operator's words and addresses, the same for every mail.
@@ -50,6 +51,39 @@ const LATER: u64 = 600;
 /// Seconds between tries while the server cannot be used, doubled up to the second.
 const PAUSE: (u64, u64) = (60, 900);
 
+const OURSELVES: &str = "A mail to ourselves.";
+
+fn signer(key: Option<&MailKey>, account: &str, now: SystemTime) -> Result<Signer, &'static str> {
+    let key = key.ok_or(NO_KEY)?;
+    let made = Subkey::from_stored(&key.subkey).and_then(|subkey| accept(subkey, &Cert::from_armored(&key.cert)?, account, now));
+    made.map_err(|e| match e {
+        Broken::RunOut | Broken::Clock => RUN_OUT,
+        Broken::Ended => ENDED,
+        _ => OTHER_KEY,
+    })
+}
+
+fn written(
+    s: &Settings, signer: &Signer, date: SystemTime, message_id: &str, to: &str, text: Option<&str>, files: &[Attachment],
+) -> Result<Vec<u8>, Broken> {
+    let mut random = [0; 32];
+    getrandom::getrandom(&mut random).map_err(|_| Broken::Changed)?;
+    let letter = Letter {
+        from: &s.address, display_name: &s.display_name, to, reply_to: s.reply_to.as_deref(), subject: &s.subject,
+        date, message_id, refers: &[], text, closing: &s.closing, files,
+    };
+    let bytes = build(&letter, signer, &random)?;
+    Post::new(s.bounces.as_ref().unwrap_or(&s.address), to, &bytes)?;
+    Ok(bytes)
+}
+
+/// Signs a mail that nobody gets. The second in which the key ends.
+pub fn signs(key: Option<&MailKey>, s: &Settings, now: SystemTime) -> Result<u32, &'static str> {
+    let signer = signer(key, &s.address, now)?;
+    written(s, &signer, now, "<check@localhost>", &s.address, Some(OURSELVES), &[]).map_err(|_| SETTINGS)?;
+    Ok(signer.until())
+}
+
 /// The way out of an email bot: every reply is one signed mail.
 pub struct Connector {
     store: Arc<Store>,
@@ -89,33 +123,14 @@ impl Connector {
 
     fn signer(&self) -> Result<Signer, &'static str> {
         let (key, _) = self.store.mail_keys().map_err(|_| NO_KEY)?;
-        let key = key.ok_or(NO_KEY)?;
-        let made = Subkey::from_stored(&key.subkey).and_then(|subkey| {
-            accept(subkey, &Cert::from_armored(&key.cert)?, &self.settings.address, (self.clock)())
-        });
-        made.map_err(|e| match e {
-            Broken::RunOut | Broken::Clock => RUN_OUT,
-            Broken::Ended => ENDED,
-            _ => OTHER_KEY,
-        })
+        signer(key.as_ref(), &self.settings.address, (self.clock)())
     }
 
     fn mail(&self, to: &str, message_id: &str, text: Option<&str>, files: &[Attachment]) -> Result<Vec<u8>, NoSend> {
         if self.mailer.refused() { return Err(NoSend::Wait(LOGIN)); }
         let signer = self.signer().map_err(NoSend::Wait)?;
-        let made = |to, text, files| {
-            let mut random = [0; 32];
-            getrandom::getrandom(&mut random).map_err(|_| Broken::Changed)?;
-            let s = &self.settings;
-            let letter = Letter {
-                from: &self.settings.address, display_name: &s.display_name, to, reply_to: s.reply_to.as_deref(), subject: &s.subject,
-                date: (self.clock)(), message_id, refers: &[], text, closing: &s.closing, files,
-            };
-            let bytes = build(&letter, &signer, &random)?;
-            Post::new(s.bounces.as_ref().unwrap_or(&self.settings.address), to, &bytes)?;
-            Ok(bytes)
-        };
-        made(to, text, files).map_err(|e| match made(&self.settings.address, Some("A mail to ourselves."), &[]) {
+        let made = |to, text, files| written(&self.settings, &signer, (self.clock)(), message_id, to, text, files);
+        made(to, text, files).map_err(|e| match made(&self.settings.address, Some(OURSELVES), &[]) {
             // the plainest mail there is cannot be made either: not this reply's fault
             Err(Broken::Closing) => NoSend::Wait(CLOSING),
             Err(Broken::RunOut | Broken::Clock) => NoSend::Wait(RUN_OUT),

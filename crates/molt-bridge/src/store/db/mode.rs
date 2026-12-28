@@ -262,6 +262,10 @@ impl Bridge {
         self.access.clone()
     }
 
+    pub fn mail_key(&self) -> Option<&MailKey> {
+        self.mail_key.as_ref()
+    }
+
     /// The count of starts kept so far: read before the list is asked for, it says which starts that list may judge.
     pub fn starts_mark(&self) -> u64 {
         self.starts_seq

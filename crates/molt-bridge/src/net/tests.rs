@@ -956,7 +956,7 @@ async fn only_three_hosts_of_microsoft_get_tls_1_2_and_p_256() {
             reached.push(host);
         } else {
             assert!(groups == [X25519] && versions == [TLSv1_3], "{host}");
-            assert_eq!(not_sent(out), Kind::Handshake, "{host}");
+            assert_eq!(not_sent(out), Kind::Version, "{host}");
         }
     }
     assert_eq!(reached, ["smba.trafficmanager.net", "login.botframework.com", "login.microsoftonline.com"]);
