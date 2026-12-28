@@ -1,6 +1,6 @@
 # MoltBridge development roadmap after Stage 1
 
-Updated 27 December 2026 · Open work only. What is done is in the [archive](archive/), with the guides.
+Updated 28 December 2026 · Open work only. What is done is in the [archive](archive/), with the guides.
 
 **Built and waiting for their release:** stage 1.1, the reliable operation of one Telegram bot, and of stage 2 the bridge mode for a new bot. **Next:** email and Microsoft Teams, private chats only.
 
@@ -46,7 +46,9 @@ Built as the [bridge mode](archive/06_bridge_mode.md) with [files](archive/07_fi
 admits and blocks its customers and holds every reply; both projects run against the same examples
 (`crates/molt-bridge/tests/bridge_vectors_v1.json`, `bridge_calls_v1.json`). API keys stay for existing clients.
 
-Left: [what is open](02_bridge_mode_open.md), first a second bot.
+The [real-node tests](archive/development.md#real-nodes) cover [two bots in one DAO](archive/operation.md#a-second-bot)
+and [restoring a backup before the first run](archive/operation.md#a-bot-that-runs-with-an-api-key).
+The [open work](02_bridge_mode_open.md) covers Telegram photos and the 10 GB load test.
 
 ## 4. Stage 3 · Availability and Vault
 

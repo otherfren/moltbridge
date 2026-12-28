@@ -370,13 +370,29 @@ follow steps 4 and 5.
 
 ### Copies
 
-Never run two copies of one bridge. A second bridge, for another bot, needs its own config with
-its own `data_dir`, `key_file` and `marker_file`: `setup` refuses a marker that exists.
+Never run two copies of one bridge. For another bot: [a second bot](#a-second-bot).
 
 The `marker` file notices a state with fewer commits than it recorded, one of another setup, and
 its own absence. Not noticed: a copy with all the commits, such as of the stopped bridge, used
 with the same marker; a marker restored or copied together with the state, as by a snapshot of
 the machine.
+
+### A second bot
+
+A DAO can have several bots, of one messenger or of several. Each has a bridge of its own, and both can use the same
+door. The second bridge needs:
+
+- its own config with its own `data_dir`, `key_file` and `marker_file`; `setup` refuses a marker that exists. Name it in
+  every command: `molt-bridge --config /etc/molt-bridge/second.toml ...`;
+- its own system user and its own service file, with that `--config` in `ExecStart`, that user in `User` and its two
+  folders in `StateDirectory`. Under one user, whoever breaks into one bridge has the keys of both;
+- its own machine key (`identity`) and its own API key. Never name one API key for two bots.
+
+Then as for the first: [Telegram](setup_telegram.md), [Teams](setup_teams.md) or [email](setup_email.md).
+
+The DAO keeps the bots apart. Somebody who writes to both is two customers: a block, a limit or a hold at one bot does
+not count at the other. A reply goes to one customer, and so out by one bot only. `consulate_customers` with `bot`
+lists the customers of one. When one bridge is down or its bot is paused, the other goes on.
 
 ## The host
 

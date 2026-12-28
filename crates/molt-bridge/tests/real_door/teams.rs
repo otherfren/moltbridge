@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::bridge::{Between, Bridge};
 use super::lab::{until, Lab};
+use super::members::words;
 use super::wire::{http, Call};
 
 pub struct Teams {
@@ -27,32 +28,14 @@ const LONG: usize = 20_000;
 impl Teams {
     /// The members vote for the bots, a key and the bot; the bridge is set up and runs.
     pub async fn begin(lab: Lab) -> Teams {
-        for seat in 0..lab.seats.len() {
-            // the texts are read here as the members do, not as an agent
-            lab.insist(seat, "patch_settings", json!({"consulate_check": false})).await;
-        }
-        let features = json!({"op": "set_features", "value": "memory block-v2 consulate consulate-bots"});
-        lab.decide("propose", json!({"surface": "organization", "payload": features})).await;
+        lab.takes_bots().await;
         let (key, secret) = lab.key(json!({"bytes": 200_000, "polls_per_min": 600, "per_min": 100, "per_hour": 1000})).await;
         let (microsoft, between) = (Microsoft::start().await, Between::new(lab.seats[0].door).await);
         let bridge = Bridge::new(between.port, "http://127.0.0.1:1");
         let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("port").port();
         bridge.configure_teams(between.port, port, &microsoft.origin());
-        let pk = bridge.say(&["identity"]).await.trim().to_owned();
-        lab.decide("consulate_bot_create", json!({
-            "provider": "teams", "account": format!("{TENANT}/{APP}"), "name": "Desk", "machine": {"key": key, "pk": pk},
-        })).await;
-        let bot = until("bot", 120, async || {
-            Ok(lab.tool(1, "consulate_bots", json!({})).await?["bots"][0]["bot"].as_str().map(str::to_owned))
-        }).await;
-        bridge.keep("secret", SECRET);
-        bridge.keep("apikey", &secret);
-        let (token, api) = (bridge.path("secret").display().to_string(), bridge.path("apikey").display().to_string());
-        let args = ["setup", "--bridge", "--token-file", &token, "--api-key-file", &api];
-        until("setup", 240, async || match bridge.ask(&args).await {
-            (true, said) => Ok(Some(said)),
-            (false, said) => Err(said),
-        }).await;
+        let bot = lab.bot("teams", &format!("{TENANT}/{APP}"), &key, &bridge).await;
+        bridge.setup(SECRET, &secret).await;
         let hidden = [SECRET, &secret, "Ada", "ada@example.org", "access-"].map(str::to_owned).to_vec();
         let last = unix_ms();
         let mut t = Teams { lab, microsoft, bridge, between, port, bot, hidden, last };
@@ -86,22 +69,14 @@ impl Teams {
     }
 
     async fn invitation(&mut self) -> String {
-        self.lab.decide("consulate_invite_create", json!({"bot": self.bot})).await;
-        let invite = until("invitation", 60, async || {
-            let b = self.lab.tool(1, "consulate_bots", json!({})).await?;
-            let open = b["invites"].as_array().into_iter().flatten().find(|i| i["to_reveal"] == true);
-            Ok(open.and_then(|i| i["invite"].as_str()).map(str::to_owned))
-        }).await;
-        let r = self.lab.insist(1, "consulate_invite_reveal", json!({"invitation": invite})).await;
-        let code = r["secret"].as_str().expect("code").to_owned();
+        let code = self.lab.invitation(&self.bot).await;
         self.hidden.push(code.clone());
         code
     }
 
     async fn customers(&self) -> Result<Vec<String>, String> {
-        let l = self.lab.tool(1, "consulate_customers", json!({"bot": self.bot})).await?;
-        let rows = l["rows"].as_array().ok_or("no rows")?;
-        Ok(rows.iter().filter(|r| r["pending"] != true).filter_map(|r| r["customer"].as_str()).map(str::to_owned).collect())
+        let rows = self.lab.customers(&self.bot).await?;
+        Ok(rows.iter().filter_map(|r| r["customer"].as_str()).map(str::to_owned).collect())
     }
 
     /// Person `who` sends the code and is a customer, after so long.
@@ -116,41 +91,9 @@ impl Teams {
         (new, took)
     }
 
-    async fn customer(&self, id: &str) -> Result<Value, String> {
-        self.lab.tool(1, "consulate_customer", json!({"customer": id})).await
-    }
-
-    /// The event with this text at the members, once it is there.
-    async fn asks(&self, customer: &str, text: &str) -> String {
-        until(text, 300, async || {
-            let c = self.customer(customer).await?;
-            let found = c["events"].as_array().into_iter().flatten().find(|e| words(e) == Some(text));
-            Ok(found.and_then(|e| e["event"].as_str()).map(str::to_owned))
-        }).await
-    }
-
-    async fn reply(&mut self, customer: &str, closes: &[String], text: &str) -> String {
+    async fn reply(&mut self, customer: &str, closes: &[&str], text: &str) -> String {
         self.hidden.push(text.to_owned());
-        let old = self.replies(customer).await.expect("replies").len();
-        let closes: Vec<Value> = closes.iter().map(|e| json!({"event": e})).collect();
-        self.lab.decide("consulate_reply", json!({"customer": customer, "closes": closes, "text": text})).await;
-        until("reply listed", 60, async || Ok(self.replies(customer).await?.get(old).and_then(|r| r["reply"].as_str()).map(str::to_owned))).await
-    }
-
-    async fn replies(&self, customer: &str) -> Result<Vec<Value>, String> {
-        Ok(self.customer(customer).await?["replies"].as_array().cloned().unwrap_or_default())
-    }
-
-    /// Until the members see what `fits` of the reply.
-    async fn until_reply(&self, what: &str, customer: &str, reply: &str, fits: impl Fn(&Value) -> bool) {
-        until(what, 900, async || {
-            let r = self.replies(customer).await?.into_iter().find(|r| r["reply"] == reply).ok_or("no such reply")?;
-            if fits(&r) { Ok(Some(())) } else { Err(r.to_string()) }
-        }).await;
-    }
-
-    async fn done(&self, customer: &str, reply: &str) {
-        self.until_reply("done", customer, reply, |r| r["state"] == "done").await;
+        self.lab.reply(customer, closes, text, &[]).await
     }
 
     /// Chat and text of all that came.
@@ -195,15 +138,15 @@ impl Teams {
         self.write(1, "May I ask without a code?").await;
         let (ada, e) = until("the question", 600, async || {
             for c in &both {
-                let seen = self.customer(c).await?;
+                let seen = self.lab.customer(c).await?;
                 let found = seen["events"].as_array().into_iter().flatten().find(|e| words(e) == Some("May I ask without a code?"));
                 if let Some(e) = found.and_then(|e| e["event"].as_str()) { return Ok(Some((c.clone(), e.to_owned()))); }
             }
             Ok(None)
         }).await;
         eprintln!("  the question is there after {} s", start.elapsed().as_secs());
-        let r = self.reply(&ada, &[e], "You may.").await;
-        self.done(&ada, &r).await;
+        let r = self.reply(&ada, &[&e], "You may.").await;
+        self.lab.done(&ada, &r).await;
         assert_eq!(self.posted(), [("a%3A1".to_owned(), "You may.".to_owned())]);
         assert_eq!(self.customers().await.expect("customers").len(), 2, "nobody else came in");
         self.end().await;
@@ -230,9 +173,9 @@ impl Teams {
 
         at("question and voted answer");
         self.write(1, "Where is my turquoise parcel?").await;
-        let e = self.asks(&ada, "Where is my turquoise parcel?").await;
-        let r = self.reply(&ada, &[e], "It waits in the vermilion hall.").await;
-        self.done(&ada, &r).await;
+        let e = self.lab.asks(&ada, "Where is my turquoise parcel?").await;
+        let r = self.reply(&ada, &[id(&e)], "It waits in the vermilion hall.").await;
+        self.lab.done(&ada, &r).await;
         tokio::time::sleep(Duration::from_secs(20)).await;
         assert_eq!(self.posted(), [("a%3A1".to_owned(), "It waits in the vermilion hall.".to_owned())], "once");
 
@@ -251,7 +194,7 @@ impl Teams {
         self.between.keep(None);
         self.microsoft.state().slow = ("/activities", Duration::ZERO);
         self.bridge.start().await;
-        self.done(&ada, &r).await;
+        self.lab.done(&ada, &r).await;
         assert_eq!((self.count("a%3A1", &a), self.count("a%3A1", &b), self.posted().len()), (1, 1, 3));
 
         at("killed while a part is on its way");
@@ -262,11 +205,11 @@ impl Teams {
         self.bridge.kill();
         self.microsoft.state().slow = ("/activities", Duration::ZERO);
         self.bridge.start().await;
-        self.until_reply("in doubt", &ada, &r, |r| r["results"]["0"]["result"] == "uncertain").await;
+        self.lab.until_reply("in doubt", &ada, &r, |r| r["results"]["0"]["result"] == "uncertain").await;
         tokio::time::sleep(Duration::from_secs(20)).await;
         assert!(self.sends() == sends + 1, "sent again while in doubt");
         self.bridge.say(&["resolve", &r, "1", "failed"]).await;
-        self.done(&ada, &r).await;
+        self.lab.done(&ada, &r).await;
 
         at("a chat that changed");
         let new = json!({"conversationType": "personal", "id": "a:new"});
@@ -275,14 +218,14 @@ impl Teams {
         self.microsoft.members(&[(503, json!({}))]);
         self.call(1, json!({"text": "Is the amber lamp in stock?", "conversation": new})).await;
         let r = self.reply(&ada, &[], "We count the lamps.").await;
-        self.done(&ada, &r).await;
+        self.lab.done(&ada, &r).await;
         assert_eq!(self.count("a%3A1", "We count the lamps."), 1, "the old chat counts until then");
-        let c = self.customer(&ada).await.expect("customer");
+        let c = self.lab.customer(&ada).await.expect("customer");
         assert!(c["events"].as_array().into_iter().flatten().all(|e| words(e) != Some("Is the amber lamp in stock?")));
         self.microsoft.members(&[(200, ms::colleague(1))]);
-        let e = self.asks(&ada, "Is the amber lamp in stock?").await;
-        let r = self.reply(&ada, &[e], "Yes, the amber lamp is here.").await;
-        self.done(&ada, &r).await;
+        let e = self.lab.asks(&ada, "Is the amber lamp in stock?").await;
+        let r = self.reply(&ada, &[id(&e)], "Yes, the amber lamp is here.").await;
+        self.lab.done(&ada, &r).await;
         assert_eq!(self.count("a%3Anew", "Yes, the amber lamp is here."), 1);
         assert_eq!(self.count("a%3A1", "Yes, the amber lamp is here."), 0);
 
@@ -301,14 +244,14 @@ impl Teams {
         self.hidden.push("More of a blocked one.".into());
         self.call(1, json!({"text": "More of a blocked one.", "conversation": new})).await;
         self.bridge.until_status("the next one too", 300, |s| gone(s) == Some(2) && s["blocked"]["waiting"] == 0).await;
-        let c = self.customer(&ada).await.expect("customer");
+        let c = self.lab.customer(&ada).await.expect("customer");
         assert!(c["events"].as_array().into_iter().flatten().all(|e| !words(e).is_some_and(|w| w.ends_with("of a blocked one."))), "{c}");
         assert_eq!(self.posted().len(), before);
         self.lab.decide("consulate_customer_set", set("active")).await;
         self.hidden.push("Here again.".into());
         self.call(1, json!({"text": "Here again.", "conversation": new})).await;
-        self.asks(&ada, "Here again.").await;
-        let c = self.customer(&ada).await.expect("customer");
+        self.lab.asks(&ada, "Here again.").await;
+        let c = self.lab.customer(&ada).await.expect("customer");
         assert!(c["events"].as_array().into_iter().flatten().all(|e| !words(e).is_some_and(|w| w.ends_with("of a blocked one."))), "{c}");
 
         at("the end");
@@ -326,8 +269,8 @@ impl Teams {
     }
 }
 
-fn words(event: &Value) -> Option<&str> {
-    event["contents"][0]["external"]["text"].as_str()
+fn id(event: &Value) -> &str {
+    event["event"].as_str().expect("event")
 }
 
 fn unix_ms() -> u64 {

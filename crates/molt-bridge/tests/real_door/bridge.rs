@@ -126,6 +126,16 @@ impl Bridge {
         self.say(&all).await
     }
 
+    /// Sets the bridge mode up, once the DAO has it all.
+    pub async fn setup(&self, credential: &str, key: &str) {
+        self.keep("credential", credential);
+        self.keep("apikey", key);
+        until("setup", 240, async || match self.ask(&["setup", "--bridge", "--token-file", "credential", "--api-key-file", "apikey"]).await {
+            (true, said) => Ok(Some(said)),
+            (false, said) => Err(said),
+        }).await;
+    }
+
     pub async fn status(&self) -> Value {
         serde_json::from_str(&self.say(&["status", "--json"]).await).expect("json")
     }
@@ -139,9 +149,13 @@ impl Bridge {
     }
 
     pub async fn start(&mut self) {
+        self.start_as(&["run"]).await;
+    }
+
+    pub async fn start_as(&mut self, args: &[&str]) {
         let log = fs::OpenOptions::new().append(true).create(true).open(self.path("log")).expect("log");
         let before = self.log().matches("event=ready").count();
-        self.child = Some(self.command(&["run"]).stdout(Stdio::null()).stderr(log).spawn().expect("spawn"));
+        self.child = Some(self.command(args).stdout(Stdio::null()).stderr(log).spawn().expect("spawn"));
         until("bridge ready", 20, async || Ok((self.log().matches("event=ready").count() > before).then_some(()))).await;
     }
 

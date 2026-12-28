@@ -1,4 +1,4 @@
-//! The thirteen ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
+//! The sixteen ignored tests use real moltd nodes. See docs/archive/development.md for programs and commands.
 
 mod authority;
 #[path = "real_door/bridge.rs"]
@@ -11,10 +11,14 @@ mod door;
 mod email;
 #[path = "real_door/lab.rs"]
 mod lab;
+#[path = "real_door/members.rs"]
+mod members;
 #[path = "real_door/model.rs"]
 mod model;
 #[path = "real_door/teams.rs"]
 mod teams;
+#[path = "real_door/two.rs"]
+mod two;
 #[path = "real_door/whole.rs"]
 mod whole;
 #[path = "real_door/wire.rs"]
@@ -72,7 +76,7 @@ fn without_the_programs_the_real_door_fails() {
     let mut c = std::process::Command::new(std::env::current_exe().expect("exe"));
     let out = c.arg("--ignored").env_remove("MOLTD").env_remove("DEV_RELAY").env_remove("MOLT_CHECK").env_remove("RECORD").output().expect("run");
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains(" 0 passed; 13 failed;"), "{said}");
+    assert!(!out.status.success() && said.contains(" 0 passed; 16 failed;"), "{said}");
 }
 
 async fn real() -> Contract {
@@ -137,13 +141,25 @@ async fn an_email_bot_lives_with_a_real_dao() {
 }
 
 #[tokio::test]
+#[ignore = "needs moltd v0.2.3 or newer and dev_relay, seven minutes"]
+async fn a_telegram_and_an_email_bot_of_one_dao_stay_apart() {
+    two::telegram_and_email(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd v0.2.3 or newer and dev_relay, nine minutes"]
+async fn two_telegram_bots_of_one_dao_stay_apart() {
+    two::two_telegrams(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await;
+}
+
+#[tokio::test]
 #[ignore = "needs moltd newer than v0.2.2 and dev_relay, five minutes"]
 async fn colleagues_of_a_voted_list_need_no_code() {
     teams::Teams::begin(Lab::found(&["anna", "ben", "cora"], Checker::Optional).await).await.listed().await;
 }
 
 #[tokio::test]
-#[ignore = "needs moltd v0.2.3 or newer and dev_relay, ten minutes"]
+#[ignore = "needs moltd v0.2.3 or newer and dev_relay, eight minutes"]
 async fn a_bot_moves_into_the_daos_care() {
     movable().await.moves().await;
 }
@@ -152,6 +168,12 @@ async fn a_bot_moves_into_the_daos_care() {
 #[ignore = "needs moltd v0.2.3 or newer and dev_relay, ten minutes"]
 async fn a_move_survives_a_kill_at_each_step() {
     movable().await.moves_through_kills().await;
+}
+
+#[tokio::test]
+#[ignore = "needs moltd v0.2.3 or newer and dev_relay, eight minutes"]
+async fn a_move_goes_back_with_the_backup() {
+    movable().await.goes_back().await;
 }
 
 async fn movable() -> whole::Whole {

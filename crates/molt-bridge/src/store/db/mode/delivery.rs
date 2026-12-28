@@ -257,7 +257,8 @@ impl Delivery {
 
     /// Nothing on its way, nothing owed and nothing in doubt: the parts that arrived, the refused ones, and all.
     fn rest(&self) -> Result<(usize, usize, usize)> {
-        if self.stopped.is_some() || self.ended || self.closing || self.sending() || self.head().is_some() || !self.known() {
+        if self.stopped.is_some() { return Err(Error::Illegal("this reply was stopped - see status")); }
+        if self.ended || self.closing || self.sending() || self.head().is_some() || !self.known() {
             return Err(ORDER);
         }
         if self.uncertain().is_some() { return Err(Error::Illegal("a part is uncertain - resolve it first")); }
