@@ -32,3 +32,8 @@
 - Bridge mode: a `/start` sent before the bridge has heard that this customer was ended is lost, and
   the bridge says nothing to the person. Sent again after the next look at the customers, 30 seconds
   later or more with a small `polls_per_min`, it works.
+- Email only sends. An answer, an objection or a failure report reaches the bridge never: a person has to read them.
+- Email needs TLS 1.3 and port 465 at your server.
+- A mail whose last answer from the server was lost stays uncertain until the operator says what became of it. The
+  customer's next mails wait that long.
+- `doctor` does not see SPF, DKIM, the server's name in DNS or the key on your website.

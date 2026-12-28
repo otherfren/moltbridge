@@ -28,6 +28,16 @@ delete its data folder and its backups.
   guest leaves nothing.
 - Your proxy sees every message on its way in. The examples write no access log.
 
+## Email
+
+- A mail is signed, not encrypted: every mail server on the way can read it, and the customer's provider keeps it.
+- Your mail server sees every mail and writes sender, recipient, time and Message-ID into its log. How long, you decide there.
+- Failure reports come to your mailbox and can hold the mail's text.
+- The bridge keeps the customer's address, encrypted, until the members end the customer. It keeps no text of a mail and puts
+  no copy into the mailbox.
+- The DAO's name, the address and the public key are public on your website. A signature proves for good that the DAO wrote
+  the mail.
+
 ## In the API key mode
 
 In the API key mode `remove` deletes at the bridge only. It does not reach Telegram, the members' nodes, their

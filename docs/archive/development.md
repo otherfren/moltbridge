@@ -24,7 +24,7 @@ the hashed and signed bytes, and `bridge_calls_v1.json`, the calls of a bridge.
 
 ## Real nodes
 
-Run all ten tests before a release and after a Consulate contract change.
+Run all eleven tests before a release and after a Consulate contract change.
 Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
 name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
 
@@ -39,9 +39,10 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `many_texts_of_another_client_do_not_crowd_out_customers` | required | required | 15 min |
 | `the_bridge_says_how_a_real_node_checks` | required, newer than v0.2.1 | required | 15 min |
 | `a_teams_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 15 min |
+| `an_email_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 4 min |
 | `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 2 min |
 
-From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all ten.
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all eleven.
 
 ```sh
 (cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)

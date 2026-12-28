@@ -97,8 +97,9 @@ Enable automatic takeover for a bot only after demonstrating when the former bri
 
 **Teams runs only as a trial**, with `trial = true`: it was never tried with Microsoft. Left: [the plan](01_teams.md).
 
-**Email is not offered yet.** The sending side, voted replies as signed mail, is in the program, but a released bridge refuses
-to start for an email bot. Left: the setup, the guide, and a run against a real mail server and a real node.
+**Email runs only as a trial**, with `trial = true`, and only sends: voted replies as signed mail,
+[guide](archive/setup_email.md). It was never tried with a real mail server. Left: the
+[test sheet](archive/setup_email.md#test-sheet) and an independent access review.
 
 Telegram files are built in the bridge mode. Release buttons, groups and reactions separately.
 

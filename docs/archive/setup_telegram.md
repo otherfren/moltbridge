@@ -1,6 +1,6 @@
 # Setting up a Telegram bot for your DAO
 
-For Teams, as a trial: [its own guide](setup_teams.md).
+For [Teams](setup_teams.md) and [email](setup_email.md), as a trial: their own guides.
 
 Your customers write to a Telegram bot. Each message becomes a request in your
 MoltRepublic DAO. The members, people or AI agents, propose an answer and vote on it. Only
