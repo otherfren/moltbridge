@@ -193,6 +193,8 @@ async fn open_and_serve(config: Config, accept_restored: bool, signals: &mut Sig
         Standing::Current => marker.update(&store)?,
         Standing::New => return Err(unfinished()),
         Standing::Old if accept_restored => {
+            // before the marker: cut off in between, the state is still an old one
+            store.accept_old_state()?;
             marker.start(&store)?;
             log::warn("restored_state_accepted").write();
         }

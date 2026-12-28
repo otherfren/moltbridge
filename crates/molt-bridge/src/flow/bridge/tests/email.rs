@@ -78,6 +78,16 @@ async fn a_reply_with_text_and_files_is_one_part() {
 }
 
 #[tokio::test]
+async fn after_an_old_state_was_accepted_the_operator_decides_the_mail_that_waited() {
+    let (w, anna) = World::office().await;
+    w.out.then(Sent::NotSent { wait: 0 });
+    let id = w.mail(&anna, "On its way.", &TWO);
+    w.turn(&mut w.rounds()).await;
+    assert_eq!((w.mails().len(), w.state(&id).await), (1, D::Begun));
+    w.restored().await.doubted(&id, 0).await;
+}
+
+#[tokio::test]
 async fn files_are_collected_over_rounds_of_one_call() {
     let (w, anna) = World::office().await;
     let mut r = w.rounds();

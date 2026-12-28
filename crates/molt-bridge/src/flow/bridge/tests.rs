@@ -525,6 +525,100 @@ async fn the_files_of_a_reply_reach_the_customer_after_its_text_in_their_order()
     w.store.check_records().expect("valid");
 }
 
+impl World {
+    /// The store closed, and the one in the folder `from` names opened in its place.
+    fn reopened(self, from: impl FnOnce(&std::path::Path, &std::path::Path) -> std::path::PathBuf) -> World {
+        let World { _tmp, store, dao, out, now, step } = self;
+        drop(store);
+        let key = _tmp.path().join("bridge.key");
+        let store = Store::open(&from(_tmp.path(), &key), &key).expect("open");
+        World { _tmp, store, dao, out, now, step }
+    }
+
+    fn all_sent(&self) -> usize {
+        self.out.count() + self.out.files.lock().expect("files").len() + self.out.mails.lock().expect("mails").len()
+    }
+
+    /// A backup is made while the next part of a reply waits, that part leaves, and its result is lost with the host.
+    async fn restored(self) -> World {
+        use crate::store::backup;
+        let w = self.reopened(|tmp, key| {
+            backup::make(&tmp.join("data"), key, &tmp.join("backup")).expect("backup");
+            tmp.join("data")
+        });
+        let (mut r, sent) = (w.rounds(), w.all_sent());
+        w.pass(60);
+        for _ in 0..20 {
+            if w.all_sent() > sent { break; }
+            r.round(w.now.get(), &mut Calls { polls: 100, checks: 100, files: 100 }, &mut |_| {}).await.expect("round");
+        }
+        assert_eq!(w.all_sent(), sent + 1);
+        drop(r);
+        let w = w.reopened(|tmp, key| {
+            backup::restore(&tmp.join("restored"), key, &tmp.join("backup"), false).expect("restore");
+            tmp.join("restored")
+        });
+        w.store.accept_old_state().expect("accepted");
+        w
+    }
+
+    /// The part waits for the operator, whose word is all that carries the reply on.
+    async fn doubted(&self, id: &str, part: u32) {
+        let sent = self.all_sent();
+        let mut r = self.rounds();
+        for _ in 0..4 {
+            self.turn(&mut r).await;
+            self.pass(60);
+        }
+        assert_eq!((self.all_sent(), self.state(id).await), (sent, D::Uncertain));
+        let v = self.dao.action(id).await.expect("action");
+        let b::PartResult::Uncertain { reason } = &v.results[&part] else { panic!("no doubt on part {part}") };
+        assert_eq!(reason.expose(), "restored state");
+        self.store.check_records().expect("valid");
+        self.store.resolve_delivery(id, b::Step::Accepted { part, reference: "operator".into() }, self.now.get()).expect("resolve");
+        for _ in 0..4 {
+            self.turn(&mut r).await;
+            self.pass(60);
+        }
+        // the parts behind it go by themselves
+        let parts = v.parts.expect("parts").len();
+        assert_eq!((self.all_sent(), self.state(id).await), (sent + parts - part as usize - 1, D::Done));
+        assert!(!self.dao.broken() && self.store.deliveries().expect("rows").is_empty());
+        self.store.check_records().expect("valid");
+    }
+}
+
+#[tokio::test]
+async fn after_an_old_state_was_accepted_the_operator_decides_the_part_that_waited() {
+    for part in 0..3 {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        for _ in 0..part { w.out.then(Sent::Accepted { reference: "1".into() }); }
+        w.out.then(Sent::NotSent { wait: 0 });
+        let id = w.reply(&mut r, 0, &"x".repeat(8193)).await;
+        w.turn(&mut r).await;
+        assert_eq!((w.out.count(), w.state(&id).await), (part + 1, D::Begun));
+        drop(r);
+        w.restored().await.doubted(&id, part as u32).await;
+    }
+}
+
+#[tokio::test]
+async fn after_an_old_state_was_accepted_the_operator_decides_a_file_that_waited() {
+    for part in 1..3 {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        let id = w.with_files(&mut r, "On its way.", &FILES).await;
+        for _ in 0..part { w.out.then(Sent::Accepted { reference: "1".into() }); }
+        w.out.then(Sent::NotSent { wait: 0 });
+        w.turn(&mut r).await;
+        assert_eq!((w.all_sent(), w.state(&id).await), (part + 1, D::Begun));
+        drop(r);
+        w.restored().await.doubted(&id, part as u32).await;
+    }
+}
+
 #[tokio::test]
 async fn a_file_that_cannot_be_had_is_refused_by_word_and_the_next_part_goes() {
     let w = World::new().await;

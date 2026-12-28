@@ -31,6 +31,10 @@ pub(super) struct Delivery {
     /// Ended at the DAO: only results still to be told are left, then the row goes.
     #[serde(default)]
     closing: bool,
+    /// From an old state the operator accepted: the part that waited may have left since. Nothing is sent before the
+    /// DAO said how far it came, and then that part is in doubt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restored: bool,
 }
 
 /// How a reply under way stands.
@@ -165,6 +169,7 @@ fn turn(tx: &Tx, b: &Bridge, v: &ActionView, part: u32, now: u64) -> Result<(Pri
     if v.next != Some(part) || v.state != D::Begun || v.results.len() != part as usize {
         return Err(ORDER);
     }
+    if d.restored { return Err(ORDER); }
     d.take_results(v)?;
     let late = d.unsent() && v.until.is_none_or(|t| t <= now);
     if d.over || late || !d.its_own(b, v) || d.uncertain().is_some() || tx.all::<Delivery>(Table::Deliveries)?.iter()
@@ -303,12 +308,22 @@ impl Delivery {
 
     /// The end follows what is still to be told, once no part is under way.
     fn settle(&mut self, tx: &Tx, b: &Bridge, at: u64) -> Result<()> {
-        if !self.over || self.closing || self.ended || self.stopped.is_some() || !self.known() || self.sending() { return Ok(()); }
+        if !self.over || self.closing || self.ended || self.stopped.is_some() || !self.known() || self.sending() || self.restored {
+            return Ok(());
+        }
         let p: Option<Person> = tx.get(Table::People, self.customer.as_bytes())?;
         let left = p.and_then(|p| p.contact).is_some_and(|c| !c.reachable);
         self.ended = true;
         self.settled = true;
         self.report(b, if left { Step::CustomerLeft } else { Step::Cancelled }, at)
+    }
+
+    /// The DAO's word is the newest there is: whether the part behind it left, only the operator can find out.
+    fn doubt_waiting(&mut self, b: &Bridge, at: u64) -> Result<()> {
+        self.restored = false;
+        let Some(i) = self.parts.iter().position(|p| p.mark == Mark::Waiting) else { return Ok(()) };
+        self.parts[i].mark = Mark::Uncertain;
+        self.report(b, Step::Uncertain { part: i as u32, reason: Private::new("restored state") }, at)
     }
 
     fn uncertain(&self) -> Option<u32> {
@@ -417,7 +432,7 @@ impl Store {
             let mut d = Delivery {
                 action: v.action.clone(), customer: v.customer.clone(), gen: v.gen, ended: false,
                 parts: Vec::new(), reports: Vec::new(), next: 0, stored: 0, since: None,
-                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false, closing: false,
+                stopped: (conflict && !over).then(|| "contradicts".into()), over: false, known: v.parts.is_some(), seats: None, settled: false, closing: false, restored: false,
             };
             for (i, c) in cut.into_iter().enumerate() {
                 let mark = v.results.get(&(i as u32)).map_or(Mark::Waiting, Mark::from_result);
@@ -490,9 +505,17 @@ impl Store {
                 d.since = None;
                 return d.save(tx);
             }
+            let heard = d.head().is_none();
+            if d.restored && heard && v.state == D::Begun && v.parts.is_some() && d.stopped.is_none() {
+                d.follow(b, v);
+                d.take_results(v)?;
+                d.doubt_waiting(b, at)?;
+            }
             // no leave for the first part in time: it never leaves
-            let late = d.unsent() && v.state == D::Begun && v.results.is_empty() && v.until.is_some_and(|t| t <= at);
+            let late = !d.restored && d.unsent() && v.state == D::Begun && v.results.is_empty() && v.until.is_some_and(|t| t <= at);
             if lasting(v.stop) || (late && d.stopped.is_none()) {
+                // its own reports first: the doubt follows them, then the end
+                d.restored &= !heard && v.state == D::Begun;
                 d.give_up(tx, b, at)?;
                 return d.save(tx);
             }
@@ -912,6 +935,19 @@ impl Store {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// The operator accepted an old state: what left after it was kept, only they can say.
+    pub fn accept_old_state(&self) -> Result<()> {
+        if !self.is_bridge() { return Ok(()); }
+        self.change_bridge(|tx, _| {
+            for mut d in tx.all::<Delivery>(Table::Deliveries)? {
+                if d.ended || d.closing || d.parts.iter().all(|p| p.mark.firm()) { continue; }
+                d.restored = true;
+                d.save(tx)?;
+            }
+            Ok(())
+        })
     }
 
     pub(in crate::store::db) fn interrupted_deliveries(&self) -> Result<()> {

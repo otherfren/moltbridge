@@ -3001,12 +3001,75 @@ async fn a_store_restored_with_the_copied_doubt_is_as_one_restored_with_a_part_n
     drop(s);
     let dest = p.data.with_extension("restore");
     backup::restore(&dest, &p.key, &path, false).expect("restore");
-    // `run` refuses this state until the operator accepts that parts may repeat; the store has no word of its own on it
     let s = Store::open(&dest, &p.key).expect("open");
     assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    // `run` refuses this state until the operator accepts it: then the doubt is this store's own, and only they end it
+    s.accept_old_state().expect("accepted");
+    assert!(s.send_part(&free, 1, 1299).is_err());
     s.delivery_results(&free, 1300).expect("view");
-    assert!(due(&s).uncertain.is_empty());
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    let Step::Uncertain { part: 1, reason } = head(&s).step else { panic!("no doubt told") };
+    assert_eq!(reason.expose(), "restored state");
+    ack(&s);
+    s.delivery_results(&free, 1301).expect_err("a node that is behind");
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
     s.check_records().expect("valid");
+    // accepted once, and no later part is held up by it
+    s.resolve_delivery(RID, found(1, true), 1302).expect("operator");
+    ack(&s);
+    let next = door.later(&[(0, true), (1, true)], Some(2));
+    s.delivery_results(&next, 1303).expect("view");
+    s.send_part(&next, 2, 1304).expect("the next part");
+}
+
+#[tokio::test]
+async fn an_old_state_takes_what_the_dao_knows_before_it_doubts() {
+    let p = Place::new();
+    let (s, a, _, id) = reply(&p, 8193).await;
+    // the beginning is not told yet: the DAO is heard first
+    s.accept_old_state().expect("accepted");
+    s.accept_old_state().expect("cut off and accepted again");
+    assert!(due(&s).uncertain.is_empty());
+    tell(&s, &a).await;
+    let begun = Step::Accepted { part: 0, reference: "10".into() };
+    let r = b::Report { bot: BOT.into(), action: id.clone(), step: begun, at: 1250 };
+    a.report(signed(&s, r)).await.expect("told by the store that is lost");
+    let v = a.action(&id).await.expect("action");
+    assert!(s.send_part(&v, 1, 1300).is_err());
+    s.delivery_results(&v, 1301).expect("view");
+    assert_eq!(due(&s).uncertain, [(id.clone(), 1)]);
+    tell(&s, &a).await;
+    assert!(!a.broken());
+    s.check_records().expect("valid");
+}
+
+/// The end of a reply is told behind the doubt: `cancelled` alone would say that nothing of it left.
+#[tokio::test]
+async fn an_accepted_old_state_ends_no_reply_without_its_doubt() {
+    for (stop, told_before) in [(None, true), (None, false), (Some(b::Stop::Displaced), true), (Some(b::Stop::Displaced), false)] {
+        let p = Place::new();
+        let (s, a, _, id) = reply(&p, 8193).await;
+        if told_before { tell(&s, &a).await; }
+        s.accept_old_state().expect("accepted");
+        let mut v = b::ActionView { stop, until: Some(1500), ..a.action(&id).await.expect("action") };
+        if !told_before {
+            // the DAO knows the beginning from the store that is lost
+            let Step::Begun { parts } = head(&s).step else { panic!("begun") };
+            (v.state, v.parts, v.begun) = (D::Begun, Some(parts), Some(b::BegunBy { machine: bot(&a).await.pk, at: head(&s).at }));
+            s.delivery_results(&v, 1600).expect("view");
+            assert!(matches!(head(&s).step, Step::Begun { .. }));
+            tell(&s, &a).await;
+        }
+        s.delivery_results(&v, 1601).expect("view");
+        assert!(matches!(head(&s).step, Step::Uncertain { part: 0, .. }), "{stop:?}");
+        s.check_records().expect("valid");
+        s.report_answer(&head(&s), told(R::Stored), 1602).expect("ack");
+        if stop.is_some() {
+            assert!(matches!(head(&s).step, Step::Cancelled));
+        } else {
+            assert_eq!(due(&s).uncertain, [(id, 0)]);
+        }
+    }
 }
 
 #[tokio::test]

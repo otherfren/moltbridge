@@ -337,7 +337,8 @@ sudo -u molt-bridge molt-bridge restore FILE --verify --key-file KEY
    `may repeat`. Requests and deliveries can repeat. Telegram updates older than 24 hours are gone.
 4. With a missing marker, an older backup or another lineage, accept the risk explicitly with
    `sudo -u molt-bridge molt-bridge run --accept-restored-state`. Press Ctrl-C once ready.
-   Skip this step for a current backup.
+   Skip this step for a current backup. In the bridge mode a reply that had begun and not ended goes into doubt at the part
+   that waited: it may have left after the backup. Look at the chat, or in the mail server's log, then `resolve` it.
 5. Run `sudo systemctl start molt-bridge`, then `sudo -u molt-bridge molt-bridge status`
    and check uncertain deliveries and undecided messages. What was done after the backup is
    undone: revoke, block and remove again. A link used or revoked since may admit someone again;

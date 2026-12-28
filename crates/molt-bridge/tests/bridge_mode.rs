@@ -146,8 +146,12 @@ impl Bench {
     }
 
     async fn start(&self, name: &str) -> Running {
+        self.started(name, &["run"]).await
+    }
+
+    async fn started(&self, name: &str, args: &[&str]) -> Running {
         let log = self.path(name);
-        let child = self.command(&["run"]).stdout(Stdio::null()).stderr(fs::File::create(&log).expect("log")).spawn();
+        let child = self.command(args).stdout(Stdio::null()).stderr(fs::File::create(&log).expect("log")).spawn();
         let mut r = Running { child: child.expect("spawn"), log };
         until("ready", || {
             assert!(r.child.try_wait().expect("wait").is_none(), "ended:\n{}", r.log());
@@ -308,6 +312,55 @@ async fn a_new_token_and_a_new_key_are_taken_for_this_bot_and_this_machine_only(
     for secret in [&TOKEN_2[10..], &TOKEN_3[10..], &KEY_2[21..], &KEY_3[21..]] {
         assert!(!log.contains(secret), "{secret} in the log:\n{log}");
     }
+}
+
+#[tokio::test]
+async fn a_reply_of_an_accepted_old_state_goes_on_by_the_operators_word_only() {
+    let b = Bench::new().await;
+    let pk = b.good(&["identity"]).await.trim().to_owned();
+    b.dao.bot(BOT, &BOT_ID.to_string(), SECRET, KEY, &pk);
+    b.dao.invite(BOT, "0000000000000001", &Private::new(CODE), b.now.get() + 90_000);
+    b.setup().await;
+    let run = b.start("log").await;
+    b.telegram.message(&b.anna(), &format!("/start {CODE}"));
+    until("redemption", || !b.dao.pending(BOT).is_empty()).await;
+    b.dao.admit(BOT, &b.dao.pending(BOT).remove(0));
+    b.pass(600);
+    b.telegram.message(&b.anna(), QUESTION);
+    until("event", || b.dao.heard(&customer()) == 1).await;
+    let (sent, calls) = (|| b.telegram.sent().iter().filter(|s| s.text == ANSWER).count(), b.telegram.send_calls());
+    b.telegram.fault("sendMessage", Fault::retry_after(600));
+    let id = b.dao.reply(&customer(), ANSWER, b.now.get() + 5000);
+    b.pass(600);
+    until("the first try", || b.telegram.send_calls() > calls).await;
+    run.stop().await;
+    let backup = b.path("backup").to_string_lossy().into_owned();
+    b.good(&["backup", &backup]).await;
+    // it leaves after the backup, and the DAO never hears of it
+    b.dao.fault_at(Call::Report, molt_bridge::bridge::Error::MaybeSent);
+    let run = b.start("log").await;
+    until("sent", || sent() == 1).await;
+    run.stop().await;
+    b.dao.no_fault();
+    fs::remove_dir_all(b.path("data")).expect("lost");
+    b.good(&["restore", &backup]).await;
+    b.bad(&["run"], 2, "--accept-restored-state").await;
+    let run = b.started("log", &["run", "--accept-restored-state"]).await;
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Uncertain {
+        assert!(start.elapsed() < Duration::from_secs(60), "not in doubt:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(b.good(&["status"]).await.contains(&id));
+    b.good(&["resolve", &id, "1", "sent"]).await;
+    let start = Instant::now();
+    while b.state(&id).await != DeliveryState::Done {
+        assert!(start.elapsed() < Duration::from_secs(60), "not done:\n{}", run.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = run.stop().await;
+    assert_eq!(sent(), 1);
+    assert!(!b.dao.broken(), "{log}");
 }
 
 #[tokio::test]
