@@ -26,7 +26,7 @@ store. The next upgrade makes the index anew.
 | `setup` | asks for token and key, checks both, creates key file and store |
 | `doctor [--offline]` | checks the installation, stopped or running |
 | `identity` | prints the public machine key, stopped or running. Creates the key on first use |
-| `switch` | not released for use yet. Moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
+| `switch` | moves the stopped bridge into the bridge mode with the bot's new key (`--api-key-file`) |
 | `switch --check` | checks migration readiness without changes, stopped or running. With `--api-key-file` it asks the DAO with the bot's new key and compares the customers as `switch` does |
 | `export FILE` | writes the customer list and stops admission, stopped or running |
 | `export --undo` | resumes admission, stopped or running |
@@ -76,9 +76,35 @@ Exit codes: 0 done, 1 failed, 2 the operator has to change something first.
 In the bridge mode the DAO's members admit, block and answer customers, and the bridge only
 carries messages. The move goes one way.
 
-**Not yet.** With MoltRepublic v0.2.2 a bot that runs in the API key mode cannot be moved: it goes on as
-before. A new bot starts in the bridge mode, see below. `switch` and `export` are in the program
-and not released for use.
+### A bot that runs with an API key
+
+Every seat runs MoltRepublic v0.2.3 or newer. Customers need no new invitation, blocked ones stay blocked, and
+what they write while the bridge is stopped arrives afterwards. The members do their steps in the window or over MCP.
+
+1. `export customers.json` writes the customers and stops admission. Messages and answers go on as before.
+   `export` writes over no file; give a second one a new name.
+2. `identity` prints the machine key. The members switch on the feature `consulate-bots`, vote a new API key for this
+   bridge alone (`consulate_key_create`, limits as in [the setup guide](setup_telegram.md)) and the bot with this machine and
+   that key (`consulate_bot_create`; the account is the number before the colon of the bot token).
+3. A member puts the list to the vote: `consulate_customers_import` with the path of the file on their node. After
+   the vote the DAO lets the customers in by itself, within a few minutes.
+4. `switch --check --api-key-file KEYFILE` until it exits with 0; the bridge may run. It names what is left:
+   messages and answers not finished yet, or customers who are not the same on both sides. Somebody blocked
+   here after the export is still active at the DAO: the members block them there too (`consulate_customer_set`).
+   A second list with the same people is refused.
+5. Stop the bridge and make a `backup`.
+6. `switch --api-key-file KEYFILE`, then start the bridge. If the switch was cut off, run it again; `already switched`
+   means it is done. At its first start the bridge removes what the API key mode stored, with its API key. With a
+   very large store this can take some minutes.
+7. `status` names the `old key`: the members revoke it (`consulate_key_revoke`). The line stays afterwards. If
+   `status` also shows `api mode  tables kept`, the bridge found unfinished work in the old data and left it; it runs
+   on and tries again at each start.
+
+If the start ends with `Another DAO answers at the door`, correct `door` in the config and start again.
+
+To go back before the start in step 6: empty the data directory, `restore` the backup, start once with
+`run --accept-restored-state`, then `export --undo`. After it never start a backup from before the switch: it
+would read Telegram again and send a second time.
 
 ### A new bot straight in the bridge mode
 

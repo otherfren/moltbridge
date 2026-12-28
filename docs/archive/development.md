@@ -24,7 +24,7 @@ the hashed and signed bytes, and `bridge_calls_v1.json`, the calls of a bridge.
 
 ## Real nodes
 
-Run all eleven tests before a release and after a Consulate contract change.
+Run all thirteen tests before a release and after a Consulate contract change.
 Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
 name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
 
@@ -41,8 +41,10 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `a_teams_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 15 min |
 | `an_email_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 4 min |
 | `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 2 min |
+| `a_bot_moves_into_the_daos_care` | required, v0.2.3 or newer | optional | 8 min |
+| `a_move_survives_a_kill_at_each_step` | required, v0.2.3 or newer | optional | 8 min |
 
-From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all eleven.
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all thirteen.
 
 ```sh
 (cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)
@@ -81,6 +83,9 @@ used by the regular suite.
 | `bbf582f` | v0.2.1 release build | `a_bridge_lives_with_a_real_dao` | 44 min 3 s | passed |
 | `500c715` | v0.2.2 release build | `a_teams_bot_lives_with_a_real_dao` | 11 min 18 s | passed; a colleague was let in 10 s after the code, somebody refused before after 303 s |
 | `500c715` | `42ccae42`, debug build that calls itself 0.2.3 | `colleagues_of_a_voted_list_need_no_code` | 1 min 38 s | passed; two colleagues let in 7 s after the start of the vote |
+| `7b21531` with these tests | v0.2.3 release build | `a_bot_moves_into_the_daos_care` | 7 min 25 s | passed; the DAO had three listed customers a minute after the vote on the bot |
+| the same | v0.2.3 release build | `a_move_survives_a_kill_at_each_step` | 2 min 59 s | passed |
+| `6a93a98` | v0.2.2 release build | `an_email_bot_lives_with_a_real_dao` | 3 min 9 s | passed; the mail server was simulated |
 
 ## An older program
 
