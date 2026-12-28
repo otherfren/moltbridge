@@ -64,6 +64,9 @@ pub struct Bridge {
     /// A subkey whose holder waits for the main key's word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_key: Option<Private>,
+    /// The messenger refused the credential for good: it is not tried again, or the account gets locked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refused: bool,
 }
 
 /// The most messages of blocked customers that wait for a list, of all together; with more the oldest goes.
@@ -262,6 +265,10 @@ impl Bridge {
         self.access.clone()
     }
 
+    pub fn credential_refused(&self) -> bool {
+        self.refused
+    }
+
     pub fn mail_key(&self) -> Option<&MailKey> {
         self.mail_key.as_ref()
     }
@@ -362,7 +369,7 @@ impl Bridge {
 /// What the switch's commit asks of the DAO's rows beyond the comparison; its check asks the same without a store.
 pub(crate) fn takes(rid: &str, row: BotRow, here: &[crate::store::Customer], rows: &[CustomerRow]) -> Result<()> {
     let access = Access { key: Private::new("-"), credential: Private::new("-") };
-    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
+    let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None, refused: false };
     if !b.valid() { return Err(Error::Illegal("invalid bridge")); }
     b.takes(here, rows)
 }
@@ -409,7 +416,7 @@ impl Store {
     /// A new store begins in the bridge mode: it never had a key or a bot of the API key mode.
     pub fn found_bridge(&mut self, rid: &str, row: BotRow, access: Access) -> Result<()> {
         self.api_mode()?;
-        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
+        let b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: false, budgets: None, leftovers: None, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None, refused: false };
         self.write(|tx| {
             if tx.get::<Bot>(Table::Meta, BOT)?.is_some() || !tx.door_keys()?.is_empty()
                 || !tx.tx.open_table(definition(Table::Customers))?.is_empty()?
@@ -438,7 +445,7 @@ impl Store {
         self.api_mode()?;
         let access = Access { key: key.clone(), credential: Private::new("") };
         let leftovers = Some(Leftovers { kept: false });
-        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None };
+        let mut b = Bridge { rid: rid.into(), row, conflicts: 0, mark: None, seen: Vec::new(), access, synced: true, budgets: None, leftovers, old_key: None, starts: Vec::new(), starts_seq: 0, starts_dropped: 0, blocked: Vec::new(), blocked_dropped: 0, mail_key: None, asked_key: None, refused: false };
         self.write(|tx| {
             let bot: Bot = tx.get(Table::Meta, BOT)?.ok_or(ORDER)?;
             b.access.credential = bot.token.clone();
@@ -748,7 +755,7 @@ impl Store {
                 access: old.access.clone(), synced: old.synced, budgets: old.budgets, leftovers: old.leftovers,
                 old_key: old.old_key.clone(), starts: Vec::new(), starts_seq: old.starts_seq, starts_dropped: old.starts_dropped,
                 blocked: old.blocked.clone(), blocked_dropped: old.blocked_dropped,
-                mail_key: old.mail_key.clone(), asked_key: old.asked_key.clone(),
+                mail_key: old.mail_key.clone(), asked_key: old.asked_key.clone(), refused: old.refused,
             };
             for start in &old.starts {
                 if start.seq > mark {
@@ -787,12 +794,21 @@ impl Store {
     /// The messenger's new credential for the same account. The caller asked the messenger whose it is.
     pub fn renew_credential(&self, credential: &Private) -> Result<()> {
         self.change_bridge(|tx, b| {
-            b.access.credential = credential.clone();
+            (b.access.credential, b.refused) = (credential.clone(), false);
             tx.put(Table::Bridge, ID, b)
         })?;
         // what was wrong with the old one is over
         self.waits(None);
         Ok(())
+    }
+
+    /// The messenger refused this credential; the word about an earlier one changes nothing.
+    pub fn credential_refused(&self, credential: &Private) -> Result<()> {
+        self.change_bridge(|tx, b| {
+            if b.refused || b.access.credential.expose() != credential.expose() { return Ok(()); }
+            b.refused = true;
+            tx.put(Table::Bridge, ID, b)
+        })
     }
 
     /// The signing key in use, and one that waits to be certified.

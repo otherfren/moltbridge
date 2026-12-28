@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::bridge::{self as b, BridgeRefusal as No, ByMachine, Dao, MachineKey, Signed};
 use crate::store::{self, mode::Bridge, Store};
 
-pub use deliver::{Attempt, Connector, Got, NoSend, Piece, Sent, Stop as Stopping};
+pub use deliver::{Attempt, Connector, Got, NoSend, Piece, Sent, Stop as Stopping, LEAVE};
 pub(crate) use round::resting;
 pub use run::Pace;
 use run::Saved;

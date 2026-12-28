@@ -334,6 +334,14 @@ async fn a_refused_login_is_tried_once_until_there_is_another_password() {
     connector.mailer.login().await.expect("login");
     o.rounds(&connector, 4, 900).await;
     assert_eq!((o.state(&id).await, o.waits(), server.host.seen().mails.len()), (D::Done, None, 1));
+    // the store keeps the refusal for the next start, and only of the password it holds
+    let refused = || o.store().bridge().expect("bridge").credential_refused();
+    o.store().credential_refused(&Private::new("another one")).expect("not in use");
+    assert!(!refused());
+    o.store().credential_refused(&Private::new(PASSWORD)).expect("in use");
+    assert!(refused() && o.connector(&server).mailer.refused());
+    o.store().renew_credential(&Private::new(PASSWORD)).expect("renewed");
+    assert!(!refused() && !o.connector(&server).mailer.refused());
 }
 
 #[tokio::test]

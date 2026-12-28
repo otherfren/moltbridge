@@ -278,6 +278,34 @@ async fn a_slow_server_ends_at_the_deadline_and_an_endless_one_at_the_size() {
     }
 }
 
+/// The look that allowed the mail is too old by then. A server that has the word already may take its time.
+#[tokio::test]
+async fn no_mail_is_handed_over_after_its_time() {
+    let ours = Authority::new();
+    let start = std::time::Instant::now();
+    for (when, step) in &BEFORE[..5] {
+        let host = Host::new(Plan::at(*when, Do::Silence));
+        let (at, _served) = host.clone().listen(ours.server(&["127.0.0.1"], 2100)).await;
+        let began = std::time::Instant::now();
+        let mailer = mailer(at, ours.roots()).limits(Limits { answer: Duration::from_secs(60), ..short() });
+        let out = soon(mailer.send(&post(MAIL).by(began + Duration::from_millis(300)), never())).await;
+        assert_eq!(not_sent(out, *step), Why::Deadline, "{when:?}");
+        assert!(began.elapsed() < Duration::from_secs(5), "{when:?}");
+        assert!(host.seen().mails.is_empty());
+    }
+    let host = Host::default();
+    let (at, _served) = host.clone().listen(ours.server(&["127.0.0.1"], 2100)).await;
+    let out = soon(mailer(at, ours.roots()).send(&post(MAIL).by(start), never())).await;
+    assert!(matches!(out, Sent::NotSent(Fault { why: Why::Deadline, .. })), "{out:?}");
+    assert!(!host.seen().commands.iter().any(|c| c == "DATA"));
+    let host = Host::new(Plan::at(When::End, Do::Silence));
+    let (at, _served) = host.clone().listen(ours.server(&["127.0.0.1"], 2100)).await;
+    let limits = Limits { verdict: Duration::from_millis(1500), ..short() };
+    let by = std::time::Instant::now() + Duration::from_millis(1000);
+    let out = soon(mailer(at, ours.roots()).limits(limits).send(&post(MAIL).by(by), never())).await;
+    assert!(matches!(out, Sent::Uncertain(Fault { step: Step::Verdict, why: Why::Deadline })), "{out:?}");
+}
+
 #[tokio::test]
 async fn a_handshake_without_an_answer_ends() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

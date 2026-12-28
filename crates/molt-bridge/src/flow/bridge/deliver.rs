@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::*;
 use crate::bridge::{ActionView, DeliveryState as S, File, Step, FILE_OUT_MAX};
 use crate::store::mode::Standing;
@@ -30,6 +32,9 @@ pub enum Got {
     NotNow { wait: u64 },
 }
 
+/// From the last look at the DAO to the word that hands the reply over: a stop or a block voted since is not known here.
+pub const LEAVE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Seconds before another try when nothing says how long.
 const AGAIN: u64 = 60;
 
@@ -51,6 +56,8 @@ pub struct Attempt {
     /// The messenger's id of the customer's message this answers.
     pub answers: Option<String>,
     pub piece: Piece,
+    /// A messenger that talks for long before it sends begins nothing after this.
+    pub by: Instant,
 }
 
 /// Why something does not go, known without asking the messenger.
@@ -129,7 +136,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
 
     /// `v` is the DAO's word of this moment: no part leaves on an older one.
     pub(super) async fn step(
-        &mut self, d: &Standing, v: &ActionView, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
+        &mut self, d: &Standing, v: &ActionView, mut looked: Instant, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<bool, Halt> {
         // a view without the beginning is no leave, for an end either
         if d.owes || d.stopped || d.idle || v.state != S::Begun || v.parts.is_none() {
@@ -146,8 +153,8 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         };
         if self.messenger_until > now || self.stopping.get() { return Ok(false); }
         let answers = v.answers.last().filter(|_| part == 0).cloned();
-        let attempt = |context, piece| Attempt { action: d.action.clone(), part, context, answers, piece };
-        let (asked, began) = (std::time::Instant::now(), now);
+        let attempt = |context, piece, looked: Instant| Attempt { action: d.action.clone(), part, context, answers, piece, by: looked + LEAVE };
+        let (asked, began) = (Instant::now(), now);
         let file = if d.file && !self.whole { soft(self.store.part_file(v, part, now), "part", report)?.flatten() } else { None };
         let files = match file {
             Some(_) if self.messenger.no_files().is_some() => {
@@ -171,7 +178,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
             }
             None => {
                 let Some((context, text)) = soft(self.store.send_part(v, part, now), "part", report)? else { return Ok(false) };
-                let sent = self.leave(attempt(context, Piece::Text(text))).await;
+                let sent = self.leave(attempt(context, Piece::Text(text), looked)).await;
                 return self.went(d, part, sent, now.saturating_add(asked.elapsed().as_secs()), report);
             }
         };
@@ -201,6 +208,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
                 self.starved = true;
                 return Ok(false);
             }
+            looked = Instant::now();
             let told = self.dao.action(&d.action).await;
             later = match self.heard(&d.action, told, now) {
                 Ok(v) => v,
@@ -221,7 +229,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         let sent = if self.whole {
             let Some(context) = soft(self.store.whole_ready(v, part, now), "part", report)? else { return Ok(false) };
             // all that can fail here is done before the part is marked: a kill meanwhile leaves no doubt
-            let ready = match self.messenger.ready(attempt(context, Piece::Whole { text: v.text.clone(), files })) {
+            let ready = match self.messenger.ready(attempt(context, Piece::Whole { text: v.text.clone(), files }, looked)) {
                 Ok(ready) => ready,
                 Err(NoSend::Refuse(reason)) => return self.refuse(v, part, reason, now, report),
                 Err(no) => {
@@ -234,7 +242,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         } else {
             let Some((file, bytes)) = files.pop() else { return Ok(false) };
             let Some(context) = soft(self.store.send_file(v, part, now), "part", report)? else { return Ok(false) };
-            self.leave(attempt(context, Piece::File { file, bytes })).await
+            self.leave(attempt(context, Piece::File { file, bytes }, looked)).await
         };
         // the answer may have been long in coming
         self.went(d, part, sent, began.saturating_add(asked.elapsed().as_secs()), report)

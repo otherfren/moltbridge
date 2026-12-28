@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::bridge::{self as b, Dao as _, DeliveryState as D, Mark};
-use crate::flow::bridge::{Calls, Connector as _, Halt, Piece, Rounds, Sent};
+use crate::flow::bridge::{Calls, Connector as _, Halt, Piece, Rounds, Sent, LEAVE};
 use crate::net::{Client, Dialer};
 use crate::store::mode::Access;
 use crate::store::{create_key_file, Killed, Lineage};
@@ -146,7 +146,7 @@ impl Desk {
     }
 
     fn piece(&self, piece: Piece) -> Attempt {
-        Attempt { action: "a".into(), part: 0, context: Private::new(context()), answers: None, piece }
+        Attempt { action: "a".into(), part: 0, context: Private::new(context()), answers: None, piece, by: std::time::Instant::now() + LEAVE }
     }
 
     /// One message, without a DAO.

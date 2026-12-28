@@ -47,6 +47,8 @@ struct Out {
     slow: Cell<bool>,
     /// Gives a file whole, whatever size was asked for.
     uncut: Cell<bool>,
+    /// By when each was to leave.
+    by: Mutex<Vec<std::time::Instant>>,
     /// Done once, while the next file of a customer is on its way.
     at_fetch: Mutex<Option<Box<dyn FnOnce()>>>,
 }
@@ -65,6 +67,7 @@ impl Connector for Out {
     }
 
     async fn send(&self, a: Attempt, stop: &Stopping) -> Sent {
+        self.by.lock().expect("by").push(a.by);
         let (context, answers) = (a.context.expose().to_owned(), a.answers);
         let whole = if let Piece::Whole { text, .. } = &a.piece { text.as_ref().map(|t| t.expose().to_owned()) } else { None };
         let reference = match a.piece {
@@ -586,6 +589,33 @@ impl World {
         assert!(!self.dao.broken() && self.store.deliveries().expect("rows").is_empty());
         self.store.check_records().expect("valid");
     }
+}
+
+#[tokio::test]
+async fn a_part_leaves_within_two_minutes_of_the_last_look() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    let looks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let at = looks.clone();
+    crate::testing::dao::at_look(Some(Box::new(move || {
+        at.borrow_mut().push(std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    })));
+    w.with_files(&mut r, "On its way.", &FILES[..1]).await;
+    for n in 1..=2 {
+        for _ in 0..20 {
+            if w.all_sent() == n { break; }
+            looks.borrow_mut().clear();
+            r.round(w.now.get(), &mut Calls { polls: 100, checks: 100, files: 100 }, &mut |_| {}).await.expect("round");
+        }
+        assert_eq!(w.all_sent(), n);
+        let looked = w.out.by.lock().expect("by")[n - 1] - LEAVE;
+        let looks = looks.borrow();
+        // the text on one look, the file on the second of two
+        let (last, before) = (looks[looks.len() - 1], looks.len().checked_sub(2).map(|i| looks[i]));
+        assert!(looked <= last && before.is_none_or(|before| looked > before), "part {n} of {} looks", looks.len());
+    }
+    crate::testing::dao::at_look(None);
 }
 
 #[tokio::test]

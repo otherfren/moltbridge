@@ -1047,10 +1047,10 @@ async fn pressure_during_a_long_poll_repeats_the_batch() {
 
 /// A text as a round sends it.
 async fn leave(api: &molt_bridge::telegram::Api, context: &str, answers: Option<&str>) -> molt_bridge::flow::bridge::Sent {
-    use molt_bridge::flow::bridge::{Attempt, Connector, NoSend, Piece, Sent, Stopping};
+    use molt_bridge::flow::bridge::{Attempt, Connector, NoSend, Piece, Sent, Stopping, LEAVE};
     let attempt = Attempt {
         action: "a".into(), part: 0, context: Private::new(context), answers: answers.map(Into::into),
-        piece: Piece::Text(Private::new("hello")),
+        piece: Piece::Text(Private::new("hello")), by: std::time::Instant::now() + LEAVE,
     };
     match api.ready(attempt) {
         Ok(ready) => api.send(ready, &Stopping::default()).await,

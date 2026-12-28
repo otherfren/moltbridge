@@ -66,6 +66,7 @@ pub struct Post<'a> {
     sender: Address,
     to: Address,
     mail: &'a [u8],
+    by: Option<Instant>,
 }
 
 impl<'a> Post<'a> {
@@ -77,7 +78,12 @@ impl<'a> Post<'a> {
         if !mail.is_ascii() || !lines || !mail.ends_with(b"\r\n") {
             return Err(Broken::Changed);
         }
-        Ok(Post { sender: address(sender)?, to: address(to)?, mail })
+        Ok(Post { sender: address(sender)?, to: address(to)?, mail, by: None })
+    }
+
+    /// Not handed over after this: whether it may still go was asked too long ago.
+    pub fn by(self, by: Instant) -> Post<'a> {
+        Post { by: Some(by), ..self }
     }
 }
 
@@ -194,6 +200,17 @@ impl Mailer {
         *login = Login { password: new, number: login.number + 1, refused: false };
     }
 
+    /// The password in use, if the server refused it.
+    pub fn refused_password(&self) -> Option<Private> {
+        let login = self.kept();
+        login.refused.then(|| login.password.clone())
+    }
+
+    /// The password was refused before this mailer was made.
+    pub fn set_refused(&self) {
+        self.kept().refused = true;
+    }
+
     /// Whether the server refused the password in use.
     pub fn refused(&self) -> bool {
         self.kept().refused
@@ -254,8 +271,15 @@ impl Mailer {
         let mark = Arc::new(Mark::default());
         *self.under_way.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&mark);
         let mut run = std::pin::pin!(async { self.converse(wire.await.map_err(Why::Net)?, post, &mark).await });
+        // from `DATA` on the server has the say
+        let late = async {
+            let Some(by) = post.by else { return std::future::pending().await };
+            tokio::time::sleep_until(by.into()).await;
+            if mark.handed_over() { std::future::pending().await }
+        };
         let ended = tokio::select! {
             biased;
+            () = late => Err(Why::Deadline),
             () = stop => if mark.step() == Step::Verdict { run.await } else { Err(Why::Stopped) },
             ended = &mut run => ended,
         };
@@ -319,6 +343,8 @@ impl Mailer {
         let answer = self.limits.answer;
         self.log_in(c, mark).await?;
         self.envelope(c, &post.sender, &post.to, mark).await?;
+        // the clock may have passed it while this task did not run
+        if post.by.is_some_and(|by| Instant::now() >= by) { return Err(Why::Deadline); }
         mark.at(Step::Data);
         expect(within(answer, c.command(Data)).await?, &[354])?;
         mark.at(Step::Content);
@@ -401,6 +427,10 @@ impl Mark {
     fn at(&self, step: Step) {
         if step == Step::Verdict { self.verdict.get_or_init(Instant::now); }
         *self.step.lock().unwrap_or_else(PoisonError::into_inner) = step;
+    }
+
+    fn handed_over(&self) -> bool {
+        matches!(self.step(), Step::Data | Step::Content | Step::Verdict)
     }
 
     fn step(&self) -> Step {

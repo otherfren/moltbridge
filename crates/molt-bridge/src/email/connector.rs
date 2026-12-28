@@ -99,10 +99,13 @@ pub struct Mail {
     to: String,
     bytes: Vec<u8>,
     message_id: String,
+    by: Instant,
 }
 
 impl Connector {
     pub fn new(store: Arc<Store>, settings: Settings, mailer: Mailer) -> Connector {
+        // what cannot be read here stops the bridge at its first round
+        if store.bridge().is_ok_and(|b| b.credential_refused()) { mailer.set_refused(); }
         Connector { store, settings, mailer, trouble: Mutex::new(None), clock: SystemTime::now }
     }
 
@@ -181,7 +184,7 @@ impl flow::Connector for Connector {
         let message_id = self.message_id(&attempt.action, attempt.part)?;
         let to = attempt.context.expose().to_owned();
         let bytes = self.mail(&to, &message_id, text.as_ref().map(Private::expose), &files)?;
-        Ok(Mail { to, bytes, message_id })
+        Ok(Mail { to, bytes, message_id, by: attempt.by })
     }
 
     async fn send(&self, mail: Mail, stop: &Stopping) -> flow::Sent {
@@ -189,7 +192,7 @@ impl flow::Connector for Connector {
         let Ok(post) = Post::new(sender, &mail.to, &mail.bytes) else {
             return flow::Sent::Refused { reason: "cannot be sent as it is", left: false };
         };
-        let sent = self.mailer.send(&post, stop.asked()).await;
+        let sent = self.mailer.send(&post.by(mail.by), stop.asked()).await;
         self.judge(sent, mail.message_id)
     }
 
@@ -210,7 +213,11 @@ impl Connector {
                 _ => "the mail server refused the mail",
             } },
             // `check` says so from now on
-            Sent::LoginRefused(_) => flow::Sent::NotSent { wait: 0 },
+            Sent::LoginRefused(_) => {
+                // a store that fails says so at the part's result
+                if let Some(password) = self.mailer.refused_password() { let _ = self.store.credential_refused(&password); }
+                flow::Sent::NotSent { wait: 0 }
+            }
             Sent::NotSent(Fault { why: Why::Stopped, .. }) => return flow::Sent::NotSent { wait: 0 },
             Sent::NotSent(Fault { step: Step::Content, .. }) => flow::Sent::Broken { reason: BROKE },
             Sent::NotSent(Fault { step: Step::Recipient | Step::Data | Step::Verdict, why: Why::Answer(_) }) => flow::Sent::Later { wait: LATER },

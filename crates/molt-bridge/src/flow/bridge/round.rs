@@ -495,6 +495,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
     async fn carry(
         &mut self, d: &Standing, w: &Work, now: u64, calls: &mut Calls, report: &mut impl FnMut(Event),
     ) -> Result<bool, Halt> {
+        let looked = std::time::Instant::now();
         let told = self.dao.action(&d.action).await;
         let v = match self.heard(&d.action, told, now) {
             Ok(v) => v,
@@ -508,7 +509,7 @@ impl<D: Dao, M: Connector> Rounds<'_, D, M> {
         if self.other_machine(&v, report)? { return Ok(false); }
         let taken = soft(self.store.delivery_results(&v, now), "action", report)?.is_some();
         let moved = match self.store.deliveries()?.into_iter().find(|s| s.action == v.action) {
-            Some(d) if taken => self.step(&d, &v, now.saturating_add(w.started.elapsed().as_secs()), calls, report).await?,
+            Some(d) if taken => self.step(&d, &v, looked, now.saturating_add(w.started.elapsed().as_secs()), calls, report).await?,
             Some(_) => {
                 self.unkeep(&v.action);
                 false
