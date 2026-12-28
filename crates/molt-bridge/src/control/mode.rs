@@ -850,6 +850,66 @@ mod tests {
         assert!(rounds.is_ok());
     }
 
+    #[tokio::test]
+    async fn a_reply_ends_only_with_the_word_of_the_dao() {
+        use crate::bridge::{BridgeRefusal as No, DeliveryState, Error};
+        use crate::flow::bridge::Calls;
+        use crate::store::{create_key_file, mode::Access, Lineage};
+        use crate::testing::{dao::{Call, FakeDao}, dao_http::FakeDaoServer};
+        const BOT: &str = "00000000000000aa";
+        const KEY: &str = "mrk_0123456789abcdef_first";
+
+        let dir = tempfile::tempdir().expect("directory");
+        let rid = "a".repeat(64);
+        let dao = Arc::new(FakeDao::new(&rid, KEY));
+        dao.advance(now());
+        let server = FakeDaoServer::start(dao.clone()).await;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!(
+            "door = '{}'\ntor = 'off'\ndata_dir = '{}/data'\nkey_file = '{}/key'", server.origin(), dir.path().display(), dir.path().display(),
+        )).expect("config");
+        let config = Config::load(&path).expect("load");
+        create_key_file(&config.key_file).expect("key");
+        let mut store = Store::create(&config.data_dir, &config.key_file).expect("create");
+        store.start_lineage(&Lineage::new().expect("lineage")).expect("start");
+        dao.bot_of("email", BOT, "office@example.org", [3; 32], KEY, &store.ensure_machine_key().expect("identity").public());
+        let row = dao.bots().await.expect("bots").bots.pop().expect("bot");
+        store.found_bridge(&rid, row, Access { key: Private::new(KEY), credential: Private::new("password") }).expect("bridge");
+        let anna = dao.list(BOT, "anna@example.net");
+        let id = dao.reply(&anna, "On its way.", now() + 50_000);
+        dao.said_ended(&id);
+        dao.advance(600);
+        let m = Arc::new(machine(config, Arc::new(store), Silent::default()).unwrap_or_else(|e| panic!("{}", e.text)));
+        let mut r = Rounds::new(&*dao, &*m.messenger, &m.store).expect("rounds");
+        let mut calls = Calls { polls: 100, checks: 100, files: 0 };
+        r.sync(&mut calls, &mut |_| {}).await.expect("sync");
+        r.round(now(), &mut calls, &mut |_| {}).await.expect("round");
+        let shown = || m.store.said_ended_known() == std::slice::from_ref(&id);
+        let settle = async || m.clone().answer(Request::Settle { answer: id.clone(), rest: false }).await;
+        assert!(shown());
+
+        dao.fault_at(Call::Report, Error::Refused(No::NotFound));
+        let said = settle().await;
+        assert!(said["ok"] == false && said["error"] == "Not ended - try again. DAO: DAO refused the call - not_found", "{said}");
+        assert!(shown() && m.status().expect("status")["machine"].is_null());
+        dao.no_fault();
+        assert_eq!(settle().await["done"], "Ended.");
+        assert!(!shown());
+        assert_eq!(dao.action(&id).await.expect("action").state, DeliveryState::Cancelled);
+
+        // A refused key invalidates the lists read under it.
+        let id = dao.reply(&anna, "And one more.", now() + 50_000);
+        dao.said_ended(&id);
+        dao.advance(600);
+        r.round(now(), &mut calls, &mut |_| {}).await.expect("round");
+        assert_eq!(m.store.said_ended_known(), std::slice::from_ref(&id));
+        dao.rekey("mrk_fedcba9876543210_second");
+        let said = m.clone().answer(Request::Settle { answer: id, rest: false }).await;
+        assert!(said["ok"] == false && said["error"].as_str().is_some_and(|e| e.ends_with("invalid_key")), "{said}");
+        assert!(m.store.said_ended_known().is_empty() && !m.store.listed());
+        assert_eq!(m.status().expect("status")["machine"], "API key refused");
+    }
+
     /// Sends whole replies and reads nothing.
     #[derive(Default)]
     struct Silent(std::sync::Mutex<Vec<String>>);

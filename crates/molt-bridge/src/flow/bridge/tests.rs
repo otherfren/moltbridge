@@ -1288,6 +1288,88 @@ async fn a_new_key_asks_anew_how_large_a_file_may_be() {
 }
 
 #[tokio::test]
+async fn the_size_of_files_is_asked_again_after_ten_minutes() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    let old = |r: &mut R<'_>, secs| {
+        let (max, _) = r.files_max.expect("asked");
+        r.files_max = Some((max, std::time::Instant::now().checked_sub(std::time::Duration::from_secs(secs)).expect("time")));
+    };
+    let calls = || Calls { polls: 100, checks: 100, files: 100 };
+    let asked = w.calls(Call::FilesMax);
+    w.dao.set_files_max(1000);
+    old(&mut r, 590);
+    r.sync(&mut calls(), &mut |_| {}).await.expect("sync");
+    assert_eq!((w.calls(Call::FilesMax), w.store.files_max()), (asked, Some(65_536)));
+    old(&mut r, 600);
+    r.sync(&mut calls(), &mut |_| {}).await.expect("sync");
+    assert_eq!((w.calls(Call::FilesMax), w.store.files_max()), (asked + 1, Some(1000)));
+
+    // a round that brings a file asks by itself, without a look at the bot before it
+    w.dao.set_files_max(2);
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, None, &[("f1", Some(3))]);
+    old(&mut r, 600);
+    r.round(w.now.get(), &mut calls(), &mut |_| {}).await.expect("round");
+    assert_eq!((w.calls(Call::FilesMax), w.store.files_max(), w.fetched().len()), (asked + 2, Some(2), 0));
+}
+
+#[tokio::test]
+async fn an_answer_about_the_size_for_a_key_replaced_meanwhile_is_not_taken() {
+    for by_round in [false, true] {
+        let w = World::new().await;
+        let mut r = w.rounds();
+        w.admitted(&mut r, 0).await;
+        w.dao.set_files_max(1000);
+        let mut r = w.rounds();
+        w.store.set_files_max(u64::MAX);
+        w.holds("f1", Got::Bytes(b"one".to_vec()));
+        w.sends(0, None, &[("f1", Some(3))]);
+        w.dao.slow_size(true);
+        let mut calls = Calls { polls: 100, checks: 100, files: 0 };
+        // the old key's answer is on its way
+        let replaced = async {
+            assert_eq!(w.calls(Call::FilesMax), 2);
+            w.store.renew_key(&Private::new(KEY)).expect("key");
+            w.dao.set_files_max(2);
+            w.dao.slow_size(false);
+        };
+        if by_round {
+            calls.polls = 1;
+            tokio::join!(async { r.round(w.now.get(), &mut calls, &mut |_| {}).await.expect("round") }, replaced);
+        } else {
+            tokio::join!(async { r.sync(&mut calls, &mut |_| {}).await.expect("sync") }, replaced);
+        }
+        assert!(w.store.files_max().is_none() && r.files_max.is_none(), "by a round: {by_round}");
+        w.turn(&mut r).await;
+        assert_eq!((w.store.files_max(), w.fetched().len()), (Some(2), 0));
+        assert_eq!(w.dao.told(&customer(0)), [told(None, Some("document: too_large"), 0)]);
+    }
+}
+
+#[tokio::test]
+async fn a_customer_over_their_limit_rests_from_the_answer_on() {
+    let w = World::new().await;
+    let mut r = w.rounds();
+    w.admitted(&mut r, 0).await;
+    w.admitted(&mut r, 1).await;
+    w.dao.limits(&customer(1), Limits { open: 9, bytes: 65_536, per_min: 1, per_hour: 20 });
+    w.says(1, "First.");
+    w.turn(&mut r).await;
+    w.says(1, "Second.");
+    // the file before it takes its time
+    w.holds("f1", Got::Bytes(b"one".to_vec()));
+    w.sends(0, None, &[("f1", Some(3))]);
+    *w.out.at_fetch.lock().expect("at fetch") = Some(Box::new(|| std::thread::sleep(std::time::Duration::from_millis(2100))));
+    r.turns.1 = 0;
+    r.round(w.now.get(), &mut Calls { polls: 100, checks: 100, files: 100 }, &mut |_| {}).await.expect("round");
+    assert_eq!(w.fetched().len(), 1);
+    let (until, why) = r.resting[&customer(1)];
+    assert!(why == "limit" && (w.now.get() + 62..w.now.get() + 90).contains(&until), "{until}");
+}
+
+#[tokio::test]
 async fn one_poll_a_round_still_brings_a_file() {
     let w = World::new().await;
     let mut r = w.rounds();

@@ -70,6 +70,8 @@ struct State {
     machine_at_file: Option<String>,
     /// A file is a tenth of a second on its way.
     slow_file: bool,
+    /// The answer about the size of files is on its way for one more turn of the runtime.
+    slow_size: bool,
     /// Uploads by digest, and when they came.
     uploads: BTreeMap<String, (Vec<u8>, u64)>,
     /// Files of events taken: customer, name, bytes.
@@ -454,6 +456,10 @@ impl FakeDao {
         self.state().slow_file = on;
     }
 
+    pub fn slow_size(&self, on: bool) {
+        self.state().slow_size = on;
+    }
+
     /// The most bytes of a file the key may bring.
     pub fn set_files_max(&self, bytes: u64) {
         self.state().files_max = Some(bytes);
@@ -784,9 +790,14 @@ impl Dao for FakeDao {
     }
 
     async fn files_max(&self) -> Result<u64, Error> {
-        self.state().calls.push(Call::FilesMax);
-        if let Some((Call::FilesMax, e)) = self.state().fault_at.clone() { return Err(e); }
-        Ok(self.state().files_max.unwrap_or(65_536).min(50_000_000))
+        let (max, slow) = {
+            let mut s = self.state();
+            s.calls.push(Call::FilesMax);
+            if let Some((Call::FilesMax, e)) = s.fault_at.clone() { return Err(e); }
+            (s.files_max.unwrap_or(65_536).min(50_000_000), s.slow_size)
+        };
+        if slow { tokio::task::yield_now().await; }
+        Ok(max)
     }
 
     async fn report(&self, m: ByMachine<Report>) -> Result<ReportTold, Error> {

@@ -24,7 +24,7 @@ the hashed and signed bytes, and `bridge_calls_v1.json`, the calls of a bridge.
 
 ## Real nodes
 
-Run all thirteen tests before a release and after a Consulate contract change.
+Run all sixteen tests before a release and after a Consulate contract change.
 Each needs executable files at `MOLTD` and `DEV_RELAY`. When set, `MOLT_CHECK` must
 name a readable script and `python3` must be executable on `PATH` (`python3 -I`).
 
@@ -40,11 +40,14 @@ name a readable script and `python3` must be executable on `PATH` (`python3 -I`)
 | `the_bridge_says_how_a_real_node_checks` | required, newer than v0.2.1 | required | 15 min |
 | `a_teams_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 15 min |
 | `an_email_bot_lives_with_a_real_dao` | required, v0.2.2 or newer | optional | 4 min |
+| `a_telegram_and_an_email_bot_of_one_dao_stay_apart` | required, v0.2.3 or newer | optional | 7 min |
+| `two_telegram_bots_of_one_dao_stay_apart` | required, v0.2.3 or newer | optional | 9 min |
 | `colleagues_of_a_voted_list_need_no_code` | required, newer than v0.2.2 | optional | 2 min |
 | `a_bot_moves_into_the_daos_care` | required, v0.2.3 or newer | optional | 8 min |
 | `a_move_survives_a_kill_at_each_step` | required, v0.2.3 or newer | optional | 8 min |
+| `a_move_goes_back_with_the_backup` | required, v0.2.3 or newer | optional | 8 min |
 
-From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all thirteen.
+From the MoltBridge root with an adjacent `moltrepublic` checkout, build and run all sixteen.
 
 ```sh
 (cd ../moltrepublic && cargo build -p molt-app && cargo build -p molt-net --example dev_relay)
@@ -86,6 +89,15 @@ used by the regular suite.
 | `7b21531` with these tests | v0.2.3 release build | `a_bot_moves_into_the_daos_care` | 7 min 25 s | passed; the DAO had three listed customers a minute after the vote on the bot |
 | the same | v0.2.3 release build | `a_move_survives_a_kill_at_each_step` | 2 min 59 s | passed |
 | `6a93a98` | v0.2.2 release build | `an_email_bot_lives_with_a_real_dao` | 3 min 9 s | passed; the mail server was simulated |
+| `ea1cb9a` | v0.2.3 | `an_email_bot_lives_with_a_real_dao` | 3 min 12 s | passed with a simulated mail server |
+| `11c886a` | v0.2.3 | `a_telegram_and_an_email_bot_of_one_dao_stay_apart` | 6 min 14 s | passed |
+| `11c886a` | v0.2.3 | `two_telegram_bots_of_one_dao_stay_apart` | 8 min 3 s | failed when the test looked up a customer after the bot ended |
+| `11c886a` with the customer check before the bot ends | v0.2.3 | `two_telegram_bots_of_one_dao_stay_apart` | 8 min 13 s | passed |
+| `11c886a` | v0.2.3 | `a_move_goes_back_with_the_backup` | 7 min 9 s | passed, including a second switch after the restore |
+| `11c886a` | v0.2.3 | `an_email_bot_lives_with_a_real_dao` | 3 min 1 s | passed with a simulated mail server |
+| `11c886a` | v0.2.3 | `a_teams_bot_lives_with_a_real_dao` | 11 min 14 s | passed |
+| `11c886a` | v0.2.3 | `a_bot_moves_into_the_daos_care` | 8 min 2 s | failed when the first reply vote after the switch waited 120 s for other members' data |
+| `11c886a` | v0.2.3 | `a_bot_moves_into_the_daos_care` | 6 min 33 s | passed on a fresh DAO with the same code |
 
 ## An older program
 

@@ -2072,6 +2072,35 @@ async fn the_operator_ends_the_rest_of_a_reply_that_waits_for_seats() {
 }
 
 #[tokio::test]
+async fn the_rest_of_a_reply_stopped_meanwhile_is_not_ended() {
+    for word in ["said_ended", "displaced"] {
+        let p = Place::new();
+        let (s, a, _, id) = reply(&p, 8193).await;
+        tell(&s, &a).await;
+        s.send_part(&a.action(&id).await.expect("leave"), 0, 1202).expect("send");
+        s.part_result(&id, accepted(0), 1203).expect("sent");
+        if word == "displaced" {
+            // the DAO refuses the result: no part is owed any more, and the reply is stopped
+            s.report_refused(&head(&s), &No::Stopped { stop: Stop::Displaced }, 1204).expect("stop");
+        } else {
+            tell(&s, &a).await;
+            assert_eq!(s.delivery_rest(&id).expect("the operator looks"), (1, 0, 3));
+            a.said_ended(&id);
+            s.delivery_results(&a.action(&id).await.expect("view"), 1204).expect("stop");
+        }
+        assert_eq!(due(&s).stopped, [(id.clone(), word.to_string())]);
+        let before = raw_get(&s, Table::Deliveries);
+        for r in [s.end_rest(&id, 1205), s.delivery_rest(&id).map(drop)] {
+            assert!(matches!(r, Err(crate::store::Error::Illegal(why)) if why.contains("stopped")));
+        }
+        assert!(before == raw_get(&s, Table::Deliveries));
+        // the plain word is the one for it
+        s.drop_delivery(&id).expect("settled");
+        s.check_records().expect("valid");
+    }
+}
+
+#[tokio::test]
 async fn a_new_token_or_key_is_one_commit_and_leaves_what_is_in_doubt() {
     for after in [false, true] {
         let p = Place::new();
@@ -2983,6 +3012,27 @@ async fn a_doubt_of_its_own_send_stays_whatever_the_door_says() {
     assert!(s.send_part(&free, 1, 1301).is_err());
     s.resolve_delivery(RID, found(1, true), 1302).expect("operator");
     s.check_records().expect("valid");
+}
+
+#[tokio::test]
+async fn a_doubt_told_here_on_a_part_marked_as_copied_is_refused() {
+    let p = Place::new();
+    let (s, door) = taken_over(&p).await;
+    s.resolve_delivery(RID, found(0, true), 1201).expect("operator");
+    ack(&s);
+    let free = door.later(&[(0, true)], Some(1));
+    s.delivery_results(&free, 1202).expect("door cleared the copied doubt");
+    s.send_part(&free, 1, 1203).expect("goes on");
+    drop(s);
+    let s = p.open();
+    assert_eq!(due(&s).uncertain, [(RID.to_string(), 1)]);
+    s.check_records().expect("valid");
+    s.transaction(true, |tx| {
+        let mut d: serde_json::Value = tx.need(Table::Deliveries, RID.as_bytes(), "delivery")?;
+        d["parts"][1]["copied"] = true.into();
+        tx.put(Table::Deliveries, RID.as_bytes(), &d)
+    }).expect("damage");
+    assert!(s.check_records().is_err());
 }
 
 #[tokio::test]

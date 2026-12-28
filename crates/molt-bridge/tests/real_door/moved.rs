@@ -2,14 +2,11 @@
 
 use std::process::Stdio;
 
+use super::super::members::words;
 use super::*;
 
 fn carla() -> Person {
     Person::new(7_141_421_356, "Carla")
-}
-
-fn words(e: &Value) -> Option<&str> {
-    e["contents"][0]["external"]["text"].as_str()
 }
 
 fn step(start: Instant, what: &str) {
@@ -53,19 +50,13 @@ impl Whole {
 
     /// The members make the bot with this machine and take the list over.
     async fn takes_over(&mut self, list: &str) -> String {
-        let machine = self.bridge.say(&["identity"]).await.trim().to_owned();
         let features = json!({"op": "set_features", "value": "memory block-v2 consulate consulate-bots"});
         self.lab.decide("propose", json!({"surface": "organization", "payload": features})).await;
         let limits = json!({"bytes": 5_000_000, "polls_per_min": 240, "per_min": 60, "per_hour": 1000, "open": 100});
         let (key, secret) = self.lab.key(limits).await;
         self.keys.push(secret.clone());
         let account = TOKEN.split(':').next().expect("id");
-        self.lab.decide("consulate_bot_create", json!({
-            "provider": "telegram", "account": account, "name": "Desk", "machine": {"key": key, "pk": machine},
-        })).await;
-        let bot = until("bot", 120, async || {
-            Ok(self.lab.tool(1, "consulate_bots", json!({})).await?["bots"][0]["bot"].as_str().map(str::to_owned))
-        }).await;
+        let bot = self.lab.bot("telegram", account, &key, &self.bridge).await;
         self.lab.decide("consulate_customers_import", json!({"bot": bot, "path": list})).await;
         let all = until("three customers", 600, async || {
             let all = self.customers().await?;
@@ -163,6 +154,76 @@ impl Whole {
             assert_eq!(&self.got(who), &self.due[&who.id], "in order, once");
         }
         self.no_word_in_logs();
+    }
+
+    /// Back before the first start in the bridge mode, on with the API key, and moved a second time.
+    pub async fn goes_back(mut self) {
+        let start = Instant::now();
+        let (a, b, c) = (aurelia(), bruno(), carla());
+        self.admit(&c).await;
+        self.round(&a, "Do you have the azure vase?", "We have the azure vase.").await;
+        self.round(&b, "Do you open on Sunday, ochre people?", "Closed on Sundays, ochre.").await;
+        self.settled(200).await;
+        self.told(&["block", &c.id.to_string()]).await;
+        let list = self.bridge.path("customers.json").display().to_string();
+        let copy = self.bridge.path("backup").display().to_string();
+        assert!(self.told(&["export", &list]).await.0);
+        let new = self.takes_over(&list).await;
+        self.ready(&new).await;
+        self.bridge.stop().await;
+        assert!(self.told(&["backup", &copy]).await.0);
+        self.write(&b, "Written before the way back, ochre.");
+        assert!(self.told(&["switch", "--api-key-file", &new]).await.0);
+        step(start, "switched, not started");
+
+        std::fs::remove_dir_all(self.bridge.path("data")).expect("data");
+        assert!(self.told(&["restore", &copy]).await.0);
+        let (ran, said) = self.told(&["run"]).await;
+        assert!(!ran && said.contains("--accept-restored-state"), "{said}");
+        self.bridge.start_as(&["run", "--accept-restored-state"]).await;
+        assert!(!self.told(&["invite", "--valid", "1h", "--unproven"]).await.0, "admission is still stopped");
+        assert!(self.told(&["export", "--undo"]).await.0);
+        assert!(self.told(&["invite", "--valid", "1h", "--unproven"]).await.0);
+        self.bridge.stop().await;
+        self.bridge.start().await;
+        step(start, "back");
+
+        let r = self.asks("Written before the way back, ochre.").await;
+        self.answer(&r, &b, "Read after it, in ochre.").await;
+        self.gets(&b, "Read after it, in ochre.", 200).await;
+        self.round(&a, "Is all as before, azure people?", "As before, in azure.").await;
+        self.telegram.message(&c, "Puce followers, half price.");
+        self.texts.push("Puce followers, half price.".into());
+        self.settled(200).await;
+        assert_ne!(self.bridge.status().await["mode"], json!("bridge"));
+        step(start, "the API key mode goes on");
+
+        // the DAO has these customers from the first time
+        let again = self.bridge.path("customers-2.json").display().to_string();
+        assert!(self.told(&["export", &again]).await.0);
+        self.ready(&new).await;
+        self.bridge.stop().await;
+        let copy = self.bridge.path("backup-2").display().to_string();
+        assert!(self.told(&["backup", &copy]).await.0);
+        assert!(self.told(&["switch", "--api-key-file", &new]).await.0);
+        self.bridge.start().await;
+        for (who, text, answer) in [
+            (&a, "Did you move, azure people?", "Now we did, in azure."), (&b, "And you, ochre people?", "All of us, in ochre."),
+        ] {
+            self.write(who, text);
+            let e = self.event(text, 300).await;
+            self.reply(who, e, answer).await;
+        }
+        assert_eq!(self.bridge.status().await["mode"], "bridge");
+        self.bridge.stop().await;
+        for who in [&a, &b] {
+            assert_eq!(&self.got(who), &self.due[&who.id], "in order, once");
+        }
+        assert_eq!(self.got(&c), Vec::<String>::new());
+        let asked: Vec<_> = self.requests().await.expect("requests").iter().filter_map(|r| r["external"]["text"].as_str().map(str::to_owned)).collect();
+        assert_eq!(asked.len(), 4, "each question once in the API key mode: {asked:?}");
+        self.no_word_in_logs();
+        step(start, "moved after all");
     }
 
     /// A command killed after `ms`.

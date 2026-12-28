@@ -291,6 +291,22 @@ async fn every_refusal_is_read_with_its_word_and_its_wait() {
     }
 }
 
+#[tokio::test]
+async fn an_upload_counts_only_with_the_digest_and_size_of_what_was_sent() {
+    // of `turquoise bytes`
+    let sha256 = "940fa1b93dcadc8172d149fa7c30efb2dc0a5bf9983f8cc9a6ed2cf488aef050";
+    for (body, taken) in [
+        (json!({"sha256": sha256, "size": 15}), true),
+        (json!({"sha256": "ab".repeat(32), "size": 15}), false),
+        (json!({"sha256": sha256, "size": 14}), false),
+        (json!({"sha256": sha256}), false),
+        (json!({"size": 15}), false),
+    ] {
+        let (api, _seen) = door(201, None, body.to_string()).await;
+        assert_eq!(api.upload(b"turquoise bytes".to_vec()).await, if taken { Ok(()) } else { Err(Error::MaybeSent) }, "{body}");
+    }
+}
+
 fn call<'a>(all: &'a Value, method: &str, path: &str) -> &'a Value {
     list(&all["calls"]).iter().find(|c| c["method"] == method && text(&c["path"]).starts_with(path)).expect("call")
 }
