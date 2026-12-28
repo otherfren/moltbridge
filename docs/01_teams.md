@@ -1,6 +1,7 @@
 # Microsoft Teams
 
-Status: OPEN, being built. Bridge mode only. The node's part is released in MoltRepublic v0.2.2; the common interface
+Status: OPEN. Built, runs only as a trial (`trial = true`): never tried with Microsoft. Bridge mode only. The node's part
+is released in MoltRepublic v0.2.2, the voted list of colleagues in v0.2.3; the common interface
 for messengers is built. What is left stands in [section 11](#11-steps-trial-risks).
 The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md`; the bridge around this is
 [the bridge mode](archive/06_bridge_mode.md).
@@ -89,7 +90,7 @@ leaves the company loses Teams with the account, and the DAO can block at any ti
 
 ### 3.1 Many colleagues without an invitation each
 
-Not decided. The chain already has a vote on a whole list: `import_set` names the digest of up to 1,024 contexts, and
+Decided and released in MoltRepublic v0.2.3. The table shows the state before it. The chain already had a vote on a whole list: `import_set` names the digest of up to 1,024 contexts, and
 the seats admit them by themselves in parts of 64. A list of `<tenant id>/<user object id>` fits it, and no signed layout
 changes. Whoever stands on it is a customer; their first message is taken as such.
 
@@ -368,7 +369,7 @@ calls and file downloads. On 28 December 2026 the Teams test with real local nod
 | T4 | Sending | built |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; [run with real nodes](archive/development.md#recorded-runs) passed, Microsoft simulated |
 | T6 | Files from the customer | built behind `trial = true`, real nodes with simulated Microsoft passed. [Open questions](#8-files-secrets-privacy) for T0b |
-| T7 | Admission by list (section 3.1) | open, not decided |
+| T7 | Admission by list (section 3.1) | the node's part is released in v0.2.3; [run with real nodes](archive/development.md#recorded-runs) passed |
 
 **T0a, on 27 December 2026** [measured]
 
