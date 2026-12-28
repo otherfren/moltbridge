@@ -90,7 +90,7 @@ leaves the company loses Teams with the account, and the DAO can block at any ti
 
 ### 3.1 Many colleagues without an invitation each
 
-Not decided. The chain already has a vote on a whole list: `import_set` names the digest of up to 1,024 contexts, and
+Decided and released in MoltRepublic v0.2.3. The table shows the state before it. The chain already had a vote on a whole list: `import_set` names the digest of up to 1,024 contexts, and
 the seats admit them by themselves in parts of 64. A list of `<tenant id>/<user object id>` fits it, and no signed layout
 changes. Whoever stands on it is a customer; their first message is taken as such.
 
