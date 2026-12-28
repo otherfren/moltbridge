@@ -1,6 +1,7 @@
 # Microsoft Teams
 
-Status: OPEN, being built. Bridge mode only. The node's part is released in MoltRepublic v0.2.2; the common interface
+Status: OPEN. Built, runs only as a trial (`trial = true`): never tried with Microsoft. Bridge mode only. The node's part
+is released in MoltRepublic v0.2.2, the voted list of colleagues in v0.2.3; the common interface
 for messengers is built. What is left stands in [section 11](#11-steps-trial-risks).
 The contract is MoltRepublic `docs_archive/consulate/bots_and_customers.md`; the bridge around this is
 [the bridge mode](archive/06_bridge_mode.md).
@@ -343,7 +344,7 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 | T4 | Sending | built |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; [run with real nodes](archive/development.md#recorded-runs) passed, Microsoft simulated |
 | T6 | Files from the customer | open, after T5 |
-| T7 | Admission by list (section 3.1) | open, not decided |
+| T7 | Admission by list (section 3.1) | the node's part is released in v0.2.3; [run with real nodes](archive/development.md#recorded-runs) passed |
 
 **T0a, on 27 December 2026** [measured]
 
