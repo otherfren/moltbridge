@@ -99,7 +99,7 @@ Enable automatic takeover for a bot only after demonstrating when the former bri
 
 **Email runs only as a trial**, with `trial = true`, and only sends: voted replies as signed mail,
 [guide](archive/setup_email.md). It was never tried with a real mail server. Left: the
-[test sheet](archive/setup_email.md#test-sheet) and an independent access review.
+[test sheet](archive/setup_email.md#test-sheet). The independent access review is done.
 
 Telegram files are built in the bridge mode. Release buttons, groups and reactions separately.
 
