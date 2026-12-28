@@ -450,3 +450,82 @@ async fn no_part_reaches_the_chat_twice_however_the_program_dies() {
     }
     assert!(last >= 8 && doubts >= 10, "{last} {doubts}");
 }
+
+impl Desk {
+    fn receive(&self, id: u64, attachments: Value) {
+        let call = ms::activity(1, id, json!({"text": "See this.", "attachments": attachments})).to_string();
+        let own = Own::of(&format!("{TENANT}/{APP}")).expect("own");
+        let Read::Step(step) = read(call.as_bytes(), SERVICE, &own) else { panic!("a step") };
+        self.store().bridge_intake(Mark::Teams, &[step]).expect("intake");
+    }
+}
+
+#[tokio::test]
+async fn teams_file_waits_sealed_survives_restart_and_arrives_once() {
+    let mut d = Desk::new().await;
+    let url = format!("{}{}", ms::DOWNLOAD, "a".repeat(600));
+    let attachments = json!([ms::document(&url), {"contentType": "application/vnd.microsoft.card.adaptive"}]);
+    d.receive(2, attachments.clone());
+    assert_eq!(d.microsoft.count("GET /file/"), 0);
+    drop(d.store.take());
+    d.store = Some(Arc::new(Store::open(&d.tmp.path().join("data"), &d.tmp.path().join("bridge.key")).expect("open")));
+    d.store().check_records().expect("waiting");
+    d.receive(2, attachments);
+    d.rounds(&d.connector(), 4, 60).await;
+    assert_eq!(d.dao.files_of(&d.ada), [("parcel.txt".into(), ms::FILE.to_vec())]);
+    assert_eq!(d.dao.told(&d.ada), [(Some("See this.".into()), Some("card".into()), 1)]);
+    assert_eq!(d.microsoft.count("GET /file/"), 1);
+    d.store().check_records().expect("done");
+}
+
+#[tokio::test]
+async fn teams_file_download_has_one_address_and_no_bearer() {
+    use crate::flow::bridge::Got;
+    let d = Desk::new().await;
+    let c = d.connector();
+    let max = ms::FILE.len() as u64;
+    assert_eq!(c.fetch(ms::DOWNLOAD, max, &|| false).await, Got::Bytes(ms::FILE.to_vec()));
+    assert_eq!(d.microsoft.state().seen, ["GET /file/200?ticket=ochre-marker "]);
+    assert_eq!(c.fetch(ms::DOWNLOAD, max - 1, &|| false).await, Got::Never("too large"));
+    for (status, want) in [(302, "refused"), (401, "gone"), (403, "gone"), (404, "gone"), (410, "gone")] {
+        assert_eq!(c.fetch(&ms::DOWNLOAD.replace("200", &status.to_string()), max, &|| false).await, Got::Never(want));
+    }
+    assert!(matches!(c.fetch(&ms::DOWNLOAD.replace("200", "503"), max, &|| false).await, Got::NotNow { .. }));
+    assert_eq!(d.microsoft.count("GET /file/"), 8);
+    assert_eq!(d.tokens(), 0);
+}
+
+#[tokio::test]
+async fn teams_file_only_one_sharepoint_label_and_an_https_path() {
+    use crate::flow::bridge::Got;
+    let d = Desk::new().await;
+    let c = d.connector();
+    for bad in [
+        "http://x.sharepoint.com/a", "https://sharepoint.com/a", "https://notsharepoint.com/a",
+        "https://x.sharepoint.com.example/a", "https://a.b.sharepoint.com/a", "https://x.sharepoint.com./a",
+        "https://-x.sharepoint.com/a", "https://x-.sharepoint.com/a", "https://x%2ey.sharepoint.com/a",
+        "https://me@x.sharepoint.com/a", "https://x.sharepoint.com@localhost/a", "https://x.sharepoint.com:8080/a",
+        "https://127.0.0.1/a", "https://[::1]/a", "https://10.1.2.3/a", "https://x.sharepoint.com/a#b",
+        "https://x.sharepoint.com//example.org/a", "https://x.sharepoint.com/a\r\nb", "https://x.sharepoint.com/a\\b",
+    ] {
+        assert_eq!(c.fetch(bad, 100, &|| false).await, Got::Never("refused"));
+    }
+    assert!(d.microsoft.state().seen.is_empty());
+}
+
+#[tokio::test]
+async fn teams_file_refusal_keeps_the_caption_and_never_uses_the_display_link() {
+    let d = Desk::new().await;
+    d.dao.set_files_max(ms::FILE.len() as u64);
+    let mut large = ms::document(ms::DOWNLOAD);
+    large["content"]["size"] = json!(ms::FILE.len() + 1);
+    d.receive(2, json!([large]));
+    d.receive(3, json!([ms::document(&ms::DOWNLOAD.replace("200", "410"))]));
+    d.receive(4, json!([ms::document("https://elsewhere.example/a")]));
+    d.rounds(&d.connector(), 6, 60).await;
+    let left = |why: &str| (Some("See this.".into()), Some(format!("document: {why}")), 0);
+    assert_eq!(d.dao.told(&d.ada), [left("too_large"), left("gone"), left("refused")]);
+    assert_eq!(d.microsoft.count("GET /file/"), 1);
+    assert_eq!(d.microsoft.count("GET /file/410"), 1);
+    assert!(d.dao.files_of(&d.ada).is_empty());
+}

@@ -3,6 +3,7 @@
 
 mod activity;
 mod api;
+mod files;
 mod guest;
 mod keys;
 mod listen;

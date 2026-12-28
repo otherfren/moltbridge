@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use molt_bridge::testing::microsoft::{self as ms, Microsoft, APP, SECRET, TENANT};
 use serde_json::{json, Value};
 
+use sha2::{Digest, Sha256};
+
 use super::bridge::{Between, Bridge};
 use super::lab::{until, Lab};
 use super::members::words;
@@ -172,8 +174,16 @@ impl Teams {
         let (ada, _) = self.admitted(1, &code).await;
 
         at("question and voted answer");
-        self.write(1, "Where is my turquoise parcel?").await;
-        let e = self.lab.asks(&ada, "Where is my turquoise parcel?").await;
+        let question = "Where is my turquoise parcel?";
+        self.hidden.extend([question, "ochre-marker", "sharepoint.com", "parcel.txt"].map(str::to_owned));
+        self.call(1, json!({"text": question, "attachments": [ms::document(ms::DOWNLOAD)]})).await;
+        let e = self.lab.asks(&ada, question).await;
+        assert!(e.to_string().contains("parcel.txt") && !e.to_string().contains("ochre-marker"));
+        let dest = self.bridge.path("came.txt");
+        let digest = format!("{:x}", Sha256::digest(ms::FILE));
+        let from = json!({"store": "bots", "id": e["event"], "sha256": digest, "dest": dest.display().to_string()});
+        self.lab.insist(1, "external_file_save", from).await;
+        assert_eq!(std::fs::read(dest).expect("saved file"), ms::FILE);
         let r = self.reply(&ada, &[id(&e)], "It waits in the vermilion hall.").await;
         self.lab.done(&ada, &r).await;
         tokio::time::sleep(Duration::from_secs(20)).await;

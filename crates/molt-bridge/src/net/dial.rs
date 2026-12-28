@@ -28,6 +28,7 @@ pub struct Dialer(Route);
 #[derive(Clone, Debug)]
 enum Route {
     Direct,
+    Public,
     Loopback,
     Tor { proxy: SocketAddr, lane: String },
 }
@@ -35,6 +36,14 @@ enum Route {
 impl Dialer {
     pub fn direct() -> Dialer {
         Dialer(Route::Direct)
+    }
+
+    /// A Tor exit resolves the name itself, so we cannot check its choice of address.
+    pub(super) fn public_only(&self) -> Result<Dialer, Kind> {
+        match self.0 {
+            Route::Direct => Ok(Dialer(Route::Public)),
+            _ => Err(Kind::Origin),
+        }
     }
 
     /// Reaches loopback IP addresses only: the door, also while Tor is configured.
@@ -56,7 +65,8 @@ impl Dialer {
         match (&self.0, host) {
             (Route::Loopback, Host::Ip(ip)) if ip.is_loopback() => Ok(()),
             (Route::Loopback, _) => Err(Kind::NotLoopback),
-            (Route::Direct, Host::Name(name)) if is_onion(name) => Err(Kind::OnionWithoutTor),
+            (Route::Public, Host::Ip(ip)) if !public(*ip) => Err(Kind::Origin),
+            (Route::Direct | Route::Public, Host::Name(name)) if is_onion(name) => Err(Kind::OnionWithoutTor),
             _ => Ok(()),
         }
     }
@@ -77,6 +87,13 @@ impl Dialer {
                     _ => Kind::ProxyRefused,
                 })
             }
+            (Route::Public, Host::Name(name)) => {
+                // Absolute name, one lookup. Connect by address so DNS cannot change it between check and dial.
+                let addresses = tokio::net::lookup_host((format!("{name}."), port)).await.map_err(|_| Kind::Connect)?;
+                let checked: Vec<_> = addresses.filter(|a| public(a.ip())).collect();
+                if checked.is_empty() { return Err(Kind::Origin); }
+                TcpStream::connect(checked.as_slice()).await.map_err(|_| Kind::Connect)
+            }
             (_, Host::Ip(ip)) => TcpStream::connect((*ip, port)).await.map_err(|_| Kind::Connect),
             (_, Host::Name(name)) => TcpStream::connect((name.as_str(), port)).await.map_err(|_| Kind::Connect),
         }
@@ -86,4 +103,28 @@ impl Dialer {
 fn is_onion(name: &str) -> bool {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     name == "onion" || name.ends_with(".onion")
+}
+
+// Limit the trial to public IPv4. In particular no mapped addresses or transition tunnels.
+fn public(ip: IpAddr) -> bool {
+    let IpAddr::V4(v4) = ip else { return false };
+    !v4.is_private() && !v4.is_loopback() && !v4.is_link_local() && !v4.is_documentation()
+        && !matches!(v4.octets(), [0 | 224..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _]
+            | [192, 88, 99, _] | [198, 18 | 19, ..])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn teams_file_only_public_destinations_are_dialled() {
+        for ip in [
+            "0.1.2.3", "10.1.1.1", "100.64.1.1", "127.1.2.3", "169.254.169.254", "172.31.0.1", "192.0.0.1",
+            "192.0.2.1", "192.168.1.1", "192.88.99.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+            "224.1.1.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1", "fd00::1",
+            "fe80::1", "ff02::1", "2001:db8::1", "64:ff9b::a00:1", "2002:7f00:1::1",
+        ] {
+            assert!(!super::public(ip.parse().expect("address")), "{ip}");
+        }
+        assert!(super::public("20.1.2.3".parse().expect("public address")));
+    }
 }

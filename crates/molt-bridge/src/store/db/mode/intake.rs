@@ -233,7 +233,9 @@ impl Store {
             held.was = Some((source, file.sha256.clone()));
             held.brought = true;
             let mut e: Event = tx.get(Table::Events, event.as_bytes())?.ok_or(Error::Inconsistent)?;
-            (e.omitted, e.files) = (None, vec![file]);
+            // Teams can also have a card or an inline picture beside the file.
+            if e.omitted.as_ref() == Some(&held.kind) { e.omitted = None; }
+            e.files = vec![file];
             if e.signed_as(&b.row.provider, &b.rid).is_err() { return Err(ORDER); }
             tx.put(Table::Events, event.as_bytes(), &e)?;
             p.save(tx)
@@ -726,7 +728,8 @@ impl Person {
             return Ok(());
         }
         tx.put(Table::Events, id.as_bytes(), &e)?;
-        if let (Some(file), Some(kind)) = (m.file.clone().filter(b::Carried::valid), m.omitted.clone()) {
+        let kind = if b.row.provider == "teams" { Some("document".into()) } else { m.omitted.clone() };
+        if let (Some(file), Some(kind)) = (m.file.clone().filter(|f| f.valid_for(&b.row.provider)), kind) {
             self.files.insert(id.clone(), Held { file, kind, brought: false, tries: 0, was: None });
         }
         self.waiting.push((id, bytes));

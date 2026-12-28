@@ -71,6 +71,10 @@ impl Api {
         Api { own, login, service, secret: Mutex::new(secret), held: Mutex::default() }
     }
 
+    pub(super) async fn download(&self, url: &str, max: u64) -> crate::flow::bridge::Got {
+        super::files::download(&self.service, url, max).await
+    }
+
     /// Whether Microsoft gives a token for the secret.
     pub async fn check(&self) -> Result<(), Fault> {
         self.token().await.map(|_| ())

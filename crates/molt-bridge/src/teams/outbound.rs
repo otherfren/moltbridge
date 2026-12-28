@@ -9,7 +9,7 @@ use serde_json::json;
 use super::api::{Api, Fault, Posted};
 use super::service;
 use crate::bridge::{ActionView, Place};
-use crate::flow::bridge::{self as flow, Attempt, NoSend, Piece, Sent, Stopping};
+use crate::flow::bridge::{self as flow, Attempt, Got, NoSend, Piece, Sent, Stopping};
 use crate::json::object_bytes;
 use crate::net::Reply;
 use crate::store::{Private, Store};
@@ -136,6 +136,11 @@ impl flow::Connector for Connector {
 
     fn check(&self, context: &str, _: &ActionView) -> Result<(), NoSend> {
         self.place(context).map(|_| ())
+    }
+
+    async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got {
+        if stopped() { return Got::NotNow { wait: 0 }; }
+        self.api.download(reference, max).await
     }
 
     fn no_files(&self) -> Option<&'static str> { Some(NO_FILES) }

@@ -26,7 +26,12 @@ delete its data folder and its backups.
 - The bridge also keeps, encrypted, the id of the chat and Microsoft's address for it, until the members end the customer.
 - When somebody sends a good code, the bridge asks Microsoft for name, mail address and sign-in name, to keep guests out. A
   guest leaves nothing.
-- Your proxy sees every message on its way in. The examples write no access log.
+- Your proxy sees each incoming message, including any download address. The address can give access to a file.
+  Keep it out of logs. The examples write no access log.
+- The bridge keeps the address and file details encrypted while the message waits. It holds the bytes in memory
+  for transfer. SharePoint sees the bridge's IP address on a direct download. With Tor on, files are refused.
+- The DAO receives the file, its name, type, size and digest. Members can save copies. The bridge cannot remove
+  the original from Microsoft or recall copies.
 
 ## Email
 

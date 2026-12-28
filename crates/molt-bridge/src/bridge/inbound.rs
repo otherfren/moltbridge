@@ -64,9 +64,14 @@ pub struct Carried {
 impl Carried {
     /// Whether an event can name it.
     pub fn valid(&self) -> bool {
+        self.valid_for("")
+    }
+
+    pub(crate) fn valid_for(&self, provider: &str) -> bool {
+        let max = if provider == "teams" { 8192 } else { 512 };
         let fits = |s: &Private| (1..=256).contains(&s.expose().len());
         (1..=8).contains(&self.sources.len()) && fits(&self.name) && fits(&self.mime)
-            && self.sources.iter().all(|(reference, _)| (1..=512).contains(&reference.expose().len()))
+            && self.sources.iter().all(|(reference, _)| (1..=max).contains(&reference.expose().len()))
     }
 }
 

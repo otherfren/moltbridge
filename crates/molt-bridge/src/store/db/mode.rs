@@ -980,7 +980,7 @@ pub(super) fn check(tx: &redb::ReadTransaction, s: &super::Sealer) -> Result<()>
         }
         let mut room = WAITING_CAP.bytes;
         for (id, held) in p.files {
-            if !p.waiting.iter().any(|(event, _)| *event == id) || !held.file.valid() { return Err(Error::Inconsistent); }
+            if !p.waiting.iter().any(|(event, _)| *event == id) || !held.file.valid_for(&b.row.provider) { return Err(Error::Inconsistent); }
             files.insert(id, held.brought);
         }
         for (id, bytes) in p.waiting {

@@ -1,9 +1,10 @@
 # Known limits
 
 - One bot, one DAO, one key, private chats. In the API key mode text only: of a photo or file
-  the DAO sees only that there was one, and its caption. In the bridge mode files go both ways: a
+  the DAO sees only that there was one, and its caption. In Telegram bridge mode files go both ways: a
   customer's up to 5 MB and what the DAO voted, a reply's up to 20 MB each. An album arrives as
-  single messages.
+  single messages. The [Teams trial](setup_teams.md#files-from-colleagues) takes the first file of a new
+  message only, with the same incoming limit. No file downloads over Tor and no files in replies.
 - A customer can exchange a photo or file by editing the message. The bridge brings no file of an
   edit: the members see the new caption and the word for the kind, and the file they have is the
   first one.

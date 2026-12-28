@@ -17,6 +17,7 @@ pub struct Plain {
     pub bare: String,
     /// A script or a style with something in it was left out.
     pub lost: bool,
+    pub image: bool,
 }
 
 /// `None`: longer than `MOST`.
@@ -28,7 +29,7 @@ pub fn plain(html: &str) -> Option<Plain> {
     let _ = t.feed(&input);
     t.end();
     t.sink.close_link();
-    Some(Plain { text: t.sink.text.take().trim().to_owned(), bare: t.sink.bare.take(), lost: t.sink.lost.get() })
+    Some(Plain { text: t.sink.text.take().trim().to_owned(), bare: t.sink.bare.take(), lost: t.sink.lost.get(), image: t.sink.image.get() })
 }
 
 #[derive(Default)]
@@ -38,6 +39,7 @@ struct Page {
     /// Inside a script or a style.
     dropped: Cell<bool>,
     lost: Cell<bool>,
+    image: Cell<bool>,
     /// Blanks count inside `pre`.
     pre: Cell<u32>,
     quotes: Cell<usize>,
@@ -118,7 +120,10 @@ impl TokenSink for Page {
                     if !address.is_empty() { self.link.replace(Some((from, address))); }
                 }
             }
-            "img" | "emoji" if start => self.characters(attribute(&tag, "alt").unwrap_or_default()),
+            "img" | "emoji" if start => {
+                if &*tag.name == "img" { self.image.set(true); }
+                self.characters(attribute(&tag, "alt").unwrap_or_default());
+            }
             "td" | "th" if start && !self.text.borrow().is_empty() && !self.text.borrow().ends_with('\n') => self.write(" | "),
             "br" => {
                 let mut text = self.text.borrow_mut();

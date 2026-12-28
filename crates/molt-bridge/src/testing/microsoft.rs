@@ -80,6 +80,14 @@ pub fn activity(who: u8, id: u64, more: Value) -> Value {
     v
 }
 
+pub const FILE: &[u8] = b"turquoise bytes";
+pub const DOWNLOAD: &str = "https://example-my.sharepoint.com/file/200?ticket=ochre-marker";
+
+pub fn document(url: &str) -> Value {
+    json!({"contentType": "application/vnd.microsoft.teams.file.download.info", "name": "parcel.txt",
+        "contentUrl": DOWNLOAD, "content": {"downloadUrl": url, "size": FILE.len(), "mimeType": "text/plain"}})
+}
+
 pub fn person(who: u8) -> String {
     format!("99999999-8888-4777-8666-5555555555{who:02}")
 }
@@ -180,6 +188,11 @@ async fn answer(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Result<
     };
     if path.ends_with(slow.0) { tokio::time::sleep(slow.1).await; }
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(status) = path.strip_prefix("/file/").and_then(|n| n.parse::<u16>().ok()) {
+        let mut r = Response::builder().status(status);
+        if status == 302 { r = r.header(header::LOCATION, DOWNLOAD); }
+        return Ok(r.body(Full::from(Bytes::from_static(FILE))).expect("file"));
+    }
     let counts = bearer == format!("Bearer access-{}", s.tokens);
     if let Some(chat) = path.strip_prefix("/amer/v3/conversations/").and_then(|p| p.strip_suffix("/activities")).filter(|_| counts) {
         s.posted.push((chat.to_owned(), serde_json::from_str(&body).expect("json")));

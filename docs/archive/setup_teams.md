@@ -10,7 +10,7 @@ DAO; only an answer that passed the vote goes back. This guide holds what differ
 ## What Teams cannot do here
 
 - Only accounts of your own organization. Guests and other companies stay out.
-- Text only, both ways. A file from the DAO is refused with `files not supported`; of a customer's file only a word arrives.
+- Colleagues can send one file with a new message. Replies are text only. A file from the DAO is refused with `files not supported`.
 - Private chats only.
 - **Microsoft calls the bridge.** So you need a public address, and a message written while the bridge is off may be lost.
 - Microsoft and your Teams administrators can read all messages: [Customers' data](privacy.md#teams).
@@ -68,7 +68,8 @@ trial = true
 
   If the proxy cannot use a socket, for example on another machine: `listen = "127.0.0.1:3978"`. Then any program on the
   bridge's machine could take the port while the bridge is off, and read messages.
-- With `tor` set, the bridge's own calls go through Tor. Microsoft's calls to you do not: your public name is known.
+- With Tor on, the bridge refuses file downloads. It cannot check the address chosen by the Tor exit and never
+  switches to a direct connection. Other outgoing calls use Tor. Your public name is known either way.
 
 ## 4. Name this machine for the bot
 
@@ -110,6 +111,25 @@ molt-bridge teams-package app.zip --name "Parcels" --developer "Example" --websi
 The administrator uploads the zip in the Teams admin center, **Teams apps**, **Manage apps**, and makes it available to
 **"Specific users or groups"**, never to "Everyone". Accounts your company made itself and marked as guest look like
 colleagues to the bridge. Only this setting keeps them out.
+
+### Files from colleagues
+
+With `trial = true` the package sets `supportsFiles` for personal chats. Replace any text-only package.
+For a file trial, the administrator must allow the app to receive files and the bridge to make direct HTTPS
+connections on port 443 to a single label under `sharepoint.com`. This needs DNS, public IPv4 and `tor = "off"`
+with the [direct service settings](setup_telegram.md#3-install). Check [privacy](privacy.md#teams) first.
+`doctor` does not test SharePoint.
+
+**[open]** The [Teams plan](../01_teams.md#8-files-secrets-privacy) records a requirement for `File.ReadSelected.User`
+from 15 January 2027 and a certificate-based token from 1 March 2027. This trial uses only the download address
+in the message. The package does not request that permission and the bridge cannot make that token. Check these
+requirements with the administrator before a live trial.
+
+Send one document per message, with an optional caption. The smaller of 5 MB and the DAO's voted limit applies
+(64 KiB by default, see `status`). The caption and file together must also fit the customer's limit. Edits bring
+no files. The DAO sees `photo` for a pasted picture and `card` for a card. If the file cannot be brought, the DAO
+gets the caption and `document` with `too_large`, `refused` or `gone`. An expired link is lost. Ask the colleague to
+send the file again in a new message. The bridge sends no automatic answer.
 
 ## 7. Invite a colleague and try it
 

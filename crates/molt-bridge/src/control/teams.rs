@@ -12,7 +12,7 @@ use super::mode::{Away, Machine, Runs};
 use super::socket::Socket;
 use super::{log, Done, Fail};
 use crate::bridge::ActionView;
-use crate::flow::bridge::{Attempt, Connector, NoSend, Sent, Stopping};
+use crate::flow::bridge::{Attempt, Connector, Got, NoSend, Sent, Stopping};
 use crate::net::{Client, Limits, Outcome, Request};
 use crate::store::{self, Private, Store};
 use crate::teams::{self, Api, Event, Intake, Keys, Listener, Message, Own, Pace};
@@ -86,6 +86,10 @@ impl Connector for Bot {
 
     fn check(&self, context: &str, v: &ActionView) -> Result<(), NoSend> {
         self.out.check(context, v)
+    }
+
+    async fn fetch(&self, reference: &str, max: u64, stopped: &dyn Fn() -> bool) -> Got {
+        self.out.fetch(reference, max, stopped).await
     }
 
     fn no_files(&self) -> Option<&'static str> {

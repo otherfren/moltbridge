@@ -151,6 +151,15 @@ impl Client {
         Client::with_tls(origin, dialer, Tls::public(&host)?)
     }
 
+    /// A separate connection for an untrusted download. Only the test build can reuse a local simulator.
+    pub(crate) fn for_download(&self, origin: &str) -> Result<Client, Kind> {
+        #[cfg(feature = "testing")]
+        if self.tls.is_none() {
+            return Client::new(&format!("http://{}", self.authority), Dialer::loopback());
+        }
+        Client::new(origin, self.dialer.public_only()?)
+    }
+
     pub(super) fn with_tls(origin: &str, dialer: Dialer, tls: Tls) -> Result<Client, Kind> {
         let (secure, host, port) = parse_origin(origin).ok_or(Kind::Origin)?;
         dialer.check(&host)?;

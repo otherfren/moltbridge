@@ -181,6 +181,11 @@ async fn a_message_of_teams_reaches_the_dao_and_its_voted_reply_the_chat() {
     let posted = b.microsoft.state().posted.clone();
     assert_eq!((posted.len(), &posted[0].1["text"]), (1, &json!("On its way.")));
 
+    let file = ms::activity(1, 1_600_000_000_003, json!({"attachments": [ms::document(ms::DOWNLOAD)]}));
+    assert_eq!(b.calls(file, &ms::token()).await, Some(200));
+    b.until("the file event", async |b| b.dao.heard(&ada) == 2).await;
+    assert_eq!(b.dao.files_of(&ada), [("parcel.txt".into(), ms::FILE.to_vec())]);
+
     // a call nobody signed, one of another organisation
     assert_eq!(b.calls(ms::activity(1, 3, json!({})), "nothing").await, Some(403));
     let foreign = json!({"channelData": {"tenant": {"id": "22222222-2222-4333-8444-555555555555"}}});
@@ -190,7 +195,7 @@ async fn a_message_of_teams_reaches_the_dao_and_its_voted_reply_the_chat() {
     let said = b.good(&["status"]).await;
     assert!(said.lines().any(|l| l == "trial      never tried with Microsoft") && b.log().contains("event=trial"), "{said}");
     assert!(said.lines().any(|l| l == "refused    calls: token 1, tenant 1, guest 0"), "{said}");
-    for secret in [SECRET, KEY, "On its way.", "parcel", "Ada", "ada@example.org", &ms::person(1), &code()] {
+    for secret in [SECRET, KEY, "ochre-marker", "sharepoint.com", "On its way.", "parcel", "Ada", "ada@example.org", &ms::person(1), &code()] {
         assert!(!said.contains(secret) && !b.log().contains(secret), "{secret}");
     }
 }

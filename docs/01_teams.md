@@ -276,20 +276,43 @@ While Microsoft is asked whose chat it is, that one reply waits. The parts of fi
 
 ## 8. Files, secrets, privacy
 
-**Files come later, from the customer only (T6).** From 1 March 2027 a bot reads files only with a token made with a
-certificate, not a client secret; from 15 January 2027 the app must also name `File.ReadSelected.User` [doc]. That is
-an RSA key in the bridge, which breaks the reason `deny.toml` gives for ignoring RUSTSEC-2023-0071. The advisory is fixed from
-`rsa` 0.10: the key is used only there, and the reason is rewritten. Files are fetched only from `*.sharepoint.com`, no redirect,
-size cut while reading. **To the customer** a bot must first ask with a card and wait for consent [doc]; that does not fit
-"sent and over", so such a part is `refused` with `files not supported` (step F1 of [files](archive/07_files.md)).
+### T6. A colleague's file
+
+The [customer file path](archive/07_files.md) handles admission, queue order, file budget, hashing, upload and retries.
+The bridge takes the first document of a new message. It keeps the download address sealed with the waiting message
+for a possible repeat. It never tries the display link, another attachment or a new address. An edit carries only the
+word for a document. Beside a file the DAO can receive one omission word, for instance `photo` or `card`. Lost text
+takes precedence over a picture. If the file itself fails, the word is `document` with the reason.
+
+- **[open]** The simulation uses `application/vnd.microsoft.teams.file.download.info`, attachment `name` and
+  `content.downloadUrl`, with optional `content.size` and `content.mimeType`. Verify these fields and the meaning
+  of expiry in section 13, Files. The size is a hint for skipping an oversized download. The actual byte count and
+  SHA-256 go to the DAO. A 401, 403, 404 or 410 counts as `gone`. A redirect counts as `refused`.
+- **[open]** Read `*.sharepoint.com` narrowly as one DNS label under `sharepoint.com`, HTTPS on the default port.
+  Use the existing `http` URI parser and the bridge's hyper client (both MIT) for a single GET without credentials,
+  redirects or response text in errors. At most 8 KiB for the address, 10 seconds to connect and 30 seconds in all.
+  Count bytes while reading. Section 5's TLS exception stays limited to the three measured hosts. Verify the download
+  hosts and TLS in T0b.
+- Use Tokio's resolver (MIT) once and dial only checked public IPv4 addresses, keeping the name for TLS. With Tor the
+  exit resolves names, so refuse the file without a direct fallback. All three libraries are maintained dependencies
+  already in the build. No new HTTP stack or signing key.
+
+From 15 January 2027 the app must name `File.ReadSelected.User` and from 1 March 2027 a bot needs a token made with
+a certificate to read files [doc]. **[open]** Confirm how to request the right and present that token before adding
+either. Before using an RSA key, revisit the reason in `deny.toml` for RUSTSEC-2023-0071 and use the fixed `rsa`
+0.10 or later. Keep the current bot token on its one host.
+
+For files **to the customer** the bot would need to ask with a card and wait for consent [doc]. The bridge
+refuses such parts with `files not supported` as in [step F1](archive/07_files.md).
 
 **Secrets.** One: the client secret, with an end date. Asked for without echo, sealed like the bot token, never in
 config, log, `status` or errors. The operator enters the end date; `doctor` warns 30 days before. Access tokens (about
 an hour) stay in memory and are fetched from one fixed host for the home tenant.
 
 **For the privacy document.** Microsoft and the company's Teams administrators can read and export all messages, both ways,
-and keep them by the company's rules; the bridge can delete none of the customer's. The proxy's operator could read them too.
-Outgoing calls go through Tor if set; the way in cannot, so the public name and address of the proxy are known.
+and keep them by the company's rules; the bridge can delete none of the customer's. The proxy's operator could read them and
+the download addresses too. A direct download shows SharePoint the bridge's IP address. With Tor set there is no
+download. Other outgoing calls go through Tor if set; the way in cannot, so the public name and address of the proxy are known.
 
 ## 9. Bridge: libraries and common interface
 
@@ -315,7 +338,9 @@ only, and whether an answer names the proxy's version. When the last genuine cal
 
 ## 10. Tests
 
-A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA key, member details, connector calls.
+A fake Microsoft (feature `testing`) serves the token endpoint, key list with its own RSA key, member details, connector
+calls and file downloads. On 28 December 2026 the Teams test with real local nodes and simulated Microsoft passed in
+11 min 42 s. A member saved the attachment by its digest and the test compared the bytes.
 
 - **Forged calls**, each seen red with its check taken out: no token; `alg` none; HS256 with the public key; foreign key; unknown
   key ids (one fetch); wrong issuer, audience, time; key not endorsed; other `serviceUrl`, host `smba.trafficmanager.net.evil`;
@@ -342,7 +367,7 @@ A fake Microsoft (feature `testing`): token endpoint, key list with its own RSA 
 | T3 | Proxy examples probed against the bridge, Unix socket | Caddy probed (an ignored test, `CADDY=<program>`); the listener takes a socket; nginx not run |
 | T4 | Sending | built |
 | T5 | Setup, app package, `doctor`, guide, privacy; run with real nodes | built behind `trial = true`; [run with real nodes](archive/development.md#recorded-runs) passed, Microsoft simulated |
-| T6 | Files from the customer | open, after T5 |
+| T6 | Files from the customer | built behind `trial = true`, real nodes with simulated Microsoft passed. [Open questions](#8-files-secrets-privacy) for T0b |
 | T7 | Admission by list (section 3.1) | open, not decided |
 
 **T0a, on 27 December 2026** [measured]
@@ -377,7 +402,8 @@ Never note a real name, address, text, id or secret, only what the last column a
 | 2 | Upload the app package | accepted, or the words of the error |
 | 3 | The colleague opens the invitation link and sends the code | does the code stand in the text box; seconds until the DAO shows the redemption; are name and mail in the contact |
 | 4 | The guest looks for the app, then opens a new invitation's link | can they open or send at all; if so, does `status` count `guest 1` and does the DAO see nothing |
-| 5 | The colleague writes, edits it, quotes it in a second message, deletes the first, sends a file | for each: does the DAO show it, as an edit, as an answer to the first, as `deleted`, as a word for the file |
+| 5 | The colleague writes, edits it, quotes it in a second message, deletes the first | does the DAO show the message, edit, answer to the first and `deleted` |
+| 5a | With permission for direct downloads, send a small invented file with a caption, one over the DAO limit, then a pasted picture | does the first come through with matching bytes, name, size, kind and caption, the second as `document` with `too_large`, the picture as `photo`? Record only yes or no for each, and whether the host and fields fit section 8 |
 | 6 | Vote a reply that says `one`, line break, `two`, an empty line, `*three*` and a web address | do both breaks show; do the stars stay; does it stand as an answer to the colleague's message |
 | 7 | Vote a reply of 45,000 characters | three messages, in order |
 | 8 | Stop the bridge (the proxy says 502). The colleague writes. Start it after 1 minute; again with 15 minutes | does the message arrive, after how long; what does the colleague see |

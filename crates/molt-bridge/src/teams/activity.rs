@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::SERVICE_AT;
-use crate::bridge::{decode, is_guid, Inbound, InboundOp, Incoming, Place};
+use super::{files, SERVICE_AT};
+use crate::bridge::{decode, is_guid, Carried, Inbound, InboundOp, Incoming, Place};
 use crate::html;
 use crate::json::object_bytes;
 use crate::store::{hex, Private};
@@ -114,32 +114,33 @@ fn ops(v: &Value, ms: Option<u64>) -> Option<(String, u64, Vec<InboundOp>)> {
     // the number is the time in milliseconds, for a message whose own time cannot be read
     let ms = if kind == "message" { ms.unwrap_or(id) } else { ms? };
     let edit = format!("e:{id}:{ms}");
-    let incoming = |event: &str, edits, text: Option<String>, omitted: Option<&str>| InboundOp::Message(Incoming {
-        event: event.into(), edits, reply_to: None, at: ms / 1000, text: text.map(Private::new), omitted: omitted.map(Into::into), file: None,
+    let incoming = |event: &str, edits, text: Option<String>, omitted: Option<&str>, file| InboundOp::Message(Incoming {
+        event: event.into(), edits, reply_to: None, at: ms / 1000, text: text.map(Private::new), omitted: omitted.map(Into::into), file,
     });
     match (kind, s("/channelData/eventType")) {
         ("message", _) => {
-            let (text, omitted) = content(v);
-            let code = text.as_deref().map(str::trim).filter(|t| decode::<32>(t).is_some()).map(Private::new);
+            let (text, omitted, file) = content(v, Some(id));
+            let code = text.as_deref().map(str::trim).filter(|t| omitted.is_none() && decode::<32>(t).is_some()).map(Private::new);
             let name = || Private::new(cut(s("/from/name").unwrap_or_default(), 1024));
             // from a customer it is a message like any other
-            let mut ops = vec![incoming(&first, None, text, omitted)];
+            let mut ops = vec![incoming(&first, None, text, omitted, file)];
             ops.extend(code.map(|code| InboundOp::Redeem { code, name: name(), username: None }));
             Some((first, ms, ops))
         }
         ("messageUpdate", Some("editMessage" | "undeleteMessage")) => {
-            let (text, omitted) = content(v);
-            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), text, omitted)]))
+            let (text, omitted, _) = content(v, None);
+            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), text, omitted, None)]))
         }
         ("messageDelete", Some("softDeleteMessage")) => {
-            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), None, Some("deleted"))]))
+            Some((edit.clone(), ms, vec![incoming(&edit, Some(first), None, Some("deleted"), None)]))
         }
         _ => None,
     }
 }
 
 /// The text, and the DAO's word for what is not in it. Never neither.
-fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
+fn content(v: &Value, new: Option<u64>) -> (Option<String>, Option<&'static str>, Option<Carried>) {
+    let mut file = None;
     let sent = v["text"].as_str().unwrap_or_default().trim();
     let (mut shown, mut bare, mut omitted, mut lost) = (String::new(), String::new(), None, false);
     for a in v["attachments"].as_array().into_iter().flatten() {
@@ -151,14 +152,17 @@ fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
                     shown.push_str(&p.text);
                     bare.push_str(&p.bare);
                     lost |= p.lost;
+                    if p.image { omitted = omitted.or(Some("photo")); }
                 }
                 None => lost = true,
             }
+        } else if kind == files::INFO && new.is_some() && file.is_none() {
+            file = new.map(|id| files::document(a, id));
         } else {
             omitted = omitted.or(Some(match kind {
                 _ if kind.starts_with("image/") => "photo",
                 _ if kind.starts_with("application/vnd.microsoft.card.") => "card",
-                "application/vnd.microsoft.teams.file.download.info" => "document",
+                files::INFO if file.is_none() => "document",
                 _ => "other",
             }));
         }
@@ -174,8 +178,9 @@ fn content(v: &Value) -> (Option<String>, Option<&'static str>) {
     lost |= text.len() > TEXT_MAX;
     let text = Some(cut(&text, TEXT_MAX)).filter(|t| !t.is_empty()).map(str::to_owned);
     // missing text counts for more than a picture
-    let omitted = if lost { Some("other") } else { omitted.or(text.is_none().then_some("other")) };
-    (text, omitted)
+    let omitted = if lost { Some("other") } else if omitted.is_some() { omitted }
+        else if file.is_some() { Some("document") } else { text.is_none().then_some("other") };
+    (text, omitted, file)
 }
 
 fn cut(s: &str, most: usize) -> &str {
@@ -336,6 +341,37 @@ mod tests {
         // the missing text counts for more than the picture
         v["attachments"] = json!([{"contentType": "image/png"}, v["attachments"][0]]);
         assert_eq!(said(&v).1.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn teams_file_metadata_is_kept_for_a_new_message_only() {
+        use crate::testing::microsoft::{document, DOWNLOAD, FILE};
+        let mut v = call("message");
+        v["attachments"] = json!([document(DOWNLOAD)]);
+        let m = message(&v);
+        let f = m.file.expect("file");
+        assert_eq!(m.omitted.as_deref(), Some("document"));
+        assert_eq!((f.name.expose(), f.mime.expose()), ("parcel.txt", "text/plain"));
+        assert_eq!(f.sources, [(Private::new(DOWNLOAD), Some(FILE.len() as u64))]);
+        v["attachments"][0]["name"] = json!(null);
+        v["attachments"][0]["content"] = json!({"downloadUrl": DOWNLOAD, "fileType": "txt"});
+        let f = message(&v).file.expect("unnamed file");
+        assert_eq!((f.name.expose(), f.mime.expose()), ("document-1485983408511", "application/octet-stream"));
+        assert_eq!(f.sources[0].1, None);
+        v["text"] = json!("ab".repeat(32));
+        assert!(message(&v).file.is_some(), "a file with a caption cannot redeem a code");
+        v["type"] = json!("messageUpdate");
+        v["channelData"]["eventType"] = json!("editMessage");
+        let m = message(&v);
+        assert!(m.file.is_none() && m.omitted.as_deref() == Some("document"));
+    }
+
+    #[test]
+    fn teams_file_inline_picture_keeps_its_word_and_alt_text() {
+        let mut v = call("message");
+        v["attachments"] = json!([{"contentType":"text/html", "content":"<p>See <img src='cid:1' alt='red'></p>"}]);
+        assert_eq!(said(&v), ("See red".into(), Some("photo".into())));
+        assert!(message(&v).file.is_none());
     }
 
     #[test]

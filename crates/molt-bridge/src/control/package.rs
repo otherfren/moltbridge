@@ -63,7 +63,7 @@ fn manifest(p: &Package, t: &Teams) -> Done<Vec<u8>> {
         },
         "icons": {"color": "color.png", "outline": "outline.png"},
         "accentColor": "#2F5D8C",
-        "bots": [{"botId": app, "scopes": ["personal"], "supportsFiles": false, "isNotificationOnly": false}],
+        "bots": [{"botId": app, "scopes": ["personal"], "supportsFiles": t.trial, "isNotificationOnly": false}],
     });
     serde_json::to_vec_pretty(&manifest).map_err(|e| Fail::new(e.to_string()))
 }
@@ -110,7 +110,8 @@ mod tests {
 
     #[test]
     fn the_package_holds_one_bot_for_private_chats_and_asks_for_nothing_else() {
-        let t = teams();
+        let mut t = teams();
+        t.trial = true;
         let bytes = zipped(&manifest(&package("Parcels", "https://example.org"), &t).unwrap_or_else(|e| panic!("{}", e.text))).expect("zip");
         let zip = rawzip::ZipArchive::from_slice(&bytes).expect("a zip");
         let mut entries = zip.entries();
@@ -131,11 +132,20 @@ mod tests {
         assert_eq!((&v["id"], &v["bots"][0]["botId"]), (&json!(t.own.app), &json!(t.own.app)));
         assert_eq!(v["bots"].as_array().map(Vec::len), Some(1));
         assert_eq!(v["bots"][0]["scopes"], json!(["personal"]));
+        assert_eq!(v["bots"][0]["supportsFiles"], true);
         for right in ["permissions", "authorization", "webApplicationInfo", "validDomains", "staticTabs", "composeExtensions"] {
             assert!(v.get(right).is_none(), "{right}");
         }
         // the schema's limits
         assert!(v["description"]["short"].as_str().is_some_and(|s| s.len() <= 80));
+    }
+
+    #[test]
+    fn only_a_trial_package_offers_file_downloads() {
+        let p = package("Parcels", "https://example.org");
+        let bytes = manifest(&p, &teams()).unwrap_or_else(|e| panic!("{}", e.text));
+        let v: Value = serde_json::from_slice(&bytes).expect("manifest");
+        assert_eq!(v["bots"][0]["supportsFiles"], false);
     }
 
     #[test]
