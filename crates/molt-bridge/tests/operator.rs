@@ -2840,10 +2840,12 @@ async fn the_switch_refuses_a_customer_blocked_here_and_active_at_the_dao() {
     b.write("bridge-key", NEW_KEY);
     let new = b.path("bridge-key").to_string_lossy().into_owned();
     // the words of the check: src/control/doctor.rs, `switch_compare_pages`
-    b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store missing or blocked otherwise at the DAO - export again").await;
+    let id = molt_bridge::bridge::customer_id(DAO_BOT, &molt_bridge::bridge::context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &ANNA.to_string()));
+    let differs = format!("1 blocked on one side only: {id} - the DAO votes on them");
+    b.bad(&["switch", "--api-key-file", &new], 2, &differs).await;
     let out = b.run(&["switch", "--check", "--api-key-file", &new]).await;
     assert_eq!(out.status.code(), Some(2));
-    assert!(find(&out.stdout, "failed compare 1 of this store missing or blocked otherwise at the DAO - export again"));
+    assert!(find(&out.stdout, &format!("failed compare {differs}")));
 }
 
 #[tokio::test]
@@ -2872,7 +2874,7 @@ async fn the_switch_takes_the_customers_along_under_a_key_of_the_bots_own() {
     let (old, new) = (b.path("api-key"), b.path("bridge-key"));
     let (old, new) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
     // the DAO has to have the customers the bridge has
-    b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store missing or blocked otherwise at the DAO - export again").await;
+    b.bad(&["switch", "--api-key-file", &new], 2, "1 of this store not at the DAO - export again").await;
     dao.import(DAO_BOT, ANNA, CustomerState::Active);
     // and no other: the refusal names them
     let id = |chat: i64| customer_id(DAO_BOT, &context_id(&[3; 32], "telegram", &BOT_ID.to_string(), &chat.to_string()));

@@ -392,33 +392,33 @@ pub(super) fn same_customers(
     if !there.windows(2).all(|pair| pair[0].customer < pair[1].customer) {
         return Err("the DAO's list names a customer twice or out of order".into());
     }
-    let (mut strangers, mut differ) = (Vec::new(), 0);
+    let (mut strangers, mut differ) = (Vec::new(), Vec::new());
     for r in there.iter().filter(|r| !matches!(r.state, C::Ended | C::Unknown)) {
         match local.remove(&r.customer) {
             None => strangers.push(r.customer.as_str()),
-            Some(blocked) if blocked != (r.state == C::Blocked) => differ += 1,
+            Some(blocked) if blocked != (r.state == C::Blocked) => differ.push(r.customer.as_str()),
             Some(_) => {}
         }
     }
-    let mut parts = Vec::new();
-    if !strangers.is_empty() {
-        let n = strangers.len();
+    let named = |all: &[&str]| {
         // an id is all that is ever shown of a customer
         let id = |s: &&str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-        let ids: Vec<_> = strangers.iter().copied().filter(id).take(20).collect();
-        let more = if n > ids.len() { format!(" and {} more", n - ids.len()) } else { String::new() };
-        let ids = if ids.is_empty() { String::new() } else { format!(": {}{more}", ids.join(" ")) };
-        parts.push(format!("{n} at the DAO not in this store{ids}"));
+        let ids: Vec<_> = all.iter().copied().filter(id).take(20).collect();
+        let more = if all.len() > ids.len() { format!(" and {} more", all.len() - ids.len()) } else { String::new() };
+        if ids.is_empty() { String::new() } else { format!(": {}{more}", ids.join(" ")) }
+    };
+    let mut parts = Vec::new();
+    if !strangers.is_empty() {
+        parts.push(format!("{} at the DAO not in this store{} - the DAO ends them, or export again", strangers.len(), named(&strangers)));
     }
-    let missing = local.len() + differ;
-    if missing > 0 {
-        parts.push(format!("{missing} of this store missing or blocked otherwise at the DAO"));
+    if !differ.is_empty() {
+        // the DAO takes no second list with somebody it knows
+        parts.push(format!("{} blocked on one side only{} - the DAO votes on them", differ.len(), named(&differ)));
     }
-    match (strangers.is_empty(), missing) {
-        (true, 0) => Ok(()),
-        (false, 0) => Err(format!("{} - the DAO ends them, or export again", parts[0])),
-        _ => Err(format!("{} - export again", parts.join(", "))),
+    if !local.is_empty() {
+        parts.push(format!("{} of this store not at the DAO - export again", local.len()));
     }
+    if parts.is_empty() { Ok(()) } else { Err(parts.join("; ")) }
 }
 
 async fn telegram(config: &Config, bot: Bot) -> Done<String> {
@@ -550,7 +550,8 @@ mod tests {
         // blocked here and active at the DAO: the words `switch` refuses with
         let r = check(&d, "machine", &rows).await;
         assert_eq!(r.code, OPERATOR);
-        assert_eq!(r.checks[1]["detail"], "1 of this store missing or blocked otherwise at the DAO - export again");
+        let id = |chat: i64| crate::bridge::customer_id(BOT, &crate::bridge::context_id(&[3; 32], "telegram", "42", &chat.to_string()));
+        assert_eq!(r.checks[1]["detail"], format!("1 blocked on one side only: {} - the DAO votes on them", id(1)));
         d.import(BOT, 1, C::Blocked);
         let r = check(&d, "machine", &rows).await;
         assert_eq!((r.code, r.checks[1]["detail"].as_str()), (0, Some("the same on both sides")));
@@ -561,8 +562,11 @@ mod tests {
         d.import(BOT, 104, C::Active);
         let r = check(&d, "machine", &rows).await;
         assert_eq!(r.code, OPERATOR);
-        let stranger = crate::bridge::customer_id(BOT, &crate::bridge::context_id(&[3; 32], "telegram", "42", "104"));
-        let both = format!("1 at the DAO not in this store: {stranger}, 3 of this store missing or blocked otherwise at the DAO - export again");
+        let both = format!(
+            "1 at the DAO not in this store: {} - the DAO ends them, or export again; \
+             1 blocked on one side only: {} - the DAO votes on them; 2 of this store not at the DAO - export again",
+            id(104), id(2),
+        );
         assert_eq!(r.checks[1]["detail"], both.as_str());
         d.repeat_page();
         let r = check(&d, "machine", &rows).await;

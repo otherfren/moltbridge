@@ -46,7 +46,7 @@ Built as the [bridge mode](archive/06_bridge_mode.md) with [files](archive/07_fi
 admits and blocks its customers and holds every reply; both projects run against the same examples
 (`crates/molt-bridge/tests/bridge_vectors_v1.json`, `bridge_calls_v1.json`). API keys stay for existing clients.
 
-Left: [what is open](02_bridge_mode_open.md), first the move of a bot from the API key mode and a second bot.
+Left: [what is open](02_bridge_mode_open.md), first a second bot.
 
 ## 4. Stage 3 · Availability and Vault
 

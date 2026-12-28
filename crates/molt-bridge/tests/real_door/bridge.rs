@@ -70,7 +70,7 @@ impl Bridge {
         file.and_then(|mut f| writeln!(f, "{secret}")).expect("secret");
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.path("molt-bridge"));
         c.arg("--config").arg(self.path("config.toml")).args(args).stdin(Stdio::null());
         c

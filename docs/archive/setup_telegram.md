@@ -180,7 +180,7 @@ The check can be fooled: what leaves the DAO still needs the vote.
 
 A bot set up before the bridge mode keeps running as it is: the bridge makes the invitations
 (`invite`, `invites`, `revoke-invite`) and holds the customer list (`customers`, `block`,
-`remove`). It takes no files. It cannot be moved to the bridge mode yet.
+`remove`). It takes no files. To move it to the bridge mode: [operation](operation.md#a-bot-that-runs-with-an-api-key).
 
 - Its key needs only the feature `consulate`. Suggested limits, as all customers share them:
   `open` 100, `per_min` 20, `per_hour` 200, `polls_per_min` 60. `[limits]` in the bridge's

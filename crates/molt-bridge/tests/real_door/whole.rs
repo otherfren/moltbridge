@@ -2,6 +2,8 @@
 
 #[path = "checked.rs"]
 mod checked;
+#[path = "moved.rs"]
+mod moved;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -63,7 +65,7 @@ impl Whole {
 
     async fn admit(&self, who: &Person) {
         let mut args = vec!["invite", "--valid", "1h"];
-        if self.bridge.status().await["node"]["why"] == "not_reported" {
+        if self.bridge.status().await["node"]["protection"] != "on" {
             args.push("--unproven");
         }
         let link = self.bridge.say(&args).await;
