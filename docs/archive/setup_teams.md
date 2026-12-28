@@ -131,3 +131,7 @@ colleagues to the bridge. Only this setting keeps them out.
 
 A reply refused with `chat not known here until the customer writes again`: after a move to another machine the bridge
 learns a chat only from the customer's next message.
+
+## The machine was broken into
+
+What to do, in which order: [Operation](operation.md#the-machine-was-broken-into).

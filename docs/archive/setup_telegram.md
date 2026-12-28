@@ -204,4 +204,5 @@ A bot set up before the bridge mode keeps running as it is: the bridge makes the
 
 - [For the members](members.md): how to answer, write first and discard
 - [Operation](operation.md): commands, another machine, renewing keys, backup
+- [The machine was broken into](operation.md#the-machine-was-broken-into): what to do, in which order
 - [Customers' data](privacy.md) for your privacy policy, and the [known limits](limits.md)

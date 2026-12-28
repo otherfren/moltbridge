@@ -162,6 +162,26 @@ DAO names this machine for the bot under it.
   into the bot with the same machine key (`consulate_bot_edit`); then `new-key`. A customer's file on
   its way at that moment is brought again.
 
+### The machine was broken into
+
+Whoever was in there may have all of this: the API key, the **machine key**, the bot token, client secret or mailbox
+password, and the customers' data. A new API key or token alone is not enough: the machine key stays the same.
+
+1. Stop the bridge, and end what the messenger knows it by: `/revoke` at @BotFather, delete the client secret at Microsoft,
+   or change the mailbox's password.
+2. The members revoke the API key by vote (`consulate_key_revoke`). **Pausing the bot is not enough**: with the key of a
+   paused bot one still reads the customers with their addresses or chats, the open invitations, and which replies wait
+   with the names of their files. Only the replies' texts and the files are held back.
+3. On a clean machine, with a new data folder and a new `key_file`: `identity`. Do not restore a backup, it brings the old
+   machine key back.
+4. The members create a new API key and vote it and the new machine key into the bot (`consulate_bot_edit`). They end
+   the open invitations (`consulate_invite_end`) and make new ones. Then `setup --bridge`.
+5. Treat every older backup as stolen, and delete those you still have.
+
+What had begun on the old machine shows as uncertain: see [another machine](#another-machine). The customers' ids do not
+change, so whoever had the old machine can still recognise them. If a member's node ran on it too, their seat was open as
+well: that is for the members to deal with, and more urgent.
+
 ### Files
 
 A customer's document, photo, audio, voice message, video or animation goes to the DAO with the
@@ -295,6 +315,7 @@ current one, an older key that is good again can come back the same way.
 
 ### Stolen key
 
+In the API key mode; for a bridge in the bridge mode see [above](#the-machine-was-broken-into).
 Revoke it in the DAO. All its open requests close, and the bridge does not take
 a key with another id. Stop the bridge, move `/var/lib/molt-bridge` and
 `/var/lib/molt-bridge-key` away, create both directories again as in step 3 of the

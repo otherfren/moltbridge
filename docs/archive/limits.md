@@ -36,4 +36,6 @@
 - Email needs TLS 1.3 and port 465 at your server.
 - A mail whose last answer from the server was lost stays uncertain until the operator says what became of it. The
   customer's next mails wait that long.
+- A signed mail can be passed on to somebody else under another subject, sender or recipient on the outside. The signature
+  covers the text, the files and copies of these lines on the inside; not every mail program shows a difference.
 - `doctor` does not see SPF, DKIM, the server's name in DNS or the key on your website.

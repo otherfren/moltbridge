@@ -70,12 +70,17 @@ trial = true
 | `address` | Sender and login. Exactly as the DAO votes it, in lower case |
 | `display_name` | Stands beside the address at the customer |
 | `subject` | For a reply that names none. A reply's text can begin with `Subject: ...` and an empty line |
-| `closing` | The last line of every mail, 10 to 300 characters. Must say where to answer and to object. Let the DAO vote on it |
+| `closing` | The last line of every mail, 10 to 300 characters. Must say where to answer and to object |
 | `reply_to` | Where the customer's "Reply" goes. Recommended, if a person reads there |
 | `bounces` | Where failure reports go, if not to `address` |
 
+**Let the DAO vote on `display_name`, `subject`, `closing`, `reply_to` and `bounces`** before the first mail, and again before
+you change one. The bridge cannot check them against a vote: they stand only in this file. `doctor` shows all five, so any
+member can ask to see them.
+
 With `tor` set, the bridge reaches your mail server through Tor. With `"off"` it goes directly: then remove the two
-`IPAddress` lines from the service file as well.
+`IPAddress` lines from the service file as well. Your server then sees the bridge's IP address and may write it into the
+header of every mail, where the customer can read it. Look at the first mail, or tell the server to leave it out.
 
 ## 3. Name this machine for the bot
 
@@ -86,7 +91,8 @@ As in the Telegram guide, [step 4](setup_telegram.md#4-name-this-machine-for-the
  "machine": {"key": "<the key's id from consulate_keys, not its secret>", "pk": "<the machine key>"}}
 ```
 
-This vote is also the vote on the address. Another address later is another bot.
+This vote is also the vote on the address. Another address later is another bot. The other words of
+[step 2](#2-install-and-configure) need a vote of their own.
 
 ## 4. Set up
 
@@ -120,6 +126,9 @@ belongs to the bridge, holds for two years and is certified by the main key.
 **Make an appointment:** the member and the operator do steps 1 to 3 together, on the phone. Until step 3 the main key is
 only in the memory of the member's machine. That machine should have no swap or an encrypted one. No AI agent makes the key.
 
+**Only on a machine whose accounts you all trust, and with the node running:** the command gives the seat's token and the main
+key to whatever listens on that port.
+
 | | Who | Does |
 |---|---|---|
 | 1 | Member | `molt-bridge pgp new --node 127.0.0.1:PORT --address noreply@example.org --name "Example"`, with the MCP port of their own seat. Gives `main.pub` to the operator. The command waits |
@@ -145,7 +154,7 @@ sudo systemctl enable --now molt-bridge
 |---|---|
 | `mail server` | TLS 1.3, certificate, login and sender address, as in `setup`. Nothing is sent |
 | `signing key` | it signs a mail that nobody gets. Fails in the last 30 days: [new signing key](#new-signing-key-new-password) |
-| `closing line` | read it once more, as the customer will |
+| `name`, `subject`, `closing line`, `answers`, `failure reports` | your settings, as the customer or the mail server gets them: compare with what the DAO voted |
 | `mode` | always `send only` |
 
 It does not look at DNS or at your website: step 1.3 does.
@@ -156,6 +165,10 @@ It does not look at DNS or at your website: step 1.3 does.
 by letter. A typing mistake sends mail to a stranger, with your DAO's name and signature on it. So **the first mail to a new
 address holds nothing private**: it says who writes, why, and where to object.
 
+A signature does not prove that the DAO sent the mail to the person who got it. Anybody can pass a signed mail on to somebody else, under another subject,
+sender or recipient on the outside. The signature stays good, because it covers the text, the files and copies of these lines
+on the inside, and not every mail program shows a difference. So write in the text whom it is for and what it is about.
+
 Whoever objects: vote `blocked`, not `ended`. Then the address can never be added again by mistake.
 
 ## What `status` shows
@@ -163,7 +176,7 @@ Whoever objects: vote `blocked`, not `ended`. Then the address can never be adde
 | It shows | Do |
 |---|---|
 | `sending  nothing leaves - no signing key` | step 5 |
-| `sending  nothing leaves - login refused - ...` | the password was changed at the server: `new-token`. The bridge tried once and does not try again, or the server might lock the mailbox |
+| `sending  nothing leaves - login refused - ...` | the password was changed at the server: `new-token`. The bridge tried once and does not try again, not after a restart either, or the server might lock the mailbox. If the password was right all along, give the same one again |
 | `sending  nothing leaves - the signing key ran out, ...` | [new signing key](#new-signing-key-new-password) |
 | `sending  failing for ... - connect: ...` | the server cannot be reached. The bridge tries again, up to 15 minutes apart |
 | `waiting  REPLY not taken yet - next try in ...` | the server does not take this recipient now. All others go on |
@@ -178,19 +191,25 @@ broke off: `the mail server broke off 5 times, nothing was sent`.
 - **Signing key**, every two years, or on a new machine: `pgp request` with the public key customers have now. The members
   elect the same member as reader of the deposit `mail key ...`; that member runs
   `pgp certify --node 127.0.0.1:PORT --secret ID --current CURRENT.pub request.pub`. Then `pgp accept key.pub` and `pgp wkd`.
-- **The bridge's machine was broken into:** first change the mailbox password and stop the bridge. Then pause the bot by
-  vote. Then make a new signing key, and add `--revoke FINGERPRINT` of the old one to `pgp certify`.
-- **The main key leaked:** `pgp revoke` ends it for good and writes `ended.pub`: publish it. Then start again at step 5 and
-  tell your customers.
+- **The bridge's machine was broken into:** [Operation](operation.md#the-machine-was-broken-into) says what to do, in which
+  order. On the clean machine make a new signing key, and add `--revoke FINGERPRINT` of the old one to `pgp certify`.
+- **The main key leaked:**
+  1. The member runs `pgp revoke` with the public key customers have now. It ends the main key for good and writes
+     `ended.pub`.
+  2. The operator runs `pgp accept ended.pub`. From then on nothing leaves.
+  3. Move the old folder `openpgpkey` away, run `pgp wkd`, and copy the new one onto the web server: now mail programs learn
+     that the key has ended.
+  4. Start again at step 5, and tell your customers.
 
 ## Undo
 
 1. The members end the bot by vote. From then on nothing leaves.
 2. `sudo systemctl disable --now molt-bridge`.
 3. Delete the mailbox, or at least change its password. Take the DNS lines back if they were only for this.
-4. `pgp revoke`, and put the ended key in the place of the old one on the web server. Do not just delete it: mail that was
-   already sent carries its signature.
-5. Delete `/var/lib/molt-bridge` and `/var/lib/molt-bridge-key`, and their backups.
+4. End the key, while the bridge's folder still exists: steps 1 to 3 under *The main key leaked*
+   [above](#new-signing-key-new-password). Do not just take the key off the web server: mail that was already sent carries its
+   signature.
+5. Then delete `/var/lib/molt-bridge` and `/var/lib/molt-bridge-key`, and their backups.
 
 A mail that was sent cannot be called back.
 
